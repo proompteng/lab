@@ -851,7 +851,7 @@ export const decideJevExit = (
     Result.mapError((cause) => new JevContractError({ message: 'Jev exit evidence does not reproduce', cause })),
   )
 
-export const JevExitTargetSchema = Schema.Struct({
+const JevExitTargetBaseSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-exit-target.v5'),
   strategyName: Schema.Literal('jev'),
   cycleId: Sha256Schema,
@@ -863,14 +863,21 @@ export const JevExitTargetSchema = Schema.Struct({
   observedAt: UtcInstantSchema,
   commitDeadlineAt: UtcInstantSchema,
   evidence: JevExitEvidenceSchema,
-}).check(
-  Schema.makeFilter((target) => {
-    const reproduced = decideJevExit(target.evidence)
-    return Result.isSuccess(reproduced) && equal(reproduced.success, target)
-      ? []
-      : [{ path: ['evidence'], issue: 'the complete exit evidence must reproduce the exact flat target' }]
-  }),
-)
+})
+
+export const makeJevExitTargetSchema = (options?: {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}) =>
+  JevExitTargetBaseSchema.check(
+    Schema.makeFilter((target) => {
+      const reproduced = decideJevExit(target.evidence, options)
+      return Result.isSuccess(reproduced) && equal(reproduced.success, target)
+        ? []
+        : [{ path: ['evidence'], issue: 'the complete exit evidence must reproduce the exact flat target' }]
+    }),
+  )
+
+export const JevExitTargetSchema = makeJevExitTargetSchema()
 export type JevExitTarget = typeof JevExitTargetSchema.Type
 export type JevExitTargetMaterial = Omit<JevExitTarget, 'evidence'> & { readonly evidence: JevExitEvidenceMaterial }
 

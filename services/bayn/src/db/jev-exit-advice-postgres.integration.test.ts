@@ -1,7 +1,10 @@
+import { zstdDecompressSync } from 'node:zlib'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Effect, Fiber, Layer, Logger, ManagedRuntime, Redacted, Result, Schema } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
 import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
@@ -19,11 +22,14 @@ import { makeInferenceExpenseQuote } from '../inference-expense'
 import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
-import { decideJevExit, JevExitReason } from '../jev/exit'
+import { JevClientLive } from '../jev/client'
+import { decideJevExit, JevExitReason, makeJevExitTargetSchema } from '../jev/exit'
 import {
+  JevExitAdviceStore,
   buildJevExitAdviceRequest,
   prepareJevExitAdviceQuote,
   computeJevExitAdviceSnapshotId,
+  isIncumbentExitAdviceFacts,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   jevExitAdviceCooldownMinutes,
@@ -34,6 +40,18 @@ import {
   verifyJevExitAdviceTrigger,
   evaluateJevExitAdviceResponse,
 } from '../jev/exit-advice'
+import {
+  executeJevPositionExitConsultation,
+  makeJevExitContextLoader,
+  prepareJevPositionExitConsultation,
+} from '../jev/exit-consultation'
+import { decideJevPositionHold, type JevPositionHold } from '../jev/hold'
+import { compileResearchOpeningRangePolicy, createOpeningRangeBreakoutSetup } from '../jev/setups/opening-range-breakout/registration'
+import { incumbentXenonServingPolicy } from '../jev/setups/incumbent'
+import { xenonTestSession } from '../jev/xenon-observed.test-support'
+import { verifyJevExitTargetOnce } from '../shadow-decision-contract'
+import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
+import { quantityScale } from '../quantity'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import {
@@ -917,6 +935,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         const pending = recovered.pendingExit!
         expect(pending.receipt.outcome.status).toBe('RECEIVED')
         if (pending.receipt.outcome.status !== 'RECEIVED') throw new Error('expected RECEIVED')
+        if (!isIncumbentExitAdviceFacts(pending.facts)) throw new Error('expected incumbent facts')
         const decision = evaluateJevExitAdviceResponse({
           facts: pending.facts,
           request: pending.request.request,
@@ -3240,6 +3259,447 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(recovered.pendingExit!.subreason).toBe('FAILED_THESIS')
         expect(recovered.pendingExit!.contextSnapshotId).toBe(exitSlot.contextSnapshotId)
         expect(recovered.pendingExit!.facts).toEqual(exitSlot.facts)
+      }),
+    )
+  })
+
+  test('persists, recovers, validates, and transitions ORB setup EXIT through the real PostgreSQL store contract', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+
+        const orbSetup = createOpeningRangeBreakoutSetup({
+          candidateSymbols: ['AAPL', 'MSFT'],
+          protectiveStopBps: 120,
+          profitTargetBps: 240,
+        })
+        const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+        const symbol = 'AAPL'
+        const orbFillAt = xenonTestSession.at(17, 2_000)
+        const checkpoint1At = xenonTestSession.at(19, 1_000)
+        const checkpoint1EndAt = xenonTestSession.at(19, 0)
+        const insidePrice = 100.0
+        const fillPrice = 100.9
+
+        const rangeMaterial = {
+          symbol,
+          sessionDate: xenonTestSession.sessionDate,
+          windowStartAt: xenonTestSession.at(0, 0),
+          windowEndAt: xenonTestSession.at(15, 0),
+          open: 100.0,
+          high: 100.2,
+          low: 99.8,
+          close: 100.05,
+          barCount: 15,
+        }
+        const rangeHash = yield* Effect.fromResult(canonicalHashV1Result(rangeMaterial))
+        const frozenRange = { ...rangeMaterial, rangeHash }
+
+        const native = nativeJevFixture(JevPurpose.Manage, orbFillAt, accountId, candidateJevProtocolV61Document)
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        const cycleId = yield* seedV61CycleAndAuthority(native, accountId)
+
+        const baseSymbol = native.portfolio.entryFills[0]!.symbol
+        const basePos = native.portfolio.brokerState.positions.find((p) => p.symbol === baseSymbol)!
+        const baseFill = native.portfolio.entryFills[0]!
+        const basePlan = native.portfolio.exitPolicy.plans[baseSymbol]!
+        const entryMicros = BigInt(Math.round(fillPrice * 1_000_000))
+        const stopMicros = BigInt(Math.round(fillPrice * 0.988 * 1_000_000))
+        const stopLimitMicros = BigInt(Math.round(fillPrice * 0.986 * 1_000_000))
+        const targetMicros = BigInt(Math.round(fillPrice * 1.024 * 1_000_000))
+        const qtyAtomsBig = 10n * quantityScale
+        const absCostMicros = ((qtyAtomsBig * entryMicros) / quantityScale).toString()
+        const exitPlan: FundedEntryExitPlan = {
+          schemaVersion: 'bayn.jev-funded-exit-plan.v4',
+          levels: {
+            ...basePlan.levels,
+            schemaVersion: 'bayn.jev-strategy-exit-plan.v4',
+            symbol,
+            sourceStartAt: xenonTestSession.at(0, 0),
+            sourceEndAt: xenonTestSession.at(17, 0),
+            maximumHoldingMinutes: 90,
+            maximumEntryPriceMicros: entryMicros.toString(),
+            stopPriceMicros: stopMicros.toString(),
+            stopLimitPriceMicros: stopLimitMicros.toString(),
+            profitLimitPriceMicros: targetMicros.toString(),
+            source: {
+              setup: 'SETUP_POLICY',
+              setupId: orbSetup.ref.setupId,
+              setupVersionHash: orbSetup.ref.versionHash,
+              tag: orbSetup.tags[0],
+              targetBasis: 'PROTECTIVE_BRACKET',
+              state: { frozenRange },
+            },
+          },
+          maximumQuantityAtoms: qtyAtomsBig.toString(),
+          acquisitionCostMicros: absCostMicros,
+          estimatedStopNetMicros: ((qtyAtomsBig * stopLimitMicros) / quantityScale).toString(),
+          estimatedTargetNetMicros: ((qtyAtomsBig * targetMicros) / quantityScale).toString(),
+        } as unknown as FundedEntryExitPlan
+        const exitPolicy = {
+          ...native.portfolio.exitPolicy,
+          plans: { [symbol]: exitPlan },
+        }
+        const positions = [
+          {
+            ...basePos,
+            symbol,
+            quantityAtoms: qtyAtomsBig.toString(),
+            averageEntryPriceMicros: entryMicros.toString(),
+            costBasisMicros: absCostMicros,
+            marketPriceMicros: entryMicros.toString(),
+            marketValueMicros: absCostMicros,
+            unrealizedPnlMicros: '0',
+            observedAt: checkpoint1At,
+          },
+        ]
+        const absBaseStr = (
+          BigInt(basePos.quantityAtoms) < 0n ? -BigInt(basePos.quantityAtoms) : BigInt(basePos.quantityAtoms)
+        ).toString()
+        const orders = native.portfolio.brokerState.orders
+          .map((order) => {
+            if (order.symbol !== baseSymbol) return { ...order, observedAt: checkpoint1At }
+            const nextFilled =
+              order.filledQuantityAtoms === absBaseStr ? qtyAtomsBig.toString() : order.filledQuantityAtoms
+            const minQty = order.status === 'CANCELED' ? BigInt(nextFilled) + quantityScale : BigInt(nextFilled)
+            const currentQty = order.quantityAtoms ?? '0'
+            const nextQty = BigInt(currentQty) > minQty ? currentQty : minQty.toString()
+            return {
+              ...order,
+              symbol,
+              quantityAtoms: nextQty,
+              filledQuantityAtoms: nextFilled,
+              observedAt: checkpoint1At,
+            }
+          })
+          .toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
+        const account = { ...native.portfolio.brokerState.account, observedAt: checkpoint1At }
+        const stateHash = yield* Effect.fromResult(
+          reconciledStateHash({
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            accountingHash: native.portfolio.brokerState.accountingHash,
+          }),
+        )
+        const portfolio = {
+          ...native.portfolio,
+          brokerState: {
+            ...native.portfolio.brokerState,
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            reconciliation: {
+              ...native.portfolio.brokerState.reconciliation,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: checkpoint1At,
+            },
+          },
+          entryFills: [
+            {
+              ...baseFill,
+              symbol,
+              side: 'BUY' as const,
+              quantityAtoms: qtyAtomsBig.toString(),
+              priceAtoms: (entryMicros * 1_000n).toString(),
+              feeMicros: '0',
+              occurredAt: orbFillAt,
+            },
+          ],
+          exitPolicy,
+        }
+        const pricingQuery = yield* Effect.fromResult(
+          jevPricingQuery(
+            { identity: native.draft.identity, window: native.draft.window },
+            v61,
+            xenonTestSession.calendar,
+            checkpoint1At,
+            [symbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const pricingRaw = makeIntradayMomentumTestSnapshot(v61, { ...pricingQuery, archiveWatermarks: [] }, { [symbol]: 0 })
+        const pricingQuotes = pricingRaw.quotes.map((q) => ({
+          ...q,
+          bidPrice: insidePrice - 0.01,
+          askPrice: insidePrice + 0.01,
+          bidSize: 500,
+          askSize: 500,
+          eventAt: utcInstantFromEpochMillis(Date.parse(checkpoint1At) - 200),
+          ingestedAt: utcInstantFromEpochMillis(Date.parse(checkpoint1At) - 100),
+        }))
+        const pricingSnapshot = streamingFixtureFromRaw({ ...pricingRaw, quotes: pricingQuotes }, pricingQuery).snapshot
+        const pricingRows = yield* Effect.fromResult(persistIntradayRecordRows(pricingSnapshot))
+        const hold = yield* Effect.fromResult(
+          decideJevPositionHold({
+            cycleId,
+            sessionDate: xenonTestSession.sessionDate,
+            protocol: v61,
+            portfolio: portfolio as never,
+            observedAt: checkpoint1At,
+            symbol,
+            authorityGenerationHash: generationHash,
+            source: { manifest: pricingSnapshot.manifest, rows: pricingRows },
+          }),
+        )
+        const activeCycle = { ...native.draft, state: 'ACTIVE' as const } as unknown as Parameters<
+          typeof prepareJevPositionExitConsultation
+        >[0]['cycle']
+
+        const makeOrbExitWire = (mode: 'EXIT' | 'HOLD') => ({
+          model: jevModel,
+          answers: {
+            orb_exit_evidence_identifiable: { type: 'noul', noul: 0.92 },
+            orb_reentry_posture: {
+              type: 'choice',
+              choice: mode === 'EXIT' ? 'failed_breakout' : 'shallow_retest',
+              confidence: 0.88,
+              probabilities:
+                mode === 'EXIT'
+                  ? { failed_breakout: 0.78, shallow_retest: 0.12, stalled_inside_band: 0.1 }
+                  : { failed_breakout: 0.12, shallow_retest: 0.76, stalled_inside_band: 0.12 },
+            },
+            orb_range_failure_confirmed: { type: 'noul', noul: mode === 'EXIT' ? 0.86 : 0.2 },
+          },
+          usage: { input_tokens: 240, output_tokens: 18 },
+        })
+        const marketData = {
+          check: Effect.void,
+          verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+          loadSnapshot: (query: typeof pricingQuery) =>
+            Effect.sync(() => {
+              const raw = makeIntradayMomentumTestSnapshot(v61, { ...query, archiveWatermarks: [] }, { [symbol]: 0 })
+              const bars = raw.bars.map((bar) => {
+                const t = Math.round((Date.parse(bar.eventAt) - xenonTestSession.openMs) / 60_000)
+                if (t <= 14) {
+                  const close = t % 2 === 0 ? 100.05 : 99.95
+                  return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000 }
+                }
+                if (t <= 16) {
+                  const close = 100.8 + (t - 15) * 0.1
+                  return { ...bar, open: close - 0.15, high: close + 0.05, low: close - 0.2, close, volume: 25_000 }
+                }
+                return {
+                  ...bar,
+                  open: insidePrice,
+                  high: insidePrice + 0.05,
+                  low: insidePrice - 0.05,
+                  close: insidePrice,
+                  volume: 15_000,
+                }
+              })
+              const quotes = raw.quotes.map((q) => ({
+                ...q,
+                bidPrice: insidePrice - 0.01,
+                askPrice: insidePrice + 0.01,
+                bidSize: 500,
+                askSize: 500,
+                eventAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 200),
+                ingestedAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 100),
+              }))
+              return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+            }),
+        }
+
+        const pgStore = yield* makeJevExitAdviceStore
+        const mockHttp = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const body = request.body as { readonly body?: Uint8Array }
+            const bytes =
+              request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(body.body!) : body.body!
+            const parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) as {
+              readonly questions: Record<string, unknown>
+            }
+            expect('orb_range_failure_confirmed' in parsed.questions).toBe(true)
+            return HttpClientResponse.fromWeb(request, Response.json(makeOrbExitWire('EXIT')))
+          }),
+        )
+        const liveLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp))),
+          Layer.succeed(JevExitAdviceStore, pgStore),
+        )
+
+        const exitTarget = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkpoint1At))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy,
+          })
+          expect(prepared?.mode).toBe('CONSULT')
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }).pipe(Effect.provide(liveLayer), Effect.provide(TestClock.layer()))
+
+        expect(exitTarget).toBeDefined()
+        expect(exitTarget!.reason).toBe(JevExitReason.JevExitAdvice)
+        const coldTarget = JSON.parse(JSON.stringify(exitTarget!))
+        expect(Result.isSuccess(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(coldTarget))).toBe(
+          true,
+        )
+        expect(Result.isSuccess(verifyJevExitTargetOnce(coldTarget, { servingPolicy }))).toBe(true)
+
+        const advice =
+          exitTarget!.evidence.trigger.reason === JevExitReason.JevExitAdvice
+            ? exitTarget!.evidence.trigger.advice
+            : undefined
+        expect(advice?.schemaVersion).toBe('bayn.jev-setup-exit-advice.v1')
+        if (advice?.schemaVersion !== 'bayn.jev-setup-exit-advice.v1') throw new Error('expected setup advice')
+
+        const [authorized] = yield* sql<{ readonly allowed: boolean }>`
+          SELECT ${recordedExitAuthorization(sql, {
+            cycleId,
+            authorityGenerationHash: generationHash,
+            entryDecisionHash: hold.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            requestId: advice.requestId,
+            receiptHash: advice.receiptHash,
+            factsHash: advice.factsHash,
+            policyHash: advice.policyHash,
+            subreason: 'FAILED_THESIS',
+          })} AS allowed
+        `
+        expect(authorized?.allowed).toBe(true)
+
+        // Restart recovery via a brand-new PostgreSQL store instance and NO JevClient service!
+        const freshStore = yield* makeJevExitAdviceStore
+        const recoveredHistory = yield* freshStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: hold.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: checkpoint1EndAt,
+          observedAt: xenonTestSession.at(19, 2_000),
+        })
+        expect(recoveredHistory.evaluationCount).toBe(1)
+        expect(recoveredHistory.pendingExit).toBeDefined()
+        expect(recoveredHistory.pendingExit!.actionStatus).toBe('PENDING')
+        expect(recoveredHistory.pendingExit!.policyHash).toBe(orbSetup.workflow!.managementPolicyHash)
+        expect(recoveredHistory.pendingExit!.factsHash).toBe(advice.factsHash)
+        expect(recoveredHistory.pendingExit!.contextSnapshotId).toBe(advice.contextSnapshotId)
+        expect(recoveredHistory.pendingExit!.facts).toEqual(advice.facts as never)
+
+        const recoveryOnlyLayer = Layer.mergeAll(Logger.layer([]), Layer.succeed(JevExitAdviceStore, freshStore))
+        const recoveredTarget = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(xenonTestSession.at(19, 2_000)))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy,
+          })
+          expect(prepared?.mode).toBe('RECOVER')
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }).pipe(Effect.provide(recoveryOnlyLayer), Effect.provide(TestClock.layer()))
+
+        expect(recoveredTarget).toBeDefined()
+        expect(recoveredTarget!.reason).toBe(JevExitReason.JevExitAdvice)
+        expect(
+          Result.isSuccess(
+            verifyJevExitTargetOnce(JSON.parse(JSON.stringify(recoveredTarget!)), { servingPolicy }),
+          ),
+        ).toBe(true)
+
+        // Wrong servingPolicy (ORB omitted) fails closed with zero recovery.
+        const omittedResult = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(xenonTestSession.at(19, 2_000)))
+          return yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy: incumbentXenonServingPolicy,
+          })
+        }).pipe(Effect.provide(recoveryOnlyLayer), Effect.provide(TestClock.layer()))
+        expect(omittedResult).toBeUndefined()
+
+        // Negative DB contract checks: missing facts, wrong policyHash with ORB facts, and wrong symbol must fail.
+        const pending = recoveredHistory.pendingExit!
+        const missingFactsExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: advice.factsHash,
+            policyHash: advice.policyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(missingFactsExit)).toBe(true)
+
+        const wrongPolicyExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: advice.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: advice.contextSnapshotId,
+            facts: advice.facts as never,
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(wrongPolicyExit)).toBe(true)
+
+        const wrongSymbolFacts = { ...(advice.facts as Record<string, unknown>), symbol: 'MSFT' }
+        const wrongSymbolHash = yield* Effect.fromResult(canonicalHashV1Result(wrongSymbolFacts))
+        const wrongSymbolExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: wrongSymbolHash,
+            policyHash: advice.policyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: advice.contextSnapshotId,
+            facts: wrongSymbolFacts as never,
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(wrongSymbolExit)).toBe(true)
+
+        // Closing LIMIT intent for LONG ORB position (facts use `direction`, not `positionSide`) transitions actionStatus.
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+          quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at,
+          cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection
+        ) VALUES (
+          ${'e'.repeat(64)}, 'bayn.execution-intent.v5', ${accountId}, ${'orb-close-client-1'}, ${symbol},
+          'SELL', 'LIMIT', 'DAY', ${qtyAtomsBig.toString()}, ${'1000000000'}, ${'100000000'},
+          'PLANNED', ${xenonTestSession.at(19, 1_500)}::timestamptz, ${xenonTestSession.at(19, 1_500)}::timestamptz,
+          ${cycleId}, 'jev', ${'2'.repeat(64)}, ${'3'.repeat(64)}, ${generationHash}, NULL
+        )`
+        const afterClosingIntent = yield* freshStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: hold.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: checkpoint1EndAt,
+          observedAt: xenonTestSession.at(19, 2_000),
+        })
+        expect(afterClosingIntent.pendingExit?.actionStatus).toBe('CLOSING_INTENT_COMMITTED')
       }),
     )
   })

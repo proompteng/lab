@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { canonicalHashV1Result } from '../hash'
 import {
   PositiveIntegerSchema,
   PositiveMicrosSchema,
@@ -11,7 +12,14 @@ import {
 import { JevContractError } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesSetupPolicyBinding } from './protocol-features'
-import { JevSetupProposalBindingSchema, type JevSetupProposalBinding } from './setup-binding'
+import {
+  JevSetupProposalBindingSchema,
+  verifyJevSetupProposalBinding,
+  type JevSetupProposalBinding,
+} from './setup-binding'
+import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
+import { lookupSetupById } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 export const SetupCandidateBracketMicrosSchema = Schema.Struct({
   entryLimitPriceMicros: PositiveMicrosSchema,
@@ -77,6 +85,7 @@ const isValidBracketOrdering = (side: 'LONG' | 'SHORT', bracket: SetupCandidateB
 
 export const validateInstalledSetupCandidateEntryInput = (
   input: Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState'>,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<SetupCandidateNumericalContext, JevContractError> =>
   Result.gen(function* () {
     if (input.numericalState['xenonCandidate'] !== undefined) {
@@ -95,6 +104,26 @@ export const validateInstalledSetupCandidateEntryInput = (
     if (!isValidBracketOrdering(candidate.side, candidate.bracketMicros)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Installed setup candidate bracket prices are out of order' }),
+      )
+    }
+    const activePolicy = servingPolicy ?? incumbentXenonPolicyDescriptor
+    if (activePolicy.policyVersionHash !== candidate.policyVersionHash) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Installed setup candidate policyVersionHash does not match the active servingPolicy',
+        }),
+      )
+    }
+    const setup = yield* lookupSetupById(activePolicy, candidate.setupId)
+    if (
+      setup.workflow === undefined ||
+      setup.ref.versionHash !== candidate.setupVersionHash ||
+      setup.tags?.includes(candidate.tag) !== true
+    ) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Installed setup ${candidate.setupId} does not match candidate version, tag, or workflow adapter`,
+        }),
       )
     }
     if (usesSetupPolicyBinding(input.protocol)) {
@@ -119,6 +148,33 @@ export const validateInstalledSetupCandidateEntryInput = (
           new JevContractError({ message: 'Installed setup candidate setupBinding does not match candidate metadata' }),
         )
       }
+      const protocolHash = yield* canonicalHashV1Result(input.protocol).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash protocol for setup binding', cause }),
+        ),
+      )
+      const session = input.numericalState['session']
+      const observedAt =
+        typeof session === 'object' &&
+        session !== null &&
+        'observedAt' in session &&
+        typeof session['observedAt'] === 'string'
+          ? session['observedAt']
+          : undefined
+      yield* verifyJevSetupProposalBinding(
+        binding,
+        {
+          protocolHash,
+          proposalHash: candidate.proposalHash,
+          symbol: candidate.symbol,
+          side: candidate.side,
+          groupTag: candidate.tag,
+          ...(observedAt === undefined ? {} : { availableAt: observedAt }),
+          requestId: null,
+          batchId: null,
+        },
+        activePolicy,
+      )
     }
     return candidate
   })

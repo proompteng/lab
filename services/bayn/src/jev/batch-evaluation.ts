@@ -22,6 +22,7 @@ import { JevEvidenceError } from './evidence'
 import { utcInstantFromEpochMillis } from '../time'
 import type { MarketSnapshotReference } from '../market-data/intraday/model'
 import { isPreparedJevBatch, type PreparedJevBatch } from './trading-signals'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 export interface JevBatchEvidence {
   readonly plan: JevBatchPlan
@@ -127,7 +128,9 @@ export const classifyJevBatchAdmission = (saved: JevBatchAdmission): JevBatchAdm
   }
 }
 
-export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions
+export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions & {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
 
 export type JevBatchAdmissionOptions = JevBatchEvaluationOptions &
   (
@@ -205,11 +208,17 @@ export const evaluateAdmittedJevBatch = (
     )
       return yield* new JevEvidenceError({ message: 'Jev batch differs from its admitted observation' })
     const dispatches = [...disposition.dispatches]
+    const effectivePolicy = options.servingPolicy ?? dispatches[0]?.servingPolicy
     const expected = new Set(
       plan.candidates.flatMap((entry) => (entry.status === JevCandidatePlanStatus.Requested ? [entry.request] : [])),
     )
     if (
-      dispatches.some((dispatch) => !isJevDispatch(dispatch) || !expected.delete(dispatch.request)) ||
+      dispatches.some(
+        (dispatch) =>
+          !isJevDispatch(dispatch) ||
+          !expected.delete(dispatch.request) ||
+          dispatch.servingPolicy?.policyVersionHash !== effectivePolicy?.policyVersionHash,
+      ) ||
       expected.size !== 0
     ) {
       return yield* new JevEvidenceError({ message: 'Jev dispatches do not match the admitted requests' })
@@ -235,13 +244,17 @@ export const evaluateAdmittedJevBatch = (
         if (completion === undefined || dispatch === undefined)
           return yield* new JevEvidenceError({ message: 'Completed evaluations do not cover the admitted batch' })
         const receipt = yield* Effect.fromResult(
-          makeJevEvaluationReceipt(request, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: request.requestId,
-            startedAt: dispatch.claimedAt,
-            completedAt: completion.completedAt,
-            outcome: { status: JevOutcome.Completed, completion },
-          }),
+          makeJevEvaluationReceipt(
+            request,
+            {
+              schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+              requestId: request.requestId,
+              startedAt: dispatch.claimedAt,
+              completedAt: completion.completedAt,
+              outcome: { status: JevOutcome.Completed, completion },
+            },
+            effectivePolicy,
+          ),
         )
         const resolution = yield* Effect.fromResult(
           makeJevResolution(request, receipt, {
@@ -261,12 +274,16 @@ export const evaluateAdmittedJevBatch = (
         })
       }
       const result = yield* Effect.fromResult(
-        makeJevBatchResult(plan, {
-          schemaVersion: 'bayn.jev-batch-result.v1',
-          batchId: plan.batchId,
-          completedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
-          candidates,
-        }),
+        makeJevBatchResult(
+          plan,
+          {
+            schemaVersion: 'bayn.jev-batch-result.v1',
+            batchId: plan.batchId,
+            completedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+            candidates,
+          },
+          effectivePolicy,
+        ),
       )
       const verifiedResult = claimed !== undefined ? attachVerifiedJevCompletion(plan, result) : result
       const completed = yield* store.complete(plan, observation, verifiedResult)

@@ -45,8 +45,8 @@ export const makeJevDispatch = (input: {
     const { claimedAt, servingPolicy } = input
     const request =
       isPaperXenonV60OrNewerProtocol(input.request.request.protocol) &&
-      !isPreparedJevEvaluationRequestObject(input.request)
-        ? yield* decodeJevEvaluationRequest(input.request)
+      !isPreparedJevEvaluationRequestObject(input.request, servingPolicy)
+        ? yield* decodeJevEvaluationRequest(input.request, servingPolicy)
         : input.request
     const entry = yield* prepareClaimedEntry({
       requestId: request.requestId,
@@ -68,6 +68,7 @@ export const makeJevDispatch = (input: {
       request,
       claimedAt,
       visualClaim,
+      ...(servingPolicy === undefined ? {} : { servingPolicy }),
       consume: Effect.suspend(() => {
         if (consumed)
           return Effect.fail(
@@ -89,15 +90,19 @@ export const makeJevDispatch = (input: {
 export const verifyDeferredXenonDispatch = (input: {
   readonly request: JevEvaluationRequest
   readonly claimedAt: string
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }) =>
   Result.gen(function* () {
-    const { claimedAt } = input
+    const { claimedAt, servingPolicy } = input
     const request =
       isPaperXenonV60OrNewerProtocol(input.request.request.protocol) &&
-      !isPreparedJevEvaluationRequestObject(input.request)
-        ? yield* decodeJevEvaluationRequest(input.request)
+      !isPreparedJevEvaluationRequestObject(input.request, servingPolicy)
+        ? yield* decodeJevEvaluationRequest(input.request, servingPolicy)
         : input.request
-    const prepared = yield* prepareEntryInferenceInput(request.request)
+    const prepared = yield* prepareEntryInferenceInput(
+      request.request,
+      servingPolicy === undefined ? undefined : { servingPolicy },
+    )
     if (!usesXenonJevSystemOneFilter(prepared.input.protocol)) {
       return yield* Result.fail(
         new JevEvidenceError({ message: 'Deferred Xenon dispatch requires a Xenon System One protocol' }),

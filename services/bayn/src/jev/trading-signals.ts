@@ -2124,6 +2124,9 @@ const xenonV59RequestForSymbol = (
                   ? formatRecordedEntryFeatureFlags(options.featureFlags)
                   : undefined,
               ),
+              ...(options?.servingPolicy !== undefined && options.servingPolicy.hasWorkflowSetups
+                ? { policy: options.servingPolicy }
+                : {}),
             }
           : undefined
         return yield* indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode, setupBindingContext)
@@ -2158,7 +2161,7 @@ export const reproduceJevRequestFromVerifiedObservation = (
 ) =>
   Result.gen(function* () {
     const request = isPaperXenonV60OrNewerProtocol(observation.protocol)
-      ? yield* decodeJevEvaluationRequest(inputRequest)
+      ? yield* decodeJevEvaluationRequest(inputRequest, options?.servingPolicy)
       : inputRequest
     if (
       request.cycleId !== observation.cycleId ||
@@ -2311,18 +2314,21 @@ const buildInstalledSetupEntryInput = (input: {
           }),
       ...(setupBinding === undefined ? {} : { setupBinding }),
     }
-    return yield* prepareEntryInferenceInput({
-      ...material,
-      chartSource: { ...material.chartSource, bars: bars1m },
-      numericalState: {
-        ...material.numericalState,
-        candidate: {
-          ...candidateState,
-          bars1m,
+    return yield* prepareEntryInferenceInput(
+      {
+        ...material,
+        chartSource: { ...material.chartSource, bars: bars1m },
+        numericalState: {
+          ...material.numericalState,
+          candidate: {
+            ...candidateState,
+            bars1m,
+          },
+          setupCandidate,
         },
-        setupCandidate,
       },
-    })
+      { servingPolicy: policy },
+    )
   })
 
 const buildSetupProposalContext = (input: {

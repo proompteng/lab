@@ -38,6 +38,7 @@ import {
   decodePreparedJevEvaluationRequest,
   decodePreparedJevEvaluationReceipt,
   isPreparedJevEvaluationRequest,
+  isPreparedJevEvaluationRequestObject,
   isVerifiedJevEvaluationReceipt,
   type PreparedJevEvaluationRequest,
   JevEvaluationReceiptSchema,
@@ -163,21 +164,50 @@ export interface PreparedJevBatchPlan {
 }
 
 const preparedJevBatchPlanFlag = createInternalFlag('bayn.jev.preparedJevBatchPlan')
-const preparedPlanByPlanSlot = createInternalSlot<PreparedJevBatchPlan>('bayn.jev.preparedPlanByPlan')
-const verifiedBatchResultSlot = createInternalSlot<{ readonly planBatchId: string; readonly result: JevBatchResult }>(
-  'bayn.jev.verifiedBatchResult',
-)
+const preparedPlanByPlanSlot = createInternalSlot<{
+  readonly prepared: PreparedJevBatchPlan
+  readonly policyVersionHash: string
+}>('bayn.jev.preparedPlanByPlan')
+const verifiedBatchResultSlot = createInternalSlot<{
+  readonly planBatchId: string
+  readonly result: JevBatchResult
+  readonly policyVersionHash: string
+}>('bayn.jev.verifiedBatchResult')
+
+const batchPolicyVersionHash = (servingPolicy?: CompiledServingPolicy<AnySetupDefinition>): string =>
+  (servingPolicy ?? incumbentXenonPolicyDescriptor).policyVersionHash
 
 export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
   preparedJevBatchPlanFlag.has(value)
 
-export const isVerifiedJevBatchPlan = (value: unknown): value is JevBatchPlan =>
-  isFrozenEvidence(value) && preparedPlanByPlanSlot.has(value)
+export const isVerifiedJevBatchPlan = (
+  value: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): value is JevBatchPlan => {
+  if (!isFrozenEvidence(value)) return false
+  const record = preparedPlanByPlanSlot.get(value)
+  return (
+    record !== undefined &&
+    (servingPolicy === undefined || record.policyVersionHash === servingPolicy.policyVersionHash)
+  )
+}
 
-export const isVerifiedJevBatchResult = (plan: JevBatchPlan, value: unknown): value is JevBatchResult => {
-  if (!isFrozenEvidence(plan) || !preparedPlanByPlanSlot.has(plan) || !isFrozenEvidence(value)) return false
+export const isVerifiedJevBatchResult = (
+  plan: JevBatchPlan,
+  value: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): value is JevBatchResult => {
+  if (!isFrozenEvidence(plan) || !isFrozenEvidence(value)) return false
+  const planRecord = preparedPlanByPlanSlot.get(plan)
+  if (planRecord === undefined) return false
   const verified = verifiedBatchResultSlot.get(value)
-  return verified !== undefined && verified.result === value && verified.planBatchId === plan.batchId
+  const expectedPolicyHash = servingPolicy?.policyVersionHash ?? planRecord.policyVersionHash
+  return (
+    verified !== undefined &&
+    verified.result === value &&
+    verified.planBatchId === plan.batchId &&
+    verified.policyVersionHash === expectedPolicyHash
+  )
 }
 
 /** Transfers verified batch-result ownership onto a detached top-level copy before freezing. */
@@ -186,8 +216,13 @@ export const preserveVerifiedJevBatchResult = (
   source: JevBatchResult,
   target: JevBatchResult,
 ): void => {
-  if (isVerifiedJevBatchResult(plan, source)) {
-    verifiedBatchResultSlot.attach(target, { planBatchId: plan.batchId, result: target })
+  const verified = isFrozenEvidence(source) ? verifiedBatchResultSlot.get(source) : undefined
+  if (verified !== undefined && verified.result === source && isVerifiedJevBatchResult(plan, source)) {
+    verifiedBatchResultSlot.attach(target, {
+      planBatchId: plan.batchId,
+      result: target,
+      policyVersionHash: verified.policyVersionHash,
+    })
   }
 }
 
@@ -237,9 +272,14 @@ const sealJevBatchPlan = (
         requests.push(undefined)
         continue
       }
-      const prepared = isPreparedJevEvaluationRequest(candidate.request)
-        ? candidate.request
-        : yield* decodePreparedJevEvaluationRequest(candidate.request)
+      const prepared =
+        isPreparedJevEvaluationRequest(candidate.request) &&
+        isPreparedJevEvaluationRequestObject(candidate.request.request, servingPolicy)
+          ? candidate.request
+          : yield* decodePreparedJevEvaluationRequest(
+              isPreparedJevEvaluationRequest(candidate.request) ? candidate.request.request : candidate.request,
+              servingPolicy,
+            )
       const request = prepared.request
       if (
         request.request.schemaVersion !==
@@ -331,7 +371,7 @@ const sealJevBatchPlan = (
       requests: Object.freeze(requests),
     }
     preparedJevBatchPlanFlag.mark(sealed)
-    preparedPlanByPlanSlot.attach(plan, sealed)
+    preparedPlanByPlanSlot.attach(plan, { prepared: sealed, policyVersionHash: activePolicy.policyVersionHash })
     freezeEvidence(plan)
     return Object.freeze(sealed)
   })
@@ -400,8 +440,15 @@ export const makeJevBatchPlan = (input: unknown, servingPolicy?: CompiledServing
 
 const decodePreparedJevBatchPlan = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
   Result.gen(function* () {
+    const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
     const existing = isFrozenEvidence(input) ? preparedPlanByPlanSlot.get(input) : undefined
-    if (existing !== undefined && existing.plan === input) return existing
+    if (
+      existing !== undefined &&
+      existing.prepared.plan === input &&
+      existing.policyVersionHash === expectedPolicyHash
+    ) {
+      return existing.prepared
+    }
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
       StoredJevBatchPlanSchema,
       strictParseOptions,
@@ -458,8 +505,14 @@ const sealJevBatchResult = (
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
     }
     const result = { ...material, resultHash: yield* hash(material) }
-    if (isFrozenEvidence(plan) && preparedPlanByPlanSlot.has(plan)) {
-      verifiedBatchResultSlot.attach(result, { planBatchId: plan.batchId, result })
+    const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
+    const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
+    if (planRecord !== undefined && planRecord.policyVersionHash === expectedPolicyHash) {
+      verifiedBatchResultSlot.attach(result, {
+        planBatchId: plan.batchId,
+        result,
+        policyVersionHash: expectedPolicyHash,
+      })
       return freezeEvidence(result)
     }
     return result
@@ -489,7 +542,10 @@ const PreparedResultMaterialSchema = Schema.Struct({
 const decodePreparedResultMaterial = Schema.decodeUnknownResult(PreparedResultMaterialSchema, strictParseOptions)
 const decodeResultMaterial = Schema.decodeUnknownResult(ResultMaterialSchema, strictParseOptions)
 
-const allResolvedCandidatesVerified = (input: unknown): boolean => {
+const allResolvedCandidatesVerified = (
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): boolean => {
   if (typeof input !== 'object' || input === null || !('candidates' in input) || !Array.isArray(input.candidates))
     return false
   for (const candidate of input.candidates) {
@@ -505,7 +561,7 @@ const allResolvedCandidatesVerified = (input: unknown): boolean => {
     const rawReceipt = candidate.receipt
     let verifiedReceipt = null
     if (rawReceipt !== null) {
-      if (!isVerifiedJevEvaluationReceipt(candidate.requestId, rawReceipt)) return false
+      if (!isVerifiedJevEvaluationReceipt(candidate.requestId, rawReceipt, servingPolicy)) return false
       verifiedReceipt = rawReceipt
     }
     if (!isVerifiedJevResolution(candidate.requestId, verifiedReceipt, candidate.resolution)) return false
@@ -513,19 +569,30 @@ const allResolvedCandidatesVerified = (input: unknown): boolean => {
   return true
 }
 
-export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) => {
-  const preparedPlan = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
-  if (preparedPlan !== undefined && preparedPlan.plan === plan && allResolvedCandidatesVerified(input)) {
+export const makeJevBatchResult = (
+  plan: JevBatchPlan,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) => {
+  const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
+  const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
+  const preparedPlan =
+    planRecord !== undefined &&
+    planRecord.prepared.plan === plan &&
+    planRecord.policyVersionHash === expectedPolicyHash
+      ? planRecord.prepared
+      : undefined
+  if (preparedPlan !== undefined && allResolvedCandidatesVerified(input, servingPolicy)) {
     return decodePreparedResultMaterial(input).pipe(
       Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
       Result.flatMap((material) =>
-        sealJevBatchResult(plan, material as typeof ResultMaterialSchema.Type, preparedPlan.requests),
+        sealJevBatchResult(plan, material as typeof ResultMaterialSchema.Type, preparedPlan.requests, servingPolicy),
       ),
     )
   }
   return decodeResultMaterial(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
-    Result.flatMap((material) => sealJevBatchResult(plan, material, preparedPlan?.requests)),
+    Result.flatMap((material) => sealJevBatchResult(plan, material, preparedPlan?.requests, servingPolicy)),
   )
 }
 
@@ -536,7 +603,7 @@ const decodeBatchResult = (
   servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
-    if (isVerifiedJevBatchResult(plan, input)) return input
+    if (isVerifiedJevBatchResult(plan, input, servingPolicy)) return input
     const { resultHash, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchResultSchema,
       strictParseOptions,

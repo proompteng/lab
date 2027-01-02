@@ -233,7 +233,7 @@ const handoff = (
         },
       }
       const sealed = { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
-      return authenticateXenonV59EntryHandoff(work.claim, work.prepared.requestHash, sealed)
+      return authenticateXenonV59EntryHandoff(work.claim, work.prepared.requestHash, sealed, work.claim.servingPolicy)
     }
     let disposition: CurrentEntryHandoff['disposition']
     if (terminal === null) disposition = { status: 'SOURCE_INFEASIBLE' }
@@ -448,6 +448,7 @@ export const evaluateClaimedEntryInferences = (
               inputHash: entry.prepared.requestHash,
             },
             completed,
+            entry.claim.servingPolicy,
           )
         }),
       )
@@ -489,13 +490,17 @@ export const evaluateClaimedEntryInferences = (
                       message: 'Retained completion disappeared',
                     })
                   const receipt = yield* Effect.fromResult(
-                    makeJevEvaluationReceipt(entry.request, {
-                      schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-                      requestId: entry.request.requestId,
-                      startedAt: entry.claim.claimedAt,
-                      completedAt: completion.completedAt,
-                      outcome: { status: JevOutcome.Completed, completion },
-                    }),
+                    makeJevEvaluationReceipt(
+                      entry.request,
+                      {
+                        schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+                        requestId: entry.request.requestId,
+                        startedAt: entry.claim.claimedAt,
+                        completedAt: completion.completedAt,
+                        outcome: { status: JevOutcome.Completed, completion },
+                      },
+                      entry.claim.servingPolicy,
+                    ),
                   )
                   return { request: entry.request, receipt }
                 }),

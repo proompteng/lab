@@ -233,6 +233,33 @@ export type JevExitAdviceEvidence = typeof JevExitAdviceEvidenceSchema.Type
 
 export const JEV_SETUP_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-setup-exit-advice.v1' as const
 
+export const SetupExitAdviceFactsSchema = Schema.Record(Schema.String, Schema.Json).check(
+  Schema.makeFilter((facts) => {
+    const symbol = facts['symbol']
+    const side = facts['positionSide'] ?? facts['direction']
+    if (
+      facts['schemaVersion'] === 'bayn.jev-exit-advice-facts.v1' ||
+      typeof symbol !== 'string' ||
+      symbol.trim().length === 0 ||
+      (side !== 'LONG' && side !== 'SHORT')
+    ) {
+      return [
+        {
+          path: [],
+          issue:
+            'setup exit advice facts must be a non-incumbent JSON object with non-empty symbol and LONG/SHORT direction',
+        },
+      ]
+    }
+    return []
+  }),
+)
+export type SetupExitAdviceFacts = typeof SetupExitAdviceFactsSchema.Type
+export type JevExitAdviceRecordedFacts = JevExitAdviceFacts | SetupExitAdviceFacts
+
+export const isIncumbentExitAdviceFacts = (facts: JevExitAdviceRecordedFacts): facts is JevExitAdviceFacts =>
+  facts['schemaVersion'] === 'bayn.jev-exit-advice-facts.v1'
+
 export const SetupExitAdviceEvidenceSchema = Schema.Struct({
   schemaVersion: Schema.Literal(JEV_SETUP_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION),
   cycleId: Sha256Schema,
@@ -307,7 +334,7 @@ export interface JevExitAdviceRecordedExit {
   readonly entryDecisionHash: string
   readonly checkpointMinuteEndAt: string
   readonly contextSnapshotId: string | null
-  readonly facts: JevExitAdviceFacts
+  readonly facts: JevExitAdviceRecordedFacts
   readonly factsHash: string
   readonly policyHash: string
   readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER'
@@ -331,7 +358,7 @@ export interface JevExitAdviceStoreRecordOutcomeInput {
   readonly action: 'HOLD' | 'EXIT'
   readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
   readonly contextSnapshotId?: string | null
-  readonly facts?: JevExitAdviceFacts
+  readonly facts?: JevExitAdviceRecordedFacts
 }
 
 export class JevExitAdviceStore extends Context.Service<
@@ -1429,6 +1456,45 @@ export const evaluateJevExitAdviceResponse = (input: {
   }
 
   return holdDecision(summary)
+}
+
+/** Validate a workflow setup MANAGE request against the PostgreSQL v2 exit-advice contract (migration 0297). */
+export const validateSetupExitAdviceRequest = (
+  request: JevRequest,
+  expectedSymbol: string,
+): Result.Result<JevRequest, JevContractError> => {
+  if (request.model !== jevModel) {
+    return Result.fail(new JevContractError({ message: 'Setup exit advice request model mismatch' }))
+  }
+  if (!isPlainObject(request.state)) {
+    return Result.fail(new JevContractError({ message: 'Setup exit advice request state must be an object' }))
+  }
+  const state = request.state
+  if (state['schemaVersion'] !== JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION) {
+    return Result.fail(
+      new JevContractError({ message: `Setup exit advice requires ${JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION}` }),
+    )
+  }
+  if (state['symbol'] !== expectedSymbol) {
+    return Result.fail(new JevContractError({ message: 'Setup exit advice request symbol mismatch' }))
+  }
+  const task = state['task']
+  if (!isPlainObject(task) || task['decisionPurpose'] !== 'MANAGE') {
+    return Result.fail(new JevContractError({ message: 'Setup exit advice requires decisionPurpose MANAGE' }))
+  }
+  const noChartValid = request.assets === undefined && state['chart'] === 'UNAVAILABLE' && !('legend' in state)
+  const chartValid =
+    isPlainObject(request.assets) &&
+    typeof state['chart'] === 'string' &&
+    JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(state['chart']) &&
+    state['chart'] in request.assets &&
+    isPlainObject(state['legend'])
+  if (!noChartValid && !chartValid) {
+    return Result.fail(
+      new JevContractError({ message: 'Setup exit advice chart/assets/legend violates v2 MANAGE contract' }),
+    )
+  }
+  return prepareJevRequest(request).pipe(Result.map((prepared) => prepared.request))
 }
 
 export const makeJevExitAdviceEvaluationRequest = (input: {

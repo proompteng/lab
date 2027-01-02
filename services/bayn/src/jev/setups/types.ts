@@ -84,7 +84,10 @@ export interface JevRule<
   Response = unknown,
 > {
   readonly questions: ReviewedQuestions
-  readonly present: (input: PresentInput) => Result.Result<Presented, JevContractError>
+  readonly present: (
+    input: PresentInput,
+    servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+  ) => Result.Result<Presented, JevContractError>
   readonly interpret: (answer: VerifiedAnswer<Request, Response>, facts: InterpretFacts) => Judgment
 }
 

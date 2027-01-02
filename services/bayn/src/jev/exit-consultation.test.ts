@@ -38,6 +38,7 @@ import { JevClient, JevError } from './client'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel, prepareJevRequest } from './contract'
 import { JevExitReason } from './exit'
 import {
+  isIncumbentExitAdviceFacts,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   JevExitAdviceStore,
   verifyJevExitAdviceTrigger,
@@ -2017,7 +2018,7 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
       readPositionHistory: (input) =>
         tracking.store.readPositionHistory(input).pipe(
           Effect.map((history) =>
-            history.pendingExit === undefined
+            history.pendingExit === undefined || !isIncumbentExitAdviceFacts(history.pendingExit.facts)
               ? history
               : {
                   ...history,

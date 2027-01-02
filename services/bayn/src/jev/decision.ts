@@ -938,7 +938,6 @@ export const selectJevEntryCandidates = (
             : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
         const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
         const isLiveF1Plan =
-          !activePolicy.hasWorkflowSetups &&
           options?.legacyXenonPlan !== true &&
           plan.fullOriginatingOrders.some(
             (order) => order.action === 'ENTER' && incumbentFamilyForTag(order.tag) === 'OPENING_DIRECTIONAL',
@@ -1065,46 +1064,44 @@ export const selectJevEntryCandidates = (
             setupVersionHash: setup.ref.versionHash,
           })
         }
-        if (selected.length === 0) {
-          const ordered = admitted.toSorted(
-            (left, right) => right.priority - left.priority || compareCodePoint(left.symbol, right.symbol),
-          )
-          for (const entry of ordered) {
-            const { symbol, candidate } = entry
-            if (selected.length > 0) {
-              entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
-              continue
-            }
-            const funded = yield* fundSetupEntryOrder({
-              observation,
-              capacity,
-              setup: {
-                setupId: entry.setupId,
-                setupVersionHash: entry.setupVersionHash,
-                tag: candidate.tag,
-                symbol,
-                side: candidate.side,
-                notionalMicros: BigInt(candidate.notionalMicros),
-                maxHoldMinutes: candidate.maximumHoldingMinutes,
-                bracketMicros: {
-                  entryLimitPriceMicros: BigInt(candidate.bracketMicros.entryLimitPriceMicros),
-                  stopPriceMicros: BigInt(candidate.bracketMicros.stopPriceMicros),
-                  stopLimitPriceMicros: BigInt(candidate.bracketMicros.stopLimitPriceMicros),
-                  takeProfitPriceMicros: BigInt(candidate.bracketMicros.takeProfitPriceMicros),
-                  stopDistanceBps: candidate.bracketMicros.stopDistanceBps,
-                },
-                ...(candidate.positionSourceMeta === undefined ? {} : { state: candidate.positionSourceMeta }),
+        const ordered = admitted.toSorted(
+          (left, right) => right.priority - left.priority || compareCodePoint(left.symbol, right.symbol),
+        )
+        for (const entry of ordered) {
+          const { symbol, candidate } = entry
+          if (selected.length > 0) {
+            entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+            continue
+          }
+          const funded = yield* fundSetupEntryOrder({
+            observation,
+            capacity,
+            setup: {
+              setupId: entry.setupId,
+              setupVersionHash: entry.setupVersionHash,
+              tag: candidate.tag,
+              symbol,
+              side: candidate.side,
+              notionalMicros: BigInt(candidate.notionalMicros),
+              maxHoldMinutes: candidate.maximumHoldingMinutes,
+              bracketMicros: {
+                entryLimitPriceMicros: BigInt(candidate.bracketMicros.entryLimitPriceMicros),
+                stopPriceMicros: BigInt(candidate.bracketMicros.stopPriceMicros),
+                stopLimitPriceMicros: BigInt(candidate.bracketMicros.stopLimitPriceMicros),
+                takeProfitPriceMicros: BigInt(candidate.bracketMicros.takeProfitPriceMicros),
+                stopDistanceBps: candidate.bracketMicros.stopDistanceBps,
               },
-              ...(options?.featureFlags === undefined ? {} : { options: { featureFlags: options.featureFlags } }),
-            })
-            if (funded === null) {
-              entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
-              continue
-            }
-            selected.push({ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan })
-            if (funded.shortLiquidityGateDecision !== undefined) {
-              shortLiquidityGateDecisions = [funded.shortLiquidityGateDecision]
-            }
+              ...(candidate.positionSourceMeta === undefined ? {} : { state: candidate.positionSourceMeta }),
+            },
+            ...(options?.featureFlags === undefined ? {} : { options: { featureFlags: options.featureFlags } }),
+          })
+          if (funded === null) {
+            entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+            continue
+          }
+          selected.push({ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan })
+          if (funded.shortLiquidityGateDecision !== undefined) {
+            shortLiquidityGateDecisions = [funded.shortLiquidityGateDecision]
           }
         }
       }

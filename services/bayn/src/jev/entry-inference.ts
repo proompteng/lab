@@ -45,7 +45,7 @@ import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-req
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { decodeSetupCandidateNumericalContext } from './setup-candidate'
-import { incumbentXenonEntryPolicy } from './setups/incumbent-entry'
+import { incumbentXenonEntryPolicy, type IncumbentXenonEntrySetup } from './setups/incumbent-entry'
 import { lookupSetupById, lookupSetupByTag } from './setups/registry'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
@@ -217,7 +217,10 @@ export const presentInstalledSetupEntryRequest = (
 
 export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
   Result.gen(function* () {
-    const prepared = yield* prepareEntryInferenceInput(claim.input)
+    const prepared = yield* prepareEntryInferenceInput(
+      claim.input,
+      claim.servingPolicy === undefined ? undefined : { servingPolicy: claim.servingPolicy },
+    )
     const observed = parseUtcMillis(claim.observedAt)
     const expires = parseUtcMillis(claim.expiresAt)
     const started = parseUtcMillis(claim.claimedAt)
@@ -279,7 +282,8 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           'tag' in rawXenonCandidate &&
           typeof rawXenonCandidate['tag'] === 'string'
         ) {
-          const resolvedSetup = lookupSetupByTag(incumbentXenonEntryPolicy, rawXenonCandidate['tag'])
+          const activeEntryPolicy = claim.servingPolicy ?? incumbentXenonEntryPolicy
+          const resolvedSetup = lookupSetupByTag(activeEntryPolicy, rawXenonCandidate['tag'])
           if (Result.isFailure(resolvedSetup)) {
             return Result.fail(
               new EntryInferenceError({
@@ -289,9 +293,17 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
               }),
             )
           }
-          return resolvedSetup.success.entry.present(prepared.input)
+          if (resolvedSetup.success.workflow !== undefined) {
+            return Result.fail(
+              new EntryInferenceError({
+                category: 'INPUT',
+                message: `Workflow setup tag ${rawXenonCandidate['tag']} cannot use incumbent Xenon entry presenter`,
+              }),
+            )
+          }
+          return (resolvedSetup.success as IncumbentXenonEntrySetup).entry.present(prepared.input, activeEntryPolicy)
         }
-        return buildV59XenonJevRequestFromEntryInput(prepared.input)
+        return buildV59XenonJevRequestFromEntryInput(prepared.input, claim.servingPolicy)
       })()
       return {
         claim,

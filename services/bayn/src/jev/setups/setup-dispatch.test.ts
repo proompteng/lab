@@ -15,14 +15,19 @@ import { makeIntradayMomentumTestSnapshot } from '../../strategy/intraday-moment
 import { XENON_ORDER_TAGS } from '../../strategy/xenon-intraday-core/signals'
 import { streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../../time'
-import { JevBatchPlanVersion, JevCandidatePlanStatus } from '../batch'
+import {
+  JevBatchPlanVersion,
+  JevCandidatePlanStatus,
+  decodeJevBatchPlan,
+} from '../batch'
 import { JevBatchStore, evaluateAdmittedJevBatch } from '../batch-evaluation'
 import { JevClientLive } from '../client'
 import { jevModel } from '../contract'
 import { decideJevEntry, prepareJevDecisionEvidence } from '../decision'
 import { entryInferenceFixtureLayer } from '../entry-inference.test-support'
-import { JevEvaluationStore, makeJevDispatch } from '../evaluation'
-import { decideJevExit, JevExitReason } from '../exit'
+import { JevEvaluationStore, makeJevDispatch, verifyDeferredXenonDispatch } from '../evaluation'
+import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest } from '../evidence'
+import { decideJevExit, JevExitReason, JevExitTargetSchema, makeJevExitTargetSchema } from '../exit'
 import {
   JevExitAdviceStore,
   type JevExitAdvicePositionHistory,
@@ -57,6 +62,18 @@ import { decodeJevPortfolio } from '../portfolio'
 import { v59SessionFixture } from '../v59-xenon-cutover.test-support'
 import { xenonOpeningPortfolioAt } from '../native.test-support'
 import { Schema } from 'effect'
+import { decodeExecutionDecisionDocument, verifyJevExitTargetOnce, verifyOwnedJevExitTarget } from '../../shadow-decision-contract'
+import { constructExecutionDecision, type ExecutionDecisionInput } from '../../shadow-decision'
+import { adverseClosingQuotePrices, executionMarketDataBinding } from '../../observe-composition/intraday-market-data'
+import { intradayReferencePrices } from '../../observe-composition/decision-builder/reference-prices'
+import { executionRiskContext, reduceRiskInputs } from '../../observe-composition/decision-builder/risk-inputs'
+import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../../execution/contracts'
+import { legacyAuthorityStateSchemaVersion } from '../../execution/legacy-wire'
+import { makeV8PaperExecutionRiskPolicy } from '../../execution/risk-policy'
+import { CycleState } from '../../cycle/model'
+import { makeInitialCycle } from '../../cycle/store/decisions'
+import { bindCycleExecutionSession } from '../../execution-session'
+import { planTargets, quoteBoundTargetPlannerInputSchemaVersion } from '../../target-planner'
 import {
   compileServingPolicy,
   incumbentXenonServingPolicy,
@@ -955,6 +972,207 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(coldExit.reason).toBe(JevExitReason.JevExitAdvice)
         expect(coldExit.targetWeights[breakingSymbol]).toBe(0)
 
+        // Execution validation boundaries accept the ORB exit target ONLY with the active servingPolicy.
+        const coldTargetJson = JSON.parse(JSON.stringify(exitTarget!))
+        const orbExitTargetSchema = makeJevExitTargetSchema({ servingPolicy })
+        expect(Result.isSuccess(Schema.decodeUnknownResult(orbExitTargetSchema)(coldTargetJson))).toBe(true)
+        expect(Result.isFailure(Schema.decodeUnknownResult(JevExitTargetSchema)(coldTargetJson))).toBe(true)
+
+        const ownedPortfolio = Result.getOrThrow(decodeJevPortfolio(exitTarget!.evidence.portfolio))
+        const ownedExitTarget = {
+          ...exitTarget!,
+          evidence: {
+            ...exitTarget!.evidence,
+            portfolio: ownedPortfolio,
+          },
+        }
+        const ownedVerified = verifyOwnedJevExitTarget(ownedExitTarget, { servingPolicy })
+        expect(ownedVerified).toBeDefined()
+        // Warm cache slot MUST NOT leak across policies.
+        expect(verifyOwnedJevExitTarget(ownedVerified!.target)).toBeUndefined()
+        expect(Result.isFailure(verifyJevExitTargetOnce(ownedVerified!.target))).toBe(true)
+
+        const onceVerified = verifyJevExitTargetOnce(coldTargetJson, { servingPolicy })
+        expect(Result.isSuccess(onceVerified)).toBe(true)
+        expect(Result.isFailure(verifyJevExitTargetOnce(coldTargetJson))).toBe(true)
+        expect(Result.isSuccess(verifyJevExitTargetOnce(exitTarget!, { servingPolicy }))).toBe(true)
+        expect(Result.isFailure(verifyJevExitTargetOnce(exitTarget!))).toBe(true)
+
+        // Full constructExecutionDecision + decodeExecutionDecisionDocument round-trip for the ORB exit target.
+        const exitAccountId = insideHold.evidence.portfolio.brokerState.account.accountId
+        const exitRiskPolicy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(exitAccountId, protocol.universe))
+        const exitPolicyHash = Result.getOrThrow(canonicalHashV1Result(exitRiskPolicy))
+        const closeDecisionHash = Result.getOrThrow(canonicalHashV1Result(exitTarget!))
+        const exitSnapshotQuery = Result.getOrThrow(
+          jevPricingQuery(
+            holdInside.cycle,
+            protocol,
+            xenonTestSession.calendar,
+            exitTarget!.observedAt,
+            [breakingSymbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const exitRaw = makeIntradayMomentumTestSnapshot(
+          protocol,
+          { ...exitSnapshotQuery, archiveWatermarks: [] },
+          { [breakingSymbol]: 0 },
+        )
+        const exitQuotes = exitRaw.quotes.map((q) => ({
+          ...q,
+          bidPrice: insidePrice - 0.01,
+          askPrice: insidePrice + 0.01,
+          bidSize: 500,
+          askSize: 500,
+          eventAt: utcInstantFromEpochMillis(Date.parse(exitTarget!.observedAt) - 200),
+          ingestedAt: utcInstantFromEpochMillis(Date.parse(exitTarget!.observedAt) - 100),
+        }))
+        const exitSnapshot = streamingFixtureFromRaw({ ...exitRaw, quotes: exitQuotes }, exitSnapshotQuery).snapshot
+        const exitBinding = Result.getOrThrow(executionMarketDataBinding(exitSnapshot))
+        const exitRows = Result.getOrThrow(persistIntradayRecordRows(exitSnapshot))
+        const exitBrokerState = insideHold.evidence.portfolio.brokerState
+        const exitSide = direction === 'LONG' ? 'LONG' : 'SHORT'
+        const exitQtyAtoms = exitTarget!.evidence.portfolio.brokerState.positions.find(
+          (p) => p.symbol === breakingSymbol,
+        )!.quantityAtoms
+        const absExitQtyAtoms = (BigInt(exitQtyAtoms) < 0n ? -BigInt(exitQtyAtoms) : BigInt(exitQtyAtoms)).toString()
+        const exitQuotePrices = Result.getOrThrow(
+          adverseClosingQuotePrices(exitSnapshot, [breakingSymbol], {
+            positionSides: { [breakingSymbol]: exitSide },
+          }),
+        )
+        const exitRefPrices = Result.getOrThrow(
+          intradayReferencePrices(holdInside.cycle.identity.executionSessionDate, exitBinding, {
+            priceMicros: exitQuotePrices.askPriceMicros,
+            bidPriceMicros: exitQuotePrices.bidPriceMicros,
+            askPriceMicros: exitQuotePrices.askPriceMicros,
+          }),
+        )
+        const exitCycle = { ...makeInitialCycle(holdInside.cycle, exitTarget!.observedAt), state: CycleState.Active }
+        const exitExecutionSession = Result.getOrThrow(
+          bindCycleExecutionSession({
+            cycle: exitCycle,
+            executionSessionDate: exitCycle.identity.executionSessionDate,
+            planningBrokerState: {
+              observedAt: exitBrokerState.account.observedAt,
+              contentHash: exitBrokerState.reconciliation.contentHash,
+            },
+            calendar: xenonTestSession.calendar,
+            executionModel: protocol.executionModel,
+          }),
+        )
+        const exitPlannerInput = {
+          schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+          strategyName: holdInside.cycle.identity.strategyName,
+          cycleId: holdInside.cycle.identity.cycleId,
+          decisionHash: closeDecisionHash,
+          policyHash: exitPolicyHash,
+          accountId: exitAccountId,
+          signalDate: holdInside.cycle.identity.executionSessionDate,
+          targetWeights: exitTarget!.targetWeights,
+          brokerState: exitBrokerState,
+          referencePrices: exitRefPrices,
+          precision: {
+            quantityIncrementAtoms: '1',
+            priceIncrementMicros: protocol.executionModel.precision.priceIncrementMicros,
+            minimumBuyNotionalMicros: protocol.executionModel.precision.minimumBuyNotionalMicros,
+          },
+          allocationCapitalMicros: '0',
+          executionTerms: {
+            executionPurpose: 'forced-close' as const,
+            orderType: OrderType.Limit as const,
+            timeInForce: TimeInForce.Day as const,
+            priceReference: 'verified-adverse-quote-boundary' as const,
+            snapshotId: exitBinding.snapshotId,
+            snapshotContentHash: exitBinding.contentHash,
+            maximumBuyQuantityAtoms: { [breakingSymbol]: direction === 'LONG' ? '0' : absExitQtyAtoms },
+            maximumSellQuantityAtoms: { [breakingSymbol]: direction === 'LONG' ? absExitQtyAtoms : '0' },
+          },
+          maximumInputAgeMs: exitRiskPolicy.maxBrokerStateAgeMs,
+          submissionCutoffAt: holdInside.cycle.window.executionCloseAt,
+          observedAt: exitTarget!.observedAt,
+        }
+        const exitTargetPlan = Result.getOrThrow(planTargets(exitPlannerInput))
+        const exitAuthorityObservation = {
+          authority: {
+            schemaVersion: legacyAuthorityStateSchemaVersion,
+            generationHash: authorityGenerationHash,
+            effective: Authority.Execution,
+            maximum: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: exitTarget!.observedAt,
+          },
+          observedAt: exitTarget!.observedAt,
+        }
+        const exitReconciliation = {
+          brokerState: exitBrokerState,
+          riskContext: {
+            tradingDate: exitCycle.identity.executionSessionDate,
+            authority: null,
+            authorityObservedAt: null,
+            unknownMutationCount: 0,
+            dailyTradedNotionalMicros: '0',
+            dayStartEquityMicros: exitBrokerState.account.equityMicros,
+            peakEquityMicros: exitBrokerState.account.equityMicros,
+          },
+        }
+        const exitRiskContext = executionRiskContext(exitReconciliation, exitAuthorityObservation)
+        const exitRiskInputs = Result.getOrThrow(
+          reduceRiskInputs({
+            limitSlippageBps: exitRiskPolicy.maxAdverseSlippageBps,
+            minimumSellPriceMicros: {},
+            maximumBuyPriceMicros: {},
+            executionModel: protocol.executionModel,
+            reconciliation: exitReconciliation,
+            authorityObservation: exitAuthorityObservation,
+            executionSession: exitExecutionSession,
+            targetPlan: exitTargetPlan,
+            snapshotContentHash: exitBinding.contentHash,
+            executionMarketData: exitBinding,
+            evaluatedAt: exitTarget!.observedAt,
+            closeOnlyExpiresAt: holdInside.cycle.window.executionCloseAt,
+          }),
+        )
+        const executionDecisionInput: ExecutionDecisionInput = {
+          cycle: exitCycle,
+          snapshot: {
+            snapshotId: exitSnapshot.manifest.snapshotId,
+            contentHash: exitSnapshot.manifest.contentHash,
+            finalizedAt: exitSnapshot.manifest.observedAt,
+          },
+          compiledDecision: exitTarget!,
+          executionMarketData: exitBinding,
+          decisionMarketDataRows: exitRows,
+          executionMarketDataRows: exitRows,
+          plannerInput: exitPlannerInput,
+          targetPlan: exitTargetPlan,
+          policy: exitRiskPolicy,
+          closeLimitSlippageBps: exitRiskPolicy.maxAdverseSlippageBps,
+          riskInputs: exitRiskInputs,
+          authorityGenerationHash,
+          riskContext: exitRiskContext,
+          executionSession: exitExecutionSession,
+          submissionCutoffAt: exitCycle.window.executionCloseAt,
+        }
+        const constructedExitDoc = await Effect.runPromise(
+          constructExecutionDecision(executionDecisionInput, { servingPolicy }),
+        )
+        expect(constructedExitDoc.dispatchable).toBe(true)
+        expect(constructedExitDoc.bindings.strategyDecisionHash).toBe(closeDecisionHash)
+        expect(constructedExitDoc.targetPlan.intentTargets[0]?.side).toBe(
+          direction === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
+        )
+        // Omitting servingPolicy fails closed at constructExecutionDecision and decodeExecutionDecisionDocument (both warm & cold).
+        const constructedWithoutPolicy = await Effect.runPromise(
+          Effect.result(constructExecutionDecision(executionDecisionInput)),
+        )
+        expect(Result.isFailure(constructedWithoutPolicy)).toBe(true)
+        const coldExitDocJson = JSON.parse(JSON.stringify(constructedExitDoc))
+        expect(Result.isSuccess(decodeExecutionDecisionDocument(coldExitDocJson, { servingPolicy }))).toBe(true)
+        expect(Result.isFailure(decodeExecutionDecisionDocument(coldExitDocJson))).toBe(true)
+        expect(Result.isFailure(decodeExecutionDecisionDocument(constructedExitDoc))).toBe(true)
+
         // Removing ORB from the serving policy makes it disappear with zero hot-path overhead.
         const policyWithoutOrb = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
           requiredTags: XENON_ORDER_TAGS,
@@ -964,6 +1182,14 @@ describe('installed strategy setup dispatch via the shared incumbent public work
 
         const coldExitWithoutOrb = decideJevExit(exitTarget!.evidence, { servingPolicy: policyWithoutOrb })
         expect(Result.isFailure(coldExitWithoutOrb)).toBe(true)
+        expect(Result.isFailure(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy: policyWithoutOrb }))(coldTargetJson))).toBe(true)
+        expect(verifyOwnedJevExitTarget(ownedVerified!.target, { servingPolicy: policyWithoutOrb })).toBeUndefined()
+        expect(Result.isFailure(verifyJevExitTargetOnce(ownedVerified!.target, { servingPolicy: policyWithoutOrb }))).toBe(true)
+        expect(Result.isFailure(decodeExecutionDecisionDocument(coldExitDocJson, { servingPolicy: policyWithoutOrb }))).toBe(true)
+        expect(Result.isFailure(decodeExecutionDecisionDocument(constructedExitDoc, { servingPolicy: policyWithoutOrb }))).toBe(true)
+        const tamperedTarget = structuredClone(coldTargetJson)
+        tamperedTarget.evidence.trigger.advice.setupId = 'wrong-setup'
+        expect(Result.isFailure(verifyJevExitTargetOnce(tamperedTarget, { servingPolicy }))).toBe(true)
 
         const removedStore = makeInMemoryAdviceStore()
         let removedContextLoads = 0
@@ -1270,5 +1496,371 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     expect(store.historyReads).toBe(0)
     expect(contextLoads).toBe(0)
     expect(http.captured).toHaveLength(0)
+  })
+
+  test('combined v61 policy dispatches, verifies, and funds both incumbent and ORB without cross-policy cache leaks', async () => {
+    const baseOrb = createOpeningRangeBreakoutSetup({
+      candidateSymbols: ['AMD', 'MSFT', 'AAPL'],
+      protectiveStopBps: 120,
+      profitTargetBps: 240,
+    })
+    const combinedPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: true, setup: baseOrb })
+    const orbOnlyPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: baseOrb })
+    const fixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 29,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const expiresAt = utcInstantFromEpochMillis(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs)
+    const batch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy: combinedPolicy,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    const requested = batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    const incumbentReq = requested.find((c) => c.request.request.numericalState['xenonCandidate'] !== undefined)
+    const orbReq = requested.find((c) => c.request.request.numericalState['setupCandidate'] !== undefined)
+    expect(incumbentReq).toBeDefined()
+    expect(orbReq).toBeDefined()
+    if (incumbentReq === undefined || orbReq === undefined) return
+
+    // Both incumbent and ORB requests carry the combined serving policy hash.
+    const incumbentBinding = (
+      incumbentReq.request.request.numericalState['xenonCandidate'] as {
+        readonly setupBinding?: { readonly compiledServingPolicyHash?: string }
+      }
+    ).setupBinding
+    const orbBinding = (
+      orbReq.request.request.numericalState['setupCandidate'] as {
+        readonly setupBinding?: { readonly compiledServingPolicyHash?: string }
+      }
+    ).setupBinding
+    expect(incumbentBinding?.compiledServingPolicyHash).toBe(combinedPolicy.policyVersionHash)
+    expect(orbBinding?.compiledServingPolicyHash).toBe(combinedPolicy.policyVersionHash)
+
+    // Cold and warm decoding/dispatch verification must succeed ONLY under combinedPolicy.
+    const coldPlanJson = JSON.parse(JSON.stringify(batch.plan))
+    expect(Result.isSuccess(decodeJevBatchPlan(coldPlanJson, combinedPolicy))).toBe(true)
+    expect(Result.isFailure(decodeJevBatchPlan(coldPlanJson))).toBe(true)
+    expect(Result.isFailure(decodeJevBatchPlan(coldPlanJson, incumbentXenonServingPolicy))).toBe(true)
+    expect(Result.isFailure(decodeJevBatchPlan(coldPlanJson, orbOnlyPolicy))).toBe(true)
+
+    for (const candidate of [incumbentReq, orbReq]) {
+      const coldReqJson = JSON.parse(JSON.stringify(candidate.request))
+      // Warm & cold with combinedPolicy succeed.
+      expect(Result.isSuccess(decodeJevEvaluationRequest(candidate.request, combinedPolicy))).toBe(true)
+      expect(Result.isSuccess(decodeJevEvaluationRequest(coldReqJson, combinedPolicy))).toBe(true)
+      expect(
+        Result.isSuccess(
+          verifyDeferredXenonDispatch({
+            request: coldReqJson,
+            claimedAt: batch.plan.observedAt,
+            servingPolicy: combinedPolicy,
+          }),
+        ),
+      ).toBe(true)
+      expect(
+        Result.isSuccess(
+          makeJevDispatch({
+            request: coldReqJson,
+            claimedAt: batch.plan.observedAt,
+            servingPolicy: combinedPolicy,
+          }),
+        ),
+      ).toBe(true)
+      // Wrong or omitted policy fails closed even on the warm request object!
+      expect(Result.isFailure(decodeJevEvaluationRequest(candidate.request))).toBe(true)
+      expect(Result.isFailure(decodeJevEvaluationRequest(coldReqJson))).toBe(true)
+      expect(Result.isFailure(decodeJevEvaluationRequest(coldReqJson, incumbentXenonServingPolicy))).toBe(true)
+      expect(Result.isFailure(decodeJevEvaluationRequest(coldReqJson, orbOnlyPolicy))).toBe(true)
+      expect(
+        Result.isFailure(
+          verifyDeferredXenonDispatch({
+            request: candidate.request,
+            claimedAt: batch.plan.observedAt,
+          }),
+        ),
+      ).toBe(true)
+      expect(
+        Result.isFailure(
+          makeJevDispatch({
+            request: candidate.request,
+            claimedAt: batch.plan.observedAt,
+          }),
+        ),
+      ).toBe(true)
+    }
+
+    // Full end-to-end dispatch where both incumbent and ORB are approved: single slot enforced, ORB rejected NO_FUNDED_CANDIDATES.
+    const bothApproved = await dispatchAndEvaluateEntry({
+      batch,
+      servingPolicy: combinedPolicy,
+      entryMode: 'APPROVE',
+    })
+    // Verify cold receipt decoding succeeds under combinedPolicy and fails closed under wrong/omitted policy.
+    for (const candidate of [incumbentReq, orbReq]) {
+      const resolved = bothApproved.evaluated.result!.candidates.find(
+        (c) => c.symbol === candidate.symbol && c.status === 'RESOLVED',
+      )
+      expect(resolved).toBeDefined()
+      if (resolved?.status === 'RESOLVED' && resolved.receipt !== null) {
+        const coldReq = JSON.parse(JSON.stringify(candidate.request))
+        const coldReceipt = JSON.parse(JSON.stringify(resolved.receipt))
+        expect(Result.isSuccess(decodeJevEvaluationReceipt(coldReq, coldReceipt, combinedPolicy))).toBe(true)
+        expect(Result.isFailure(decodeJevEvaluationReceipt(candidate.request, resolved.receipt))).toBe(true)
+        expect(Result.isFailure(decodeJevEvaluationReceipt(coldReq, coldReceipt))).toBe(true)
+        expect(Result.isFailure(decodeJevEvaluationReceipt(coldReq, coldReceipt, incumbentXenonServingPolicy))).toBe(
+          true,
+        )
+      }
+    }
+    const decisionEvidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(batch, bothApproved.evaluated.result!, batch.plan.observedAt),
+    )
+    const entryTarget = Result.getOrThrow(
+      decideJevEntry(decisionEvidence, { servingPolicy: combinedPolicy, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(entryTarget.selectedSymbols).toHaveLength(1)
+    expect(entryTarget.selectedSymbols[0]).toBe(incumbentReq.symbol)
+    expect(entryTarget.entryPlanRejections[orbReq.symbol]).toBe('NO_FUNDED_CANDIDATES')
+
+    // When incumbent is vetoed/unsupported and ORB is approved, ORB is funded through the shared path.
+    const dispatches = batch.plan.candidates.flatMap((entry) =>
+      entry.status === JevCandidatePlanStatus.Requested
+        ? [
+            Result.getOrThrow(
+              makeJevDispatch({
+                request: entry.request,
+                claimedAt: batch.plan.observedAt,
+                servingPolicy: combinedPolicy,
+              }),
+            ),
+          ]
+        : [],
+    )
+    const vetoIncumbentHttp = makeMockHttpClientLayer((parsed) => {
+      const questions = parsed['questions'] as Record<string, unknown>
+      if ('orb_evidence_identifiable' in questions) {
+        return Response.json(makeOrbEntryWirePayload(parsed, 'APPROVE'))
+      }
+      // Make incumbent fail admission by returning low conviction / veto.
+      const wire = makeV59Response(decodeXenonWire(parsed))
+      return Response.json({
+        ...wire,
+        answers: Object.fromEntries(
+          Object.entries(wire.answers).map(([k, v]) =>
+            v.type === 'noul' ? [k, { ...v, noul: k.includes('trap') || k.includes('risk') ? 0.95 : 0.05 }] : [k, v],
+          ),
+        ),
+      })
+    })
+    const vetoLayer = Layer.mergeAll(
+      Logger.layer([]),
+      JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(vetoIncumbentHttp.layer)),
+      entryInferenceFixtureLayer,
+      Layer.succeed(JevEvaluationStore, {
+        read: () => Effect.succeed(null),
+        abandon: () => Effect.die('Unexpected abandonment'),
+        recordAll: () => Effect.succeed(new Map()),
+      }),
+      Layer.succeed(JevBatchStore, {
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+        begin: () => Effect.die('Already admitted'),
+        finish: () => Effect.die('Incomplete batch'),
+        complete: (plan, _obs, result) => Effect.succeed({ plan, result }),
+      }),
+    )
+    const orbWinsRun = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(batch.plan.observedAt))
+        return yield* evaluateAdmittedJevBatch({ plan: batch.plan, result: null, dispatches }, batch)
+      }).pipe(Effect.provide(vetoLayer), Effect.provide(TestClock.layer())),
+    )
+    const orbWinsEvidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(batch, orbWinsRun.result!, batch.plan.observedAt),
+    )
+    const orbWinsTarget = Result.getOrThrow(
+      decideJevEntry(orbWinsEvidence, { servingPolicy: combinedPolicy, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    expect(orbWinsTarget.selectedSymbols).toEqual([orbReq.symbol])
+    expect(orbWinsTarget.exitPolicy.plans[orbReq.symbol]?.levels.source.setup).toBe('SETUP_POLICY')
+  })
+
+  test('combined policy rejects admitted ORB candidate when remaining buying power is insufficient', async () => {
+    const baseOrb = createOpeningRangeBreakoutSetup({
+      candidateSymbols: ['AAPL', 'MSFT'],
+      protectiveStopBps: 120,
+      profitTargetBps: 240,
+    })
+    const combinedPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: true, setup: baseOrb })
+    const fixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const basePortfolio = fixture.portfolio
+    if (basePortfolio.purpose !== JevPurpose.Entry) throw new Error('Expected entry portfolio')
+    // Set buying power below one share of AAPL (~$101) while keeping equity funded.
+    const tightAccount = {
+      ...basePortfolio.brokerState.account,
+      buyingPowerMicros: '50000000',
+      cashMicros: '50000000',
+    }
+    const tightHash = Result.getOrThrow(
+      reconciledStateHash({
+        account: tightAccount,
+        positions: basePortfolio.brokerState.positions,
+        positionsObservedAt: basePortfolio.brokerState.positionsObservedAt,
+        orders: basePortfolio.brokerState.orders,
+        ordersObservedAt: basePortfolio.brokerState.ordersObservedAt,
+        accountingHash: basePortfolio.brokerState.accountingHash,
+      }),
+    )
+    const tightPortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...basePortfolio,
+        brokerState: {
+          ...basePortfolio.brokerState,
+          account: tightAccount,
+          reconciliation: {
+            ...basePortfolio.brokerState.reconciliation,
+            expectedHash: tightHash,
+            observedHash: tightHash,
+          },
+        },
+      }),
+    )
+    const tightObs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: fixture.observation.payload.cycleId,
+        authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+        portfolio: tightPortfolio,
+        protocol: fixture.protocol,
+        snapshot: fixture.snapshot,
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
+        ...(fixture.observation.payload.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEligibility: fixture.observation.payload.equityShortEligibility }),
+      }),
+    )
+    const tightOwned = Result.getOrThrow(ownJevObservation(tightObs.payload))
+    const expiresAt = utcInstantFromEpochMillis(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs)
+    const tightBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(tightOwned, expiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy: combinedPolicy,
+      }),
+    )
+    const orbRequested = tightBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(orbRequested).toEqual([])
+    const aaplExcluded = tightBatch.plan.candidates.find((c) => c.symbol === 'AAPL')
+    expect(aaplExcluded?.status).toBe(JevCandidatePlanStatus.Excluded)
+
+    // When buying power clears proposal gating but existing held positions consume the shared
+    // MEGACAP_TECH cluster cap (2 same-direction positions under v52+ policy), ORB is requested
+    // and approved by Jev, then rejected inside decideJevEntry via the shared funding path.
+    const heldAt = fixture.observedAt
+    const heldAccountId = basePortfolio.brokerState.account.accountId
+    const makeHeldLong = (symbol: string, idx: number) => ({
+      position: {
+        schemaVersion: 'bayn.position.v2' as const,
+        accountId: heldAccountId,
+        symbol,
+        quantityAtoms: '10000000',
+        averageEntryPriceMicros: '100000000',
+        costBasisMicros: '1000000000',
+        marketPriceMicros: '100000000',
+        marketValueMicros: '1000000000',
+        unrealizedPnlMicros: '0',
+        observedAt: heldAt,
+      },
+      stopOrder: {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: heldAccountId,
+        brokerOrderId: `held-stop-${idx}`,
+        clientOrderId: `held-stop-client-${idx}`,
+        intentId: String(idx).repeat(64),
+        symbol,
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: '10000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '98500000',
+        stopPriceMicros: '99000000',
+        status: OrderStatus.New,
+        observedAt: heldAt,
+      },
+    })
+    const msftHeld = makeHeldLong('MSFT', 1)
+    const amznHeld = makeHeldLong('AMZN', 2)
+    const clusterPositions = [amznHeld.position, msftHeld.position]
+    const clusterOrders = [amznHeld.stopOrder, msftHeld.stopOrder]
+    const clusterHash = Result.getOrThrow(
+      reconciledStateHash({
+        account: basePortfolio.brokerState.account,
+        positions: clusterPositions,
+        positionsObservedAt: heldAt,
+        orders: clusterOrders,
+        ordersObservedAt: heldAt,
+        accountingHash: basePortfolio.brokerState.accountingHash,
+      }),
+    )
+    const clusterPortfolio = Result.getOrThrow(
+      decodeJevPortfolio({
+        ...basePortfolio,
+        brokerState: {
+          ...basePortfolio.brokerState,
+          positions: clusterPositions,
+          positionsObservedAt: heldAt,
+          orders: clusterOrders,
+          ordersObservedAt: heldAt,
+          reconciliation: {
+            ...basePortfolio.brokerState.reconciliation,
+            expectedHash: clusterHash,
+            observedHash: clusterHash,
+          },
+        },
+      }),
+    )
+    const clusterObs = Result.getOrThrow(
+      makeJevObservation({
+        cycleId: fixture.observation.payload.cycleId,
+        authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+        portfolio: clusterPortfolio,
+        protocol: fixture.protocol,
+        snapshot: fixture.snapshot,
+        ...(fixture.observation.payload.xenonHistory === undefined
+          ? {}
+          : { xenonHistory: fixture.observation.payload.xenonHistory }),
+        ...(fixture.observation.payload.equityShortEligibility === undefined
+          ? {}
+          : { equityShortEligibility: fixture.observation.payload.equityShortEligibility }),
+      }),
+    )
+    const clusterOwned = Result.getOrThrow(ownJevObservation(clusterObs.payload))
+    const clusterBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(clusterOwned, expiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy: combinedPolicy,
+      }),
+    )
+    const clusterRequested = clusterBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(clusterRequested.map((c) => c.symbol)).toEqual(['AAPL'])
+    const evaluated = await dispatchAndEvaluateEntry({
+      batch: clusterBatch,
+      servingPolicy: combinedPolicy,
+      entryMode: 'APPROVE',
+    })
+    const evidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(clusterBatch, evaluated.evaluated.result!, clusterBatch.plan.observedAt),
+    )
+    const target = Result.getOrThrow(decideJevEntry(evidence, { servingPolicy: combinedPolicy }))
+    expect(target.selectedSymbols).toEqual([])
+    expect(target.entryPlanRejections['AAPL']).toBe('NO_FUNDED_CANDIDATES')
   })
 })
