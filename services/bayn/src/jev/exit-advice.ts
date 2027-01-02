@@ -22,9 +22,13 @@ import { isShortExitPlan, type FundedEntryExitPlan } from '../strategy/funded-ex
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import {
   computeXenonBoundedExcursionPrice,
+  prewarmXenonCandidateChartBatch,
+  readVerifiedRenderedChartPng,
   renderXenonCandidateChart,
   XENON_CHART_MAX_STOP_BPS,
   XENON_CHART_MIN_STOP_BPS,
+  type RenderedAnnotatedChart,
+  type XenonCandidateChartInput,
 } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import {
@@ -365,6 +369,111 @@ export interface JevExitAdviceStoreRecordOutcomeInput {
   readonly facts?: JevExitAdviceRecordedFacts
 }
 
+export interface JevExitAdviceExecutionFence {
+  readonly controllerKey: string
+  readonly planHash: string
+  readonly epoch: number
+}
+
+export type JevExitAdviceExecutionClaim =
+  | { readonly status: 'CLAIMED' }
+  | {
+      readonly status: 'ALREADY_RECORDED'
+      readonly recordedOutcome: {
+        readonly action: 'HOLD' | 'EXIT'
+        readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
+        readonly receiptHash: string
+        readonly completedAt: string
+        readonly outcomeStatus: 'RECEIVED' | 'FAILED'
+      }
+    }
+  | { readonly status: 'ALREADY_CLAIMED_UNRECORDED' }
+  | { readonly status: 'SLOT_ALREADY_CLAIMED' }
+  | { readonly status: 'CONTENDED' }
+  | { readonly status: 'STALE_EPOCH' }
+  | { readonly status: 'STALE_AUTHORITY' }
+  | { readonly status: 'MISMATCH' }
+
+export const maximumDispatchedExitAdvicePerTick = 8
+
+export const ExitAdviceStepDispatchSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.exit-advice-step-dispatch.v1'),
+  cycleId: Sha256Schema,
+  entryDecisionHash: Sha256Schema,
+  authorityGenerationHash: Sha256Schema,
+  symbol: SymbolSchema,
+  checkpointMinuteEndAt: UtcInstantSchema,
+  observedAt: UtcInstantSchema,
+  requestId: Sha256Schema,
+  requestHash: Sha256Schema,
+  expiresAt: UtcInstantSchema,
+  optionalCutoffAt: UtcInstantSchema,
+  safetyDeadlineAt: UtcInstantSchema,
+  holdValidUntil: UtcInstantSchema,
+  contextSnapshotId: Schema.NullOr(Sha256Schema),
+  factsHash: Sha256Schema,
+  policyHash: Sha256Schema,
+  facts: JevExitAdviceFactsSchema,
+})
+export type ExitAdviceStepDispatch = typeof ExitAdviceStepDispatchSchema.Type
+
+export const ExitAdviceInferenceCompletionSchema = Schema.Union([
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Completed'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    action: ExitActionSchema,
+    subreason: Schema.NullOr(ExitAdviceSubreasonSchema),
+    receiptHash: Sha256Schema,
+    expiresAt: UtcInstantSchema,
+    completedAt: UtcInstantSchema,
+    outcomeStatus: Schema.Literals(['RECEIVED', 'FAILED']),
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Fenced'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    reason: Schema.Literals(['stale-epoch', 'stale-authority', 'clock-skew']),
+    completedAt: UtcInstantSchema,
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Ambiguous'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    reason: Schema.Literal('claim-unrecorded'),
+    completedAt: UtcInstantSchema,
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Duplicate'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    reason: Schema.Literals(['slot-already-claimed', 'contended']),
+    completedAt: UtcInstantSchema,
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Expired'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    completedAt: UtcInstantSchema,
+  }),
+])
+export type ExitAdviceInferenceCompletion = typeof ExitAdviceInferenceCompletionSchema.Type
+
 export class JevExitAdviceStore extends Context.Service<
   JevExitAdviceStore,
   {
@@ -384,6 +493,13 @@ export class JevExitAdviceStore extends Context.Service<
       readonly timeoutMs?: number
     }) => Effect.Effect<'CLAIMED' | 'DUPLICATE', OperationalError>
     readonly recordOutcome: (input: JevExitAdviceStoreRecordOutcomeInput) => Effect.Effect<void, OperationalError>
+    readonly claimExecution?: (input: {
+      readonly request: JevExitAdviceEvaluationRequest
+      readonly entryDecisionHash: string
+      readonly checkpointMinuteEndAt: string
+      readonly fence?: JevExitAdviceExecutionFence
+      readonly timeoutMs?: number
+    }) => Effect.Effect<JevExitAdviceExecutionClaim, OperationalError>
   }
 >()('@proompteng/bayn/JevExitAdviceStore') {}
 
@@ -977,14 +1093,11 @@ const bucketHoldStage = (fraction: number): string => {
   return 'LATE'
 }
 
-export const renderJevExitAdviceChart = (
+const extractJevExitAdviceChartInput = (
   facts: JevExitAdviceFacts,
-): Result.Result<
-  { readonly dataBase64: string; readonly pngHash: string; readonly assetKey: string } | null,
-  JevContractError
-> => {
+): { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput } | null => {
   if (!facts.hasChart || facts.chartBars.length < JEV_EXIT_ADVICE_MIN_POST_FILL_BARS) {
-    return Result.succeed(null)
+    return null
   }
   const referencePrice = Number(facts.fillBasisPriceMicros) / 1_000_000
   const stopPrice = Number(facts.activeStopPriceMicros) / 1_000_000
@@ -994,23 +1107,71 @@ export const renderJevExitAdviceChart = (
     facts.chartStopBps,
     1,
   )
-  const bars: VisualBar[] = [...facts.chartBars]
-  const rendered = renderXenonCandidateChart(bars, {
-    referencePrice,
-    direction: facts.positionSide,
-    stopPrice,
-    stopBps: facts.chartStopBps,
-    lookbackStartIndex: facts.chartLookbackStartIndex,
-    lookbackEndIndex: facts.chartLookbackEndIndex,
-    favorableExcursionPrice,
-  })
+  return {
+    bars: [...facts.chartBars],
+    input: {
+      referencePrice,
+      direction: facts.positionSide,
+      stopPrice,
+      stopBps: facts.chartStopBps,
+      lookbackStartIndex: facts.chartLookbackStartIndex,
+      lookbackEndIndex: facts.chartLookbackEndIndex,
+      favorableExcursionPrice,
+    },
+  }
+}
+
+/**
+ * Concurrently renders and caches MANAGE chart PNGs using libuv's async zlib threadpool.
+ * Output bytes are bit-for-bit identical to synchronous `deflateSync` rendering.
+ */
+export const prewarmJevExitAdviceChartBatch = (factsList: readonly JevExitAdviceFacts[]): Effect.Effect<void> => {
+  const entries: { readonly bars: readonly VisualBar[]; readonly input: XenonCandidateChartInput }[] = []
+  for (const facts of factsList) {
+    const extracted = extractJevExitAdviceChartInput(facts)
+    if (extracted !== null) entries.push(extracted)
+  }
+  return prewarmXenonCandidateChartBatch(entries)
+}
+
+/** Prewarms a single MANAGE chart PNG via libuv's async zlib threadpool with zero main-thread deflate stalls. */
+export const prewarmJevExitAdviceChart = (facts: JevExitAdviceFacts): Effect.Effect<void> =>
+  prewarmJevExitAdviceChartBatch([facts])
+
+const renderVerifiedJevExitAdviceChart = (
+  facts: JevExitAdviceFacts,
+): Result.Result<
+  {
+    readonly dataBase64: string
+    readonly pngHash: string
+    readonly assetKey: string
+    readonly rendered: RenderedAnnotatedChart
+  } | null,
+  JevContractError
+> => {
+  const extracted = extractJevExitAdviceChartInput(facts)
+  if (extracted === null) return Result.succeed(null)
+  const rendered = renderXenonCandidateChart(extracted.bars, extracted.input)
   if (Result.isFailure(rendered)) return Result.succeed(null)
   return Result.succeed({
     dataBase64: rendered.success.dataBase64,
     pngHash: rendered.success.pngHash,
     assetKey: `${JEV_EXIT_ADVICE_CHART_ASSET_PREFIX}${rendered.success.pngHash}`,
+    rendered: rendered.success,
   })
 }
+
+export const renderJevExitAdviceChart = (
+  facts: JevExitAdviceFacts,
+): Result.Result<
+  { readonly dataBase64: string; readonly pngHash: string; readonly assetKey: string } | null,
+  JevContractError
+> =>
+  renderVerifiedJevExitAdviceChart(facts).pipe(
+    Result.map((chart) =>
+      chart === null ? null : { dataBase64: chart.dataBase64, pngHash: chart.pngHash, assetKey: chart.assetKey },
+    ),
+  )
 
 const decodeAndVerifyExitAdvicePngBase64 = (
   pngBase64: string,
@@ -1048,8 +1209,30 @@ const countAssetHandleMatches = (value: unknown, pattern: RegExp): number => {
 const decodeExitAdviceSymbol = Schema.decodeUnknownResult(SymbolSchema, strictParseOptions)
 const decodeExitAdviceLegend = Schema.decodeUnknownResult(SingleStageChartLegendSchema, strictParseOptions)
 
-/** Strict fail-closed validator for Jev System One MANAGE requests and chart asset bindings. */
-export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
+const MAX_VERIFIED_EXIT_ADVICE_REQUEST_HASHES = 256
+const verifiedExitAdviceRequestHashes = new Set<string>()
+
+const rememberVerifiedExitAdviceRequestHash = (requestHash: string): void => {
+  if (verifiedExitAdviceRequestHashes.has(requestHash)) {
+    verifiedExitAdviceRequestHashes.delete(requestHash)
+  } else if (verifiedExitAdviceRequestHashes.size >= MAX_VERIFIED_EXIT_ADVICE_REQUEST_HASHES) {
+    const oldest = verifiedExitAdviceRequestHashes.keys().next()
+    if (oldest.done !== true) verifiedExitAdviceRequestHashes.delete(oldest.value)
+  }
+  verifiedExitAdviceRequestHashes.add(requestHash)
+}
+
+const isVerifiedExitAdviceRequestHash = (requestHash: string): boolean => {
+  if (!verifiedExitAdviceRequestHashes.has(requestHash)) return false
+  verifiedExitAdviceRequestHashes.delete(requestHash)
+  verifiedExitAdviceRequestHashes.add(requestHash)
+  return true
+}
+
+const lintJevExitAdviceRequestInternal = (
+  request: unknown,
+  verifiedChart?: RenderedAnnotatedChart,
+): readonly SingleStageJaggednessLintIssue[] => {
   const issues: SingleStageJaggednessLintIssue[] = []
   if (!isPlainObject(request)) {
     return [{ code: 'request', path: '$', detail: 'Request must be a JSON object' }]
@@ -1100,11 +1283,20 @@ export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStage
             issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: 'Invalid PNG base64 asset' })
           } else {
             const expectedHash = assetKey.slice(JEV_EXIT_ADVICE_CHART_ASSET_PREFIX.length)
-            const verified = decodeAndVerifyExitAdvicePngBase64(dataBase64, expectedHash)
-            if (Result.isFailure(verified)) {
-              issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: verified.failure.message })
+            const verifiedPng = verifiedChart === undefined ? undefined : readVerifiedRenderedChartPng(verifiedChart)
+            if (
+              verifiedPng !== undefined &&
+              verifiedPng.pngHash === expectedHash &&
+              verifiedPng.dataBase64 === dataBase64
+            ) {
+              verifiedChartAssetKey = assetKey
             } else {
-              verifiedChartAssetKey = verified.success.assetKey
+              const verified = decodeAndVerifyExitAdvicePngBase64(dataBase64, expectedHash)
+              if (Result.isFailure(verified)) {
+                issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: verified.failure.message })
+              } else {
+                verifiedChartAssetKey = verified.success.assetKey
+              }
             }
           }
         }
@@ -1239,6 +1431,10 @@ export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStage
   return issues
 }
 
+/** Strict fail-closed validator for Jev System One MANAGE requests and chart asset bindings. */
+export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] =>
+  lintJevExitAdviceRequestInternal(request)
+
 export const validateJevExitAdviceRequest = (request: unknown): Result.Result<JevRequest, JevContractError> => {
   const issues = lintJevExitAdviceRequest(request)
   if (issues.length > 0) {
@@ -1248,14 +1444,19 @@ export const validateJevExitAdviceRequest = (request: unknown): Result.Result<Je
       }),
     )
   }
-  return prepareJevRequest(request).pipe(Result.map((prepared) => prepared.request))
+  return prepareJevRequest(request).pipe(
+    Result.map((prepared) => {
+      rememberVerifiedExitAdviceRequestHash(prepared.requestHash)
+      return prepared.request
+    }),
+  )
 }
 
 export const buildJevExitAdviceRequest = (
   facts: JevExitAdviceFacts,
 ): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
   Result.gen(function* () {
-    const chart = yield* renderJevExitAdviceChart(facts)
+    const chart = yield* renderVerifiedJevExitAdviceChart(facts)
     const state = {
       schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
       symbol: facts.symbol,
@@ -1305,7 +1506,7 @@ export const buildJevExitAdviceRequest = (
             },
           }),
     }
-    const issues = lintJevExitAdviceRequest(candidate)
+    const issues = lintJevExitAdviceRequestInternal(candidate, chart?.rendered)
     if (issues.length > 0) {
       return yield* Result.fail(
         new JevContractError({
@@ -1314,8 +1515,15 @@ export const buildJevExitAdviceRequest = (
       )
     }
     const prepared = yield* prepareJevRequest(candidate)
+    rememberVerifiedExitAdviceRequestHash(prepared.requestHash)
     return { request: prepared.request, requestHash: prepared.requestHash }
   })
+
+/** Async MANAGE request builder that deflates chart PNGs via libuv's worker pool before constructing the request. */
+export const buildJevExitAdviceRequestAsync = (
+  facts: JevExitAdviceFacts,
+): Effect.Effect<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
+  prewarmJevExitAdviceChart(facts).pipe(Effect.andThen(() => Effect.fromResult(buildJevExitAdviceRequest(facts))))
 
 const holdDecision = (fields?: Partial<JevExitAdviceDecision>): JevExitAdviceDecision => ({
   action: 'HOLD',
@@ -1513,7 +1721,7 @@ export const makeJevExitAdviceEvaluationRequest = (input: {
     }
     if (input.validateRequest !== undefined) {
       yield* input.validateRequest(prepared.request)
-    } else {
+    } else if (!isVerifiedExitAdviceRequestHash(prepared.requestHash)) {
       const issues = lintJevExitAdviceRequest(prepared.request)
       if (issues.length > 0) {
         return yield* Result.fail(
@@ -1522,6 +1730,7 @@ export const makeJevExitAdviceEvaluationRequest = (input: {
           }),
         )
       }
+      rememberVerifiedExitAdviceRequestHash(prepared.requestHash)
     }
     const lifetime = Date.parse(input.expiresAt) - Date.parse(input.observedAt)
     if (!Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 10_000) {

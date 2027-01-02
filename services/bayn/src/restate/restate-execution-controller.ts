@@ -47,12 +47,14 @@ import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerObservationOwnerStateSchema, brokerObservationJsonSerde } from './restate-broker-observations'
 import {
   decodeExecutionWakeup,
+  exitAdviceCompletedEventId,
   MarketChangedSchema,
   MarketChangeReason,
   marketChangedEventId,
 } from '../execution/events'
 import { projectExecutionControllerHealth } from '../execution/controller-health'
 import { startInferenceWatch } from './restate-entry-inference'
+import { dispatchExitAdviceInference } from './restate-exit-advice-inference'
 
 const stateKey = 'controller'
 const deadlineTickStateKey = 'deadlineTick'
@@ -1581,6 +1583,18 @@ export const makeBaynExecutionController = (
               : completed
           ctx.set(stateKey, nextState)
 
+          if (result.exitAdviceDispatches !== undefined) {
+            for (const dispatch of result.exitAdviceDispatches) {
+              dispatchExitAdviceInference(ctx, config.servicePrefix, {
+                controllerKey: ctx.key,
+                epoch: completed.epoch,
+                sequence: tick.sequence,
+                sourceRevision: config.sourceRevision,
+                dispatch,
+              })
+            }
+          }
+
           if (
             observationSummary?.result === 'SUCCESS' &&
             (observationSummary.waitReason === 'POST_MUTATION_RECONCILIATION' ||
@@ -1701,6 +1715,22 @@ export const makeBaynExecutionController = (
               jobId: event.jobId,
             })
             return
+          }
+          if (event._tag === 'ExitAdviceCompleted') {
+            if (event.eventId !== exitAdviceCompletedEventId(event.requestId, event.action, event.completedAt))
+              throw terminal('exit advice completion identity differs')
+            if (event.epoch !== state.epoch || event.sequence >= state.nextSequence) {
+              await writeRuntimeLog(ctx, runtime, 'info', 'Bayn ignored a stale exit advice completion', {
+                controllerKey: ctx.key,
+                completionEpoch: event.epoch,
+                completionSequence: event.sequence,
+                currentEpoch: state.epoch,
+                currentSequence: state.nextSequence,
+                requestId: event.requestId,
+                symbol: event.symbol,
+              })
+              return
+            }
           }
           if (event._tag === 'MarketChanged') {
             if (event.eventId !== marketChangedEventId(event.producerId, event.sequence))

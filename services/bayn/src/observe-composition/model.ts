@@ -32,6 +32,7 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevClient } from '../jev/client'
 import { EntryInferenceJournal } from '../jev/entry-inference'
+import type { ExitAdviceStepDispatch } from '../jev/exit-advice'
 import { JevPositionStore } from '../jev/portfolio'
 
 export type ReconciliationRuntime =
@@ -74,6 +75,8 @@ export type RecoveryFirstCycleAdvance = {
   readonly nextDelayMs?: number
   /** Absolute cap retained until completion, so post-pass work cannot extend a selected wake. */
   readonly nextWakeAt?: string
+  /** Durably claimed MANAGE consultations to offload to the stateless BaynExitAdviceInference worker. */
+  readonly exitAdviceDispatches?: readonly ExitAdviceStepDispatch[]
 }
 
 export type RecoveryFirstCycleDriver<R = RecoveryFirstRuntime, E = CycleRunnerError> = {

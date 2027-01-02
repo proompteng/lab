@@ -8,6 +8,7 @@ import {
   type RetainedAutonomousCyclePassObservation,
 } from '../cycle/runner/pass-observation'
 import { CycleWaitReasonSchema } from '../cycle/runner/readiness'
+import { ExitAdviceStepDispatchSchema, maximumDispatchedExitAdvicePerTick } from '../jev/exit-advice'
 import { ProtectionReleaseReferenceSchema } from './events'
 import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
@@ -248,17 +249,23 @@ const ExecutionAdvanceStepOutcomeSchema = Schema.Struct({
   nextWakeAt: Schema.optionalKey(UtcInstantSchema),
 })
 
+const ExitAdviceDispatchesSchema = Schema.Array(ExitAdviceStepDispatchSchema).check(
+  Schema.isMaxLength(maximumDispatchedExitAdvicePerTick),
+)
+
 export const ExecutionAdvanceStepResultSchema = Schema.Union([
   Schema.Struct({
     completedAt: UtcInstantSchema,
     observationSummary: ExecutionAdvanceObservationSummarySchema,
     observation: Schema.optionalKey(Schema.Never),
+    exitAdviceDispatches: Schema.optionalKey(ExitAdviceDispatchesSchema),
     outcome: ExecutionAdvanceStepOutcomeSchema,
   }),
   Schema.Struct({
     completedAt: UtcInstantSchema,
     observation: Schema.optionalKey(RetainedAutonomousCyclePassObservationSchema),
     observationSummary: Schema.optionalKey(Schema.Never),
+    exitAdviceDispatches: Schema.optionalKey(ExitAdviceDispatchesSchema),
     outcome: ExecutionAdvanceStepOutcomeSchema,
   }),
 ])
@@ -278,6 +285,7 @@ export const slimExecutionAdvanceStepResult = (step: ExecutionAdvanceStepResult)
   return {
     completedAt: step.completedAt,
     observationSummary: summarizeExecutionAdvanceObservation(step.observation),
+    ...(step.exitAdviceDispatches === undefined ? {} : { exitAdviceDispatches: step.exitAdviceDispatches }),
     outcome: step.outcome,
   }
 }
