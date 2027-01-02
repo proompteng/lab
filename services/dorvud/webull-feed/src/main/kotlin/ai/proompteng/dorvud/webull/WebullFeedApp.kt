@@ -38,8 +38,62 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.DayOfWeek
+import java.time.Duration
 import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.ThreadLocalRandom
+
+internal val WEBULL_MQTT_RECONNECT_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+internal const val WEBULL_MQTT_HEALTHY_SESSION_MS = 30_000L
+internal val WEBULL_MARKET_ZONE: ZoneId = ZoneId.of("America/New_York")
+private val WEBULL_CATALOG_RELOAD_TIME: LocalTime = LocalTime.of(4, 30)
+private val WEBULL_RTH_OPEN: LocalTime = LocalTime.of(9, 30)
+private val WEBULL_RTH_CLOSE: LocalTime = LocalTime.of(16, 0)
+
+internal fun webullMqttReconnectDelayMs(
+  consecutiveFailures: Int,
+  jitterFraction: Double = ThreadLocalRandom.current().nextDouble(),
+): Long {
+  val index = consecutiveFailures.coerceIn(0, WEBULL_MQTT_RECONNECT_BACKOFF_MS.lastIndex)
+  val baseMs = WEBULL_MQTT_RECONNECT_BACKOFF_MS[index]
+  val jitter = (baseMs * 0.25 * jitterFraction.coerceIn(0.0, 1.0)).toLong()
+  return baseMs + jitter
+}
+
+internal fun isWebullRegularTradingHours(
+  now: Instant,
+  zone: ZoneId = WEBULL_MARKET_ZONE,
+): Boolean {
+  val zoned = now.atZone(zone)
+  val day = zoned.dayOfWeek
+  if (day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY) return false
+  val localTime = zoned.toLocalTime()
+  return !localTime.isBefore(WEBULL_RTH_OPEN) && localTime.isBefore(WEBULL_RTH_CLOSE)
+}
+
+internal fun nextWebullCatalogReloadAt(
+  now: Instant,
+  zone: ZoneId = WEBULL_MARKET_ZONE,
+): Instant {
+  val zoned = now.atZone(zone)
+  val todayTarget = ZonedDateTime.of(zoned.toLocalDate(), WEBULL_CATALOG_RELOAD_TIME, zone)
+  val nextTarget =
+    if (zoned.isBefore(todayTarget)) {
+      todayTarget
+    } else {
+      ZonedDateTime.of(zoned.toLocalDate().plusDays(1), WEBULL_CATALOG_RELOAD_TIME, zone)
+    }
+  return nextTarget.toInstant()
+}
+
+internal fun nextWebullCatalogReloadDelayMillis(
+  now: Instant,
+  zone: ZoneId = WEBULL_MARKET_ZONE,
+): Long = Duration.between(now, nextWebullCatalogReloadAt(now, zone)).toMillis().coerceAtLeast(1L)
 
 private fun required(
   env: Map<String, String>,
@@ -122,6 +176,7 @@ fun main(args: Array<String>): Unit =
         kafka,
         env["WEBULL_TOPIC"] ?: "dorvud.webull.raw.v1",
         env["WEBULL_PRIORITY_SYMBOLS"].orEmpty().split(',').filter { it.isNotBlank() },
+        env["WEBULL_PRIORITY_TOPIC"]?.takeIf { it.isNotBlank() },
       )
     } finally {
       runCatching { Runtime.getRuntime().removeShutdownHook(shutdown) }
@@ -133,6 +188,7 @@ private suspend fun runWebullFeed(
   kafka: KafkaProducerSettings,
   topic: String,
   prioritySymbols: List<String>,
+  priorityTopic: String? = null,
 ): Unit =
   coroutineScope {
     val progress = WebullProgress()
@@ -140,7 +196,25 @@ private suspend fun runWebullFeed(
     // Input cancellation must not cancel Kafka delivery of captures already accepted into the queue.
     val publisherOwner = Job()
     val producer = buildProducer(kafka)
-    val capturePublisher = WebullPublisher(topic, producer, progress)
+    val resolvedPriorityTopic = priorityTopic?.takeIf { it.isNotBlank() && it != topic }
+    val priorityProducer =
+      try {
+        resolvedPriorityTopic?.let {
+          buildProducer(kafka.copy(clientId = "${kafka.clientId}-priority", lingerMs = 0))
+        }
+      } catch (failure: Throwable) {
+        runCatching { producer.close(java.time.Duration.ofSeconds(2)) }
+        throw failure
+      }
+    val capturePublisher =
+      WebullPublisher(
+        topic = topic,
+        producer = producer,
+        progress = progress,
+        priorityTopic = resolvedPriorityTopic,
+        prioritySymbols = prioritySymbols.toSet(),
+        priorityProducer = priorityProducer ?: producer,
+      )
 
     suspend fun control(
       operation: String,
@@ -230,28 +304,14 @@ private suspend fun runWebullFeed(
               activeCatalog.symbols,
               prioritySymbols,
               collect = { candidates, cutoff ->
-                val batch = candidates.filter { it !in progress.invalidBarSymbols }
-                if (batch.isNotEmpty()) {
-                  try {
-                    collectWebullBarBatch(batch, {
-                      progress.requestedBars += it
-                      api.completedBars(it, cutoff)
-                    }, { progress.invalidBarSymbols.add(it) })
-                  } catch (cancelled: CancellationException) {
-                    throw cancelled
-                  } catch (failure: Exception) {
-                    control(
-                      "gap",
-                      buildJsonObject {
-                        put("channel", "bars")
-                        put("cutoff", cutoff.toString())
-                        put("symbols", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
-                        put("errorClass", failure.javaClass.simpleName)
-                        if (failure is WebullApiFailure) put("providerCode", failure.code)
-                      },
-                    )
-                  }
-                }
+                collectWebullBarBatchWithGap(
+                  candidates = candidates,
+                  cutoff = cutoff,
+                  invalidBarSymbols = progress.invalidBarSymbols,
+                  onRequested = { progress.requestedBars += it },
+                  fetchBars = { subBatch, pollCutoff -> api.completedBars(subBatch, pollCutoff) },
+                  emitGap = { body -> control("gap", body) },
+                )
               },
               sweepStarted = { sweepStartedAt, backgroundSymbols ->
                 webullCatalogSweepGap(
@@ -269,7 +329,9 @@ private suspend fun runWebullFeed(
           launch {
             val slot = 0
             var candidates = (prioritySymbols.filter { it in activeCatalog.symbols } + activeCatalog.symbols).distinct()
+            var consecutiveFailures = 0
             while (isActive) {
+              var connectedAtMs: Long? = null
               val mqtt =
                 WebullMqtt(credentials, receive = { capture ->
                   runBlocking { withTimeout(5_000) { capturePublisher.enqueue(capture) } }
@@ -284,6 +346,7 @@ private suspend fun runWebullFeed(
                 progress.invalidSymbols += admission.invalid
                 admission.quotaWitness?.let { progress.quotaWitnesses[slot] = it }
                 if (admission.accepted.isEmpty()) return@launch
+                connectedAtMs = System.currentTimeMillis()
                 control(
                   "subscriptions",
                   buildJsonObject {
@@ -333,11 +396,35 @@ private suspend fun runWebullFeed(
                   }
                 }
               }
-              delay(60_000)
+              val sessionDurationMs = connectedAtMs?.let { System.currentTimeMillis() - it } ?: 0L
+              if (sessionDurationMs >= WEBULL_MQTT_HEALTHY_SESSION_MS) {
+                consecutiveFailures = 0
+              }
+              val backoffMs = webullMqttReconnectDelayMs(consecutiveFailures)
+              consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(WEBULL_MQTT_RECONNECT_BACKOFF_MS.lastIndex)
+              logEvent(
+                "webull.mqtt.reconnect.wait",
+                mapOf(
+                  "slot" to slot.toString(),
+                  "delayMs" to backoffMs.toString(),
+                  "attempt" to consecutiveFailures.toString(),
+                ),
+              )
+              delay(backoffMs)
             }
           }
-        delay(24 * 60 * 60_000L)
-        val refreshed = loadCatalog()
+        var refreshed: WebullCatalog
+        while (true) {
+          val waitMs = nextWebullCatalogReloadDelayMillis(Instant.now())
+          delay(waitMs)
+          if (isWebullRegularTradingHours(Instant.now())) continue
+          val candidate = loadCatalog()
+          if (!isWebullRegularTradingHours(Instant.now())) {
+            refreshed = candidate
+            break
+          }
+          logEvent("webull.catalog.reload.deferred", mapOf("reason" to "regular_trading_hours"))
+        }
         stream.cancelAndJoin()
         bars.cancelAndJoin()
         progress.accepted.clear()
@@ -360,7 +447,8 @@ private suspend fun runWebullFeed(
         publisherOwner.cancel()
         publisher.cancelAndJoin()
         server.stop(500, 2_000)
-        producer.close(java.time.Duration.ofSeconds(5))
+        runCatching { producer.close(java.time.Duration.ofSeconds(4)) }
+        priorityProducer?.let { runCatching { it.close(java.time.Duration.ofSeconds(2)) } }
       }
     }
   }

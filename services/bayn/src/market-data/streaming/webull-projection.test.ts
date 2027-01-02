@@ -6,7 +6,7 @@ import { jevSignalFor } from '../../jev/trading-signals'
 import { jevRequestForSnapshot } from '../../jev/native.test-support'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { persistIntradayRecordRows } from '../intraday/verification'
-import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
+import { createLiveStreamingProjection, emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
 import { WebullProducerClockDirection } from './webull-capture'
@@ -42,12 +42,15 @@ const record = (
   options: {
     readonly gap?: string
     readonly symbols?: readonly string[]
+    readonly omitGapSymbols?: boolean
+    readonly topic?: string
     readonly minute?: number
     readonly empty?: boolean
     readonly receivedAt?: string
   } = {},
 ) => {
   const symbols = options.symbols ?? ['AAPL', 'SPY']
+  const recordTopic = options.topic ?? topic
   const bytes = Buffer.from(
     JSON.stringify(
       options.gap === undefined
@@ -66,11 +69,13 @@ const record = (
                   ],
             })),
           }
-        : { channel: options.gap, symbols },
+        : options.omitGapSymbols
+          ? { channel: options.gap, reason: 'collector_wide_gap' }
+          : { channel: options.gap, symbols },
     ),
   )
   return {
-    topic,
+    topic: recordTopic,
     partition: 0,
     offset,
     timestampMs: receivedAtMs,
@@ -211,10 +216,10 @@ test('bar gaps and invalid captures remove only optional context, with scope and
 })
 
 test.each([-6000, 6000])(
-  'clock difference %i retains its diagnostic and globally withholds even an empty background response',
+  'clock difference %i retains its diagnostic and isolates rejection strictly to affected symbols',
   (difference) => {
     const original = decisionCut().projection
-    const native = record('1', undefined, end + 1000, { symbols: ['ZZZZ'], empty: true })
+    const native = record('1', undefined, end + 1000, { symbols: ['AAPL'], empty: true })
     const rejected = incorporateMarketRecord(
       original,
       { ...native, timestampMs: native.timestampMs + difference },
@@ -222,11 +227,12 @@ test.each([-6000, 6000])(
       end + 8000,
     )
     expect(select(rejected, end + 7999).map((bar) => bar.value.symbol)).toEqual(['AAPL', 'SPY'])
-    expect(select(rejected, end + 8000)).toHaveLength(0)
+    expect(select(rejected, end + 8000).map((bar) => bar.value.symbol)).toEqual(['SPY'])
     expect(rejected.webull.rejections.at(-1)).toEqual({
       availableAtMs: end + 8000,
       sequence: original.sequence + 1,
       reason: 'Webull timestamp violates the producer clock contract',
+      symbols: ['AAPL'],
       producerClock: {
         kafkaTimestampMs: native.timestampMs + difference,
         collectorReceivedAtMs: native.timestampMs,
@@ -846,4 +852,495 @@ test('ignores explicitly non-RTH ticks carrying regular-hours timestamps before 
     maximumFreshAgeMs: 10_000,
   })
   expect(selected).toEqual({ quotes: [], ticks: [], tradeBuckets: [] })
+})
+
+test('fast-path skips non-universe observations without invalidating snapshotCache while preserving multi-symbol batches and control gaps', () => {
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+
+  let pure = initial()
+  const live = createLiveStreamingProjection('webull-test', undefined, topic)
+  const step = (rec: ReturnType<typeof record>, atMs: number) => {
+    pure = incorporateMarketRecord(pure, rec, universe, atMs)
+    live.incorporate(rec, universe, atMs)
+    expect(live.snapshot()).toEqual(pure)
+  }
+
+  // Multi-symbol bar batch whose first symbol is non-universe still incorporates universe symbol AAPL.
+  step(record('0', payloadBar.close, end + 1000, { symbols: ['ZZZZ', 'AAPL'] }), end + 1500)
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
+  ])
+
+  // Incorporate universe bar for SPY and MQTT ticks for both AAPL and SPY.
+  step(record('1', payloadBar.close, end + 1100, { symbols: ['SPY'] }), end + 1600)
+  step(
+    makeMqttRecord({
+      offset: '2',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 1_000,
+      receivedAtMs: observedAtMs - 950,
+      session: 'RTH',
+    }),
+    observedAtMs - 900,
+  )
+  step(
+    makeMqttRecord({
+      offset: '3',
+      topic: 'tick',
+      symbol: 'SPY',
+      providerMessageAtMs: observedAtMs - 900,
+      receivedAtMs: observedAtMs - 850,
+      session: 'RTH',
+    }),
+    observedAtMs - 800,
+  )
+
+  // Non-universe MQTT tick and non-universe HTTP bars skip without changing state or invalidating snapshotCache.
+  const cachedSnap = live.snapshot()
+  const prevPure = pure
+  const nonUniverseMqtt = makeMqttRecord({
+    offset: '4',
+    topic: 'tick',
+    symbol: 'ZZZZ',
+    providerMessageAtMs: observedAtMs - 800,
+    receivedAtMs: observedAtMs - 750,
+    session: 'RTH',
+  })
+  const nonUniverseBars = record('5', payloadBar.close, end + 1200, { symbols: ['ZZZZ', 'YYYY'] })
+  const skewedNonUniverseBars = {
+    ...record('6', payloadBar.close, end + 1300, { symbols: ['ZZZZ'] }),
+    timestampMs: end + 8000,
+  }
+  for (const skipped of [nonUniverseMqtt, nonUniverseBars, skewedNonUniverseBars]) {
+    pure = incorporateMarketRecord(pure, skipped, universe, observedAtMs - 700)
+    live.incorporate(skipped, universe, observedAtMs - 700)
+    expect(pure).toBe(prevPure)
+    expect(live.snapshot()).toBe(cachedSnap)
+  }
+
+  // Single-symbol MQTT producer clock error isolates rejection strictly to AAPL, preserving SPY MQTT.
+  const skewedAaplMqtt = {
+    ...makeMqttRecord({
+      offset: '7',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 600,
+      receivedAtMs: observedAtMs - 550,
+      session: 'RTH',
+    }),
+    timestampMs: observedAtMs + 6_000,
+  }
+  step(skewedAaplMqtt, observedAtMs - 500)
+  expect(pure.webull.mqttRejections.at(-1)?.symbols).toEqual(['AAPL'])
+  expect(selectWebullMqtt(pure.webull, ['AAPL', 'SPY'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual([
+    'SPY',
+  ])
+
+  // Collector-wide control gap without symbols still fails closed globally for its channel.
+  step(record('8', undefined, observedAtMs - 400, { gap: 'mqtt', omitGapSymbols: true }), observedAtMs - 400)
+  expect(pure.webull.mqttRejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullMqtt(pure.webull, ['AAPL', 'SPY'], mqttQuery).ticks).toHaveLength(0)
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000)).toHaveLength(2)
+
+  step(record('9', undefined, end + 2500, { gap: 'bars', omitGapSymbols: true }), end + 2500)
+  expect(pure.webull.rejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000)).toHaveLength(0)
+})
+
+test('accepts non-default priority topic name across streaming snapshots and cold replay', () => {
+  const priorityTopic = 'dorvud.webull.priority.v1'
+  const priorityUniverse = { ...source, topics: { ...source.topics, webullBars: priorityTopic } }
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  let projection = incorporateMarketRecord(
+    fixture.cut.projection,
+    record('0', payloadBar.close, end + 1000, { topic: priorityTopic }),
+    priorityUniverse,
+    end + 1500,
+  )
+  projection = incorporateMarketRecord(
+    projection,
+    {
+      ...makeMqttRecord({
+        offset: '1',
+        topic: 'quote',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_000,
+        receivedAtMs: observedAtMs - 950,
+        session: 'RTH',
+        bid: ['100.20', '400'],
+        ask: ['100.25', '100'],
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 900,
+  )
+  const cut = {
+    ...fixture.cut,
+    projection,
+    positions: [...fixture.cut.positions, { topic: priorityTopic, partition: 0, offset: '2' }].toSorted((a, b) =>
+      a.topic.localeCompare(b.topic),
+    ),
+    bootstrap: {
+      ...fixture.cut.bootstrap,
+      partitions: [
+        ...fixture.cut.bootstrap.partitions,
+        { topic: priorityTopic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '2' },
+      ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+    },
+  }
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, fixture.query))
+  expect(snapshot.manifest.streaming.webull?.topic).toBe(priorityTopic)
+  expect(snapshot.manifest.streaming.webull?.bars.map((bar) => bar.symbol)).toEqual(['AAPL', 'SPY'])
+  expect(snapshot.manifest.streaming.webull?.mqtt?.quotes.map((quote) => quote.symbol)).toEqual(['AAPL'])
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
+})
+
+test('priority topic preserves fail-closed rejection for malformed MQTT captures and synthetic overflow gaps', () => {
+  const priorityTopic = 'dorvud.webull.priority.v1'
+  const priorityUniverse = { ...source, topics: { ...source.topics, webullBars: priorityTopic } }
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+  const sessionId = '11111111-1111-4111-8111-111111111111'
+
+  const makeRawMqttEnvelope = (offset: string, payload: Buffer, receivedAtMs: number) => ({
+    topic: priorityTopic,
+    partition: 0,
+    offset,
+    timestampMs: receivedAtMs,
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: `ae8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      source: { type: 'mqtt', sessionId, topic: 'tick' },
+      payloadBase64: payload.toString('base64'),
+      payloadSha256: createHash('sha256').update(payload).digest('hex'),
+    }),
+  })
+
+  const makeOverflowGap = (offset: string, channel: 'mqtt' | 'bars', receivedAtMs: number) => {
+    const body = Buffer.from(
+      JSON.stringify({
+        channel,
+        reason: 'priority_buffer_overflow',
+        scope: 'priority_topic',
+        droppedCaptures: 10,
+      }),
+    )
+    return {
+      topic: priorityTopic,
+      partition: 0,
+      offset,
+      timestampMs: receivedAtMs,
+      value: JSON.stringify({
+        version: 1,
+        provider: 'webull',
+        feed: 'nasdaq_basic',
+        captureId: `be8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+        receivedAt: new Date(receivedAtMs).toISOString(),
+        source: { type: 'collector', operation: 'gap' },
+        payloadBase64: body.toString('base64'),
+        payloadSha256: createHash('sha256').update(body).digest('hex'),
+      }),
+    }
+  }
+
+  let state = emptyStreamingProjection('priority-test', undefined, priorityTopic)
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '0',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 2_000,
+        receivedAtMs: observedAtMs - 1_950,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_900,
+  )
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '1',
+        topic: 'tick',
+        symbol: 'SPY',
+        providerMessageAtMs: observedAtMs - 1_900,
+        receivedAtMs: observedAtMs - 1_850,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_800,
+  )
+
+  // Malformed AAPL tick (missing trade clock, valid Basic.symbol = AAPL) rejects only AAPL.
+  const malformedAaplBasic = Buffer.concat([
+    pbString(1, 'AAPL'),
+    pbString(2, 'inst-AAPL'),
+    pbString(3, String(observedAtMs - 1_700)),
+    pbString(4, 'RTH'),
+  ])
+  const malformedAaplPayload = Buffer.concat([pbBytes(1, malformedAaplBasic), pbString(3, '100.50'), pbString(4, '10')])
+  state = incorporateMarketRecord(
+    state,
+    makeRawMqttEnvelope('2', malformedAaplPayload, observedAtMs - 1_650),
+    priorityUniverse,
+    observedAtMs - 1_600,
+  )
+  expect(state.webull.mqttRejections.at(-1)?.symbols).toEqual(['AAPL'])
+  expect(selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual([
+    'SPY',
+  ])
+
+  // Corrupt MQTT tick with unreadable symbol rejects MQTT globally.
+  state = incorporateMarketRecord(
+    state,
+    makeRawMqttEnvelope('3', Buffer.from([0x12, 0x05, 0x01]), observedAtMs - 1_550),
+    priorityUniverse,
+    observedAtMs - 1_500,
+  )
+  expect(state.webull.mqttRejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery).ticks).toHaveLength(0)
+
+  // Synthetic priority_buffer_overflow gap rejects pre-gap observations while accepting post-gap observations.
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '4',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_400,
+        receivedAtMs: observedAtMs - 1_350,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_300,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makeOverflowGap('5', 'mqtt', observedAtMs - 1_200),
+    priorityUniverse,
+    observedAtMs - 1_200,
+  )
+  expect(selectWebullMqtt(state.webull, ['AAPL'], mqttQuery).ticks).toHaveLength(0)
+
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '6',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_000,
+        receivedAtMs: observedAtMs - 950,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 900,
+  )
+  expect(selectWebullMqtt(state.webull, ['AAPL'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual(['AAPL'])
+})
+
+test('per-symbol overflow gaps preserve fail-closed isolation across out-of-order multi-partition consumption', () => {
+  const priorityTopic = 'dorvud.webull.priority.v1'
+  const priorityUniverse = { ...source, topics: { ...source.topics, webullBars: priorityTopic } }
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+
+  const makePartitionOverflowGap = (
+    partition: number,
+    offset: string,
+    channel: 'mqtt' | 'bars',
+    symbols: readonly string[],
+    receivedAtMs: number,
+  ) => {
+    const body = Buffer.from(
+      JSON.stringify({
+        channel,
+        reason: 'priority_buffer_overflow',
+        scope: 'priority_topic',
+        droppedCaptures: 10,
+        symbols,
+      }),
+    )
+    return {
+      topic: priorityTopic,
+      partition,
+      offset,
+      timestampMs: receivedAtMs,
+      value: JSON.stringify({
+        version: 1,
+        provider: 'webull',
+        feed: 'nasdaq_basic',
+        captureId: `ce8cfeb4-538f-42bd-b2bf-${String(partition).padStart(4, '0')}${offset.padStart(8, '0')}`,
+        receivedAt: new Date(receivedAtMs).toISOString(),
+        source: { type: 'collector', operation: 'gap' },
+        payloadBase64: body.toString('base64'),
+        payloadSha256: createHash('sha256').update(body).digest('hex'),
+      }),
+    }
+  }
+
+  // Partition 0 ("bars") carries all priority bar batches and the single bar overflow gap.
+  // Pre-overflow multi-symbol bar batch is rejected by the bar overflow gap, and a post-recovery AAPL bar
+  // stays eligible even while MQTT partitions 4 and 1 drain in arbitrary order.
+  let state = emptyStreamingProjection('multi-partition-priority', undefined, priorityTopic)
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...record('0', payloadBar.close, end + 1000, { topic: priorityTopic, symbols: ['AAPL', 'SPY'] }),
+      partition: 0,
+    },
+    priorityUniverse,
+    end + 1100,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makePartitionOverflowGap(0, '1', 'bars', ['AAPL', 'SPY'], end + 1200),
+    priorityUniverse,
+    end + 1200,
+  )
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000)).toEqual([])
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...record('2', '101.25', end + 1300, { topic: priorityTopic, symbols: ['AAPL'] }),
+      partition: 0,
+    },
+    priorityUniverse,
+    end + 1400,
+  )
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
+  ])
+
+  // Partition 4 (SPY) drains completely before partition 1 (AAPL) arrives.
+  // Because each symbol receives its own ordered overflow gap on its own partition,
+  // neither symbol escapes pre-overflow rejection and SPY post-overflow ticks are not rejected by AAPL's later gap.
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '0',
+        captureId: 'd1000000-0000-4000-8000-000000000001',
+        topic: 'tick',
+        symbol: 'SPY',
+        providerMessageAtMs: observedAtMs - 3_000,
+        receivedAtMs: observedAtMs - 2_950,
+        session: 'RTH',
+        price: '500.00',
+      }),
+      topic: priorityTopic,
+      partition: 4,
+    },
+    priorityUniverse,
+    observedAtMs - 2_900,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makePartitionOverflowGap(4, '1', 'mqtt', ['SPY'], observedAtMs - 2_500),
+    priorityUniverse,
+    observedAtMs - 2_500,
+  )
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '2',
+        captureId: 'd1000000-0000-4000-8000-000000000002',
+        topic: 'tick',
+        symbol: 'SPY',
+        providerMessageAtMs: observedAtMs - 1_500,
+        receivedAtMs: observedAtMs - 1_450,
+        session: 'RTH',
+        price: '501.25',
+      }),
+      topic: priorityTopic,
+      partition: 4,
+    },
+    priorityUniverse,
+    observedAtMs - 1_400,
+  )
+
+  // Now partition 1 (AAPL) arrives later with pre-overflow tick followed by AAPL's own partition-local overflow gap.
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '0',
+        captureId: 'd2000000-0000-4000-8000-000000000001',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 3_000,
+        receivedAtMs: observedAtMs - 2_950,
+        session: 'RTH',
+        price: '200.00',
+      }),
+      topic: priorityTopic,
+      partition: 1,
+    },
+    priorityUniverse,
+    observedAtMs - 1_200,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makePartitionOverflowGap(1, '1', 'mqtt', ['AAPL'], observedAtMs - 1_100),
+    priorityUniverse,
+    observedAtMs - 1_100,
+  )
+
+  // AAPL's pre-overflow tick is rejected by AAPL's gap, while SPY's post-overflow tick remains eligible.
+  const midSelection = selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery)
+  expect(midSelection.ticks.map((entry) => [entry.value.symbol, entry.value.price])).toEqual([['SPY', '501.25']])
+
+  // Post-overflow AAPL tick on partition 1 becomes eligible immediately.
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '2',
+        captureId: 'd2000000-0000-4000-8000-000000000002',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 900,
+        receivedAtMs: observedAtMs - 850,
+        session: 'RTH',
+        price: '201.50',
+      }),
+      topic: priorityTopic,
+      partition: 1,
+    },
+    priorityUniverse,
+    observedAtMs - 800,
+  )
+  const finalSelection = selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery)
+  expect(finalSelection.ticks.map((entry) => [entry.value.symbol, entry.value.price])).toEqual([
+    ['AAPL', '201.50'],
+    ['SPY', '501.25'],
+  ])
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
+  ])
 })
