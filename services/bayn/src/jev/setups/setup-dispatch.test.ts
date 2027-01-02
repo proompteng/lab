@@ -99,6 +99,7 @@ import {
 import { constructExecutionDecision, type ExecutionDecisionInput } from '../../shadow-decision'
 import { adverseClosingQuotePrices, executionMarketDataBinding } from '../../observe-composition/intraday-market-data'
 import { intradayReferencePrices } from '../../observe-composition/decision-builder/reference-prices'
+import { managedExitHoldDueAt } from '../../observe-composition/decision-builder/closing'
 import { executionRiskContext, reduceRiskInputs } from '../../observe-composition/decision-builder/risk-inputs'
 import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../../execution/contracts'
 import { legacyAuthorityStateSchemaVersion } from '../../execution/legacy-wire'
@@ -2551,6 +2552,46 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         incumbentSchedule.originatingMinuteFor(minute, 390),
       )
     }
+    // End-to-end batch preparation at minutes 30 and 31 (opening-pair grace window) still evaluates
+    // incumbent proposals under combinedPolicy even when ORB symbols emit zero candidates.
+    for (const minute of [30, 31]) {
+      const graceFixture = buildOrbFixture({
+        protocolDocument: activeJevProtocolDocument,
+        minute,
+        direction: 'LONG',
+        breakingSymbol: 'NVDA',
+      })
+      const expiresAt = utcInstantFromEpochMillis(
+        Date.parse(graceFixture.observedAt) + graceFixture.protocol.inferenceValidityMs,
+      )
+      const defaultBatch = Result.getOrThrow(
+        prepareJevTradingSignalBatch(graceFixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      )
+      const incumbentBatch = Result.getOrThrow(
+        prepareJevTradingSignalBatch(graceFixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+          servingPolicy: incumbentXenonServingPolicy,
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      )
+      const combinedBatch = Result.getOrThrow(
+        prepareJevTradingSignalBatch(graceFixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+          servingPolicy: combinedPolicy,
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      )
+      expect(defaultBatch.plan.batchId).toBe(incumbentBatch.plan.batchId)
+      expect(defaultBatch.plan.questionSetHash).toBe(incumbentBatch.plan.questionSetHash)
+      const incSymbols = incumbentBatch.plan.candidates
+        .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+        .map((c) => c.symbol)
+      const combSymbols = combinedBatch.plan.candidates
+        .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+        .map((c) => c.symbol)
+      expect(incSymbols).toEqual(['QQQ'])
+      expect(combSymbols).toEqual(incSymbols)
+    }
   })
 
   test('setup-specific sessionFlattenAt deadline is retained and enforced on late ORB funded plans', async () => {
@@ -2595,5 +2636,67 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     expect(
       Date.parse(jevMaximumHoldSchedule(delayedFillAt, plan, fixture.protocol).maximumHoldDueAt),
     ).toBeLessThanOrEqual(Date.parse(expectedFlattenAt))
+
+    // Enforce the earlier setup-specific sessionFlattenAt (15:30) end-to-end through
+    // managedExitHoldDueAt and decideJevExit (MaximumHold), before firstFill + 30m (15:32).
+    const beforeFlattenAt = utcInstantFromEpochMillis(Date.parse(expectedFlattenAt) - 1_000)
+    const beforeHold = buildManagedHoldFromEntryTarget({
+      protocolDocument: activeJevProtocolDocument,
+      protocol: fixture.protocol,
+      symbol: 'AAPL',
+      exitPolicy: entryTarget.exitPolicy,
+      exitPlan: plan,
+      fillAt: delayedFillAt,
+      observedAt: beforeFlattenAt,
+      fillPrice: 101.0,
+      bidPrice: 101.0,
+      askPrice: 101.02,
+    })
+    expect(managedExitHoldDueAt(beforeHold.portfolio as Parameters<typeof managedExitHoldDueAt>[0], ['AAPL'])).toBe(
+      expectedFlattenAt,
+    )
+    const earlyExit = decideJevExit({
+      cycleId: beforeHold.cycle.identity.cycleId,
+      sessionDate: beforeHold.cycle.identity.executionSessionDate,
+      protocol: fixture.protocol,
+      portfolio: beforeHold.portfolio,
+      observedAt: beforeFlattenAt,
+      symbol: 'AAPL',
+      trigger: { reason: JevExitReason.MaximumHold },
+    })
+    expect(Result.isFailure(earlyExit)).toBe(true)
+    if (Result.isFailure(earlyExit)) {
+      const inner = earlyExit.failure.cause
+      const detail = inner instanceof Error && 'cause' in inner ? String(inner.cause) : String(inner)
+      expect(detail).toMatch(/not due/i)
+    }
+
+    const atFlattenAt = utcInstantFromEpochMillis(Date.parse(expectedFlattenAt) + 1_000)
+    const atHold = buildManagedHoldFromEntryTarget({
+      protocolDocument: activeJevProtocolDocument,
+      protocol: fixture.protocol,
+      symbol: 'AAPL',
+      exitPolicy: entryTarget.exitPolicy,
+      exitPlan: plan,
+      fillAt: delayedFillAt,
+      observedAt: atFlattenAt,
+      fillPrice: 101.0,
+      bidPrice: 101.0,
+      askPrice: 101.02,
+    })
+    const dueExit = Result.getOrThrow(
+      decideJevExit({
+        cycleId: atHold.cycle.identity.cycleId,
+        sessionDate: atHold.cycle.identity.executionSessionDate,
+        protocol: fixture.protocol,
+        portfolio: atHold.portfolio,
+        observedAt: atFlattenAt,
+        symbol: 'AAPL',
+        trigger: { reason: JevExitReason.MaximumHold },
+      }),
+    )
+    expect(dueExit.reason).toBe(JevExitReason.MaximumHold)
+    expect(dueExit.symbols).toEqual(['AAPL'])
+    expect(dueExit.targetWeights['AAPL']).toBe(0)
   })
 })
