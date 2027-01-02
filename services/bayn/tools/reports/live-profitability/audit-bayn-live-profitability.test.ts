@@ -1,8 +1,15 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { rootCertificates } from 'node:tls'
+import { NodeServices } from '@effect/platform-node'
 import { expect, test } from 'bun:test'
-import { ConfigProvider, Effect, FileSystem, Result } from 'effect'
+import { ConfigProvider, Console, Effect, FileSystem, Result, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { strictParseOptions } from '@/src/schemas'
+import { AuditReceipt } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
+import { jevPrograms } from '@/tools/reports/scorecard/jev-cohort'
 import {
   loadAuditPostgresTls,
   parseAuditArguments,
@@ -126,4 +133,96 @@ test.each(invalidSettings)('audit TLS rejects invalid settings before reading fi
   const { readPaths, result } = await load(env)
   expect(readPaths).toEqual([])
   expect(result).toMatchObject({ _tag: 'Failure', failure: { _tag: 'AuditDatabaseError' } })
+})
+
+test('CLI fixture mode renders candidate selection exclusions for zero-batch and unavailable sessions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bayn-audit-cli-'))
+  try {
+    const fixturePath = join(dir, 'session.json')
+    const date = '2026-12-31'
+    await writeFile(
+      fixturePath,
+      JSON.stringify({
+        schemaVersion: 'bayn.live-profitability-evidence.v3',
+        sessions: [
+          {
+            date,
+            dayStartAt: `${date}T05:00:00.000Z`,
+            asOf: `${date}T21:30:00.000Z`,
+            calendar: { openAt: `${date}T14:30:00.000Z`, closeAt: `${date}T21:00:00.000Z` },
+            expectedSession: null,
+            strategyProtocolHashes: [jevPrograms.JEV_V60.strategyProtocol],
+            openingEquityMicros: '100000000000',
+            openingPositions: [],
+            positionMarks: [],
+            reconciliation: {
+              at: `${date}T21:10:00.000Z`,
+              positionsAt: `${date}T21:09:00.000Z`,
+              exact: true,
+              coversActivity: true,
+              positionCount: 0,
+              positions: [],
+            },
+            entries: [],
+            candidateSelection: {
+              status: 'SAVED_BATCHES',
+              strategyProtocolHash: jevPrograms.JEV_V60.strategyProtocol,
+              batches: [],
+            },
+            orders: [],
+            fills: [],
+            controller: [
+              {
+                id: 'c1',
+                at: `${date}T15:00:00.000Z`,
+                noAdmissibleCut: false,
+                closeMarketDataUnavailable: false,
+                closeWindowExpired: false,
+              },
+            ],
+            market: { bars: [], quotes: [] },
+            postedFeeDebitMicros: '0',
+            pendingFees: 0,
+            missingFillEvents: 0,
+            unverifiedDecisions: 0,
+          },
+        ],
+      }),
+    )
+
+    const capture = async (args: readonly string[]) => {
+      const lines: string[] = []
+      const consoleService: Console.Console = {
+        ...globalThis.console,
+        log: (...values: readonly unknown[]) => {
+          lines.push(values.map(String).join(' '))
+        },
+      }
+      await Effect.runPromise(
+        runAudit(args).pipe(
+          Effect.provideService(Console.Console, consoleService),
+          // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+          Effect.provide(NodeServices.layer),
+        ),
+      )
+      return lines.join('\n')
+    }
+
+    const jsonOutput = await capture(['--session', date, '--fixture', fixturePath, '--format', 'json'])
+    const parsed = Result.getOrThrow(
+      Schema.decodeUnknownResult(Schema.fromJsonString(AuditReceipt), strictParseOptions)(jsonOutput),
+    )
+    expect(parsed.sessions[0]?.selectionExclusions).toMatchObject({
+      status: 'AVAILABLE',
+      totalAttempts: 0,
+      reconciled: true,
+      rankDisplacementCohort: { verdict: 'INCONCLUSIVE', inconclusiveReason: 'NO_OBSERVED_ATTEMPTS' },
+    })
+
+    const mdOutput = await capture(['--session', date, '--fixture', fixturePath, '--format', 'markdown'])
+    expect(mdOutput).toContain('### Candidate Selection & Exclusion Audit')
+    expect(mdOutput).toContain('NO_OBSERVED_ATTEMPTS')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

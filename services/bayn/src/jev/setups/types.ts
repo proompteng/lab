@@ -283,6 +283,7 @@ export interface CompiledSessionSchedule {
 
 export type CandidateExclusionCategory =
   | 'MISSING_DATA'
+  | 'FRESHNESS'
   | 'NO_SIGNAL'
   | 'WEAK_ECONOMICS'
   | 'EXECUTION_CONSTRAINT'

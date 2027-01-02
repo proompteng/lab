@@ -1,4 +1,5 @@
 import type { MarketCalendarSession } from '../../broker/alpaca/model'
+import { compareCodePoint } from '../../compare'
 import type { ObservedP2SelectionExclusion } from '../../strategy/xenon-intraday-core/observed-ranking'
 import type { XenonOrderSide } from '../../strategy/xenon-intraday-core/signals'
 import {
@@ -9,6 +10,8 @@ import {
   type JevBatchPlan,
   type JevBatchResult,
 } from '../batch'
+import { JevOutcome } from '../evidence'
+import { JevResolutionStatus } from '../resolution'
 import { incumbentFamilyForTag } from './incumbent-metadata'
 import type {
   CandidateExclusionCategory,
@@ -28,6 +31,8 @@ export interface CandidateAuditBatchCandidate {
 export interface CandidateAuditResultCandidate {
   readonly status: JevCandidateResultStatus
   readonly symbol: string
+  readonly abandoned?: boolean
+  readonly inferenceFailed?: boolean
 }
 
 export interface CandidateAuditDecisionInput {
@@ -47,22 +52,34 @@ export interface CandidateAuditDecisionInput {
   readonly verifiedInputsAvailable: boolean
 }
 
+export interface RawBatchPlanCounts {
+  readonly requested: number
+  readonly excludedByReason: Readonly<Record<string, number>>
+}
+
 export interface CandidateSelectionAttemptAudit {
   readonly cycleId: string
   readonly rangeEndAt: string
   readonly originatingMinute: number | null
   readonly signalMinute: number | null
   readonly selectedCount: number
+  readonly verifiedInputsAvailable: boolean
+  readonly rawPlanCounts: RawBatchPlanCounts
   readonly exclusions: readonly CandidateSelectionExclusion[]
   readonly totalChecks: number
 }
+
+export type RankDisplacementInconclusiveReason =
+  | 'NO_OBSERVED_ATTEMPTS'
+  | 'UNVERIFIED_REPLAY_INPUTS'
+  | 'NO_ELIGIBLE_RANK_DISPLACEMENT'
 
 const mapBatchExclusionCategory = (reason: JevSourceExclusion | JevEntryExclusion): CandidateExclusionCategory => {
   switch (reason) {
     case JevSourceExclusion.NotReady:
       return 'MISSING_DATA'
     case JevSourceExclusion.Freshness:
-      return 'EXECUTION_CONSTRAINT'
+      return 'FRESHNESS'
     case JevEntryExclusion.ConcurrentPositionOccupied:
       return 'OCCUPIED_SYMBOL'
     case JevEntryExclusion.Spread:
@@ -74,6 +91,9 @@ const mapBatchExclusionCategory = (reason: JevSourceExclusion | JevEntryExclusio
       return 'UNKNOWN'
   }
 }
+
+const sortRecord = (counts: ReadonlyMap<string, number>): Readonly<Record<string, number>> =>
+  Object.freeze(Object.fromEntries([...counts.entries()].toSorted(([a], [b]) => compareCodePoint(a, b))))
 
 const compactExclusion = (record: CandidateSelectionExclusion): CandidateSelectionExclusion => {
   if (record.category === 'RANK_DISPLACED') {
@@ -125,12 +145,21 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
   for (const res of input.results ?? []) resultBySymbol.set(res.symbol, res)
   const selectedSet = new Set(input.selectedSymbols ?? [])
   const exclusions: CandidateSelectionExclusion[] = []
+  const excludedByReason = new Map<string, number>()
+  let requestedCount = 0
   let selectedCount = 0
 
   for (const candidate of input.candidates) {
     const { symbol } = candidate
     const planned = input.plannedOrdersBySymbol?.get(symbol)
     const setupFamily = safeFamilyForTag(planned?.tag, input.setupFamily)
+
+    if (candidate.status === JevCandidatePlanStatus.Excluded) {
+      const reason = candidate.reason ?? JevEntryExclusion.DeterministicSignal
+      excludedByReason.set(reason, (excludedByReason.get(reason) ?? 0) + 1)
+    } else {
+      requestedCount += 1
+    }
 
     if (input.targetPlanStatus === 'PLANNED' && selectedSet.has(symbol)) {
       selectedCount += 1
@@ -207,6 +236,22 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
+    if (res?.abandoned === true) {
+      exclusions.push(
+        compactExclusion({
+          symbol,
+          side: planned?.side ?? null,
+          setupFamily,
+          originatingMinute: input.originatingMinute,
+          signalMinute: input.signalMinute,
+          category: 'EXPIRY',
+          stage: 'BATCH_ABANDONED_EXPIRY',
+          detail: 'Request was abandoned before a verified inference receipt resolved',
+        }),
+      )
+      continue
+    }
+
     const rejection = input.entryPlanRejections?.[symbol]
     if (rejection === 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS') {
       exclusions.push(
@@ -255,6 +300,22 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
+    if (res?.inferenceFailed === true) {
+      exclusions.push(
+        compactExclusion({
+          symbol,
+          side: planned?.side ?? null,
+          setupFamily,
+          originatingMinute: input.originatingMinute,
+          signalMinute: input.signalMinute,
+          category: 'JEV_REJECTION',
+          stage: 'JEV_INFERENCE_FAILED',
+          detail: 'Jev inference failed before returning a usable decision',
+        }),
+      )
+      continue
+    }
+
     exclusions.push(
       compactExclusion({
         symbol,
@@ -275,6 +336,11 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
     originatingMinute: input.originatingMinute,
     signalMinute: input.signalMinute,
     selectedCount,
+    verifiedInputsAvailable: input.verifiedInputsAvailable,
+    rawPlanCounts: Object.freeze({
+      requested: requestedCount,
+      excludedByReason: sortRecord(excludedByReason),
+    }),
     exclusions: Object.freeze(exclusions),
     totalChecks: input.candidates.length,
   })
@@ -282,6 +348,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
 
 const ALL_CATEGORIES: readonly CandidateExclusionCategory[] = Object.freeze([
   'MISSING_DATA',
+  'FRESHNESS',
   'NO_SIGNAL',
   'WEAK_ECONOMICS',
   'EXECUTION_CONSTRAINT',
@@ -295,6 +362,7 @@ const ALL_CATEGORIES: readonly CandidateExclusionCategory[] = Object.freeze([
 
 const emptyCategoryCounts = (): Record<CandidateExclusionCategory, number> => ({
   MISSING_DATA: 0,
+  FRESHNESS: 0,
   NO_SIGNAL: 0,
   WEAK_ECONOMICS: 0,
   EXECUTION_CONSTRAINT: 0,
@@ -315,6 +383,7 @@ const CATEGORY_DEDUPE_PRIORITY: Readonly<Record<CandidateExclusionCategory, numb
   EXECUTION_CONSTRAINT: 50,
   WEAK_ECONOMICS: 40,
   NO_SIGNAL: 30,
+  FRESHNESS: 25,
   MISSING_DATA: 20,
   UNKNOWN: 10,
 })
@@ -325,21 +394,34 @@ export interface SessionExclusionAuditSummary {
   readonly observedWindows: readonly string[]
   readonly unplannedWindows: readonly ScheduledSessionWindow[]
   readonly totalAttempts: number
+  readonly verifiedReplayAttempts: number
+  readonly unverifiedReplayAttempts: number
   readonly totalRawCandidateChecks: number
   readonly totalSelectedRawChecks: number
+  readonly rawBatchPlanCounts: RawBatchPlanCounts
   readonly rawAttemptCounts: Readonly<Record<CandidateExclusionCategory, number>>
+  readonly rawStageCounts: Readonly<Record<string, number>>
   readonly distinctOpportunityCounts: Readonly<Record<CandidateExclusionCategory, number>>
   readonly reconciled: boolean
   readonly rankDisplacementCohort: {
     readonly distinctDisplacedAlternatives: number
+    readonly rawDisplacedChecks: number
     readonly byStage: Readonly<Record<string, number>>
     readonly rankingExperimentSupported: boolean
+    readonly verdict: 'SUPPORTED' | 'INCONCLUSIVE'
+    readonly inconclusiveReason: RankDisplacementInconclusiveReason | null
   }
   readonly prioritizedCauses: readonly {
     readonly category: CandidateExclusionCategory
     readonly distinctOpportunities: number
   }[]
+  readonly displacedAlternatives: readonly CandidateSelectionExclusion[]
   readonly exclusions: readonly CandidateSelectionExclusion[]
+}
+
+const sessionTotalMinutes = (session: MarketCalendarSession): number | undefined => {
+  const raw = (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000
+  return Number.isInteger(raw) && raw > 0 ? raw : undefined
 }
 
 /**
@@ -356,18 +438,24 @@ export const auditScheduledSessionExclusions = (input: {
   const scheduledWindows = input.schedule.scheduledWindowsForSession(input.session, input.decisionDelaySeconds)
   const observedRangeEnds = new Set(input.attempts.map((attempt) => attempt.rangeEndAt))
   const openMs = Date.parse(input.session.openAt)
+  const totalMinutes = sessionTotalMinutes(input.session)
   const observedOrigins = new Set<number>()
   for (const attempt of input.attempts) {
     if (attempt.originatingMinute !== null) observedOrigins.add(attempt.originatingMinute)
     else {
       const minute = (Date.parse(attempt.rangeEndAt) - openMs) / 60_000 - 1
-      const matched = input.schedule.originatingMinuteFor(minute)
+      const matched = input.schedule.originatingMinuteFor(minute, totalMinutes)
       if (matched !== null) observedOrigins.add(matched.originatingMinute)
     }
   }
   const unplannedWindows = scheduledWindows.filter((window) => !observedOrigins.has(window.originatingMinute))
 
   const rawAttemptCounts = emptyCategoryCounts()
+  const rawStageMap = new Map<string, number>()
+  const rawExcludedByReason = new Map<string, number>()
+  let rawRequestedCount = 0
+  let verifiedReplayAttempts = 0
+  let unverifiedReplayAttempts = 0
   let totalRawCandidateChecks = 0
   let totalSelectedRawChecks = 0
   const allExclusions: CandidateSelectionExclusion[] = []
@@ -376,8 +464,15 @@ export const auditScheduledSessionExclusions = (input: {
   for (const attempt of input.attempts) {
     totalRawCandidateChecks += attempt.totalChecks
     totalSelectedRawChecks += attempt.selectedCount
+    if (attempt.verifiedInputsAvailable) verifiedReplayAttempts += 1
+    else unverifiedReplayAttempts += 1
+    rawRequestedCount += attempt.rawPlanCounts.requested
+    for (const [reason, count] of Object.entries(attempt.rawPlanCounts.excludedByReason)) {
+      rawExcludedByReason.set(reason, (rawExcludedByReason.get(reason) ?? 0) + count)
+    }
     for (const exclusion of attempt.exclusions) {
       rawAttemptCounts[exclusion.category] += 1
+      rawStageMap.set(exclusion.stage, (rawStageMap.get(exclusion.stage) ?? 0) + 1)
       allExclusions.push(exclusion)
       const oppKey = `${exclusion.originatingMinute ?? attempt.rangeEndAt}|${exclusion.setupFamily ?? 'NONE'}|${exclusion.symbol}|${exclusion.side ?? 'NONE'}`
       const existing = distinctByOpportunity.get(oppKey)
@@ -391,18 +486,30 @@ export const auditScheduledSessionExclusions = (input: {
   }
 
   const distinctOpportunityCounts = emptyCategoryCounts()
-  const displacementByStage: Record<string, number> = {}
+  const displacementByStageMap = new Map<string, number>()
+  const displacedAlternatives: CandidateSelectionExclusion[] = []
   let distinctDisplacedAlternatives = 0
   for (const exclusion of distinctByOpportunity.values()) {
     distinctOpportunityCounts[exclusion.category] += 1
     if (exclusion.category === 'RANK_DISPLACED') {
       distinctDisplacedAlternatives += 1
-      displacementByStage[exclusion.stage] = (displacementByStage[exclusion.stage] ?? 0) + 1
+      displacementByStageMap.set(exclusion.stage, (displacementByStageMap.get(exclusion.stage) ?? 0) + 1)
+      displacedAlternatives.push(exclusion)
     }
   }
 
+  displacedAlternatives.sort(
+    (a, b) =>
+      (a.originatingMinute ?? -1) - (b.originatingMinute ?? -1) ||
+      compareCodePoint(a.symbol, b.symbol) ||
+      compareCodePoint(a.side ?? '', b.side ?? '') ||
+      compareCodePoint(a.stage, b.stage),
+  )
+
   const rawExclusionSum = ALL_CATEGORIES.reduce((sum, category) => sum + rawAttemptCounts[category], 0)
-  const reconciled = totalRawCandidateChecks === rawExclusionSum + totalSelectedRawChecks
+  const planCheckSum = rawRequestedCount + [...rawExcludedByReason.values()].reduce((sum, count) => sum + count, 0)
+  const reconciled =
+    totalRawCandidateChecks === rawExclusionSum + totalSelectedRawChecks && totalRawCandidateChecks === planCheckSum
 
   const prioritizedCauses = ALL_CATEGORIES.map((category) => ({
     category,
@@ -411,23 +518,43 @@ export const auditScheduledSessionExclusions = (input: {
     .filter((entry) => entry.distinctOpportunities > 0)
     .toSorted((a, b) => b.distinctOpportunities - a.distinctOpportunities)
 
+  const rankingExperimentSupported = distinctDisplacedAlternatives > 0
+  const inconclusiveReason: RankDisplacementInconclusiveReason | null = rankingExperimentSupported
+    ? null
+    : input.attempts.length === 0
+      ? 'NO_OBSERVED_ATTEMPTS'
+      : unverifiedReplayAttempts > 0
+        ? 'UNVERIFIED_REPLAY_INPUTS'
+        : 'NO_ELIGIBLE_RANK_DISPLACEMENT'
+
   return Object.freeze({
     sessionDate: input.session.date,
     scheduledWindows,
-    observedWindows: Object.freeze([...observedRangeEnds].toSorted()),
+    observedWindows: Object.freeze([...observedRangeEnds].toSorted(compareCodePoint)),
     unplannedWindows: Object.freeze(unplannedWindows),
     totalAttempts: input.attempts.length,
+    verifiedReplayAttempts,
+    unverifiedReplayAttempts,
     totalRawCandidateChecks,
     totalSelectedRawChecks,
+    rawBatchPlanCounts: Object.freeze({
+      requested: rawRequestedCount,
+      excludedByReason: sortRecord(rawExcludedByReason),
+    }),
     rawAttemptCounts: Object.freeze(rawAttemptCounts),
+    rawStageCounts: sortRecord(rawStageMap),
     distinctOpportunityCounts: Object.freeze(distinctOpportunityCounts),
     reconciled,
     rankDisplacementCohort: Object.freeze({
       distinctDisplacedAlternatives,
-      byStage: Object.freeze(displacementByStage),
-      rankingExperimentSupported: distinctDisplacedAlternatives > 0,
+      rawDisplacedChecks: rawAttemptCounts.RANK_DISPLACED,
+      byStage: sortRecord(displacementByStageMap),
+      rankingExperimentSupported,
+      verdict: rankingExperimentSupported ? 'SUPPORTED' : 'INCONCLUSIVE',
+      inconclusiveReason,
     }),
     prioritizedCauses: Object.freeze(prioritizedCauses),
+    displacedAlternatives: Object.freeze(displacedAlternatives),
     exclusions: Object.freeze(allExclusions),
   })
 }
@@ -469,14 +596,7 @@ export const auditSavedJevBatchAttempt = (input: SavedJevBatchAuditInput): Candi
     )
   }
   const sessionOpenMs = input.session !== undefined ? Date.parse(input.session.openAt) : undefined
-  const rawTotalMinutes =
-    input.session !== undefined && sessionOpenMs !== undefined
-      ? (Date.parse(input.session.closeAt) - sessionOpenMs) / 60_000
-      : undefined
-  const totalMinutes =
-    rawTotalMinutes !== undefined && Number.isInteger(rawTotalMinutes) && rawTotalMinutes > 0
-      ? rawTotalMinutes
-      : undefined
+  const totalMinutes = input.session !== undefined ? sessionTotalMinutes(input.session) : undefined
   const signalMinute =
     sessionOpenMs !== undefined ? (Date.parse(inferredRangeEndAt) - sessionOpenMs) / 60_000 - 1 : null
   const originatingMinute =
@@ -501,10 +621,19 @@ export const auditSavedJevBatchAttempt = (input: SavedJevBatchAuditInput): Candi
   const results: readonly CandidateAuditResultCandidate[] | undefined =
     input.result == null
       ? undefined
-      : input.result.candidates.map((candidate) => ({
-          status: candidate.status,
-          symbol: candidate.symbol,
-        }))
+      : input.result.candidates.map((candidate) =>
+          candidate.status === JevCandidateResultStatus.Resolved
+            ? {
+                status: candidate.status,
+                symbol: candidate.symbol,
+                abandoned: candidate.resolution?.status === JevResolutionStatus.Abandoned,
+                inferenceFailed: candidate.receipt?.outcome.status === JevOutcome.Failed,
+              }
+            : {
+                status: candidate.status,
+                symbol: candidate.symbol,
+              },
+        )
 
   return auditCandidateSelectionAttempt({
     cycleId: input.plan.cycleId,

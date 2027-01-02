@@ -5,6 +5,7 @@ import {
 } from '@/src/jev/exit-advice-reporting'
 import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import type { SessionSelectionExclusionsReport } from '@/tools/reports/live-profitability/selection-exclusions-schema'
 import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 type Report = ReturnType<typeof analyzeProfitability>
@@ -80,6 +81,78 @@ export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurpose
           return `${purpose} (n=${bucket.total}, ok=${bucket.received}, failed=${bucket.failed}, notDispatched=${bucket.notDispatched}, unknownUsage=${bucket.unknownUsage}: ${formatStatusCounts(bucket.byStatus)})`
         })
         .join('; ')}.`
+
+const renderSelectionExclusions = (summary: SessionSelectionExclusionsReport): readonly string[] => {
+  if (summary.status === 'UNAVAILABLE') {
+    const reason =
+      summary.reason === 'INSUFFICIENT_PRIVILEGES'
+        ? 'restricted database role lacks SELECT on Jev batch plan/result tables'
+        : 'session calendar bounds are unavailable'
+    return [`- **Candidate selection exclusions:** unavailable (${reason}).`]
+  }
+  const categories = [
+    'RANK_DISPLACED',
+    'MISSING_DATA',
+    'FRESHNESS',
+    'NO_SIGNAL',
+    'WEAK_ECONOMICS',
+    'EXECUTION_CONSTRAINT',
+    'OCCUPIED_SYMBOL',
+    'JEV_REJECTION',
+    'FUNDING_REJECTION',
+    'EXPIRY',
+    'UNKNOWN',
+  ] as const
+  const cohort = summary.rankDisplacementCohort
+  const integrityIssues = [
+    ...(summary.integrity.invalidPlanBatches > 0 ? [`invalidPlan=${summary.integrity.invalidPlanBatches}`] : []),
+    ...(summary.integrity.invalidResultBatches > 0 ? [`invalidResult=${summary.integrity.invalidResultBatches}`] : []),
+    ...(summary.integrity.observationHashMismatchBatches > 0
+      ? [`observationHashMismatch=${summary.integrity.observationHashMismatchBatches}`]
+      : []),
+    ...(summary.integrity.missingRangeEndBatches > 0
+      ? [`missingRangeEnd=${summary.integrity.missingRangeEndBatches}`]
+      : []),
+    ...(summary.integrity.missingObservationBatches > 0
+      ? [`missingObservation=${summary.integrity.missingObservationBatches}`]
+      : []),
+    ...(summary.integrity.replayUnavailableBatches > 0
+      ? [`replayUnavailable=${summary.integrity.replayUnavailableBatches}`]
+      : []),
+  ]
+  const unplannedMinutes =
+    summary.unplannedWindows.length === 0
+      ? 'none'
+      : summary.unplannedWindows.map((window) => `m${window.originatingMinute}`).join(', ')
+  const planExcluded = formatStatusCounts(summary.rawBatchPlanCounts.excludedByReason)
+  return [
+    '',
+    '### Candidate Selection & Exclusion Audit',
+    '',
+    `- **Scheduled windows:** ${summary.scheduledWindows.length} scheduled, ${summary.scheduledWindows.length - summary.unplannedWindows.length} planned/attempted, ${summary.unplannedWindows.length} unplanned (${unplannedMinutes}); ${summary.observedWindows.length} observed tick windows.`,
+    `- **Saved batch attempts:** ${summary.totalAttempts} (${summary.verifiedReplayAttempts} verified replay, ${summary.unverifiedReplayAttempts} unverified); raw candidate checks: ${summary.totalRawCandidateChecks} (selected: ${summary.totalSelectedRawChecks}, reconciled: ${summary.reconciled ? 'yes' : 'NO'})${integrityIssues.length === 0 ? '' : `; integrity/replay notes: ${integrityIssues.join(', ')}`}.`,
+    `- **Raw batch-plan status:** requested=${summary.rawBatchPlanCounts.requested}; excluded: ${planExcluded}.`,
+    `- **Rank-displacement experiment:** **${cohort.verdict}** (${cohort.distinctDisplacedAlternatives} distinct displaced alternatives, ${cohort.rawDisplacedChecks} raw displaced checks; stages: ${formatStatusCounts(cohort.byStage)}${cohort.inconclusiveReason === null ? '' : `; reason: ${cohort.inconclusiveReason}`}).`,
+    '',
+    '| Category | Raw checks | Distinct opportunities |',
+    '| --- | ---: | ---: |',
+    ...categories.map(
+      (category) =>
+        `| ${category} | ${summary.rawAttemptCounts[category]} | ${summary.distinctOpportunityCounts[category]} |`,
+    ),
+    ...(summary.displacedAlternatives.length === 0
+      ? []
+      : [
+          '',
+          '| Minute | Setup | Displaced | Side | Stage | Selected | Cluster |',
+          '| ---: | --- | --- | --- | --- | --- | --- |',
+          ...summary.displacedAlternatives.map(
+            (row) =>
+              `| ${row.originatingMinute ?? '—'} | ${row.setupFamily ?? '—'} | ${row.displacedSymbol ?? row.symbol} | ${row.side ?? '—'} | ${row.stage} | ${row.selectedSymbol ?? '—'} | ${row.cluster ?? '—'} |`,
+          ),
+        ]),
+  ]
+}
 
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
@@ -207,6 +280,7 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         ...(session.jevHttpStatusByPurpose === undefined
           ? []
           : [renderJevHttpStatusByPurposeLine(session.jevHttpStatusByPurpose)]),
+        ...(session.selectionExclusions === undefined ? [] : renderSelectionExclusions(session.selectionExclusions)),
         ...(session.xenonAttribution !== undefined
           ? (() => {
               const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution

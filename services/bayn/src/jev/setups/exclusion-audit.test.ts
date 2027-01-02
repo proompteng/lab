@@ -279,8 +279,20 @@ describe('candidate selection exclusion audit & reconciliation', () => {
     expect(summary.reconciled).toBe(true)
     expect(summary.totalRawCandidateChecks).toBe(9)
     expect(summary.totalSelectedRawChecks).toBe(1)
+    expect(summary.verifiedReplayAttempts).toBe(1)
+    expect(summary.unverifiedReplayAttempts).toBe(1)
+    expect(summary.rawBatchPlanCounts).toEqual({
+      requested: 4,
+      excludedByReason: {
+        'concurrent-position-occupied': 1,
+        'deterministic-signal': 2,
+        freshness: 1,
+        'not-ready': 1,
+      },
+    })
     expect(summary.rawAttemptCounts.MISSING_DATA).toBe(1)
-    expect(summary.rawAttemptCounts.EXECUTION_CONSTRAINT).toBe(1)
+    expect(summary.rawAttemptCounts.FRESHNESS).toBe(1)
+    expect(summary.rawAttemptCounts.EXECUTION_CONSTRAINT).toBe(0)
     expect(summary.rawAttemptCounts.OCCUPIED_SYMBOL).toBe(1)
     expect(summary.rawAttemptCounts.RANK_DISPLACED).toBe(1)
     expect(summary.rawAttemptCounts.JEV_REJECTION).toBe(1)
@@ -290,8 +302,19 @@ describe('candidate selection exclusion audit & reconciliation', () => {
     // Unverified historical AMD stays UNKNOWN and does NOT double-count as RANK_DISPLACED.
     expect(summary.rankDisplacementCohort).toEqual({
       distinctDisplacedAlternatives: 1,
+      rawDisplacedChecks: 1,
       byStage: { CORE_CLUSTER_CAP: 1 },
       rankingExperimentSupported: true,
+      verdict: 'SUPPORTED',
+      inconclusiveReason: null,
+    })
+    expect(summary.displacedAlternatives).toHaveLength(1)
+    expect(summary.displacedAlternatives[0]).toMatchObject({
+      symbol: 'AMD',
+      category: 'RANK_DISPLACED',
+      stage: 'CORE_CLUSTER_CAP',
+      selectedSymbol: 'NVDA',
+      displacedSymbol: 'AMD',
     })
     expect(summary.unplannedWindows.length).toBeGreaterThan(0)
     expect(summary.unplannedWindows.length).toBe(summary.scheduledWindows.length - 1)
@@ -402,8 +425,11 @@ describe('candidate selection exclusion audit & reconciliation', () => {
       expect(summary.rawAttemptCounts.UNKNOWN).toBe(2)
       expect(summary.rankDisplacementCohort).toEqual({
         distinctDisplacedAlternatives: 0,
+        rawDisplacedChecks: 0,
         byStage: {},
         rankingExperimentSupported: false,
+        verdict: 'INCONCLUSIVE',
+        inconclusiveReason: verifiedInputsAvailable ? 'NO_ELIGIBLE_RANK_DISPLACEMENT' : 'UNVERIFIED_REPLAY_INPUTS',
       })
     }
   })
@@ -478,8 +504,11 @@ describe('candidate selection exclusion audit & reconciliation', () => {
     expect(summary.reconciled).toBe(true)
     expect(summary.rankDisplacementCohort).toEqual({
       distinctDisplacedAlternatives: 0,
+      rawDisplacedChecks: 0,
       byStage: {},
       rankingExperimentSupported: false,
+      verdict: 'INCONCLUSIVE',
+      inconclusiveReason: 'NO_ELIGIBLE_RANK_DISPLACEMENT',
     })
   })
 
@@ -533,8 +562,11 @@ describe('candidate selection exclusion audit & reconciliation', () => {
       }).rankDisplacementCohort,
     ).toEqual({
       distinctDisplacedAlternatives: 1,
+      rawDisplacedChecks: 1,
       byStage: { CORE_CLUSTER_CAP: 1 },
       rankingExperimentSupported: true,
+      verdict: 'SUPPORTED',
+      inconclusiveReason: null,
     })
 
     const unverified = auditCandidateSelectionAttempt({
@@ -571,8 +603,73 @@ describe('candidate selection exclusion audit & reconciliation', () => {
       }).rankDisplacementCohort,
     ).toEqual({
       distinctDisplacedAlternatives: 0,
+      rawDisplacedChecks: 0,
       byStage: {},
       rankingExperimentSupported: false,
+      verdict: 'INCONCLUSIVE',
+      inconclusiveReason: 'UNVERIFIED_REPLAY_INPUTS',
+    })
+  })
+
+  test('classifies abandoned and inference-failed results, handles zero-attempt sessions, and bounds 210m early-close matching', () => {
+    const protocol = candidateJevProtocolV60OrderFlowDocument
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const earlyClose: MarketCalendarSession = {
+      date: '2026-11-27',
+      openAt: '2026-11-27T14:30:00.000Z',
+      closeAt: '2026-11-27T18:00:00.000Z',
+    }
+
+    const emptySummary = auditScheduledSessionExclusions({
+      session: earlyClose,
+      decisionDelaySeconds: protocol.decisionDelaySeconds,
+      schedule,
+      attempts: [],
+    })
+    expect(emptySummary.reconciled).toBe(true)
+    expect(emptySummary.unplannedWindows.length).toBe(emptySummary.scheduledWindows.length)
+    expect(emptySummary.rankDisplacementCohort).toEqual({
+      distinctDisplacedAlternatives: 0,
+      rawDisplacedChecks: 0,
+      byStage: {},
+      rankingExperimentSupported: false,
+      verdict: 'INCONCLUSIVE',
+      inconclusiveReason: 'NO_OBSERVED_ATTEMPTS',
+    })
+
+    const attempt = auditCandidateSelectionAttempt({
+      cycleId: 'c8',
+      rangeEndAt: '2026-11-27T18:01:00.000Z',
+      originatingMinute: null,
+      signalMinute: 210,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: true,
+      targetPlanStatus: 'NO_TRADE',
+      candidates: [
+        { status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'AMD' },
+      ],
+      results: [
+        { status: JevCandidateResultStatus.Resolved, symbol: 'NVDA', abandoned: true },
+        { status: JevCandidateResultStatus.Resolved, symbol: 'AMD', inferenceFailed: true },
+      ],
+    })
+    const bySymbol = new Map(attempt.exclusions.map((e) => [e.symbol, e]))
+    expect(bySymbol.get('NVDA')).toMatchObject({ category: 'EXPIRY', stage: 'BATCH_ABANDONED_EXPIRY' })
+    expect(bySymbol.get('AMD')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_INFERENCE_FAILED' })
+
+    // Minute 210 is out of bounds for a 210m early-close session, so every scheduled window stays unplanned.
+    const earlySummary = auditScheduledSessionExclusions({
+      session: earlyClose,
+      decisionDelaySeconds: protocol.decisionDelaySeconds,
+      schedule,
+      attempts: [attempt],
+    })
+    expect(earlySummary.reconciled).toBe(true)
+    expect(earlySummary.unplannedWindows.length).toBe(earlySummary.scheduledWindows.length)
+    expect(earlySummary.rawStageCounts).toEqual({
+      BATCH_ABANDONED_EXPIRY: 1,
+      JEV_INFERENCE_FAILED: 1,
     })
   })
 })
