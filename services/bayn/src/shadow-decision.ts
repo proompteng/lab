@@ -38,6 +38,7 @@ import {
 import {
   PersistedExecutionMarketDataRowsSchema,
   strategyDecisionBrokerState,
+  type PersistedCloseCorroborationSnapshot,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -135,7 +136,9 @@ export interface ObserveShadowDecisionInput {
 export interface ExecutionDecisionInput extends ObserveShadowDecisionInput {
   readonly authorityGenerationHash: string
   readonly riskContext: NonNullable<ExecutionDecisionDocument['bindings']['riskContext']>
+  readonly closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot
   readonly entryLimitSlippageBps?: number
+  readonly entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>
   readonly closeLimitSlippageBps?: number
   /** The immutable signal/session binding retained for restart-safe close construction. */
   readonly executionSession: ExecutionSessionBinding
@@ -1186,7 +1189,9 @@ const assembleExecutionDecisionDocument = (
   submissionCutoffAt: string,
   replanGenerationHash?: string,
   entryLimitSlippageBps?: number,
+  entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>,
   closeLimitSlippageBps?: number,
+  closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot,
   options?: ShadowDecisionValidationOptions,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionError> => {
   const { input, policyHash, strategyDecisionHash } = context
@@ -1221,9 +1226,11 @@ const assembleExecutionDecisionDocument = (
         ...(input.executionMarketDataRows === undefined
           ? {}
           : { executionMarketDataRows: input.executionMarketDataRows }),
+        ...(closeCorroborationSnapshot === undefined ? {} : { closeCorroborationSnapshot }),
         plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
         riskPolicy: input.policy,
         ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
+        ...(entryLimitSlippageBpsBySymbol === undefined ? {} : { entryLimitSlippageBpsBySymbol }),
         ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
         targetPlan: input.targetPlan,
         // validateRiskState has already verified every risk input against this exact planner snapshot.
@@ -1299,7 +1306,9 @@ export const constructExecutionDecision = (
                     input.submissionCutoffAt ?? input.cycle.window.submissionCutoffAt,
                     input.replanGenerationHash,
                     input.entryLimitSlippageBps,
+                    input.entryLimitSlippageBpsBySymbol,
                     input.closeLimitSlippageBps,
+                    input.closeCorroborationSnapshot,
                     options,
                   ),
               ),

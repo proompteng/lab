@@ -2,7 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalCollectionHashesV1Result, canonicalHashV1Result } from '../../hash'
 import { strictParseOptions } from '../../schemas'
-import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday/model'
+import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
 import { decodeIntradayBarRows, decodeIntradayQuoteRows, decodeIntradayTradeRows } from '../intraday/rows'
 import {
   normalizeBar,
@@ -339,8 +339,16 @@ const restoreRecordedProjection = (
         return yield* Result.fail(fail('Recorded Webull symbol lies outside the snapshot'))
       let mqtt = projection.webull.mqtt
       if (evidence.webull.mqtt !== undefined) {
-        if (manifest.purpose !== undefined || manifest.feed !== 'iex' || isContinuousMarket(manifest.calendar)) {
-          return yield* Result.fail(fail('Recorded Webull MQTT context requires a regular equity signal snapshot'))
+        if (
+          (manifest.purpose !== undefined &&
+            manifest.purpose !== IntradaySnapshotPurpose.Liquidation &&
+            manifest.purpose !== IntradaySnapshotPurpose.EntryPricing) ||
+          manifest.feed !== 'iex' ||
+          isContinuousMarket(manifest.calendar)
+        ) {
+          return yield* Result.fail(
+            fail('Recorded Webull MQTT context requires a regular equity signal, pricing, or liquidation snapshot'),
+          )
         }
         const regularSession = regularEquitySessions(manifest.calendar).find(
           (entry) => entry.date === manifest.sessionDate,

@@ -5,6 +5,8 @@ import { compareCodePoint } from '../compare'
 import { OrderStatus, OrderType, type Order } from './contracts'
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import { JevPurpose } from '../jev/portfolio'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from '../jev/protocol-features'
+import { v62AdaptiveStopCollarPolicyForProtocol } from '../jev/v62-risk-policy'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -519,5 +521,44 @@ export const resolveEntryBracketProtection = (
       stopLimitPriceMicros: resolved.stopLimitPriceMicros,
       profitLimitPriceMicros: plan.levels.profitLimitPriceMicros,
     }),
+  )
+}
+
+/**
+ * Protocol-gated wrapper around `resolveEntryBracketProtection`:
+ * - Under `v61` and earlier: returns the exact static `entryBracketProtection` unchanged.
+ * - Under dormant `v62` (when `atr14Bps` is provided): computes `stopLimitPriceMicros` using the
+ *   ATR14-scaled `8–35 bp` `v62AdaptiveStopCollarPolicy` while keeping `stopPriceMicros` invariant.
+ */
+export const resolveProtocolEntryBracketProtection = (input: {
+  readonly protocol: ProtocolVersionInput
+  readonly symbol: string
+  readonly quantityAtoms: string
+  readonly observedAt: string
+  readonly plan: FundedEntryExitPlan | undefined
+  readonly atr14Bps?: number
+  readonly displayedSpreadBps?: number
+  readonly regularCloseAt?: string
+}): Result.Result<ReturnType<typeof entryBracketProtection>, GuardedExitPricingError> => {
+  const policy = v62AdaptiveStopCollarPolicyForProtocol(input.protocol)
+  if (!isJevProtocolV62OrNewer(input.protocol) || policy === undefined || input.atr14Bps === undefined) {
+    return Result.succeed(
+      entryBracketProtection(input.symbol, input.quantityAtoms, input.observedAt, input.plan, input.regularCloseAt),
+    )
+  }
+  const priorBarRangeBps = Number.isFinite(input.atr14Bps)
+    ? Math.max(0, Math.min(10_000, Math.ceil(input.atr14Bps)))
+    : 0
+  const displayedSpreadBps =
+    input.displayedSpreadBps !== undefined && Number.isFinite(input.displayedSpreadBps)
+      ? Math.max(0, Math.min(10_000, Math.ceil(input.displayedSpreadBps)))
+      : 0
+  return resolveEntryBracketProtection(
+    input.symbol,
+    input.quantityAtoms,
+    input.observedAt,
+    input.plan,
+    { policy, priorBarRangeBps, displayedSpreadBps },
+    input.regularCloseAt,
   )
 }
