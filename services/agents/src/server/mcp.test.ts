@@ -736,15 +736,17 @@ describe('Agents MCP handler', () => {
     expect(calls.createAuth[1]).toBeNull()
   })
 
-  it('forwards authenticated operator bearer tokens through POST /mcp to POST /v1/agent-runs for agy-ultra and fails closed otherwise', async () => {
-    const ultraDocs = parseAllDocuments(
-      readFileSync(new URL('../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
-    ).map((doc) => doc.toJS() as Record<string, unknown>)
+  it('forwards authenticated operator bearer tokens through POST /mcp to POST /v1/agent-runs for agy-ultra and defaults only github VCS', async () => {
+    const readYaml = (relativePath: string) =>
+      parseAllDocuments(readFileSync(new URL(relativePath, import.meta.url), 'utf8')).map(
+        (doc) => doc.toJS() as Record<string, unknown>,
+      )
+    const ultraDocs = readYaml('../../../../argocd/applications/agents/agy-ultra-agent.yaml')
     const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
     const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
-    const codexSecretBinding = parseAllDocuments(
-      readFileSync(new URL('../../../../argocd/applications/agents/codex-secretbinding.yaml', import.meta.url), 'utf8'),
-    )[0]!.toJS() as Record<string, unknown>
+    const ultraSecretBinding = readYaml('../../../../argocd/applications/agents/agy-ultra-secretbinding.yaml')[0]!
+    const codexSecretBinding = readYaml('../../../../argocd/applications/agents/codex-secretbinding.yaml')[0]!
+    const githubVcsProvider = readYaml('../../../../argocd/applications/agents/codex-versioncontrolprovider.yaml')[0]!
 
     const recordsByDeliveryId = new Map<string, Record<string, unknown>>()
     const createdRuns = new Map<string, Record<string, unknown>>()
@@ -753,15 +755,9 @@ describe('Agents MCP handler', () => {
         if (namespace !== 'agents') return null
         if (resource === RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
         if (resource === RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'agy-ultra-github-token') return ultraSecretBinding
         if (resource === RESOURCE_MAP.SecretBinding && name === 'codex-github-token') return codexSecretBinding
-        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github') {
-          return {
-            apiVersion: 'agents.proompteng.ai/v1alpha1',
-            kind: 'VersionControlProvider',
-            metadata: { name: 'github', namespace: 'agents' },
-            spec: { auth: { method: 'token', token: { secretRef: { name: 'github-token', key: 'token' } } } },
-          }
-        }
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github') return githubVcsProvider
         if (resource === RESOURCE_MAP.AgentRun) return createdRuns.get(name) ?? null
         return null
       }),
@@ -978,33 +974,122 @@ describe('Agents MCP handler', () => {
       )
       expect(workflowOverride.error).toMatchObject({ code: -32000, data: { status: 403 } })
 
-      const vcsMissingBinding = await callLive(
+      const githubPayload = {
+        namespace: 'agents',
+        agentRef: { name: 'agy-ultra' },
+        implementation: { text: 'Open a bounded PR for proompteng/lab.' },
+        parameters: { repository: 'proompteng/lab' },
+        vcsRef: { name: 'github' },
+        vcsPolicy: { required: true, mode: 'read-write' },
+      }
+      const vcsDefaultDryRun = await callLive(
+        { deliveryId: 'agy-vcs-default-dry', dryRun: true, payload: githubPayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsDefaultDryRun.error).toBeUndefined()
+      expect(vcsDefaultDryRun.result?.structuredContent?.result).toMatchObject({
+        ok: true,
+        dryRun: true,
+        providerName: 'agy-ultra',
+        policy: { secretBindingRef: 'agy-ultra-github-token', requiredSecrets: ['github-token'] },
+        resource: { spec: { runtime: { type: 'job' }, vcsRef: { name: 'github' } } },
+      })
+
+      const vcsDefaultCreate = await callLive(
+        { deliveryId: 'agy-vcs-default-live', payload: githubPayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsDefaultCreate.error).toBeUndefined()
+      expect(vcsDefaultCreate.result?.structuredContent?.result).toMatchObject({
+        ok: true,
+        agentRun: { deliveryId: 'agy-vcs-default-live', externalRunId: 'agy-ultra-mcp-1' },
+      })
+
+      const vcsDefaultReplay = await callLive(
+        { deliveryId: 'agy-vcs-default-live', payload: githubPayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsDefaultReplay.error).toBeUndefined()
+      expect(vcsDefaultReplay.result?.structuredContent?.result).toMatchObject({ ok: true, idempotent: true })
+
+      const vcsDefaultUnauth = await callLive({
+        deliveryId: 'agy-vcs-default-live',
+        payload: githubPayload,
+      })
+      expect(vcsDefaultUnauth.error).toMatchObject({ code: -32000, data: { status: 401 } })
+
+      const vcsBadRepo = await callLive(
         {
-          deliveryId: 'agy-vcs-no-binding',
+          deliveryId: 'agy-vcs-bad-repo',
           dryRun: true,
-          payload: {
-            ...basePayload,
-            parameters: { repository: 'proompteng/lab' },
-            vcsRef: { name: 'github' },
-            vcsPolicy: { required: true, mode: 'read-write' },
-          },
+          payload: { ...githubPayload, parameters: { repository: 'other/repo' } },
         },
         { authorization: 'Bearer operator-token' },
       )
-      expect(vcsMissingBinding.error?.code).toBe(-32602)
-      expect(vcsMissingBinding.error?.message).toContain('payload.policy.secretBindingRef is required')
+      expect(vcsBadRepo.error).toMatchObject({ code: -32000, data: { status: 403 } })
+      expect(vcsBadRepo.error?.message).toContain('not allowed')
+
+      const vcsMissingRepo = await callLive(
+        {
+          deliveryId: 'agy-vcs-missing-repo',
+          dryRun: true,
+          payload: { ...githubPayload, parameters: {} },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsMissingRepo.error?.code).toBe(-32602)
+      expect(vcsMissingRepo.error?.message).toContain('payload.parameters.repository is required')
+
+      const vcsNonGithub = await callLive(
+        {
+          deliveryId: 'agy-vcs-gitlab',
+          dryRun: true,
+          payload: { ...githubPayload, vcsRef: { name: 'gitlab' } },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsNonGithub.error?.code).toBe(-32602)
+      expect(vcsNonGithub.error?.message).toContain('payload.policy.secretBindingRef is required')
+
+      const vcsOtherNamespace = await callLive(
+        {
+          deliveryId: 'agy-vcs-other-ns',
+          dryRun: true,
+          payload: { ...githubPayload, namespace: 'other' },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsOtherNamespace.error?.code).toBe(-32602)
+      expect(vcsOtherNamespace.error?.message).toContain('payload.policy.secretBindingRef is required')
+
+      const vcsWithSecrets = await callLive(
+        {
+          deliveryId: 'agy-vcs-secrets',
+          dryRun: true,
+          payload: { ...githubPayload, secrets: ['github-token'] },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsWithSecrets.error?.code).toBe(-32602)
+      expect(vcsWithSecrets.error?.message).toContain('payload.policy.secretBindingRef is required')
+
+      const vcsOtherAgent = await callLive(
+        {
+          deliveryId: 'agy-vcs-codex-agent',
+          dryRun: true,
+          payload: { ...githubPayload, agentRef: { name: 'codex-agent' } },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsOtherAgent.error?.code).toBe(-32602)
+      expect(vcsOtherAgent.error?.message).toContain('payload.policy.secretBindingRef is required')
 
       const vcsCodexBinding = await callLive(
         {
           deliveryId: 'agy-vcs-codex-binding',
           dryRun: true,
           secretBindingRef: 'codex-github-token',
-          payload: {
-            ...basePayload,
-            parameters: { repository: 'proompteng/lab' },
-            vcsRef: { name: 'github' },
-            vcsPolicy: { required: true, mode: 'read-write' },
-          },
+          payload: githubPayload,
         },
         { authorization: 'Bearer operator-token' },
       )

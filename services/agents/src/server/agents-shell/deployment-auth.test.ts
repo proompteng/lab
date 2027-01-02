@@ -221,12 +221,17 @@ it('submits through the signed-in MCP actor using only its rotating Deployment i
   await expect(authorize(new Request(gatewayUrl))).rejects.toThrow('bearer token required')
 })
 
-it('submits agy-ultra through Agents Shell with default job runtime and pinned runner image', async () => {
-  const ultraDocs = parseAllDocuments(
-    readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
-  ).map((doc) => doc.toJS() as Record<string, unknown>)
+it('submits agy-ultra through Agents Shell with default job runtime, pinned runner image, and GitHub SecretBinding', async () => {
+  const readYaml = (relativePath: string) =>
+    parseAllDocuments(readFileSync(new URL(relativePath, import.meta.url), 'utf8')).map(
+      (doc) => doc.toJS() as Record<string, unknown>,
+    )
+  const ultraDocs = readYaml('../../../../../argocd/applications/agents/agy-ultra-agent.yaml')
   const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
   const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+  const ultraSecretBinding = readYaml('../../../../../argocd/applications/agents/agy-ultra-secretbinding.yaml')[0]!
+  const codexSecretBinding = readYaml('../../../../../argocd/applications/agents/codex-secretbinding.yaml')[0]!
+  const githubVcsProvider = readYaml('../../../../../argocd/applications/agents/codex-versioncontrolprovider.yaml')[0]!
 
   const shellSubject = 'system:serviceaccount:agents:agents-shell'
   const audience = 'agents.proompteng.ai/agent-run-submit'
@@ -262,23 +267,39 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
   }
   const reviewToken = vi.fn(async () => review)
   const checkResource = vi.fn(async () => true)
+  const recordsByDeliveryId = new Map<string, Record<string, unknown>>()
+  const createdRuns = new Map<string, Record<string, unknown>>()
   const get = vi.fn(async (kind: string, name: string, ns: string) => {
     if (ns !== 'agents') return null
     if (kind === kubernetes.RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
     if (kind === kubernetes.RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+    if (kind === kubernetes.RESOURCE_MAP.SecretBinding && name === 'agy-ultra-github-token') return ultraSecretBinding
+    if (kind === kubernetes.RESOURCE_MAP.SecretBinding && name === 'codex-github-token') return codexSecretBinding
+    if (kind === kubernetes.RESOURCE_MAP.VersionControlProvider && name === 'github') return githubVcsProvider
+    if (kind === kubernetes.RESOURCE_MAP.AgentRun) return createdRuns.get(name) ?? null
     return resources[`${kind}/${name}`] ?? null
   })
   const kube = {
     ...kubernetes.createKubernetesClient(),
     get,
     list: vi.fn(async () => ({ items: [] })),
-    createManifest: vi.fn(),
+    createManifest: vi.fn(async (manifest: string) => {
+      const parsed = JSON.parse(manifest) as Record<string, unknown>
+      const name = 'agy-ultra-shell-1'
+      const resource = {
+        ...parsed,
+        metadata: { ...(parsed.metadata as Record<string, unknown>), name, uid: 'uid-agy-ultra-shell-1' },
+        status: { phase: 'Pending' },
+      }
+      createdRuns.set(name, resource)
+      return resource
+    }),
   } as unknown as kubernetes.KubernetesClient
   const store = {
     ready: Promise.resolve(),
     close: async () => {},
     listAgentRuns: async () => [],
-    getAgentRunByDeliveryId: async () => null,
+    getAgentRunByDeliveryId: async (deliveryId: string) => recordsByDeliveryId.get(deliveryId) ?? null,
     getAgentRunIdempotencyKey: async () => null,
     reserveAgentRunIdempotencyKey: async (input: { namespace: string; agentName: string; idempotencyKey: string }) => ({
       created: true,
@@ -286,7 +307,18 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
     }),
     deleteAgentRunIdempotencyKey: async () => true,
     assignAgentRunIdempotencyKey: async () => null,
-    createAgentRun: async () => ({ id: 'id-1' }),
+    createAgentRun: async (input: {
+      agentName: string
+      deliveryId: string
+      provider: string
+      status: string
+      externalRunId: string | null
+      payload: Record<string, unknown>
+    }) => {
+      const record = { id: 'id-1', ...input }
+      recordsByDeliveryId.set(input.deliveryId, record)
+      return record
+    },
     createAuditEvent: async () => ({ id: 'audit-1' }),
   }
 
@@ -321,10 +353,18 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
   })
 
   const actor = { sender: 'greg', namespaces: new Set(['agents']) }
-  const invoke = (payload: Record<string, unknown>) =>
+  const invoke = (
+    payload: Record<string, unknown>,
+    opts: { deliveryId?: string; dryRun?: boolean; secretBindingRef?: string } = {},
+  ) =>
     invokeAgentRunMcpTool(
       'create_agent_run',
-      { deliveryId: 'ultra-shell-1', dryRun: true, payload },
+      {
+        deliveryId: opts.deliveryId ?? 'ultra-shell-1',
+        ...(opts.dryRun === false ? {} : { dryRun: true }),
+        ...(opts.secretBindingRef ? { secretBindingRef: opts.secretBindingRef } : {}),
+        payload,
+      },
       gatewayUrl.href,
       actor,
     )
@@ -346,6 +386,44 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
     },
   })
   expect(reviewToken).toHaveBeenLastCalledWith(token('rotated-1', shellSubject), audience)
+
+  const githubPayload = {
+    namespace: 'agents',
+    agentRef: { name: 'agy-ultra' },
+    implementation: { text: 'Open a bounded PR for proompteng/lab.' },
+    parameters: { repository: 'proompteng/lab' },
+    vcsRef: { name: 'github' },
+    vcsPolicy: { required: true, mode: 'read-write' },
+  }
+  const ghDryRun = await invoke(githubPayload, { deliveryId: 'ultra-shell-gh-dry' })
+  expect(ghDryRun.structuredContent).toMatchObject({
+    ok: true,
+    result: {
+      dryRun: true,
+      providerName: 'agy-ultra',
+      policy: { secretBindingRef: 'agy-ultra-github-token', requiredSecrets: ['github-token'] },
+      resource: { spec: { runtime: { type: 'job' }, vcsRef: { name: 'github' } } },
+    },
+  })
+  const ghCreate = await invoke(githubPayload, { deliveryId: 'ultra-shell-gh-live', dryRun: false })
+  expect(ghCreate.structuredContent).toMatchObject({
+    ok: true,
+    result: {
+      agentRun: { id: 'id-1', deliveryId: 'ultra-shell-gh-live', externalRunId: 'agy-ultra-shell-1' },
+    },
+  })
+  const ghReplay = await invoke(githubPayload, { deliveryId: 'ultra-shell-gh-live', dryRun: false })
+  expect(ghReplay.structuredContent).toMatchObject({ ok: true, result: { idempotent: true } })
+
+  await expect(
+    invoke({ ...githubPayload, parameters: { repository: 'other/repo' } }, { deliveryId: 'ultra-shell-bad-repo' }),
+  ).rejects.toThrow('not allowed')
+  await expect(
+    invoke(githubPayload, { deliveryId: 'ultra-shell-codex-binding', secretBindingRef: 'codex-github-token' }),
+  ).rejects.toThrow('does not include subject Agent/agy-ultra')
+  await expect(
+    invoke({ ...githubPayload, secrets: ['github-token'] }, { deliveryId: 'ultra-shell-secret' }),
+  ).rejects.toThrow('payload.policy.secretBindingRef is required')
 
   await expect(
     invoke({

@@ -127,7 +127,9 @@ or `payload.implementationSpecRef.name`.
 
 If a run requests `payload.secrets`, `payload.vcsRef`, or a VCS policy that
 needs credentials, also pass `secretBindingRef` or set
-`payload.policy.secretBindingRef`. VCS runs must set
+`payload.policy.secretBindingRef` (except `agents/agy-ultra` with
+`vcsRef.name: "github"` on an allowed repository such as `proompteng/lab`,
+which defaults to `SecretBinding/agy-ultra-github-token`). VCS runs must set
 `payload.parameters.repository`.
 
 ## Dry run behavior
@@ -230,8 +232,10 @@ operators continue to use their own bearer credentials.
 
 Use a stable `deliveryId` for retries. Submit `payload.runtime.type: job` (also the MCP default when `payload.runtime`
 is omitted) and put the complete task in `payload.implementation.text`. Omit `payload.workload.image` for pinned-runner
-providers such as `agy-ultra`, and use `vcsPolicy: { required: false, mode: "none" }` when the agent has no
-`SecretBinding`. Omit `goal.tokenBudget` unless the user requests a token budget. Keep the returned projection ID for
+providers such as `agy-ultra`. For `agents/agy-ultra` with `vcsRef: { name: "github" }` and an allowed repository (such
+as `proompteng/lab`), `secretBindingRef` defaults to `agy-ultra-github-token` (`github-token` only; `codex-github-token`
+still omits `agy-ultra`). Use `vcsPolicy: { required: false, mode: "none" }` for credentialless runs without VCS. Omit
+`goal.tokenBudget` unless the user requests a token budget. Keep the returned projection ID for
 subsequent status and cancellation calls. The old `agent_start`, `agent_status`, `agent_read`, and `agent_cancel` tools
 are removed.
 
