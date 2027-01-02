@@ -1,9 +1,12 @@
 package ai.proompteng.dorvud.ws
 
 import kotlinx.serialization.json.Json
+import java.time.Instant
+import java.time.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -75,7 +78,7 @@ class IexSharingTest {
   }
 
   @Test
-  fun stagedSupplementalRequestsExpandBaynTradesWithoutLeakingRelaySymbols() {
+  fun stagedSupplementalRequestsPrioritizeCohrQuoteAndExpandWithoutLeakingRelaySymbols() {
     val sharing = IexSharing(plan, bars)
     val want = IexRelay.symbols
     val primary = AlpacaSubscription(trades = trades, quotes = quotes, bars1m = bars)
@@ -83,18 +86,18 @@ class IexSharingTest {
     assertTrue(sharing.admittedSupplementalByChannel().isEmpty())
     assertNull(sharing.nextSupplementalRequest())
 
-    // Stage 1: exact Aranzal relay supplement.
+    // Stage 1: exact Aranzal relay supplement (quotes=15, trades=14 -> 29/30).
     val stage1 = requireNotNull(sharing.afterPrimaryAck())
     assertTrue(sharing.relayPending)
     assertEquals(want - quotes, stage1.getValue("quotes").toSet())
     assertEquals(want - trades, stage1.getValue("trades").toSet())
-    val stage1Ack =
+    var ack =
       primary.copy(
         trades = (trades + want).distinct(),
         quotes = (quotes + want).distinct(),
         statuses = want.toList(),
       )
-    assertEquals(primary, sharing.forPrimary(stage1Ack))
+    assertEquals(primary, sharing.forPrimary(ack))
     assertFalse(sharing.relayPending)
     val admittedAfterStage1 = sharing.admittedSupplementalByChannel()
     assertEquals((want intersect bars.toSet()) - trades.toSet(), admittedAfterStage1.getValue("trades"))
@@ -114,100 +117,137 @@ class IexSharingTest {
     assertFalse(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"c","S":"INTC"}""")))
     assertFalse(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"x","S":"INTC"}""")))
 
-    // Stage 2: QQQ fills the remaining quotes + trades <= 30 headroom (15 + 15 = 30).
+    // Stage 2: COHR quote takes the 1 remaining quotes + trades <= 30 slot (16 + 14 = 30, unique = 26 <= 30).
     val stage2 = requireNotNull(sharing.nextSupplementalRequest())
     assertFalse(sharing.relayPending)
-    assertEquals(mapOf("trades" to listOf("QQQ")), stage2)
-    val stage2Ack = stage1Ack.copy(trades = (stage1Ack.trades + "QQQ").distinct())
-    assertEquals(primary, sharing.forPrimary(stage2Ack))
-    assertTrue("QQQ" in sharing.admittedSupplementalByChannel().getValue("trades"))
-    assertTrue(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"QQQ"}""")))
-    assertFalse(sharing.forPrimary(Json.parseToJsonElement("""{"T":"t","S":"QQQ"}""")))
-
-    // Stage 3: remaining 11 Bayn quote symbols fit within unique <= 30 and take priority over trades.
-    val stage3 = requireNotNull(sharing.nextSupplementalRequest())
-    val remainingQuotes = (bars.toSet() - stage2Ack.quotes.toSet()).sorted()
-    assertEquals(11, remainingQuotes.size)
-    assertTrue("TSLA" in remainingQuotes && "COHR" in remainingQuotes)
-    assertEquals(mapOf("quotes" to remainingQuotes), stage3)
-    val stage3Ack = stage2Ack.copy(quotes = (stage2Ack.quotes + remainingQuotes).distinct())
-    assertEquals(primary, sharing.forPrimary(stage3Ack))
-    assertEquals(bars.toSet() - quotes.toSet(), sharing.admittedSupplementalByChannel().getValue("quotes"))
-    assertTrue(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"TSLA"}""")))
+    assertEquals(mapOf("quotes" to listOf("COHR")), stage2)
+    ack = ack.copy(quotes = (ack.quotes + "COHR").distinct())
+    assertEquals(primary, sharing.forPrimary(ack))
+    assertTrue("COHR" in sharing.admittedSupplementalByChannel().getValue("quotes"))
     assertTrue(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"COHR"}""")))
-    assertFalse(sharing.forPrimary(Json.parseToJsonElement("""{"T":"q","S":"TSLA"}""")))
-    assertFalse(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"CSCO"}""")))
+    assertFalse(sharing.forPrimary(Json.parseToJsonElement("""{"T":"q","S":"COHR"}""")))
 
-    // Stage 4: remaining 11 Bayn trade symbols fit within unique <= 30.
-    val stage4 = requireNotNull(sharing.nextSupplementalRequest())
-    val remainingTrades = (bars.toSet() - stage3Ack.trades.toSet()).sorted()
-    assertEquals(11, remainingTrades.size)
-    assertEquals(mapOf("trades" to remainingTrades), stage4)
-    val stage4Ack = stage3Ack.copy(trades = (stage3Ack.trades + remainingTrades).distinct())
-    assertEquals(primary, sharing.forPrimary(stage4Ack))
+    // Stage 3+: remaining 10 Bayn quote symbols then remaining 12 Bayn trade symbols expand in chunks within unique <= 30.
+    while (true) {
+      val next = sharing.nextSupplementalRequest() ?: break
+      val channel = next.keys.single()
+      val requestedSymbols = next.getValue(channel)
+      assertTrue(requestedSymbols.size <= 4)
+      ack =
+        when (channel) {
+          "quotes" -> ack.copy(quotes = (ack.quotes + requestedSymbols).distinct())
+          "trades" -> ack.copy(trades = (ack.trades + requestedSymbols).distinct())
+          else -> error("unexpected channel $channel")
+        }
+      assertEquals(primary, sharing.forPrimary(ack))
+    }
     assertEquals(bars.toSet() - quotes.toSet(), sharing.admittedSupplementalByChannel().getValue("quotes"))
     assertEquals(bars.toSet() - trades.toSet(), sharing.admittedSupplementalByChannel().getValue("trades"))
-    assertNull(sharing.nextSupplementalRequest())
+    assertTrue(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"TSLA"}""")))
+    assertTrue(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"QQQ"}""")))
+    assertFalse(sharing.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"CSCO"}""")))
   }
 
   @Test
-  fun stageThreeRejectionPreservesEarlierSupplementalSubscriptions() {
-    val sharing = IexSharing(plan, bars)
+  fun chunk405BisectsAndAdmitsSurvivingSymbolsWhileBackingOffRejectedOnes() {
+    var now = 1_000_000L
+    val sharing =
+      IexSharing(
+        primary = plan,
+        primaryUniverse = bars,
+        includeRelay = true,
+        nowMs = { now },
+        supplementalChunkSize = 4,
+        rejectionBackoffBaseMs = 30_000L,
+        rejectionBackoffMaxMs = 120_000L,
+      )
     val want = IexRelay.symbols
     val primary = AlpacaSubscription(trades = trades, quotes = quotes, bars1m = bars)
     sharing.forPrimary(primary)
     sharing.afterPrimaryAck()
-    val stage1Ack =
+    var ack =
       primary.copy(
         trades = (trades + want).distinct(),
         quotes = (quotes + want).distinct(),
         statuses = want.toList(),
       )
-    sharing.forPrimary(stage1Ack)
-    assertEquals(mapOf("trades" to listOf("QQQ")), sharing.nextSupplementalRequest())
-    val stage2Ack = stage1Ack.copy(trades = (stage1Ack.trades + "QQQ").distinct())
-    sharing.forPrimary(stage2Ack)
-    val stage3 = requireNotNull(sharing.nextSupplementalRequest())
-    assertEquals(11, stage3.getValue("quotes").size)
-    assertTrue(sharing.rejectedAddition(405))
-    assertNull(sharing.nextSupplementalRequest())
-    val admitted = sharing.admittedSupplementalByChannel()
-    assertEquals(((want intersect bars.toSet()) + "QQQ") - trades.toSet(), admitted.getValue("trades"))
-    assertEquals((want intersect bars.toSet()) - quotes.toSet(), admitted.getValue("quotes"))
-    assertFalse("TSLA" in admitted.getValue("quotes"))
-    assertFalse("IWM" in admitted.getValue("trades"))
-  }
+    sharing.forPrimary(ack)
 
-  @Test
-  fun stageFourTradesRejectionPreservesAdmittedSupplementalQuotes() {
-    val sharing = IexSharing(plan, bars)
-    val want = IexRelay.symbols
-    val primary = AlpacaSubscription(trades = trades, quotes = quotes, bars1m = bars)
-    sharing.forPrimary(primary)
-    sharing.afterPrimaryAck()
-    val stage1Ack =
-      primary.copy(
-        trades = (trades + want).distinct(),
-        quotes = (quotes + want).distinct(),
-        statuses = want.toList(),
-      )
-    sharing.forPrimary(stage1Ack)
-    assertEquals(mapOf("trades" to listOf("QQQ")), sharing.nextSupplementalRequest())
-    val stage2Ack = stage1Ack.copy(trades = (stage1Ack.trades + "QQQ").distinct())
-    sharing.forPrimary(stage2Ack)
-    val stage3 = requireNotNull(sharing.nextSupplementalRequest())
-    val stage3Ack = stage2Ack.copy(quotes = (stage2Ack.quotes + stage3.getValue("quotes")).distinct())
-    sharing.forPrimary(stage3Ack)
-    val stage4 = requireNotNull(sharing.nextSupplementalRequest())
-    assertEquals(11, stage4.getValue("trades").size)
+    // COHR takes slot 30.
+    assertEquals(mapOf("quotes" to listOf("COHR")), sharing.nextSupplementalRequest())
+    ack = ack.copy(quotes = (ack.quotes + "COHR").distinct())
+    sharing.forPrimary(ack)
+
+    // Next 4-symbol quote chunk gets 405, bisects to 2 + 2; first 2 succeed, next 2 fail and back off without losing survivors.
+    val chunk4 = requireNotNull(sharing.nextSupplementalRequest())
+    val chunk4Symbols = chunk4.getValue("quotes")
+    assertEquals(listOf("CRDO", "IWM", "LITE", "MRVL"), chunk4Symbols)
     assertTrue(sharing.rejectedAddition(405))
-    assertNull(sharing.nextSupplementalRequest())
+
+    val left2 = requireNotNull(sharing.nextSupplementalRequest())
+    assertEquals(mapOf("quotes" to listOf("CRDO", "IWM")), left2)
+    ack = ack.copy(quotes = (ack.quotes + listOf("CRDO", "IWM")).distinct())
+    sharing.forPrimary(ack)
+
+    val right2 = requireNotNull(sharing.nextSupplementalRequest())
+    assertEquals(mapOf("quotes" to listOf("LITE", "MRVL")), right2)
+    assertTrue(sharing.rejectedAddition(405))
+
+    // Bisects to LITE (rejected) then MRVL (rejected) -> enters retryable channel backoff for quotes.
+    assertEquals(mapOf("quotes" to listOf("LITE")), sharing.nextSupplementalRequest())
+    assertTrue(sharing.rejectedAddition(405))
+    assertEquals(mapOf("quotes" to listOf("MRVL")), sharing.nextSupplementalRequest())
+    assertTrue(sharing.rejectedAddition(405))
+
+    // Surviving symbols CRDO, IWM, and COHR stay admitted; trades can still be probed independently.
     val admitted = sharing.admittedSupplementalByChannel()
-    assertEquals(bars.toSet() - quotes.toSet(), admitted.getValue("quotes"))
-    assertTrue("TSLA" in admitted.getValue("quotes"))
     assertTrue("COHR" in admitted.getValue("quotes"))
-    assertEquals(((want intersect bars.toSet()) + "QQQ") - trades.toSet(), admitted.getValue("trades"))
-    assertFalse("IWM" in admitted.getValue("trades"))
+    assertTrue("CRDO" in admitted.getValue("quotes"))
+    assertTrue("IWM" in admitted.getValue("quotes"))
+    assertFalse("LITE" in admitted.getValue("quotes"))
+
+    // Trades probes next (QQQ first among primary-quoted symbols).
+    val tradeProbe = requireNotNull(sharing.nextSupplementalRequest())
+    assertEquals("QQQ", tradeProbe.getValue("trades").first())
+    assertTrue(sharing.rejectedAddition(405))
+    // Drain bisection down to single-symbol 405 on QQQ.
+    while (true) {
+      val step = sharing.nextSupplementalRequest() ?: break
+      assertEquals(setOf("trades"), step.keys)
+      assertTrue(sharing.rejectedAddition(405))
+    }
+    // Both channels are now in retryable backoff (not permanently exhausted).
+    assertEquals(30_000L, sharing.nextRetryDelayMs())
+
+    // After backoff expires, quotes retry cleanly instead of permanent abandonment.
+    now += 30_000L
+    val retried = requireNotNull(sharing.nextSupplementalRequest())
+    assertEquals("quotes", retried.keys.single())
+    assertTrue("LITE" in retried.getValue("quotes"))
+  }
+
+  @Test
+  fun sharingWithoutRelayInitializesIndependentlyAndPrioritizesCohrQuoteFirst() {
+    val sharing = IexSharing(plan, bars, includeRelay = false)
+    val primary = AlpacaSubscription(trades = trades, quotes = quotes, bars1m = bars)
+    assertEquals(primary, sharing.forPrimary(primary))
+    assertNull(sharing.afterPrimaryAck())
+
+    // Without relay, quotes=7, trades=1 -> headroom=22. Remaining 15 universe quotes start with COHR (before AMD/AVGO).
+    val first = requireNotNull(sharing.nextSupplementalRequest())
+    val firstQuotes = first.getValue("quotes")
+    assertEquals(15, firstQuotes.size)
+    assertEquals("COHR", firstQuotes.first())
+    assertFalse("CSCO" in firstQuotes)
+
+    val afterQuotes = primary.copy(quotes = (primary.quotes + firstQuotes).distinct())
+    assertEquals(primary, sharing.forPrimary(afterQuotes))
+
+    // Remaining headroom = 30 - (22 + 1) = 7 slots filled with primary-quoted trades first, then remaining trades.
+    val second = requireNotNull(sharing.nextSupplementalRequest())
+    val secondTrades = second.getValue("trades")
+    assertEquals(7, secondTrades.size)
+    assertTrue(secondTrades.take(6) == listOf("AAPL", "AMZN", "GOOGL", "META", "MSFT", "QQQ"))
   }
 
   @Test
@@ -218,17 +258,80 @@ class IexSharingTest {
     val primary = AlpacaSubscription(trades = trades, quotes = quotes, bars1m = bars)
     sharing.forPrimary(primary)
     sharing.afterPrimaryAck()
-    val stage1Ack =
+    var ack =
       primary.copy(
         trades = (trades + want).distinct(),
         quotes = (quotes + want).distinct(),
         statuses = want.toList(),
       )
-    sharing.forPrimary(stage1Ack)
-    assertEquals(mapOf("trades" to listOf("QQQ")), sharing.nextSupplementalRequest())
-    val stage2Ack = stage1Ack.copy(trades = (stage1Ack.trades + "QQQ").distinct())
-    sharing.forPrimary(stage2Ack)
-    // 26 already unique + 5 extra universe symbols = 31 > 30, so neither quotes nor trades may exceed the budget.
-    assertNull(sharing.nextSupplementalRequest())
+    sharing.forPrimary(ack)
+
+    // Keep accepting requests until null and verify unique count across all channels never exceeds 30.
+    while (true) {
+      val next = sharing.nextSupplementalRequest() ?: break
+      val channel = next.keys.single()
+      val syms = next.getValue(channel)
+      ack =
+        when (channel) {
+          "quotes" -> ack.copy(quotes = (ack.quotes + syms).distinct())
+          "trades" -> ack.copy(trades = (ack.trades + syms).distinct())
+          else -> error("unexpected channel $channel")
+        }
+      val uniqueCount = (ack.bars1m + ack.quotes + ack.trades + ack.statuses).toSet().size
+      assertTrue(uniqueCount <= 30, "unique symbols exceeded 30: $uniqueCount")
+      sharing.forPrimary(ack)
+    }
+    assertEquals(30, (ack.bars1m + ack.quotes + ack.trades + ack.statuses).toSet().size)
+  }
+
+  @Test
+  fun supplementalWsFreshnessTracksExchangeEventTimeAndBoundsRthResubscribes() {
+    val tracker =
+      SupplementalWsFreshnessTracker(
+        staleAfterMs = 60_000L,
+        resubscribeCooldownBaseMs = 60_000L,
+        resubscribeCooldownMaxMs = 300_000L,
+        maxResubscribeAttempts = 2,
+      )
+    val rthStart = Instant.parse("2026-12-30T15:00:00Z")
+    val holidays = emptySet<LocalDate>()
+
+    tracker.updateAdmitted(mapOf("quotes" to setOf("COHR", "CRDO"), "trades" to setOf("AMD")), rthStart.toEpochMilli())
+    val deliveryMap = tracker.currentDeliveryMap()
+
+    // Record an exchange event timestamp older than wall-clock receipt time.
+    val exchangeEventAt = rthStart.minusSeconds(20)
+    tracker.recordDelivered(deliveryMap, "quotes", "COHR", exchangeEventAt.toEpochMilli(), rthStart.toEpochMilli())
+    assertEquals(
+      mapOf("quotes" to mapOf("COHR" to exchangeEventAt.toEpochMilli()), "trades" to emptyMap()),
+      tracker.liveWebsocketEventAtMsByChannel(),
+    )
+
+    // Within warmup (30s after admission), no resubscribe triggers.
+    assertNull(tracker.staleResubscribeRequest(rthStart.plusSeconds(30), holidays))
+
+    // Outside RTH (premarket), stale supplemental channels never trigger resubscribe.
+    val premarket = Instant.parse("2026-12-30T13:30:00Z")
+    assertNull(tracker.staleResubscribeRequest(premarket, holidays))
+
+    // At +60s RTH, both quotes (exchangeEventAt is 80s old) and trades (no deliveries) trigger attempt #1.
+    val first = assertNotNull(tracker.staleResubscribeRequest(rthStart.plusSeconds(60), holidays))
+    assertEquals(mapOf("quotes" to listOf("COHR", "CRDO"), "trades" to listOf("AMD")), first)
+
+    // Within cooldown, no duplicate resubscribe triggers.
+    assertNull(tracker.staleResubscribeRequest(rthStart.plusSeconds(90), holidays))
+
+    // At +120s RTH, attempt #2 triggers.
+    val second = assertNotNull(tracker.staleResubscribeRequest(rthStart.plusSeconds(120), holidays))
+    assertEquals(mapOf("quotes" to listOf("COHR", "CRDO"), "trades" to listOf("AMD")), second)
+
+    // After maxResubscribeAttempts (2), further stale ticks stay bounded (no resubscribe storm).
+    assertNull(tracker.staleResubscribeRequest(rthStart.plusSeconds(400), holidays))
+
+    // Fresh exchange delivery on quotes resets attempt budget for quotes while keeping trades bounded.
+    val recoveredAt = rthStart.plusSeconds(410)
+    tracker.recordDelivered(deliveryMap, "quotes", "COHR", recoveredAt.toEpochMilli(), recoveredAt.toEpochMilli())
+    val afterRecoveryStale = assertNotNull(tracker.staleResubscribeRequest(recoveredAt.plusSeconds(60), holidays))
+    assertEquals(mapOf("quotes" to listOf("COHR", "CRDO")), afterRecoveryStale)
   }
 }
