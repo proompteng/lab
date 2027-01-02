@@ -261,10 +261,11 @@ test('v4 fixture decodes compactly, validates carried-forward session VWAP, and 
   const bars = rawBars()
   const windowStartMs = v4.material.windowEndMs - 30 * 60_000
   const last30 = bars.slice(-30)
-  // Full session cryptographically verifies inputsDigest over all 61 bars.
+  // Full session cryptographically verifies inputsDigest and inputRevisionSum over all 61 bars.
   expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars, v4.material.windowStartMs))).toBe(true)
   expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars.toReversed(), v4.material.windowStartMs))).toBe(true)
-  // Tampering bar 0 (not in v4.material.inputs!) breaks full-session inputsDigest verification.
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars))).toBe(true)
+  // Tampering bar 0 or bar 40 (price, ingestion time, or offset while keeping latest bar 60 unchanged) fails closed.
   expect(
     Result.getOrThrow(
       technicalFeatureMatchesBars(
@@ -274,18 +275,33 @@ test('v4 fixture decodes compactly, validates carried-forward session VWAP, and 
       ),
     ),
   ).toBe(false)
-  // Partial 30m window matches and rejects dropped bars or latest-bar tampering.
-  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30, windowStartMs))).toBe(true)
-  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30.slice(1), windowStartMs))).toBe(false)
   expect(
     Result.getOrThrow(
       technicalFeatureMatchesBars(
         v4,
-        last30.map((bar, index) => (index === last30.length - 1 ? { ...bar, sourceOffset: '999' } : bar)),
-        windowStartMs,
+        bars.map((bar, index) => (index === 40 ? { ...bar, close: 100.25 } : bar)),
+        v4.material.windowStartMs,
       ),
     ),
   ).toBe(false)
+  const latestIngestedMs = Date.parse(bars.at(-1)!.ingestedAt)
+  expect(
+    Result.getOrThrow(
+      technicalFeatureMatchesBars(
+        v4,
+        bars.map((bar, index) =>
+          index === 40
+            ? { ...bar, ingestedAt: new Date(latestIngestedMs + 1_000).toISOString(), sourceOffset: '61' }
+            : bar,
+        ),
+        v4.material.windowStartMs,
+      ),
+    ),
+  ).toBe(false)
+  // Partial 30-bar slices MUST fail closed on v4 (cannot verify overlapping non-latest bars without full session).
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30, windowStartMs))).toBe(false)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30))).toBe(false)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30.slice(1), windowStartMs))).toBe(false)
   expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars.slice(0, 30)))).toBe(false)
 
   const gap = { status: TechnicalReadiness.Gap, value: null }

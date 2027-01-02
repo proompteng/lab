@@ -15,7 +15,12 @@ import {
 } from '../features/technical-contract'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
 import { canonicalHashV1Result, sha256 } from '../../hash'
-import { IntradayCandidateEvidencePolicy, type IntradayBar, type IntradaySnapshotQuery } from '../intraday/model'
+import {
+  IntradayBenchmarkEvidencePolicy,
+  IntradayCandidateEvidencePolicy,
+  type IntradayBar,
+  type IntradaySnapshotQuery,
+} from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import {
   createLiveStreamingProjection,
@@ -915,27 +920,152 @@ test('scopes symbol-identified technicalRejections per symbol while keeping unid
   expect(live.snapshot().technicalRejections).toEqual(pureParity.technicalRejections)
 })
 
-test('accepts v4 compact receipts alongside v3 during rolling deploy and preserves inputCount repair dominance', () => {
+const fullSessionBars: IntradayBar[] = feature.material.inputs.map((input) => ({
+  provider: 'alpaca',
+  feed: 'iex',
+  delayClass: 'real_time_exchange_only',
+  marketSession: 'regular',
+  universeId: universe.universeId,
+  universeSymbolHash: universe.universeSymbolHash,
+  symbol: 'AAPL',
+  channel: 'bars',
+  final: true,
+  schemaVersion: 1,
+  eventAt: new Date(Number(BigInt(input.eventTimeNanos) / 1_000_000n)).toISOString(),
+  ingestedAt: new Date(Number(BigInt(input.ingestionTimeNanos) / 1_000_000n)).toISOString(),
+  sourceTopic: input.sourceTopic,
+  sourcePartition: input.sourcePartition,
+  sourceOffset: input.sourceOffset,
+  open: 100,
+  high: 101,
+  low: 99,
+  close: 100,
+  volume: 2,
+  vwap: 99.5,
+  tradeCount: '2',
+}))
+const fullSessionQuery: IntradaySnapshotQuery = {
+  ...query,
+  rangeStartAt: new Date(feature.material.windowStartMs).toISOString(),
+  candidateSymbols: ['AAPL'],
+  candidateEvidencePolicy: IntradayCandidateEvidencePolicy.MarketQuotesV2,
+  benchmarkEvidencePolicy: IntradayBenchmarkEvidencePolicy.CompletedBars,
+  benchmarkSymbols: ['AAPL'],
+}
+const initialFullSession = () => {
+  let state = emptyStreamingProjection('technical-test', topic)
+  for (const bar of fullSessionBars) state = incorporateRecordedMarketValue(state, bar, universe, end + 2000)
+  for (const channel of ['quotes', 'trades'] as const)
+    state = incorporateMarketRecord(
+      state,
+      {
+        topic: universe.topics[channel],
+        partition: 0,
+        offset: '0',
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel,
+          symbol: 'AAPL',
+          eventTs: new Date(end + 2000).toISOString(),
+          ingestTs: new Date(end + 2000).toISOString(),
+          version: 2,
+          payload: {
+            t: new Date(end + 2000).toISOString(),
+            ...(channel === 'quotes' ? { bp: 100, ap: 100.01, bs: 100, as: 100 } : { p: 100, s: 100 }),
+          },
+        }),
+      },
+      universe,
+      end + 2000,
+    )
+  return incorporateMarketRecord(
+    state,
+    { topic: universe.topics.features, partition: 0, offset: '0', value: JSON.stringify(rolling) },
+    universe,
+    end + 2000,
+  )
+}
+const selectFullSession = (state: StreamingProjection) =>
+  Result.getOrThrow(selectStreamingInputs(state, fullSessionQuery))
+
+test('accepts v4 compact receipts alongside v3 on full-session cuts, rejects partial windows and bar-40 drift', () => {
   const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
   const v4Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV4, computedAtMs: end + 1000 }))
-  const base = initial()
+  const base = initialFullSession()
 
-  // Rolling deploy: v3 accepted first, then v4 for the same window supersedes cleanly and reproduces in snapshots.
+  // Rolling deploy: v3 accepted first, then v4 for the same full session supersedes cleanly and reproduces in snapshots.
   const withV3 = incorporateMarketRecord(base, record('0', v3Feature), universe, end + 2100)
-  expect(select(withV3).technical?.features[0]?.value.material.definitionId).toBe(
+  expect(selectFullSession(withV3).technical?.features[0]?.value.material.definitionId).toBe(
     TechnicalFeatureDefinition.Indicators1mV3,
   )
   const withV4 = incorporateMarketRecord(withV3, record('1', v4Feature), universe, end + 2200)
   expect(withV4.technicalRejections).toHaveLength(0)
-  expect(select(withV4).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
-  expect(select(withV4).technical?.features[0]?.value.material.definitionId).toBe(
+  expect(selectFullSession(withV4).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
+  expect(selectFullSession(withV4).technical?.features[0]?.value.material.definitionId).toBe(
     TechnicalFeatureDefinition.Indicators1mV4,
   )
-  expect(summarizeStreamingSymbol(withV4, 'AAPL', observed).technical?.matchedFeatures[0]?.featureId).toBe(
-    v4Feature.featureId,
-  )
+  expect(summarizeStreamingSymbol(withV4, 'AAPL', observed).technical?.matchedFeatures[0]).toMatchObject({
+    featureId: v4Feature.featureId,
+    matchedRawBars: 61,
+  })
 
-  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut(withV4), query))
+  // Partial 30m query MUST fail closed on v4 (never attaches unverified partial window; v3 remains unaffected).
+  expect(select(withV4).technical?.features).toHaveLength(0)
+  expect(select(withV4).technical?.unavailableSymbols).toEqual(['AAPL'])
+  expect(select(withV3).technical?.features[0]?.value.featureId).toBe(v3Feature.featureId)
+
+  // Correcting non-latest bar 40 (price + revision, even after rolling feature catches up) or earlier bar 10
+  // while keeping latest bar 60 unchanged MUST fail closed against stale v4.
+  const bar40 = fullSessionBars[40]!
+  const correctedBar40: IntradayBar = {
+    ...bar40,
+    close: 100.25,
+    ingestedAt: new Date(Date.parse(fullSessionBars.at(-1)!.ingestedAt) + 1_000).toISOString(),
+    sourceOffset: '61',
+  }
+  const correctedRolling40Inputs = rollingMaterial.inputs.map((input, idx) =>
+    idx === 40 - 31
+      ? {
+          ...input,
+          ingestionTimeNanos: String(BigInt(Date.parse(correctedBar40.ingestedAt)) * 1_000_000n),
+          sourceOffset: correctedBar40.sourceOffset,
+          contentHash: Result.getOrThrow(featureBarContentHash(correctedBar40)),
+        }
+      : input,
+  )
+  const correctedRolling40Material = { ...rollingMaterial, inputs: correctedRolling40Inputs }
+  const correctedRolling40 = Result.getOrThrow(
+    decodeRollingMarketFeature({
+      ...rolling,
+      material: correctedRolling40Material,
+      featureId: Result.getOrThrow(canonicalHashV1Result(correctedRolling40Material)),
+    }),
+  )
+  let afterBar40Correction = incorporateRecordedMarketValue(withV4, correctedBar40, universe, end + 2250)
+  afterBar40Correction = incorporateMarketRecord(
+    afterBar40Correction,
+    { topic: universe.topics.features, partition: 0, offset: '1', value: JSON.stringify(correctedRolling40) },
+    universe,
+    end + 2260,
+  )
+  expect(selectFullSession(afterBar40Correction).technical?.features).toHaveLength(0)
+  expect(selectFullSession(afterBar40Correction).technical?.unavailableSymbols).toEqual(['AAPL'])
+
+  const bar10 = fullSessionBars[10]!
+  const correctedBar10: IntradayBar = {
+    ...bar10,
+    close: 100.25,
+    ingestedAt: new Date(Date.parse(fullSessionBars.at(-1)!.ingestedAt) + 1_000).toISOString(),
+    sourceOffset: '62',
+  }
+  const afterBar10Correction = incorporateRecordedMarketValue(withV4, correctedBar10, universe, end + 2270)
+  expect(selectFullSession(afterBar10Correction).technical?.features).toHaveLength(0)
+  expect(selectFullSession(afterBar10Correction).technical?.unavailableSymbols).toEqual(['AAPL'])
+
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut(withV4), fullSessionQuery))
   expect(snapshot.manifest.streaming.technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
   expect(
     Result.getOrThrow(
@@ -970,7 +1100,7 @@ test('accepts v4 compact receipts alongside v3 during rolling deploy and preserv
   )
   const afterStaleSubset = incorporateMarketRecord(withV4, record('2', gappedV4), universe, end + 2300)
   expect(afterStaleSubset.technicalRejections).toHaveLength(0)
-  expect(select(afterStaleSubset).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
+  expect(selectFullSession(afterStaleSubset).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
 
   // Conversely, complete v4 (inputCount=61) arriving AFTER gapped v4 (inputCount=60) supersedes it via inputCount dominance.
   const live = createLiveStreamingProjection('live-v4-repair', topic)
@@ -989,61 +1119,58 @@ test('v4 earlier-bar same-count repair strictly dominates stale receipts arrivin
   const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
   const v4Stale = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV4, computedAtMs: end + 1000 }))
 
-  // Repair earlier bar index 5 (outside trailing 30m window, same inputCount=61, unchanged latest bar index 60).
-  const repairedInputsByIngestion = v3Feature.material.inputs.map((input, idx) =>
-    idx === 5
-      ? {
-          ...input,
-          ingestionTimeNanos: String(BigInt(input.ingestionTimeNanos) + 5_000_000_000n),
-          sourceOffset: '9005',
-          contentHash: sha256('repaired-bar-5-ingestion'),
-        }
-      : input,
-  )
-  const repairedByIngestionMaterial = {
-    ...v4Stale.material,
-    inputsDigest: Result.getOrThrow(technicalInputsDigest(repairedInputsByIngestion)),
-    inputRevisionSum: technicalInputRevisionSum(repairedInputsByIngestion),
-    values: {
-      ...v4Stale.material.values,
-      vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '99600000' },
-    },
+  const bar5 = fullSessionBars[5]!
+  const repairedBar5ByIngestion: IntradayBar = {
+    ...bar5,
+    ingestedAt: new Date(Date.parse(bar5.ingestedAt) + 5_000).toISOString(),
+    sourceOffset: '9005',
   }
-  const v4Repaired = Result.getOrThrow(
-    decodeTechnicalMarketFeature({
-      ...v4Stale,
-      material: repairedByIngestionMaterial,
-      featureId: Result.getOrThrow(canonicalHashV1Result(repairedByIngestionMaterial)),
-    }),
-  )
-
-  // Also test tie on ingestionTimeNanos broken solely by earlier-bar sourceOffset.
-  const repairedInputsByOffset = v3Feature.material.inputs.map((input, idx) =>
-    idx === 5 ? { ...input, sourceOffset: '9006', contentHash: sha256('repaired-bar-5-offset') } : input,
-  )
-  const repairedByOffsetMaterial = {
-    ...v4Stale.material,
-    inputsDigest: Result.getOrThrow(technicalInputsDigest(repairedInputsByOffset)),
-    inputRevisionSum: technicalInputRevisionSum(repairedInputsByOffset),
-    values: {
-      ...v4Stale.material.values,
-      vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '99700000' },
-    },
+  const repairedBar5ByOffset: IntradayBar = {
+    ...bar5,
+    sourceOffset: '9006',
   }
-  const v4RepairedByOffset = Result.getOrThrow(
-    decodeTechnicalMarketFeature({
-      ...v4Stale,
-      material: repairedByOffsetMaterial,
-      featureId: Result.getOrThrow(canonicalHashV1Result(repairedByOffsetMaterial)),
-    }),
-  )
 
-  for (const repaired of [v4Repaired, v4RepairedByOffset]) {
-    // 1. Repaired v4 incorporated first, then stale v4 arrives later at a higher Kafka offset/sequence.
-    const withRepaired = incorporateMarketRecord(initial(), record('0', repaired), universe, end + 2100)
+  const buildRepairedV4 = (repairedBar5: IntradayBar, vwapMicros: string) => {
+    const repairedInputs = v3Feature.material.inputs.map((input, idx) =>
+      idx === 5
+        ? {
+            ...input,
+            ingestionTimeNanos: String(BigInt(Date.parse(repairedBar5.ingestedAt)) * 1_000_000n),
+            sourceOffset: repairedBar5.sourceOffset,
+            contentHash: Result.getOrThrow(featureBarContentHash(repairedBar5)),
+          }
+        : input,
+    )
+    const repairedMaterial = {
+      ...v4Stale.material,
+      inputsDigest: Result.getOrThrow(technicalInputsDigest(repairedInputs)),
+      inputRevisionSum: technicalInputRevisionSum(repairedInputs),
+      values: {
+        ...v4Stale.material.values,
+        vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: vwapMicros },
+      },
+    }
+    return Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...v4Stale,
+        material: repairedMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(repairedMaterial)),
+      }),
+    )
+  }
+
+  const cases = [
+    { bar5: repairedBar5ByIngestion, repaired: buildRepairedV4(repairedBar5ByIngestion, '99600000') },
+    { bar5: repairedBar5ByOffset, repaired: buildRepairedV4(repairedBar5ByOffset, '99700000') },
+  ]
+
+  for (const { bar5: nextBar5, repaired } of cases) {
+    // 1. Repaired v4 + matching repaired raw bar 5 incorporated first, then stale v4 arrives at a higher sequence.
+    const withRepairedBar = incorporateRecordedMarketValue(initialFullSession(), nextBar5, universe, end + 2050)
+    const withRepaired = incorporateMarketRecord(withRepairedBar, record('0', repaired), universe, end + 2100)
     const afterLateStale = incorporateMarketRecord(withRepaired, record('1', v4Stale), universe, end + 2200)
     expect(afterLateStale.technicalRejections).toHaveLength(0)
-    expect(select(afterLateStale).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
+    expect(selectFullSession(afterLateStale).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
 
     // 2. Pre-constructed state where stale v4 sits at a strictly higher sequence alongside repaired v4.
     const retained = withRepaired.technicalFeatures.get('AAPL') ?? []
@@ -1060,7 +1187,7 @@ test('v4 earlier-bar same-count repair strictly dominates stale receipts arrivin
       sequence: withRepaired.sequence + 10,
       technicalFeatures: new Map(withRepaired.technicalFeatures).set('AAPL', [staleEntry, repairedEntry]),
     }
-    expect(select(reordered).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
+    expect(selectFullSession(reordered).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
 
     // 3. Mutable LiveStreamingProjection preserves identical dominance against late stale v4 and stale v3.
     const live = createLiveStreamingProjection('live-v4-earlier-repair', topic)

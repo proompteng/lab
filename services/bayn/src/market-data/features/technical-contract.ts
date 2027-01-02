@@ -457,32 +457,24 @@ export const technicalFeatureMatchesBars = (
         openAnchored === undefined ||
         maxGap === undefined ||
         barTraded === undefined ||
-        ordered.length === 0 ||
-        ordered.length > inputCount
+        (windowStartMs !== undefined && windowStartMs !== material.windowStartMs) ||
+        ordered.length !== inputCount
       )
         return false
-      if (
-        windowStartMs !== undefined &&
-        (!Number.isSafeInteger(windowStartMs) ||
-          windowStartMs % 60_000 !== 0 ||
-          windowStartMs < material.windowStartMs ||
-          windowStartMs >= material.windowEndMs)
-      )
-        return false
-      const effectiveStartMs = windowStartMs ?? material.windowStartMs
-      const effectiveStartNanos = BigInt(effectiveStartMs) * 1_000_000n
+      const sessionStartNanos = BigInt(material.windowStartMs) * 1_000_000n
       const windowEndNanos = BigInt(material.windowEndMs) * 1_000_000n
       const orderedTimes: bigint[] = []
-      let previousEvent = effectiveStartNanos - 60_000_000_000n
+      const sessionInputs: (typeof MarketFeatureInputSchema.Type)[] = []
+      let previousEvent = sessionStartNanos - 60_000_000_000n
       let observedMaxGap = 0
-      let windowSumIng = 0n
-      let windowSumPart = 0n
-      let windowSumOff = 0n
+      let sumIng = 0n
+      let sumPart = 0n
+      let sumOff = 0n
       for (const bar of ordered) {
         if (!barMatchesMaterialIdentity(bar, material, latestInput.sourceTopic)) return false
         const eventNanos = intradayInstantNanos(bar.eventAt)
         if (
-          eventNanos < effectiveStartNanos ||
+          eventNanos < sessionStartNanos ||
           eventNanos >= windowEndNanos ||
           eventNanos <= previousEvent ||
           eventNanos % 60_000_000_000n !== 0n
@@ -493,70 +485,45 @@ export const technicalFeatureMatchesBars = (
           if (gapMinutes > maxGap) return false
           if (gapMinutes > observedMaxGap) observedMaxGap = gapMinutes
         }
-        windowSumIng += intradayInstantNanos(bar.ingestedAt)
-        windowSumPart += BigInt(bar.sourcePartition)
-        windowSumOff += BigInt(bar.sourceOffset)
+        const ingestedNanos = intradayInstantNanos(bar.ingestedAt)
+        sumIng += ingestedNanos
+        sumPart += BigInt(bar.sourcePartition)
+        sumOff += BigInt(bar.sourceOffset)
         orderedTimes.push(eventNanos)
+        sessionInputs.push({
+          eventTimeNanos: String(eventNanos),
+          ingestionTimeNanos: String(ingestedNanos),
+          sourceTopic: bar.sourceTopic,
+          sourcePartition: bar.sourcePartition,
+          sourceOffset: bar.sourceOffset,
+          contentHash: yield* featureBarContentHash(bar),
+        })
         previousEvent = eventNanos
       }
       const lastBar = ordered.at(-1)
+      const lastComputed = sessionInputs.at(-1)
       if (
         lastBar === undefined ||
-        latestInput.eventTimeNanos !== String(intradayInstantNanos(lastBar.eventAt)) ||
-        latestInput.ingestionTimeNanos !== String(intradayInstantNanos(lastBar.ingestedAt)) ||
-        latestInput.sourcePartition !== lastBar.sourcePartition ||
-        latestInput.sourceOffset !== lastBar.sourceOffset ||
-        latestInput.contentHash !== (yield* featureBarContentHash(lastBar)) ||
+        lastComputed === undefined ||
+        latestInput.eventTimeNanos !== lastComputed.eventTimeNanos ||
+        latestInput.ingestionTimeNanos !== lastComputed.ingestionTimeNanos ||
+        latestInput.sourcePartition !== lastComputed.sourcePartition ||
+        latestInput.sourceOffset !== lastComputed.sourceOffset ||
+        latestInput.contentHash !== lastComputed.contentHash ||
         lastBar.volume > 0 !== barTraded
       )
         return false
-      const barsSuffix = contiguousSuffixCount(orderedTimes)
-      if (windowStartMs !== undefined) {
-        const priorMinutes = (windowStartMs - material.windowStartMs) / 60_000
-        const windowMinutes = (material.windowEndMs - windowStartMs) / 60_000
-        if (inputCount - ordered.length > priorMinutes) return false
-        if (barsSuffix !== Math.min(suffixCount, windowMinutes)) return false
-        if (windowStartMs === material.windowStartMs) {
-          if (ordered.length !== inputCount) return false
-          if (openAnchored !== (orderedTimes[0] === effectiveStartNanos)) return false
-          if (observedMaxGap !== maxGap) return false
-        }
-      } else {
-        const firstBarMs = Number(orderedTimes[0]! / 1_000_000n)
-        const priorMinutes = (firstBarMs - material.windowStartMs) / 60_000
-        const spanMinutes = (material.windowEndMs - firstBarMs) / 60_000
-        if (inputCount - ordered.length > priorMinutes) return false
-        if (barsSuffix !== Math.min(suffixCount, spanMinutes)) return false
-      }
-      const [sumIng, sumPart, sumOff] = parsedRevSum
-      if (ordered.length === inputCount) {
-        if (observedMaxGap !== maxGap) return false
-        if (openAnchored !== (orderedTimes[0] === BigInt(material.windowStartMs) * 1_000_000n)) return false
-        if (windowSumIng !== sumIng || windowSumPart !== sumPart || windowSumOff !== sumOff) return false
-        const sessionInputs: (typeof MarketFeatureInputSchema.Type)[] = []
-        for (const bar of ordered) {
-          sessionInputs.push({
-            eventTimeNanos: String(intradayInstantNanos(bar.eventAt)),
-            ingestionTimeNanos: String(intradayInstantNanos(bar.ingestedAt)),
-            sourceTopic: bar.sourceTopic,
-            sourcePartition: bar.sourcePartition,
-            sourceOffset: bar.sourceOffset,
-            contentHash: yield* featureBarContentHash(bar),
-          })
-        }
-        if ((yield* technicalInputsDigest(sessionInputs)) !== inputsDigest) return false
-      } else {
-        const priorCount = BigInt(inputCount - ordered.length)
-        const minPriorIng = BigInt(material.windowStartMs + 60_000 - marketFeatureClockSkewAllowanceMs) * 1_000_000n
-        const maxPriorIng = BigInt(feature.computedAtMs + marketFeatureClockSkewAllowanceMs) * 1_000_000n + 999_999n
-        if (
-          sumIng < windowSumIng + priorCount * minPriorIng ||
-          sumIng > windowSumIng + priorCount * maxPriorIng ||
-          sumPart < windowSumPart ||
-          sumOff < windowSumOff
-        )
-          return false
-      }
+      const [expectedSumIng, expectedSumPart, expectedSumOff] = parsedRevSum
+      if (
+        contiguousSuffixCount(orderedTimes) !== suffixCount ||
+        observedMaxGap !== maxGap ||
+        openAnchored !== (orderedTimes[0] === sessionStartNanos) ||
+        sumIng !== expectedSumIng ||
+        sumPart !== expectedSumPart ||
+        sumOff !== expectedSumOff ||
+        (yield* technicalInputsDigest(sessionInputs)) !== inputsDigest
+      )
+        return false
       return true
     }
     if (ordered.length === 0 || ordered.length > material.inputs.length) return false
