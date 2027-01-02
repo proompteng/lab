@@ -530,18 +530,24 @@ export const isUnrecoverableTigerBeetleClientError = (cause: unknown): boolean =
   return false
 }
 
+export const tigerBeetleConsecutiveTimeoutRotationThreshold = 3
+
 const tigerBeetleRequest = <A>(
   getClient: Effect.Effect<TigerBeetleClient, OperationalError>,
   invalidateClient: (active: TigerBeetleClient, trigger: string) => Effect.Effect<void>,
+  recordSuccess: (active: TigerBeetleClient) => Effect.Effect<void>,
+  onAcquire: (active: TigerBeetleClient) => void,
   operation: string,
   execute: (active: TigerBeetleClient) => Promise<A>,
 ): Effect.Effect<A, OperationalError> =>
   getClient.pipe(
-    Effect.flatMap((active) =>
-      Effect.tryPromise({
+    Effect.flatMap((active) => {
+      onAcquire(active)
+      return Effect.tryPromise({
         try: () => execute(active),
         catch: (cause) => new TigerBeetleTransportError(operation, `TigerBeetle ${operation} failed`, cause),
       }).pipe(
+        Effect.tap(() => recordSuccess(active)),
         // Keep the shared VSR session intact across single-request timeouts and fiber cancellation;
         // destroy and replace only when the native client reports an unrecoverable failure.
         Effect.tapError((error) =>
@@ -549,8 +555,8 @@ const tigerBeetleRequest = <A>(
             ? invalidateClient(active, `failed:${operation}`)
             : Effect.void,
         ),
-      ),
-    ),
+      )
+    }),
     withObservedStage('bayn.tigerbeetle.request', { dependency: 'tigerbeetle', operation }),
     Effect.annotateLogs({ operation }),
   )
@@ -561,8 +567,10 @@ export const makeTigerBeetleRequestClient = (
 ) =>
   Effect.gen(function* () {
     let generation = 0
+    const consecutiveTimeoutsByClient = new WeakMap<TigerBeetleClient, number>()
     const acquireClient = Effect.acquireRelease(connectTigerBeetleClient(config, dependencies), (active) => {
       generation += 1
+      consecutiveTimeoutsByClient.delete(active)
       return closeTigerBeetleClient(active)
     })
     const clients = yield* ScopedRef.fromAcquire(acquireClient.pipe(Effect.map(Option.some)))
@@ -570,20 +578,52 @@ export const makeTigerBeetleRequestClient = (
     const getClient = getTigerBeetleClient(clients, clientState, acquireClient)
     const invalidateClient = (active: TigerBeetleClient, trigger: string) =>
       invalidateTigerBeetleClient(clients, clientState, active, trigger)
+    const recordSuccess = (active: TigerBeetleClient) =>
+      Effect.sync(() => {
+        consecutiveTimeoutsByClient.delete(active)
+      })
+    const recordTransportTimeout = (active: TigerBeetleClient, operation: string) =>
+      Effect.suspend(() => {
+        const streak = (consecutiveTimeoutsByClient.get(active) ?? 0) + 1
+        if (streak >= tigerBeetleConsecutiveTimeoutRotationThreshold) {
+          consecutiveTimeoutsByClient.delete(active)
+          // Native tb_client holds static Pod IPs from initial DNS resolution; rotate after consecutive
+          // transport timeouts without an intervening success so the next request re-resolves headless DNS.
+          return invalidateClient(active, `consecutive-timeouts:${operation}`)
+        }
+        consecutiveTimeoutsByClient.set(active, streak)
+        return Effect.void
+      })
     const client: TigerBeetleRequestClient = {
       request: <A>(operation: string, execute: (active: TigerBeetleClient) => Promise<A>) =>
-        tigerBeetleRequest(getClient, invalidateClient, operation, execute).pipe(
-          operationTimeoutOrElse({
-            duration: config.operationTimeoutMs,
-            orElse: () =>
-              Effect.fail(
-                new TigerBeetleTransportError(
-                  operation,
-                  `TigerBeetle ${operation} timed out after ${config.operationTimeoutMs}ms`,
+        Effect.suspend(() => {
+          let observedClient: TigerBeetleClient | undefined
+          return tigerBeetleRequest(
+            getClient,
+            invalidateClient,
+            recordSuccess,
+            (active) => {
+              observedClient = active
+            },
+            operation,
+            execute,
+          ).pipe(
+            operationTimeoutOrElse({
+              duration: config.operationTimeoutMs,
+              orElse: () =>
+                (observedClient !== undefined ? recordTransportTimeout(observedClient, operation) : Effect.void).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new TigerBeetleTransportError(
+                        operation,
+                        `TigerBeetle ${operation} timed out after ${config.operationTimeoutMs}ms`,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-          }),
-        ),
+            }),
+          )
+        }),
     }
     return { ...client, generation: () => generation }
   })

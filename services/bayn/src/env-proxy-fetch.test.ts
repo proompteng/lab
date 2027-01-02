@@ -8,11 +8,11 @@ import { FetchHttpClient } from 'effect/http'
 import { envProxyAgentOptions, envProxyFetchLayer } from './env-proxy-fetch'
 
 describe('envProxyFetchLayer hardening (#18028)', () => {
-  test('configures allowH2 false, 4500ms connectTimeout and headersTimeout, and bounded CONNECT clientFactory', () => {
+  test('configures allowH2 false, 4500ms connectTimeout, omits top-level headersTimeout, and bounds CONNECT clientFactory', () => {
     const options = envProxyAgentOptions()
     expect(options.allowH2).toBe(false)
     expect(options.connectTimeout).toBe(4_500)
-    expect(options.headersTimeout).toBe(4_500)
+    expect(options.headersTimeout).toBeUndefined()
     expect(options.keepAliveTimeout).toBe(65_000)
     expect(options.keepAliveMaxTimeout).toBe(120_000)
     expect(options.connections).toBe(8)
@@ -26,7 +26,7 @@ describe('envProxyFetchLayer hardening (#18028)', () => {
     expect(resolved).toBe(globalThis.fetch)
   })
 
-  test('bounds stalled HTTPS CONNECT and direct headers at 4500ms and allows parallel HTTP/1.1 tunnels in Node 24', async () => {
+  test('bounds stalled HTTPS CONNECT at 4500ms without capping slow direct NO_PROXY responses in Node 24', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'bayn-env-proxy-node-'))
     try {
       await symlink(join(import.meta.dir, '../node_modules'), join(directory, 'node_modules'), 'dir')
@@ -45,7 +45,7 @@ const main = async () => {
   const options = envProxyAgentOptions()
   assert.equal(options.allowH2, false)
   assert.equal(options.connectTimeout, 4_500)
-  assert.equal(options.headersTimeout, 4_500)
+  assert.equal(options.headersTimeout, undefined)
   assert.equal(typeof options.clientFactory, 'function')
 
   // 1) Stalled HTTPS CONNECT must fail near 4500ms instead of hanging for Undici's 300s default.
@@ -62,9 +62,11 @@ const main = async () => {
     proxy.listen(0, '127.0.0.1', resolve)
   })
 
-  // 2) Direct NO_PROXY HTTP request must succeed over the same EnvHttpProxyAgent dispatcher.
+  // 2) Slow direct NO_PROXY HTTP response (> 4500ms headers delay) must NOT be aborted by a top-level headersTimeout.
   const directServer = createServer((_request, response) => {
-    response.writeHead(200, { 'content-type': 'text/plain' }).end('direct-ok')
+    setTimeout(() => {
+      response.writeHead(200, { 'content-type': 'text/plain' }).end('direct-slow-ok')
+    }, 4_800)
   })
   await new Promise<void>((resolve, reject) => {
     directServer.once('error', reject)
@@ -87,32 +89,34 @@ const main = async () => {
           const wrappedFetch = yield* FetchHttpClient.Fetch
           assert.notEqual(wrappedFetch, globalThis.fetch)
 
-          const directBody = yield* Effect.promise(async () => {
-            const response = await wrappedFetch(\`http://127.0.0.1:\${directAddress.port}/health\`)
-            assert.equal(response.status, 200)
-            return response.text()
-          })
-
-          const startedAt = Date.now()
-          const failed = yield* Effect.promise(async () => {
-            try {
-              await wrappedFetch('https://stalled-connect.example.invalid/ping')
-              return false
-            } catch {
-              return true
-            }
-          })
-          const elapsedMs = Date.now() - startedAt
-          return { directBody, failed, elapsedMs }
+          const [directBody, connectOutcome] = yield* Effect.promise(() =>
+            Promise.all([
+              (async () => {
+                const response = await wrappedFetch(\`http://127.0.0.1:\${directAddress.port}/slow-query\`)
+                assert.equal(response.status, 200)
+                return response.text()
+              })(),
+              (async () => {
+                const startedAt = Date.now()
+                try {
+                  await wrappedFetch('https://stalled-connect.example.invalid/ping')
+                  return { failed: false, elapsedMs: Date.now() - startedAt }
+                } catch {
+                  return { failed: true, elapsedMs: Date.now() - startedAt }
+                }
+              })(),
+            ]),
+          )
+          return { directBody, ...connectOutcome }
         }).pipe(Effect.provide(envProxyFetchLayer)),
       ),
     )
 
-    assert.equal(outcome.directBody, 'direct-ok')
+    assert.equal(outcome.directBody, 'direct-slow-ok')
     assert.equal(outcome.failed, true)
     assert.equal(connectCount, 1)
     assert(outcome.elapsedMs >= 4_000 && outcome.elapsedMs < 7_500, \`expected CONNECT timeout near 4500ms, got \${outcome.elapsedMs}ms\`)
-    process.stdout.write(JSON.stringify({ status: 'OK', connectCount, elapsedMs: outcome.elapsedMs }))
+    process.stdout.write(JSON.stringify({ status: 'OK', directBody: outcome.directBody, connectCount, elapsedMs: outcome.elapsedMs }))
   } finally {
     for (const socket of stalledSockets) socket.destroy()
     await Promise.all([
@@ -149,8 +153,14 @@ main().catch((error) => {
           new Response(child.stderr).text(),
         ])
         expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
-        const parsed = JSON.parse(stdout) as { status: string; connectCount: number; elapsedMs: number }
+        const parsed = JSON.parse(stdout) as {
+          status: string
+          directBody: string
+          connectCount: number
+          elapsedMs: number
+        }
         expect(parsed.status).toBe('OK')
+        expect(parsed.directBody).toBe('direct-slow-ok')
         expect(parsed.connectCount).toBe(1)
         expect(parsed.elapsedMs).toBeGreaterThanOrEqual(4_000)
         expect(parsed.elapsedMs).toBeLessThan(7_500)

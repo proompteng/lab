@@ -10,6 +10,7 @@ import {
   ReplicaAddressOperationalError,
   replicaQuorumSize,
   resolveReplicaAddresses,
+  tigerBeetleConsecutiveTimeoutRotationThreshold,
   TigerBeetleTransportError,
   type TigerBeetleClient,
 } from './tigerbeetle-client'
@@ -273,6 +274,95 @@ describe('TigerBeetle request client lifecycle', () => {
           expect(seenReplicaLists).toEqual([
             ['10.244.0.1:3000', '10.244.0.2:3000', '10.244.0.3:3000'],
             ['10.244.0.1:3000', '10.244.0.3:3000'],
+          ])
+        }),
+      ),
+    )
+
+    expect(closeCounts).toEqual([1, 1])
+  })
+
+  test('rotates a wedged client after 3 consecutive transport timeouts and resets the streak on any intervening success', async () => {
+    expect(tigerBeetleConsecutiveTimeoutRotationThreshold).toBe(3)
+    const closeCounts = [0, 0]
+    const seenReplicaLists: Array<Array<string | number>> = []
+    let resolvePass = 0
+    const wedgedClient = makeMockClient({
+      lookupAccounts: async (ids) => {
+        if (ids[0] === 99n) return []
+        return await new Promise<never>(() => {})
+      },
+      destroy: () => {
+        closeCounts[0] += 1
+      },
+    })
+    const rotatedClient = makeMockClient({
+      lookupAccounts: async () => [],
+      destroy: () => {
+        closeCounts[1] += 1
+      },
+    })
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const tb = yield* makeTigerBeetleRequestClient(
+            {
+              ...fixtureConfig,
+              operationTimeoutMs: 25,
+              tigerBeetle: {
+                ...fixtureConfig.tigerBeetle,
+                replicaAddresses: ['ledger-0.test:3000', 'ledger-1.test:3000', 'ledger-2.test:3000'],
+              },
+            },
+            {
+              createClient: (options) => {
+                seenReplicaLists.push([...options.replica_addresses])
+                return seenReplicaLists.length === 1 ? wedgedClient : rotatedClient
+              },
+              resolveReplicaAddresses: (addresses) => {
+                resolvePass += 1
+                // After Pod IP rotation, second DNS pass returns fresh Pod IPs.
+                const subnet = resolvePass === 1 ? '10.244.1' : '10.244.2'
+                return resolveReplicaAddresses(addresses, (hostname) => {
+                  const octet = hostname === 'ledger-0.test' ? 1 : hostname === 'ledger-1.test' ? 2 : 3
+                  return Effect.succeed([`${subnet}.${octet}`])
+                })
+              },
+            },
+          )
+
+          // Two transport timeouts keep the same client alive.
+          yield* Effect.flip(tb.request('timeout-1', (active) => active.lookupAccounts([1n])))
+          yield* Effect.flip(tb.request('timeout-2', (active) => active.lookupAccounts([1n])))
+          expect(closeCounts).toEqual([0, 0])
+          expect(tb.generation()).toBe(0)
+
+          // An intervening success resets the consecutive timeout streak back to 0.
+          expect(yield* tb.request('healthy-reset', (active) => active.lookupAccounts([99n]))).toEqual([])
+
+          // Two more transport timeouts + a caller interruption still do NOT rotate because streak is 2 (< 3).
+          yield* Effect.flip(tb.request('timeout-after-reset-1', (active) => active.lookupAccounts([1n])))
+          yield* Effect.flip(tb.request('timeout-after-reset-2', (active) => active.lookupAccounts([1n])))
+          const callerCancelled = yield* tb
+            .request('caller-interrupt', (active) => active.lookupAccounts([1n]))
+            .pipe(Effect.timeout(5), Effect.result)
+          expect(callerCancelled._tag).toBe('Failure')
+          expect(closeCounts).toEqual([0, 0])
+          expect(tb.generation()).toBe(0)
+
+          // The 3rd consecutive transport timeout rotates the wedged client and defers fresh DNS resolution.
+          yield* Effect.flip(tb.request('timeout-after-reset-3', (active) => active.lookupAccounts([1n])))
+          expect(closeCounts).toEqual([1, 0])
+          expect(tb.generation()).toBe(1)
+          expect(seenReplicaLists).toHaveLength(1)
+
+          // Next request re-resolves headless DNS and connects to the rotated Pod IPs.
+          expect(yield* tb.request('post-rotation-read', (active) => active.lookupAccounts([1n]))).toEqual([])
+          expect(resolvePass).toBe(2)
+          expect(seenReplicaLists).toEqual([
+            ['10.244.1.1:3000', '10.244.1.2:3000', '10.244.1.3:3000'],
+            ['10.244.2.1:3000', '10.244.2.2:3000', '10.244.2.3:3000'],
           ])
         }),
       ),

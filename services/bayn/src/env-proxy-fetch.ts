@@ -3,21 +3,23 @@ import { Effect, Layer } from 'effect'
 import { FetchHttpClient } from 'effect/http'
 
 const envProxyConnectTimeoutMs = 4_500
+const envProxyConnections = 8
 
 export const envProxyAgentOptions = (): EnvHttpProxyAgent.Options => ({
   // Keep tunnels warm across the one-minute bar cadence, with a bounded upstream burst.
   keepAliveTimeout: 65_000,
   keepAliveMaxTimeout: 120_000,
-  connections: 8,
+  connections: envProxyConnections,
   // Skip Undici's HTTP/2 protocol probe gate so concurrent tunnels open in parallel on cold pools.
   allowH2: false,
   // Exceeds Squid's 4s connect_timeout so real 503 responses arrive before the client aborts.
   connectTimeout: envProxyConnectTimeoutMs,
-  // Bound stalled HTTP response headers and CONNECT handshakes instead of Undici's 300s default.
-  headersTimeout: envProxyConnectTimeoutMs,
+  // Bound stalled HTTP CONNECT handshakes without capping slow post-CONNECT or direct NO_PROXY responses.
   clientFactory: (origin, opts) =>
     new Pool(origin, {
       ...opts,
+      allowH2: false,
+      connections: envProxyConnections,
       headersTimeout: envProxyConnectTimeoutMs,
       bodyTimeout: envProxyConnectTimeoutMs,
     }),

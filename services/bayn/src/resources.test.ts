@@ -630,4 +630,50 @@ describe('Bayn resource lifecycle', () => {
       expect(replacementError.message).toContain('replacement unavailable')
     },
   )
+
+  test('rotates a wedged TigerBeetle client after 3 consecutive transport timeouts and re-resolves headless DNS', async () => {
+    const closeCounts = [0, 0]
+    let resolveCalls = 0
+    const wedgedClient = makeTigerBeetleClient({
+      lookupAccounts: () => new Promise<never>(() => {}),
+      destroy: () => void (closeCounts[0] += 1),
+    })
+    const rotatedClient = makeTigerBeetleClient({
+      lookupAccounts: async () => [],
+      destroy: () => void (closeCounts[1] += 1),
+    })
+    let clientAcquisitions = 0
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const journal = yield* Journal
+          yield* Effect.flip(journal.check)
+          yield* Effect.flip(journal.check)
+          expect(closeCounts).toEqual([0, 0])
+          expect(clientAcquisitions).toBe(1)
+
+          yield* Effect.flip(journal.check)
+          expect(closeCounts).toEqual([1, 0])
+          expect(clientAcquisitions).toBe(1)
+
+          yield* journal.check
+          expect(clientAcquisitions).toBe(2)
+          expect(resolveCalls).toBe(2)
+        }).pipe(
+          Effect.provide(
+            JournalLive(
+              { ...config, operationTimeoutMs: 5 },
+              {
+                createClient: () => (++clientAcquisitions === 1 ? wedgedClient : rotatedClient),
+                resolveReplicaAddresses: () => Effect.sync(() => [`10.0.0.${++resolveCalls}:3000`]),
+              },
+            ),
+          ),
+        ),
+      ),
+    )
+
+    expect(closeCounts).toEqual([1, 1])
+  })
 })
