@@ -225,7 +225,7 @@ const decodeOptionalVisibleSessionVwap = (
   chartBars: readonly VisualBar[] | undefined,
 ): Result.Result<readonly number[] | undefined, JevContractError> => {
   if (raw === undefined) return Result.succeed(undefined)
-  if (!Array.isArray(raw) || raw.length > 120 || (chartBars !== undefined && raw.length !== chartBars.length)) {
+  if (!Array.isArray(raw) || raw.length > 120 || chartBars === undefined || raw.length !== chartBars.length) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB visibleSessionVwap payload' }))
   }
   const series: number[] = []
@@ -793,7 +793,7 @@ export const createOpeningRangeBreakoutSetup = (
         openedAt: input.openedAt,
         fillPriceMicros: input.fillPriceMicros,
         ...(isPositiveDecimalString(rawStopPriceMicros) ? { stopPriceMicros: rawStopPriceMicros } : {}),
-        stopDistanceBps: isFiniteNumber(rawStopDistanceBps) ? rawStopDistanceBps : params.protectiveStopBps,
+        ...(isFiniteNumber(rawStopDistanceBps) ? { stopDistanceBps: rawStopDistanceBps } : {}),
         maximumHoldExitAt: input.maximumHoldExitAt,
         maximumQuoteAgeMs: input.maximumQuoteAgeMs,
         decisionDelaySeconds: input.decisionDelaySeconds,

@@ -922,6 +922,8 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       direction: 'LONG',
       openedAt: readyAt,
       fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
       maximumHoldExitAt: longFacts.maximumHoldExitAt,
       maximumQuoteAgeMs: 5_000,
       decisionDelaySeconds: 1,
@@ -1721,6 +1723,206 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
     }
     for (const requiredEvidenceField of ['chart', 'opening_range', 'position', 'vwap', 'order_flow', 'rvol']) {
       expect(exitInspected.has(requiredEvidenceField)).toBe(true)
+    }
+
+    // 7. Regression: omitted or wrong-side stopPriceMicros on MANAGE facts NEVER synthesizes a stop or exact-stop legend.
+    const { stopPriceMicros: _omittedStop, ...manageWithoutStop } = manageFacts
+    const omittedStopBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(manageWithoutStop))
+    expect(omittedStopBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in omittedStopBuilt.state).toBe(false)
+    expect(omittedStopBuilt.request.assets).toBeUndefined()
+    expect(omittedStopBuilt.body).not.toContain('exact protective stop')
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(omittedStopBuilt.request, 'AAPL'))).toBe(true)
+    const omittedStopIssues: SingleStageJaggednessLintIssue[] = []
+    checkSingleStageStateValue(omittedStopBuilt.state, '$.state', omittedStopIssues, new Set())
+    expect(omittedStopIssues).toEqual([])
+
+    const wrongSideStopFacts: OpeningRangeManagementFacts = {
+      ...manageFacts,
+      // LONG stop above fillPriceMicros ('101410000') is invalid and must NOT be replaced by a fabricated fallback.
+      stopPriceMicros: '103000000',
+    }
+    const wrongSideStopBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(wrongSideStopFacts))
+    expect(wrongSideStopBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in wrongSideStopBuilt.state).toBe(false)
+    expect(wrongSideStopBuilt.request.assets).toBeUndefined()
+    expect(wrongSideStopBuilt.body).not.toContain('exact protective stop')
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(wrongSideStopBuilt.request, 'AAPL'))).toBe(true)
+
+    // 8. Regression: explicit future-bar lookahead (eventAt >= windowEndAt OR availableAt > observedAt)
+    //    is strictly excluded from chartBars, visibleSessionVwap, vwapEvidence, orderFlowEvidence, and rvolEvidence.
+    const futureEventBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 17),
+      ingestedAt: minuteIso(regularSession.openAt, 18, 200),
+      availableAt: minuteIso(regularSession.openAt, 17, 500),
+      channel: 'bars',
+      final: true,
+      open: 150.0,
+      high: 160.0,
+      low: 149.0,
+      close: 159.0,
+      volume: 9_000_000,
+      sourceOffset: '9001',
+    }
+    const futureAvailableRevision: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 16),
+      ingestedAt: minuteIso(regularSession.openAt, 17, 5_000),
+      availableAt: minuteIso(regularSession.openAt, 17, 5_000),
+      channel: 'updatedBars',
+      final: true,
+      open: 101.25,
+      high: 120.0,
+      low: 90.0,
+      close: 118.0,
+      volume: 8_000_000,
+      sourceOffset: '9002',
+    }
+    const withLookaheadRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: [...longBars, futureEventBar, futureAvailableRevision],
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(withLookaheadRes.kind).toBe('PROPOSAL')
+    if (withLookaheadRes.kind === 'PROPOSAL') {
+      const lookaheadFacts = withLookaheadRes.proposals[0]!.facts
+      expect(lookaheadFacts.chartBars).toEqual(longFacts.chartBars)
+      expect(lookaheadFacts.visibleSessionVwap).toEqual(longFacts.visibleSessionVwap)
+      expect(lookaheadFacts.vwapEvidence).toEqual(longFacts.vwapEvidence)
+      expect(lookaheadFacts.orderFlowEvidence).toEqual(longFacts.orderFlowEvidence)
+      expect(lookaheadFacts.rvolEvidence).toEqual(longFacts.rvolEvidence)
+    }
+
+    // 9. Regression: zero-volume baseline (rvolTier === 'UNAVAILABLE') emits volume_bucket: 'UNAVAILABLE'.
+    const zeroVolBars = longBars.map((bar, idx) => (idx < 15 ? { ...bar, volume: 0 } : bar))
+    const zeroVolRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: zeroVolBars,
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(zeroVolRes.kind).toBe('PROPOSAL')
+    if (zeroVolRes.kind === 'PROPOSAL') {
+      const zeroVolFacts = zeroVolRes.proposals[0]!.facts
+      expect(zeroVolFacts.rvolEvidence?.rvolTier).toBe('UNAVAILABLE')
+      expect(zeroVolFacts.rvolEvidence?.relativeVolumeRatio).toBeNull()
+      const zeroVolBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(zeroVolFacts))
+      expect(zeroVolBuilt.state['rvol']).toEqual({
+        tier: 'UNAVAILABLE',
+        volume_bucket: 'UNAVAILABLE',
+      })
+    }
+
+    // 10. Regression: malformed OHLC bar (high < close) and non-minute-aligned bar are excluded
+    //     from BOTH chartBars and cumulative sessionVwap (preventing candle/VWAP divergence).
+    const cleanBarsWithGap = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: [100.5, 101.25, 101.4],
+      skipMinutes: [15],
+    })
+    const evalAt18 = minuteIso(regularSession.openAt, 18, 1_000)
+    const cleanGapRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: evalAt18,
+        bars: cleanBarsWithGap,
+        latestQuotes: { AAPL: freshQuote('AAPL', evalAt18, 101.39, 101.41) },
+      }),
+    )
+    expect(cleanGapRes.kind).toBe('PROPOSAL')
+    const corruptOhlcBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 15),
+      ingestedAt: minuteIso(regularSession.openAt, 16, 200),
+      availableAt: minuteIso(regularSession.openAt, 16, 200),
+      channel: 'bars',
+      final: true,
+      open: 100.5,
+      high: 100.6, // malformed: high < close
+      low: 100.4,
+      close: 199.0,
+      volume: 5_000_000,
+      sourceOffset: '9003',
+    }
+    const misalignedBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 15, 30_000),
+      ingestedAt: minuteIso(regularSession.openAt, 16, 30_200),
+      availableAt: minuteIso(regularSession.openAt, 16, 30_200),
+      channel: 'bars',
+      final: true,
+      open: 180.0,
+      high: 181.0,
+      low: 179.0,
+      close: 180.5,
+      volume: 5_000_000,
+      sourceOffset: '9004',
+    }
+    const withCorruptRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: evalAt18,
+        bars: [...cleanBarsWithGap, corruptOhlcBar, misalignedBar],
+        latestQuotes: { AAPL: freshQuote('AAPL', evalAt18, 101.39, 101.41) },
+      }),
+    )
+    expect(withCorruptRes.kind).toBe('PROPOSAL')
+    if (cleanGapRes.kind === 'PROPOSAL' && withCorruptRes.kind === 'PROPOSAL') {
+      expect(withCorruptRes.proposals[0]!.facts.chartBars).toEqual(cleanGapRes.proposals[0]!.facts.chartBars)
+      expect(withCorruptRes.proposals[0]!.facts.visibleSessionVwap).toEqual(
+        cleanGapRes.proposals[0]!.facts.visibleSessionVwap,
+      )
+      expect(withCorruptRes.proposals[0]!.facts.vwapEvidence).toEqual(cleanGapRes.proposals[0]!.facts.vwapEvidence)
+    }
+
+    // 11. Regression: decodeEntryFacts / decodeManagementFacts rejects non-empty visibleSessionVwap when chartBars is omitted,
+    //     and late-session MANAGE (>135m) uses accurate checkpoint lookback legend wording.
+    const serializedEntryWithoutBars = JSON.parse(JSON.stringify(proposedLeg!.entryFacts)) as Record<string, unknown>
+    delete serializedEntryWithoutBars['chartBars']
+    expect(Result.isFailure(openingRangeBreakoutSetup.workflow!.decodeEntryFacts(serializedEntryWithoutBars))).toBe(
+      true,
+    )
+
+    const serializedManageWithoutBars = JSON.parse(JSON.stringify(manageFacts)) as Record<string, unknown>
+    delete serializedManageWithoutBars['chartBars']
+    expect(
+      Result.isFailure(openingRangeBreakoutSetup.workflow!.decodeManagementFacts(serializedManageWithoutBars)),
+    ).toBe(true)
+
+    const lateManageAt = minuteIso(regularSession.openAt, 155, 1_000)
+    const lateManageCloses = [...Array.from({ length: 139 }, () => 101.4), 100.5]
+    const lateManageCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: minuteIso(regularSession.openAt, 200),
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: lateManageAt,
+      calendar: regularCalendar,
+      bars: buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: lateManageCloses }),
+      quote: freshQuote('AAPL', lateManageAt, 100.49, 100.51),
+    })
+    expect(lateManageCheckpoint.kind).toBe('CHECKPOINT')
+    if (lateManageCheckpoint.kind === 'CHECKPOINT') {
+      const lateManageBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(lateManageCheckpoint.facts))
+      const lateManageLegend = lateManageBuilt.state['legend'] as Record<string, string>
+      expect(lateManageLegend['blue_shaded_band']).toContain('latest checkpoint lookback candle span')
+      expect(lateManageLegend['blue_shaded_band']).not.toContain('recent breakout confirmation')
     }
   })
 })

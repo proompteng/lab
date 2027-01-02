@@ -389,7 +389,8 @@ const presentRvolBlock = (
   fallbackBucket?: OpeningRangeEntryFacts['volumeRatioBucket'],
 ) => {
   const tier = rvol === undefined || rvol.rvolTier === 'UNAVAILABLE' ? 'UNAVAILABLE' : rvol.rvolTier.toLowerCase()
-  const bucketSource = rvol !== undefined && rvol.rvolTier !== 'UNAVAILABLE' ? rvol.volumeRatioBucket : fallbackBucket
+  const bucketSource =
+    rvol !== undefined ? (rvol.rvolTier === 'UNAVAILABLE' ? undefined : rvol.volumeRatioBucket) : fallbackBucket
   const volumeBucket =
     bucketSource === undefined
       ? 'UNAVAILABLE'
@@ -454,7 +455,11 @@ const buildOrbChartLegend = (
     purpose === 'ENTRY'
       ? 'right margin arrow showing breakout direction'
       : 'right margin arrow showing held breakout direction'
-  const bandLabel = highlightsOpeningRange ? 'frozen opening range candle span' : 'recent breakout confirmation span'
+  const bandLabel = highlightsOpeningRange
+    ? 'frozen opening range candle span'
+    : purpose === 'ENTRY'
+      ? 'recent breakout confirmation candle span'
+      : 'latest checkpoint lookback candle span'
   if (projection.bracketPanel === undefined) {
     return freezeEvidence({
       blue_dashed_line: refLabel,
@@ -501,17 +506,14 @@ const renderOrbChartFromWindow = (input: {
   if (bars === undefined || bars.length === 0) return null
   if (!Number.isFinite(input.referencePrice) || input.referencePrice <= 0) return null
   if (!Number.isFinite(input.stopPrice) || input.stopPrice <= 0) return null
+  if (!Number.isFinite(input.stopBps) || input.stopBps <= 0) return null
+  const stopOrderValid =
+    input.direction === 'LONG' ? input.stopPrice < input.referencePrice : input.stopPrice > input.referencePrice
+  if (!stopOrderValid) return null
   const clampedStopBps = Math.max(
     XENON_CHART_MIN_STOP_BPS,
     Math.min(XENON_CHART_MAX_STOP_BPS, Math.round(input.stopBps)),
   )
-  const stopOrderValid =
-    input.direction === 'LONG' ? input.stopPrice < input.referencePrice : input.stopPrice > input.referencePrice
-  const effectiveStopPrice = stopOrderValid
-    ? input.stopPrice
-    : input.direction === 'LONG'
-      ? input.referencePrice * (1 - clampedStopBps / 10_000)
-      : input.referencePrice * (1 + clampedStopBps / 10_000)
   const favorableExcursionPrice = computeXenonBoundedExcursionPrice(
     input.referencePrice,
     input.direction,
@@ -531,7 +533,7 @@ const renderOrbChartFromWindow = (input: {
       ? { vwapSeries: input.vwapSeries }
       : {}),
     direction: input.direction,
-    stopPrice: effectiveStopPrice,
+    stopPrice: input.stopPrice,
     stopBps: clampedStopBps,
     lookbackStartIndex: startIndex,
     lookbackEndIndex: endIndex,
@@ -569,36 +571,29 @@ const renderOpeningRangeEntryChart = (facts: OpeningRangeEntryFacts): RenderedOr
 }
 
 const renderOpeningRangeManagementChart = (facts: OpeningRangeManagementFacts): RenderedOrbChartAsset | null => {
-  const referencePrice =
-    facts.fillPriceMicros !== undefined && POSITIVE_DECIMAL_PATTERN.test(facts.fillPriceMicros)
-      ? Number(BigInt(facts.fillPriceMicros)) / 1_000_000
-      : facts.checkpointClose
-  const fallbackStopBps = Math.max(
+  if (
+    facts.fillPriceMicros === undefined ||
+    !POSITIVE_DECIMAL_PATTERN.test(facts.fillPriceMicros) ||
+    facts.stopPriceMicros === undefined ||
+    !POSITIVE_DECIMAL_PATTERN.test(facts.stopPriceMicros)
+  ) {
+    return null
+  }
+  const referencePrice = Number(BigInt(facts.fillPriceMicros)) / 1_000_000
+  const stopPrice = Number(BigInt(facts.stopPriceMicros)) / 1_000_000
+  if (
+    !Number.isFinite(referencePrice) ||
+    referencePrice <= 0 ||
+    !Number.isFinite(stopPrice) ||
+    stopPrice <= 0 ||
+    (facts.direction === 'LONG' ? stopPrice >= referencePrice : stopPrice <= referencePrice)
+  ) {
+    return null
+  }
+  const stopBps = Math.max(
     XENON_CHART_MIN_STOP_BPS,
-    Math.min(XENON_CHART_MAX_STOP_BPS, Math.round(facts.stopDistanceBps ?? 60)),
+    Math.min(XENON_CHART_MAX_STOP_BPS, Math.round((Math.abs(referencePrice - stopPrice) / referencePrice) * 10_000)),
   )
-  const parsedStopPrice =
-    facts.stopPriceMicros !== undefined && POSITIVE_DECIMAL_PATTERN.test(facts.stopPriceMicros)
-      ? Number(BigInt(facts.stopPriceMicros)) / 1_000_000
-      : null
-  const hasValidParsedStop =
-    parsedStopPrice !== null &&
-    Number.isFinite(parsedStopPrice) &&
-    (facts.direction === 'LONG' ? parsedStopPrice < referencePrice : parsedStopPrice > referencePrice)
-  const stopPrice = hasValidParsedStop
-    ? parsedStopPrice
-    : facts.direction === 'LONG'
-      ? referencePrice * (1 - fallbackStopBps / 10_000)
-      : referencePrice * (1 + fallbackStopBps / 10_000)
-  const stopBps = hasValidParsedStop
-    ? Math.max(
-        XENON_CHART_MIN_STOP_BPS,
-        Math.min(
-          XENON_CHART_MAX_STOP_BPS,
-          Math.round((Math.abs(referencePrice - stopPrice) / referencePrice) * 10_000),
-        ),
-      )
-    : fallbackStopBps
   return renderOrbChartFromWindow({
     purpose: 'MANAGE',
     bars: facts.chartBars,

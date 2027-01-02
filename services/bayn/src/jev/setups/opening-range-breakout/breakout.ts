@@ -340,7 +340,9 @@ export const selectCausalCompletedBars = (
   for (const bar of bars) {
     if (bar.symbol !== symbol || !bar.final) continue
     const barStartMs = parseUtcMillis(bar.eventAt)
-    if (barStartMs === undefined) continue
+    if (barStartMs === undefined || barStartMs % MINUTE_MS !== 0 || (barStartMs - sessionOpenMs) % MINUTE_MS !== 0) {
+      continue
+    }
     const barEndMs = barStartMs + MINUTE_MS
     if (barStartMs < sessionOpenMs || barEndMs > windowEndMs) continue
     if (
@@ -354,7 +356,8 @@ export const selectCausalCompletedBars = (
       bar.low <= 0 ||
       bar.close <= 0 ||
       bar.volume < 0 ||
-      bar.high < bar.low
+      bar.high < Math.max(bar.open, bar.close, bar.low) ||
+      bar.low > Math.min(bar.open, bar.close)
     ) {
       continue
     }
@@ -415,6 +418,7 @@ const extractOpeningRangeChartWindow = (
   let cumulativePv = 0
   let cumulativeVolume = 0
   let cumulativeTypical = 0
+  let validBarCount = 0
   const chartBars: VisualBar[] = []
   const alignedVwap: number[] = []
   let hasPositiveVolumeAtAnyVisibleBar = false
@@ -422,23 +426,38 @@ const extractOpeningRangeChartWindow = (
 
   for (let i = 0; i < ordered.length; i += 1) {
     const [minuteStartMs, bar] = ordered[i]!
+    const diffMs = windowEndMs - minuteStartMs
+    if (
+      diffMs % MINUTE_MS !== 0 ||
+      !Number.isFinite(bar.open) ||
+      !Number.isFinite(bar.high) ||
+      !Number.isFinite(bar.low) ||
+      !Number.isFinite(bar.close) ||
+      !Number.isFinite(bar.volume) ||
+      bar.open <= 0 ||
+      bar.high <= 0 ||
+      bar.low <= 0 ||
+      bar.close <= 0 ||
+      bar.volume < 0 ||
+      bar.high < Math.max(bar.open, bar.close, bar.low) ||
+      bar.low > Math.min(bar.open, bar.close)
+    ) {
+      continue
+    }
+    validBarCount += 1
     const typical = (bar.high + bar.low + bar.close) / 3
     cumulativeTypical += typical
     if (bar.volume > 0) {
       cumulativePv += typical * bar.volume
       cumulativeVolume += bar.volume
     }
-    const vwapPoint = cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / (i + 1)
+    const vwapPoint = cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / validBarCount
 
-    const diffMs = windowEndMs - minuteStartMs
     const minuteBeforeWindowEnd = Math.round(diffMs / MINUTE_MS)
     if (
-      diffMs % MINUTE_MS !== 0 ||
       !Number.isInteger(minuteBeforeWindowEnd) ||
       minuteBeforeWindowEnd < 1 ||
-      minuteBeforeWindowEnd > MAX_CHART_BARS ||
-      bar.high < Math.max(bar.open, bar.close, bar.low) ||
-      bar.low > Math.min(bar.open, bar.close)
+      minuteBeforeWindowEnd > MAX_CHART_BARS
     ) {
       continue
     }
