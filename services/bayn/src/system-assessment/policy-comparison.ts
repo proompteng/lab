@@ -13,6 +13,7 @@ import {
 import { BacktestInputV13Schema } from '../intraday-replay/backtest'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { sourceJevProtocolDocument } from '../jev/protocol'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { validateOperatingCostWindow } from '../operating-cost-window'
 import { makeOperatingCostReport, OperatingCostEvidenceSchema, type OperatingCostReport } from '../operating-costs'
 import { PolicySchema } from '../risk'
@@ -27,8 +28,11 @@ import {
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  UtcOrderTimestampSchema,
   strictParseOptions,
 } from '../schemas'
+
+const EvidenceTimestampSchema = Schema.Union([UtcInstantSchema, UtcOrderTimestampSchema])
 import { qualificationCalendar } from './calendar'
 import {
   conditionalBound,
@@ -237,7 +241,7 @@ const ExecutionEvidenceSchema = Schema.Struct({
   feeVerified: Schema.Boolean,
   realizedPnlMicros: Schema.NullOr(SignedMicrosSchema),
   adverseExcursionMicros: Schema.optionalKey(UnsignedMicrosSchema),
-  executedAt: UtcInstantSchema,
+  executedAt: EvidenceTimestampSchema,
 })
 
 export const DelayedFeeEvidenceSchema = Schema.Struct({
@@ -260,7 +264,7 @@ const TransferEvidenceSchema = Schema.Struct({
 
 const MarkEvidenceSchema = Schema.Struct({
   markId: StrictNonEmptyStringSchema,
-  at: UtcInstantSchema,
+  at: EvidenceTimestampSchema,
   equityMicros: Schema.NullOr(SignedMicrosSchema),
   missingMark: Schema.optionalKey(Schema.Boolean),
 })
@@ -1168,7 +1172,8 @@ const evaluateArm = (
       const filledByOrder = new Map<string, bigint>()
       const filledSymbols = new Set<string>()
       const chronologicalExecutions = [...executions].toSorted(
-        (a, b) => compareCodePoint(a.executedAt, b.executedAt) || compareCodePoint(a.brokerEventId, b.brokerEventId),
+        (a, b) =>
+          compareIntradayInstants(a.executedAt, b.executedAt) || compareCodePoint(a.brokerEventId, b.brokerEventId),
       )
 
       for (const execution of chronologicalExecutions) {
@@ -1183,9 +1188,9 @@ const evaluateArm = (
         }
         seenArmExecutionIds.set(execution.brokerEventId, sessionEv.sessionDate)
         if (
-          execution.executedAt > asOf ||
-          execution.executedAt < calendarSession.openAt ||
-          execution.executedAt > calendarSession.closeAt
+          compareIntradayInstants(execution.executedAt, asOf) > 0 ||
+          compareIntradayInstants(execution.executedAt, calendarSession.openAt) < 0 ||
+          compareIntradayInstants(execution.executedAt, calendarSession.closeAt) > 0
         ) {
           return yield* fail(
             `Execution ${execution.brokerEventId} timestamp ${execution.executedAt} falls outside session window or after reporting cutoff ${asOf}`,
@@ -1241,7 +1246,10 @@ const evaluateArm = (
           const mae = BigInt(execution.adverseExcursionMicros)
           if (mae > maxAdverseExcursion) maxAdverseExcursion = mae
         }
-        if (firstPortfolioDivergenceCheck === null || execution.executedAt < firstPortfolioDivergenceCheck) {
+        if (
+          firstPortfolioDivergenceCheck === null ||
+          compareIntradayInstants(execution.executedAt, firstPortfolioDivergenceCheck) < 0
+        ) {
           firstPortfolioDivergenceCheck = execution.executedAt
         }
       }
@@ -1291,16 +1299,16 @@ const evaluateArm = (
         }
       }
 
-      const sortedMarks = [...marks].toSorted((a, b) => compareCodePoint(a.at, b.at))
+      const sortedMarks = [...marks].toSorted((a, b) => compareIntradayInstants(a.at, b.at))
       const firstMark = sortedMarks[0]
       const lastMark = sortedMarks.at(-1)
       for (const mark of sortedMarks) {
-        if (mark.at > asOf) {
+        if (compareIntradayInstants(mark.at, asOf) > 0) {
           return yield* fail(`Future mark ${mark.markId} exceeds reporting cutoff: ${mark.at} > ${asOf}`)
         }
         if (
-          mark.at < calendarSession.openAt ||
-          (nextCalendarSession !== undefined && mark.at >= nextCalendarSession.openAt)
+          compareIntradayInstants(mark.at, calendarSession.openAt) < 0 ||
+          (nextCalendarSession !== undefined && compareIntradayInstants(mark.at, nextCalendarSession.openAt) >= 0)
         ) {
           return yield* fail(
             `Mark ${mark.markId} timestamp ${mark.at} falls outside session boundary [${calendarSession.openAt}, ${nextCalendarSession?.openAt ?? asOf}) in arm ${armReg.armId}`,
@@ -1329,7 +1337,8 @@ const evaluateArm = (
         }
         if (
           (transfer.kind === 'EXTERNAL_FUNDING' || transfer.kind === 'PASSIVE_YIELD') &&
-          (transfer.occurredAt < transferLowerBound || transfer.occurredAt > transferUpperBound)
+          (compareIntradayInstants(transfer.occurredAt, transferLowerBound) < 0 ||
+            compareIntradayInstants(transfer.occurredAt, transferUpperBound) > 0)
         ) {
           return yield* fail(
             `Non-trading transfer ${transfer.transferId} timestamp ${transfer.occurredAt} falls outside session mark window [${transferLowerBound}, ${transferUpperBound}] in arm ${armReg.armId}`,
@@ -1492,7 +1501,10 @@ const evaluateArm = (
         addReason('MISSING_MARK', `No marks recorded for ${armReg.armId} on ${sessionEv.sessionDate}`)
       } else {
         for (const mark of sortedMarks) {
-          while (flowIndex < nonTradingFlows.length && (nonTradingFlows[flowIndex]?.occurredAt ?? '') <= mark.at) {
+          while (
+            flowIndex < nonTradingFlows.length &&
+            compareIntradayInstants(nonTradingFlows[flowIndex]!.occurredAt, mark.at) <= 0
+          ) {
             cumulativeNonTradingFlowsMicros += BigInt(nonTradingFlows[flowIndex]?.amountMicros ?? '0')
             flowIndex++
           }
@@ -1506,8 +1518,8 @@ const evaluateArm = (
         if (
           firstMark === undefined ||
           lastMark === undefined ||
-          firstMark.at !== calendarSession.openAt ||
-          lastMark.at < calendarSession.closeAt
+          compareIntradayInstants(firstMark.at, calendarSession.openAt) !== 0 ||
+          compareIntradayInstants(lastMark.at, calendarSession.closeAt) < 0
         ) {
           hasMissingMark = true
           addReason(
@@ -1523,15 +1535,25 @@ const evaluateArm = (
           let postLastMarkDelayedFeesBeforeNextOpen = 0n
           for (const fee of armDelayedFees) {
             if (fee.sessionIndex < index) {
-              if (prevLastMarkAt !== undefined && fee.incurredAt > prevLastMarkAt && fee.incurredAt <= firstMark.at) {
+              if (
+                prevLastMarkAt !== undefined &&
+                compareIntradayInstants(fee.incurredAt, prevLastMarkAt) > 0 &&
+                compareIntradayInstants(fee.incurredAt, firstMark.at) <= 0
+              ) {
                 interSessionDelayedFees += fee.amountMicros
-              } else if (fee.incurredAt > firstMark.at && fee.incurredAt <= lastMark.at) {
+              } else if (
+                compareIntradayInstants(fee.incurredAt, firstMark.at) > 0 &&
+                compareIntradayInstants(fee.incurredAt, lastMark.at) <= 0
+              ) {
                 inSessionDelayedFees += fee.amountMicros
               }
             } else if (fee.sessionIndex === index) {
-              if (fee.incurredAt <= lastMark.at) {
+              if (compareIntradayInstants(fee.incurredAt, lastMark.at) <= 0) {
                 inSessionDelayedFees += fee.amountMicros
-              } else if (nextCalendarSession === undefined || fee.incurredAt < nextCalendarSession.openAt) {
+              } else if (
+                nextCalendarSession === undefined ||
+                compareIntradayInstants(fee.incurredAt, nextCalendarSession.openAt) < 0
+              ) {
                 postLastMarkDelayedFeesBeforeNextOpen += fee.amountMicros
               }
             }
@@ -1698,7 +1720,7 @@ const evaluateArm = (
       filledSymbolsBySession,
       executionTimeline: executionTimeline.toSorted(
         (a, b) =>
-          compareCodePoint(a.executedAt, b.executedAt) ||
+          compareIntradayInstants(a.executedAt, b.executedAt) ||
           compareCodePoint(a.symbol, b.symbol) ||
           compareCodePoint(a.side, b.side) ||
           compareCodePoint(a.quantityAtoms, b.quantityAtoms) ||
@@ -1888,14 +1910,15 @@ export const assessPolicyComparison = (
         ce === undefined ||
         te === undefined ||
         ce.sessionDate !== te.sessionDate ||
-        ce.executedAt !== te.executedAt ||
+        compareIntradayInstants(ce.executedAt, te.executedAt) !== 0 ||
         ce.symbol !== te.symbol ||
         ce.side !== te.side ||
         ce.quantityAtoms !== te.quantityAtoms ||
         ce.priceMicros !== te.priceMicros
       ) {
         if (ce !== undefined && te !== undefined) {
-          firstExecutionDivergenceAt = ce.executedAt <= te.executedAt ? ce.executedAt : te.executedAt
+          firstExecutionDivergenceAt =
+            compareIntradayInstants(ce.executedAt, te.executedAt) <= 0 ? ce.executedAt : te.executedAt
         } else {
           firstExecutionDivergenceAt = (ce ?? te)?.executedAt ?? null
         }
@@ -1904,7 +1927,7 @@ export const assessPolicyComparison = (
     }
 
     const earliestCandidate = (a: string | null, b: string | null): string | null =>
-      a === null ? b : b === null ? a : a <= b ? a : b
+      a === null ? b : b === null ? a : compareIntradayInstants(a, b) <= 0 ? a : b
     const firstDivergenceAt =
       earliestCandidate(firstExecutionDivergenceAt, firstUnmatchedAt) ?? firstDecisionDivergenceAt
 
@@ -1913,7 +1936,7 @@ export const assessPolicyComparison = (
       if (firstDivergenceAt === null) return true
       const c = control.judgmentsByOpportunity.get(diff.opportunityKey)
       const cutoff = c?.judgment.decisionCutoffAt
-      return cutoff === undefined ? false : cutoff <= firstDivergenceAt
+      return cutoff === undefined ? false : compareIntradayInstants(cutoff, firstDivergenceAt) <= 0
     })
     const postDivergenceOpportunityCount = requestDiffs.length - fixedInputOpportunities.length
 

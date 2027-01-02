@@ -49,7 +49,12 @@ import { xenonFlattenMinute, xenonP2ExitMinute } from '../strategy/xenon-intrada
 import type { XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { decodeIntradayQuoteRows, type IntradayQuoteRow } from '../market-data/intraday/rows'
-import { compareIntradayInstants, intradayInstantNanos } from '../market-data/intraday/time'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayInstantNanos,
+  millisecondsAsNanos,
+} from '../market-data/intraday/time'
 import { normalizeQuote } from '../market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { OperatingCostEvidenceSchema } from '../operating-costs'
@@ -305,12 +310,12 @@ const findFreshCausalQuote = (
   strictlyAfterEventAt?: string,
 ): IntradayQuoteRow | undefined => {
   if (quotes === undefined || quotes.length === 0) return undefined
-  const atMs = Date.parse(at)
+  const maxAgeNanos = millisecondsAsNanos(maxAgeMs)
   let best: IntradayQuoteRow | undefined
   for (const q of quotes) {
-    if (q.event_at > at || q.ingested_at > at) continue
-    if (strictlyAfterEventAt !== undefined && q.event_at <= strictlyAfterEventAt) continue
-    if (atMs - Date.parse(q.event_at) > maxAgeMs) continue
+    if (compareIntradayInstants(q.event_at, at) > 0 || compareIntradayInstants(q.ingested_at, at) > 0) continue
+    if (strictlyAfterEventAt !== undefined && compareIntradayInstants(q.event_at, strictlyAfterEventAt) <= 0) continue
+    if (intradayAgeNanos(at, q.event_at) > maxAgeNanos) continue
     if (best === undefined || compareQuoteRows(q, best) >= 0) best = q
   }
   return best
@@ -529,7 +534,7 @@ const buildIsolatedEntryPortfolio = (input: {
     ...basePortfolioWithoutSourceState
   } = basePortfolio
   const reboundStoppedSides = input.sessionStoppedSides
-    .filter((entry) => entry.stoppedAt === undefined || entry.stoppedAt <= input.cutoffAt)
+    .filter((entry) => entry.stoppedAt === undefined || compareIntradayInstants(entry.stoppedAt, input.cutoffAt) <= 0)
     .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol) || compareCodePoint(a.side, b.side))
   const bindEntryRiskBudget =
     basePortfolio.entryRiskBudget !== undefined ||
@@ -1129,7 +1134,8 @@ export const runPolicyComparisonReplay = (
 
               // Recheck execution-time post-stop cooldown, arm drawdown halt, capacity, and sizing.
               const activeStoppedSides = [...sessionStoppedSidesByKey.values()].filter(
-                (stopped) => stopped.stoppedAt === undefined || stopped.stoppedAt <= entry.executedAt,
+                (stopped) =>
+                  stopped.stoppedAt === undefined || compareIntradayInstants(stopped.stoppedAt, entry.executedAt) <= 0,
               )
               if (
                 isSideInPostStopCooldown(
@@ -1451,7 +1457,10 @@ export const runPolicyComparisonReplay = (
             if (exitTag === 'stop') {
               const stopKey = `${trade.symbol}:${trade.side}`
               const existingStop = sessionStoppedSidesByKey.get(stopKey)
-              if (existingStop?.stoppedAt === undefined || executedAt >= existingStop.stoppedAt) {
+              if (
+                existingStop?.stoppedAt === undefined ||
+                compareIntradayInstants(executedAt, existingStop.stoppedAt) >= 0
+              ) {
                 sessionStoppedSidesByKey.set(stopKey, {
                   symbol: trade.symbol,
                   side: trade.side,
@@ -1596,8 +1605,14 @@ export const runPolicyComparisonReplay = (
               if (symQuotes === undefined) continue
               let latestAtTime: IntradayQuoteRow | undefined
               for (const q of symQuotes) {
-                if (quoteObservableAt(q) !== qTime) continue
-                if (q.event_at < trade.enteredAt || quoteObservableAt(q) <= trade.enteredAt) continue
+                const obsAt = quoteObservableAt(q)
+                if (compareIntradayInstants(obsAt, qTime) !== 0) continue
+                if (
+                  compareIntradayInstants(q.event_at, trade.enteredAt) < 0 ||
+                  compareIntradayInstants(obsAt, trade.enteredAt) <= 0
+                ) {
+                  continue
+                }
                 if (latestAtTime === undefined || compareQuoteRows(q, latestAtTime) >= 0) latestAtTime = q
               }
               if (latestAtTime === undefined) continue
@@ -1631,7 +1646,8 @@ export const runPolicyComparisonReplay = (
               const targetCrossed = !stopCrossed && profitTargetCrossed(markMicros, trade)
               if (stopCrossed || targetCrossed) {
                 const exitTag = stopCrossed ? 'stop' : 'target'
-                const isFresh = Date.parse(qTime) - Date.parse(latestAtTime.event_at) <= armProtocol.maximumQuoteAgeMs
+                const isFresh =
+                  intradayAgeNanos(qTime, latestAtTime.event_at) <= millisecondsAsNanos(armProtocol.maximumQuoteAgeMs)
                 if (isFresh) {
                   yield* closeOpenTradeAt(trade, qTime, markMicros, orders, executions, exitTag)
                   sawStopExit = true
@@ -1781,23 +1797,39 @@ export const runPolicyComparisonReplay = (
 
           const emitQuoteMarksUpTo = (upToAt: string, inclusive: boolean) =>
             Result.gen(function* () {
-              const isAfterCursor = (t: string): boolean =>
-                t > lastQuoteMarkCursor || (t === lastQuoteMarkCursor && !lastQuoteMarkInclusive)
-              const isBeforeTarget = (t: string): boolean => (inclusive ? t <= upToAt : t < upToAt)
+              const isAfterCursor = (t: string): boolean => {
+                const cmp = compareIntradayInstants(t, lastQuoteMarkCursor)
+                return cmp > 0 || (cmp === 0 && !lastQuoteMarkInclusive)
+              }
+              const isBeforeTarget = (t: string): boolean => {
+                const cmp = compareIntradayInstants(t, upToAt)
+                return inclusive ? cmp <= 0 : cmp < 0
+              }
 
               if (openTrades.length > 0 && !hasUnpricedPosition) {
-                const timeSet = new Set<string>()
+                const timeByNanos = new Map<bigint, string>()
                 for (const trade of openTrades) {
                   const symQuotes = sessionQuotesBySymbol.get(trade.symbol)
                   if (symQuotes === undefined) continue
                   for (const q of symQuotes) {
                     const obsAt = quoteObservableAt(q)
                     if (!isAfterCursor(obsAt) || !isBeforeTarget(obsAt)) continue
-                    if (q.event_at < trade.enteredAt || obsAt <= trade.enteredAt) continue
-                    timeSet.add(obsAt)
+                    if (
+                      compareIntradayInstants(q.event_at, trade.enteredAt) < 0 ||
+                      compareIntradayInstants(obsAt, trade.enteredAt) <= 0
+                    ) {
+                      continue
+                    }
+                    const obsNanos = intradayInstantNanos(obsAt)
+                    const prevTime = timeByNanos.get(obsNanos)
+                    if (prevTime === undefined || obsAt.length < prevTime.length) {
+                      timeByNanos.set(obsNanos, obsAt)
+                    }
                   }
                 }
-                const orderedTimes = [...timeSet].toSorted(compareCodePoint)
+                const orderedTimes = [...timeByNanos.entries()]
+                  .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                  .map(([, time]) => time)
                 for (const qTime of orderedTimes) {
                   const { sawUpdate, sawWithdrawn, sawStopExit } = yield* applyExactQuoteSnapshotAt(
                     qTime,
@@ -1813,10 +1845,11 @@ export const runPolicyComparisonReplay = (
                 }
               }
 
-              if (upToAt > lastQuoteMarkCursor) {
+              const cursorCmp = compareIntradayInstants(upToAt, lastQuoteMarkCursor)
+              if (cursorCmp > 0) {
                 lastQuoteMarkCursor = upToAt
                 lastQuoteMarkInclusive = inclusive
-              } else if (upToAt === lastQuoteMarkCursor && inclusive) {
+              } else if (cursorCmp === 0 && inclusive) {
                 lastQuoteMarkInclusive = true
               }
             })
@@ -2090,10 +2123,13 @@ export const runPolicyComparisonReplay = (
 
             const buildSessionReentryOptions = () => {
               const priorClosedRoundTrips = sessionClosedRoundTrips.filter(
-                (trip) => trip.closedAt !== undefined && trip.closedAt < decisionCutoffAt,
+                (trip) => trip.closedAt !== undefined && compareIntradayInstants(trip.closedAt, decisionCutoffAt) < 0,
               )
               const sameClockClosedSymbols = sessionClosedRoundTrips
-                .filter((trip) => trip.closedAt !== undefined && trip.closedAt >= decisionCutoffAt)
+                .filter(
+                  (trip) =>
+                    trip.closedAt !== undefined && compareIntradayInstants(trip.closedAt, decisionCutoffAt) >= 0,
+                )
                 .map((trip) => trip.symbol)
               const sessionIncompleteSymbols = [
                 ...new Set([...sessionUnpricedClosedSymbols, ...sameClockClosedSymbols]),

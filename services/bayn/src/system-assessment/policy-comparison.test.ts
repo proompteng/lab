@@ -2007,4 +2007,30 @@ describe('policy comparison registration and report', () => {
     })
     expect(Result.isSuccess(validatePolicyComparisonRegistration(evidenceValid.registration))).toBe(true)
   })
+
+  test('review fix (PRRT_kwDOLkRLus7LS4uu): accepts nanosecond marks/executions and orders mixed precisions chronologically', () => {
+    const fixture = makeComparisonFixture({
+      controlPnls: ['0', '0'],
+      treatmentPnls: ['-6000000000', '0'],
+      supportBounds: ['-20000000000', '20000000000'],
+    })
+    const evidence = cloneMutable(fixture.evidence)
+    evidence.arms.treatment.sessions[0]!.executions[0]!.executedAt = '2026-12-29T17:32:00.000000001Z'
+    // Chronological order: 100 -> 105 (.000Z) -> 93 (.000000001Z) -> 94 (close) => drawdown 12B.
+    // Lexicographical order would place .000000001Z before .000Z ('0' < 'Z') => drawdown 11B.
+    evidence.arms.treatment.sessions[0]!.marks = [
+      { markId: 'm-open', at: '2026-12-29T14:30:00.000Z', equityMicros: '100000000000' },
+      { markId: 'm-dip-ns', at: '2026-12-29T17:32:00.000000001Z', equityMicros: '93000000000' },
+      { markId: 'm-peak-ms', at: '2026-12-29T17:32:00.000Z', equityMicros: '105000000000' },
+      { markId: 'm-close', at: '2026-12-29T21:00:00.000Z', equityMicros: '94000000000' },
+    ]
+    evidence.arms.treatment.sessions[1]!.marks = [
+      { markId: 'm-s2-open', at: '2026-12-30T14:30:00.000Z', equityMicros: '94000000000' },
+      { markId: 'm-s2-close', at: '2026-12-30T21:00:00.000Z', equityMicros: '94000000000' },
+    ]
+    const report = Result.getOrThrow(assessPolicyComparison(evidence, fixture.registrationHash, fixture.artifacts))
+    expect(report.arms.treatment.sessions[0]?.complete).toBe(true)
+    expect(report.arms.treatment.sessions[0]?.maxDrawdownMicros).toBe('12000000000')
+    expect(report.arms.treatment.maxDrawdownMicros).toBe('12000000000')
+  })
 })

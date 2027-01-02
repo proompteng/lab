@@ -5246,4 +5246,196 @@ describe('policy comparison runnable replay and public CLI', () => {
       }
     }
   })
+
+  test('PRRT_kwDOLkRLus7LS4uu: preserves nanosecond precision for intermediate marks and stop-before-recovery exits', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const makeNvdaNsQuoteCp = (options: {
+      readonly opportunityKey: string
+      readonly eventAt: string
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly sourceOffset: string
+      readonly offsetBase: number
+      readonly observedAtOffsetMs: number
+    }) => ({
+      opportunityKey: options.opportunityKey,
+      observation: decodeObs(
+        makeRollingObservation({
+          sessionDate: '2026-12-29',
+          minute: 181,
+          observedAtOffsetMs: options.observedAtOffsetMs,
+          protocol: candidateJevProtocolV60Document,
+          retFor: () => 0,
+          quoteOverride: (quotes) => {
+            const targetIdx = quotes.findLastIndex((q) => q.symbol === 'NVDA')
+            return quotes.map((q, idx) =>
+              idx === targetIdx
+                ? {
+                    ...q,
+                    eventAt: options.eventAt,
+                    ingestedAt: options.eventAt,
+                    bidPrice: options.bidPrice,
+                    askPrice: options.askPrice,
+                    bidSize: 5_000,
+                    askSize: 5_000,
+                    sourceOffset: options.sourceOffset,
+                  }
+                : { ...q, sourceOffset: String(options.offsetBase + idx) },
+            )
+          },
+        }),
+      ),
+      exitPricesMicros: {},
+      exitAt: '2026-12-29T17:55:00.000Z',
+    })
+
+    const nvdaOnly = (extra: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]) =>
+      singleWindowInput(base, {
+        extraCheckpoints: extra,
+        exitAt: '2026-12-29T17:55:00.000Z',
+        controlOnly: true,
+        patchControl: (entry) => ({
+          ...entry,
+          response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+        }),
+      })
+
+    // 1. Intermediate nanosecond drawdown dip followed 1ns later by recovery flows through marks and assessment.
+    const dipBase = Result.getOrThrow(runPolicyComparisonReplay(nvdaOnly([]), base.registrationHash, base.artifacts))
+    const dipCp = makeNvdaNsQuoteCp({
+      opportunityKey: 'opp-ns-dip',
+      eventAt: '2026-12-29T17:32:00.000000001Z',
+      bidPrice: 100.4,
+      askPrice: 100.42,
+      sourceOffset: '9101',
+      offsetBase: 1_000_000,
+      observedAtOffsetMs: 1_000,
+    })
+    const recoverCp = makeNvdaNsQuoteCp({
+      opportunityKey: 'opp-ns-recover',
+      eventAt: '2026-12-29T17:32:00.000000002Z',
+      bidPrice: 100.9,
+      askPrice: 100.92,
+      sourceOffset: '9102',
+      offsetBase: 2_000_000,
+      observedAtOffsetMs: 2_000,
+    })
+    const dipReport = Result.getOrThrow(
+      runPolicyComparisonReplay(nvdaOnly([dipCp, recoverCp]), base.registrationHash, base.artifacts),
+    )
+    expect(dipReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(BigInt(dipReport.arms.control.sessions[0]!.maxDrawdownMicros!)).toBeGreaterThan(
+      BigInt(dipBase.arms.control.sessions[0]!.maxDrawdownMicros!),
+    )
+
+    // 2. Nanosecond protective stop crossing fires before 1ns-later recovery and preserves nanosecond executedAt.
+    const stopCp = makeNvdaNsQuoteCp({
+      opportunityKey: 'opp-ns-stop',
+      eventAt: '2026-12-29T17:32:00.000000001Z',
+      bidPrice: 95.0,
+      askPrice: 95.02,
+      sourceOffset: '9201',
+      offsetBase: 3_000_000,
+      observedAtOffsetMs: 3_000,
+    })
+    const stopReport = Result.getOrThrow(
+      runPolicyComparisonReplay(nvdaOnly([recoverCp, stopCp]), base.registrationHash, base.artifacts),
+    )
+    expect(stopReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(stopReport.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(BigInt(stopReport.arms.control.totalNetProfitMicros!)).toBeLessThan(0n)
+  })
+
+  test('PRRT_kwDOLkRLus7LS4uu: blocks sub-millisecond future quote from leaking into delayed entry', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt
+    const makeNvdaNsEntryCp = (options: {
+      readonly opportunityKey: string
+      readonly eventAt: string
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly sourceOffset: string
+      readonly offsetBase: number
+      readonly observedAtOffsetMs: number
+    }) => ({
+      opportunityKey: options.opportunityKey,
+      observation: decodeObs(
+        makeRollingObservation({
+          sessionDate: '2026-12-29',
+          minute: 180,
+          observedAtOffsetMs: options.observedAtOffsetMs,
+          protocol: candidateJevProtocolV60Document,
+          retFor: () => 0,
+          quoteOverride: (quotes) => {
+            const targetIdx = quotes.findLastIndex((q) => q.symbol === 'NVDA')
+            return quotes.map((q, idx) =>
+              idx === targetIdx
+                ? {
+                    ...q,
+                    eventAt: options.eventAt,
+                    ingestedAt: options.eventAt,
+                    bidPrice: options.bidPrice,
+                    askPrice: options.askPrice,
+                    bidSize: 5_000,
+                    askSize: 5_000,
+                    sourceOffset: options.sourceOffset,
+                  }
+                : { ...q, sourceOffset: String(options.offsetBase + idx) },
+            )
+          },
+        }),
+      ),
+      exitPricesMicros: {},
+      exitAt: '2026-12-29T17:55:00.000Z',
+    })
+
+    const deferredWith = (extra: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]) =>
+      singleWindowInput(base, {
+        extraCheckpoints: extra,
+        exitAt: '2026-12-29T17:55:00.000Z',
+        controlOnly: true,
+        patchControl: (entry) => ({
+          ...entry,
+          response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+          startedAt: cp1Cutoff,
+          completedAt: '2026-12-29T17:31:05.000Z',
+          executedAt: '2026-12-29T17:31:05.000Z',
+        }),
+      })
+
+    const causalCp = makeNvdaNsEntryCp({
+      opportunityKey: 'opp-ns-causal',
+      eventAt: '2026-12-29T17:31:05.000000000Z',
+      bidPrice: 100.88,
+      askPrice: 100.9,
+      sourceOffset: '9301',
+      offsetBase: 1_000_000,
+      observedAtOffsetMs: 5_100,
+    })
+    const future1nsCp = makeNvdaNsEntryCp({
+      opportunityKey: 'opp-ns-future-1ns',
+      eventAt: '2026-12-29T17:31:05.000000001Z',
+      bidPrice: 100.93,
+      askPrice: 100.95,
+      sourceOffset: '9302',
+      offsetBase: 2_000_000,
+      observedAtOffsetMs: 5_200,
+    })
+
+    const causalOnly = Result.getOrThrow(
+      runPolicyComparisonReplay(deferredWith([causalCp]), base.registrationHash, base.artifacts),
+    )
+    const withFuture = Result.getOrThrow(
+      runPolicyComparisonReplay(deferredWith([causalCp, future1nsCp]), base.registrationHash, base.artifacts),
+    )
+    expect(withFuture.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(withFuture.arms.control.sessions[0]?.turnoverNotionalMicros).toBe(
+      causalOnly.arms.control.sessions[0]?.turnoverNotionalMicros,
+    )
+    expect(withFuture.arms.control.totalNetProfitMicros).toBe(causalOnly.arms.control.totalNetProfitMicros)
+  })
 })
