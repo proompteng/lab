@@ -675,23 +675,41 @@ class WebullPublisherTest {
         val rawRecords = producer.history().filter { it.topic() == rawTopic }
         val priorityRecords = producer.history().filter { it.topic() == priorityTopic }
         assertEquals(all.size, rawRecords.size)
-        assertEquals(11, priorityRecords.size)
+        assertEquals(12, priorityRecords.size)
+        assertTrue(priorityRecords.none { it.key() == "control" })
         assertEquals(
           listOf(
             malformedPriorityTick.captureId to "AAPL",
             malformedPriorityQuote.captureId to "SPY",
-            corruptMqttTick.captureId to "control",
+          ),
+          priorityRecords.take(2).map { decodeWebullCapture(it.value()).captureId to it.key() },
+        )
+        // Unscopable corrupt MQTT capture fans out per-symbol MQTT gap markers on priority symbol keys.
+        assertEquals(listOf("AAPL", "SPY"), priorityRecords.subList(2, 4).map { it.key() })
+        val corruptAaplGap = parseGapJson(priorityRecords[2])
+        val corruptSpyGap = parseGapJson(priorityRecords[3])
+        val corruptSessionId = (corruptMqttTick.source as WebullSource.Mqtt).sessionId
+        assertEquals("mqtt", corruptAaplGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("malformed_mqtt_capture", corruptAaplGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(corruptSessionId, corruptAaplGap["sessionId"]?.jsonPrimitive?.content)
+        assertEquals(listOf("AAPL"), corruptAaplGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("mqtt", corruptSpyGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("malformed_mqtt_capture", corruptSpyGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(corruptSessionId, corruptSpyGap["sessionId"]?.jsonPrimitive?.content)
+        assertEquals(listOf("SPY"), corruptSpyGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals(
+          listOf(
             malformedPriorityBars.captureId to "bars",
             malformedEmptyBars.captureId to "bars",
           ),
-          priorityRecords.take(5).map { decodeWebullCapture(it.value()).captureId to it.key() },
+          priorityRecords.subList(4, 6).map { decodeWebullCapture(it.value()).captureId to it.key() },
         )
         // Each malformed collector gap (PriorityLossScope.BOTH) emits a "bars" gap + per-symbol "mqtt" gaps.
         assertEquals(
           listOf("bars", "AAPL", "SPY", "bars", "AAPL", "SPY"),
-          priorityRecords.drop(5).map { it.key() },
+          priorityRecords.drop(6).map { it.key() },
         )
-        for (offset in listOf(5, 8)) {
+        for (offset in listOf(6, 9)) {
           val barsGap = parseGapJson(priorityRecords[offset])
           assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
           assertEquals("malformed_collector_gap", barsGap["reason"]?.jsonPrimitive?.content)
@@ -993,6 +1011,85 @@ class WebullPublisherTest {
         assertEquals(listOf("SPY"), scopedSpy["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals("symbol_reset", scopedSpy["reason"]?.jsonPrimitive?.content)
         assertEquals(0L, progress.priorityDropped.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `unscopable malformed MQTT capture fans out per-symbol gaps in FIFO order and preserves overflow behavior`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL", "SPY"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 1,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        // Phase 1: normal FIFO fanout (1 in-flight + 1 Fanout entry fits inside capacity=1 with zero drops).
+        val preTick = mqttTickCapture("AAPL")
+        val sessionId = UUID.randomUUID().toString()
+        val corrupt1 = webullCapture(WebullSource.Mqtt(sessionId, "tick"), byteArrayOf(0x12, 0x05, 0x01))
+        input.enqueue(preTick)
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        input.enqueue(corrupt1)
+
+        // Phase 2: queue is now full (1 Fanout entry occupies the single slot), so a second corrupt MQTT drops into OverflowBarrier.
+        val corrupt2 = webullCapture(WebullSource.Mqtt(sessionId, "quote"), byteArrayOf(0x00))
+        input.enqueue(corrupt2)
+        withTimeout(5_000) { while (progress.acknowledged.get() < 3L) delay(10) }
+        assertEquals(1L, progress.priorityDropped.get())
+
+        // Drain preTick (1), corrupt1 per-symbol gaps (2: AAPL, SPY), and OverflowBarrier per-symbol mqtt gaps (2: AAPL, SPY).
+        repeat(5) { idx ->
+          withTimeout(5_000) { while (priorityProducer.history().size < idx + 1) delay(10) }
+          priorityProducer.completeNext()
+        }
+        val postTick = mqttTickCapture("SPY")
+        input.enqueue(postTick)
+        withTimeout(5_000) { while (priorityProducer.history().size < 6) delay(10) }
+        priorityProducer.completeNext()
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        // Raw archive receives every original capture verbatim.
+        assertEquals(
+          listOf(preTick.captureId, corrupt1.captureId, corrupt2.captureId, postTick.captureId),
+          rawProducer.history().map { decodeWebullCapture(it.value()).captureId },
+        )
+
+        val history = priorityProducer.history()
+        assertEquals(6, history.size)
+        assertTrue(history.none { it.key() == "control" })
+        assertEquals(listOf("AAPL", "AAPL", "SPY", "AAPL", "SPY", "SPY"), history.map { it.key() })
+        assertEquals(preTick.captureId, decodeWebullCapture(history[0].value()).captureId)
+        for ((idx, sym) in listOf(1 to "AAPL", 2 to "SPY")) {
+          val gap = parseGapJson(history[idx])
+          assertEquals("mqtt", gap["channel"]?.jsonPrimitive?.content)
+          assertEquals("malformed_mqtt_capture", gap["reason"]?.jsonPrimitive?.content)
+          assertEquals(sessionId, gap["sessionId"]?.jsonPrimitive?.content)
+          assertEquals(listOf(sym), gap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        }
+        for ((idx, sym) in listOf(3 to "AAPL", 4 to "SPY")) {
+          val gap = parseGapJson(history[idx])
+          assertEquals("mqtt", gap["channel"]?.jsonPrimitive?.content)
+          assertEquals("priority_buffer_overflow", gap["reason"]?.jsonPrimitive?.content)
+          assertEquals(1L, gap["droppedCaptures"]?.jsonPrimitive?.long)
+          assertEquals(listOf(sym), gap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        }
+        assertEquals(postTick.captureId, decodeWebullCapture(history[5].value()).captureId)
       } finally {
         input.close()
         publisher.cancelAndJoin()
