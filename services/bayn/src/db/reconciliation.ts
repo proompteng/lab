@@ -33,11 +33,15 @@ import {
   type PendingCashSettlementPlan,
 } from './cash-settlements'
 import { postgresWallClock, type DatabaseClock } from './clock'
-import { CurrentDeferredFillLedgerPost, recordAccountingReceiptsInTransaction } from './execution-store/accounting'
 import { prepareObservedCashFeesTracked, prepareObservedCoinFeesTracked } from './fee-accruals'
 import { readPendingPostedCashFeeCount } from './fee-posting'
 import { readIntentBindings } from './intent-bindings'
-import { makeAccountingPhaseReader, type PreparedAccountingPhase } from './reconciliation/accounting-phase'
+import {
+  CurrentDeferredFillLedgerPost,
+  makeAccountingPhaseReader,
+  recordAccountingReceiptsInTransaction,
+  type PreparedAccountingPhase,
+} from './reconciliation/accounting-phase'
 import { makeComparisonPhaseReader } from './reconciliation/comparison-phase'
 import { openingCashFromFingerprints, readReconciliationFingerprints } from './reconciliation/fingerprints'
 import { readReconciliationRiskContext } from './reconciliation/risk-context'
@@ -572,13 +576,18 @@ export const makeReconciliation = (
               Effect.gen(function* () {
                 yield* acquireAccountLock(accountId)
                 if (pending.pendingFills.length > 0) {
-                  yield* recordAccountingReceiptsInTransaction(sql, config.tigerBeetle, pending.pendingFills).pipe(
-                    Effect.mapError((cause) =>
-                      storeError(
-                        'reconcile',
-                        cause.failure === 'conflict' ? 'invariant' : cause.failure,
-                        cause.message,
-                        cause,
+                  yield* runStore(
+                    'reconcile',
+                    recordAccountingReceiptsInTransaction(sql, config.tigerBeetle, pending.pendingFills, (decision) =>
+                      Effect.fromResult(decision).pipe(
+                        Effect.mapError((failure) =>
+                          storeError(
+                            'reconcile',
+                            failure.failure === 'conflict' ? 'invariant' : failure.failure,
+                            failure.message,
+                            failure.cause,
+                          ),
+                        ),
                       ),
                     ),
                   )
