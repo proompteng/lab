@@ -22,6 +22,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/effective-entry-observe-cutover.integration.test.ts',
   'src/db/v60-protocol-observe-settlement.integration.test.ts',
   'src/db/jev-setup-policy-cutover.integration.test.ts',
+  'src/db/toast-preguard-and-trigger-order.integration.test.ts',
   'src/db/remove-unused-schema.integration.test.ts',
   'src/db/current-jev-cycle-migration.integration.test.ts',
   'src/db/explicit-limit-migration.integration.test.ts',

@@ -611,7 +611,7 @@ export const makeBaynBrokerObservations = (
     },
     handlers: {
       notify: restate.handlers.object.shared(
-        { ingressPrivate: false, idempotencyRetention: { days: 7 } },
+        { ingressPrivate: false, idempotencyRetention: { days: 7 }, journalRetention: 0 },
         async (ctx: restate.ObjectSharedContext, candidate: unknown) => {
           verifyKey(ctx)
           const verified = await ctx.run('verify broker notification', async () => {
@@ -648,7 +648,7 @@ export const makeBaynBrokerObservations = (
         },
       ),
       reconcile: restate.handlers.object.exclusive(
-        { ingressPrivate: true, idempotencyRetention: { days: 7 } },
+        { ingressPrivate: true, idempotencyRetention: { days: 7 }, journalRetention: 0 },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
           const receipt = decode(ReceiptSchema, candidate)

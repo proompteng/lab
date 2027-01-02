@@ -14,8 +14,12 @@ import {
   decideExecutionControllerDeactivation,
   decideExecutionControllerRotation,
   decideExecutionControllerTick,
+  executionAdvanceObservationSummarySchemaVersion,
   executionControllerMaximumRecoveryWindow,
+  executionControllerSuccessorSchedule,
   executionDeploymentProgress,
+  slimExecutionAdvanceStepResult,
+  summarizeExecutionAdvanceObservation,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionControllerState,
@@ -884,6 +888,205 @@ describe('execution controller decisions', () => {
       planHash: nextPlanHash,
       sourceRevision: nextSourceRevision,
     })
+  })
+
+  test('round-trips slim observationSummary, union-decodes legacy observations, and preserves PositionExitLiveness market wakes', () => {
+    const completedAt = '2026-12-28T15:00:00.000Z'
+    const entryAvailableAt = '2026-12-28T15:30:00.000Z'
+    const nextWakeAt = '2026-12-28T15:00:05.000Z'
+    const cycleId = '2'.repeat(64)
+
+    const markSummary = summarizeExecutionAdvanceObservation({
+      result: 'SUCCESS',
+      observedAt: completedAt,
+      outcome: 'RECOVERED',
+      recoveryAction: 'WAITING',
+      readiness: {
+        reason: DecisionReadinessReason.SignalWindowObserved,
+        message: 'Next entry window is later',
+        availableAt: entryAvailableAt,
+      },
+      positionMarks: [
+        {
+          entryId: '1'.repeat(64),
+          symbol: 'NVDA',
+          side: 'BUY',
+          observedAt: completedAt,
+          eventAt: completedAt,
+          ingestedAt: completedAt,
+          priceMicros: '100000000',
+          oppositePriceMicros: '100010000',
+          displayedShares: 100,
+        },
+      ],
+    })
+    expect(markSummary).toEqual({
+      schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+      result: 'SUCCESS',
+      outcome: 'RECOVERED',
+      recoveryAction: 'WAITING',
+      readinessAvailableAt: entryAvailableAt,
+      hasHeldPositionEvidence: false,
+      hasPositionMarks: true,
+    })
+    expect(Buffer.byteLength(JSON.stringify(markSummary), 'utf8')).toBeLessThan(300)
+
+    const decodedSlim = Result.getOrThrow(
+      decodeExecutionAdvanceStepResult({
+        completedAt,
+        observationSummary: markSummary,
+        outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+      }),
+    )
+    expect(decodedSlim).toEqual({
+      completedAt,
+      observationSummary: markSummary,
+      outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+    })
+
+    // Slim summary with hasPositionMarks preserves immediate market wake forwarding (PositionExitLiveness).
+    const heldByMarks = Result.getOrThrow(executionControllerSuccessorSchedule({}, decodedSlim))
+    expect(heldByMarks.nextDueAt).toBe(nextWakeAt)
+    expect(heldByMarks.marketEligibleAt).toBeUndefined()
+
+    // Slim summary with hasHeldPositionEvidence also preserves immediate market wake forwarding.
+    const heldByEvidence = Result.getOrThrow(
+      executionControllerSuccessorSchedule(
+        {},
+        {
+          completedAt,
+          observationSummary: {
+            schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'JEV_POSITION_HELD',
+            hasHeldPositionEvidence: true,
+            hasPositionMarks: false,
+          },
+          outcome: { _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+        },
+      ),
+    )
+    expect(heldByEvidence.nextDueAt).toBe(nextWakeAt)
+    expect(heldByEvidence.marketEligibleAt).toBeUndefined()
+
+    // Without held position evidence, slim summary still defers market data wakes behind readinessAvailableAt.
+    const flatSchedule = Result.getOrThrow(
+      executionControllerSuccessorSchedule(
+        {},
+        {
+          completedAt,
+          observationSummary: {
+            schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+            result: 'SUCCESS',
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            readinessAvailableAt: entryAvailableAt,
+            hasHeldPositionEvidence: false,
+            hasPositionMarks: false,
+          },
+          outcome: { _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+        },
+      ),
+    )
+    expect(flatSchedule.marketEligibleAt).toBe(entryAvailableAt)
+
+    // Failure summary preserves reconciliation / NO_ADMISSIBLE_CUT control fields.
+    const failureSummary = summarizeExecutionAdvanceObservation({
+      result: 'FAILURE',
+      observedAt: completedAt,
+      operation: 'build-decision',
+      failure: 'market-data',
+      message: 'Local cut unavailable',
+      brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+    })
+    expect(failureSummary).toEqual({
+      schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+      result: 'FAILURE',
+      operation: 'build-decision',
+      failure: 'market-data',
+      brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+    })
+    const decodedFailure = Result.getOrThrow(
+      decodeExecutionAdvanceStepResult({
+        completedAt,
+        observationSummary: failureSummary,
+        outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Blocked, nextWakeAt },
+      }),
+    )
+    expect(Result.getOrThrow(executionControllerSuccessorSchedule({}, decodedFailure))).toEqual({
+      nextDueAt: nextWakeAt,
+      marketEligibleAt: nextWakeAt,
+    })
+
+    // Rolling-deploy union decoder accepts legacy full observation and slimExecutionAdvanceStepResult compacts it.
+    const legacyDecoded = Result.getOrThrow(
+      decodeExecutionAdvanceStepResult({
+        completedAt,
+        observation: {
+          result: 'SUCCESS',
+          observedAt: completedAt,
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'POST_MUTATION_RECONCILIATION',
+          protectionReleaseCycleId: cycleId,
+        },
+        outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+      }),
+    )
+    expect(slimExecutionAdvanceStepResult(legacyDecoded)).toEqual({
+      completedAt,
+      observationSummary: {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'SUCCESS',
+        outcome: 'RECOVERED',
+        recoveryAction: 'WAITING',
+        waitReason: 'POST_MUTATION_RECONCILIATION',
+        protectionReleaseCycleId: cycleId,
+        hasHeldPositionEvidence: false,
+        hasPositionMarks: false,
+      },
+      outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting, nextWakeAt },
+    })
+
+    // Inconsistent observationSummary payloads fail strict validation.
+    for (const badSummary of [
+      {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'SUCCESS',
+        outcome: 'WINDOW_CLOSED',
+        hasHeldPositionEvidence: true,
+        hasPositionMarks: false,
+      },
+      {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'SUCCESS',
+        outcome: 'RECOVERED',
+        recoveryAction: 'WAITING',
+        waitReason: 'BROKER_OBSERVATION_PENDING',
+        readinessAvailableAt: entryAvailableAt,
+        hasHeldPositionEvidence: false,
+        hasPositionMarks: false,
+      },
+      {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'FAILURE',
+        operation: 'acquire-cycle',
+        failure: 'database',
+        brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+      },
+    ]) {
+      expect(
+        Result.isFailure(
+          decodeExecutionAdvanceStepResult({
+            completedAt,
+            observationSummary: badSummary,
+            outcome: completedResult.outcome,
+          }),
+        ),
+      ).toBe(true)
+    }
   })
 
   test('round-trips pendingRetry and clears it on tick completion and deactivation', () => {
