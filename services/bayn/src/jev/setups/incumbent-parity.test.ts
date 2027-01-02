@@ -508,6 +508,13 @@ describe('incumbent setup extraction parity', () => {
     })
     expect(audit.totalChecks).toBe(plan.candidates.length)
     expect(audit.selectedCount + audit.exclusions.length).toBe(plan.candidates.length)
+    const auditBySymbol = new Map(audit.exclusions.map((entry) => [entry.symbol, entry]))
+    for (const symbol of requestedSymbols.slice(1)) {
+      expect(auditBySymbol.get(symbol)).toMatchObject({
+        category: 'UNKNOWN',
+        stage: 'UNRESOLVED_ATTEMPT',
+      })
+    }
   })
 
   test('schedule compilation is policy-scoped, frozen, and matches Date.parse across leap-year, DST, ISO-Z, and non-standard sessions', () => {

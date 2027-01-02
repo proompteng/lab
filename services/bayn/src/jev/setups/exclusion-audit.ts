@@ -255,24 +255,6 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
-    if (input.targetPlanStatus === 'PLANNED') {
-      exclusions.push(
-        compactExclusion({
-          symbol,
-          side: planned?.side ?? null,
-          setupFamily,
-          originatingMinute: input.originatingMinute,
-          signalMinute: input.signalMinute,
-          category: 'RANK_DISPLACED',
-          stage: 'BASKET_SELECTION',
-          detail: 'Deferred after another candidate won the single-entry slot',
-          ...(input.selectedSymbols?.[0] === undefined ? {} : { selectedSymbol: input.selectedSymbols[0] }),
-          displacedSymbol: symbol,
-        }),
-      )
-      continue
-    }
-
     exclusions.push(
       compactExclusion({
         symbol,

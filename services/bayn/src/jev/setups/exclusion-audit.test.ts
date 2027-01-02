@@ -334,4 +334,245 @@ describe('candidate selection exclusion audit & reconciliation', () => {
     expect(audit.originatingMinute).toBe(45)
     expect(audit.exclusions[0]?.category).toBe('UNKNOWN')
   })
+
+  test('saved PLANNED batch without entryPlanRejections retains UNKNOWN instead of inferring RANK_DISPLACED', () => {
+    const protocol = candidateJevProtocolV60OrderFlowDocument
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const rangeEndAt = '2026-12-31T15:16:00.000Z'
+    const plan = {
+      cycleId: 'c4',
+      observedAt: '2026-12-31T15:16:02.000Z',
+      candidates: [
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'NVDA',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'AMD',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'MSFT',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+      ],
+    } as unknown as Parameters<typeof auditSavedJevBatchAttempt>[0]['plan']
+    const result = {
+      candidates: [
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'NVDA' },
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'AMD' },
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'MSFT' },
+      ],
+    } as unknown as NonNullable<Parameters<typeof auditSavedJevBatchAttempt>[0]['result']>
+
+    for (const verifiedInputsAvailable of [false, true] as const) {
+      const attempt = auditSavedJevBatchAttempt({
+        plan,
+        result,
+        session,
+        schedule,
+        setupFamily: 'ROLLING',
+        targetPlanStatus: 'PLANNED',
+        selectedSymbols: ['NVDA'],
+        verifiedInputsAvailable,
+      })
+
+      expect(attempt.selectedCount).toBe(1)
+      expect(attempt.exclusions.map((entry) => entry.symbol)).toEqual(['AMD', 'MSFT'])
+      for (const exclusion of attempt.exclusions) {
+        expect(exclusion).toMatchObject({
+          category: 'UNKNOWN',
+          stage: 'UNRESOLVED_ATTEMPT',
+        })
+        expect(exclusion.selectedSymbol).toBeUndefined()
+        expect(exclusion.displacedSymbol).toBeUndefined()
+      }
+
+      const summary = auditScheduledSessionExclusions({
+        session,
+        decisionDelaySeconds: protocol.decisionDelaySeconds,
+        schedule,
+        attempts: [attempt],
+      })
+      expect(summary.reconciled).toBe(true)
+      expect(summary.rawAttemptCounts.RANK_DISPLACED).toBe(0)
+      expect(summary.rawAttemptCounts.UNKNOWN).toBe(2)
+      expect(summary.rankDisplacementCohort).toEqual({
+        distinctDisplacedAlternatives: 0,
+        byStage: {},
+        rankingExperimentSupported: false,
+      })
+    }
+  })
+
+  test('saved PLANNED batch with partial entryPlanRejections keeps absent candidates UNKNOWN and preserves explicit rejections', () => {
+    const protocol = candidateJevProtocolV60OrderFlowDocument
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const rangeEndAt = '2026-12-31T15:16:00.000Z'
+    const plan = {
+      cycleId: 'c5',
+      observedAt: '2026-12-31T15:16:02.000Z',
+      candidates: [
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'NVDA',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'AAPL',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'AMD',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'MSFT',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+      ],
+    } as unknown as Parameters<typeof auditSavedJevBatchAttempt>[0]['plan']
+    const result = {
+      candidates: [
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'NVDA' },
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'AAPL' },
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'AMD' },
+        { status: JevCandidateResultStatus.Resolved as const, symbol: 'MSFT' },
+      ],
+    } as unknown as NonNullable<Parameters<typeof auditSavedJevBatchAttempt>[0]['result']>
+
+    const attempt = auditSavedJevBatchAttempt({
+      plan,
+      result,
+      session,
+      schedule,
+      setupFamily: 'ROLLING',
+      targetPlanStatus: 'PLANNED',
+      selectedSymbols: ['NVDA'],
+      entryPlanRejections: {
+        AMD: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+        MSFT: 'NO_FUNDED_CANDIDATES',
+      },
+      verifiedInputsAvailable: true,
+    })
+
+    const bySymbol = new Map(attempt.exclusions.map((entry) => [entry.symbol, entry]))
+    expect(attempt.selectedCount).toBe(1)
+    expect(bySymbol.has('NVDA')).toBe(false)
+    expect(bySymbol.get('AAPL')).toMatchObject({ category: 'UNKNOWN', stage: 'UNRESOLVED_ATTEMPT' })
+    expect(bySymbol.get('AMD')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_FILTER' })
+    expect(bySymbol.get('MSFT')).toMatchObject({ category: 'FUNDING_REJECTION', stage: 'FUNDING_GATE' })
+
+    const summary = auditScheduledSessionExclusions({
+      session,
+      decisionDelaySeconds: protocol.decisionDelaySeconds,
+      schedule,
+      attempts: [attempt],
+    })
+    expect(summary.reconciled).toBe(true)
+    expect(summary.rankDisplacementCohort).toEqual({
+      distinctDisplacedAlternatives: 0,
+      byStage: {},
+      rankingExperimentSupported: false,
+    })
+  })
+
+  test('preserves verified RANK_DISPLACED positives and expiry/cutoff classifications while gating on verifiedInputsAvailable', () => {
+    const protocol = candidateJevProtocolV60OrderFlowDocument
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const selectionExclusions = [
+      {
+        symbol: 'AMD',
+        side: 'LONG',
+        category: 'RANK_DISPLACED',
+        stage: 'CORE_CLUSTER_CAP',
+        detail: 'Displaced by cluster cap',
+        cluster: 'SEMICONDUCTORS',
+        selectedSymbol: 'NVDA',
+        displacedSymbol: 'AMD',
+      },
+    ] as const
+
+    const verified = auditCandidateSelectionAttempt({
+      cycleId: 'c6',
+      rangeEndAt: '2026-12-31T15:16:00.000Z',
+      originatingMinute: 45,
+      signalMinute: 45,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: true,
+      targetPlanStatus: 'PLANNED',
+      selectedSymbols: ['NVDA'],
+      candidates: [
+        { status: JevCandidatePlanStatus.Excluded, symbol: 'AMD', reason: JevEntryExclusion.DeterministicSignal },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'IWM' },
+      ],
+      results: [{ status: JevCandidateResultStatus.Unattempted, symbol: 'IWM' }],
+      selectionExclusions,
+    })
+    const verifiedBySymbol = new Map(verified.exclusions.map((entry) => [entry.symbol, entry]))
+    expect(verifiedBySymbol.get('AMD')).toMatchObject({
+      category: 'RANK_DISPLACED',
+      stage: 'CORE_CLUSTER_CAP',
+      selectedSymbol: 'NVDA',
+      displacedSymbol: 'AMD',
+    })
+    expect(verifiedBySymbol.get('IWM')).toMatchObject({ category: 'EXPIRY', stage: 'BATCH_UNATTEMPTED_EXPIRY' })
+    expect(
+      auditScheduledSessionExclusions({
+        session,
+        decisionDelaySeconds: protocol.decisionDelaySeconds,
+        schedule,
+        attempts: [verified],
+      }).rankDisplacementCohort,
+    ).toEqual({
+      distinctDisplacedAlternatives: 1,
+      byStage: { CORE_CLUSTER_CAP: 1 },
+      rankingExperimentSupported: true,
+    })
+
+    const unverified = auditCandidateSelectionAttempt({
+      cycleId: 'c7',
+      rangeEndAt: '2026-12-31T15:16:00.000Z',
+      originatingMinute: 45,
+      signalMinute: 45,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: false,
+      targetPlanStatus: 'BLOCKED',
+      targetPlanReason: 'SUBMISSION_CUTOFF_REACHED',
+      selectedSymbols: ['NVDA'],
+      candidates: [
+        { status: JevCandidatePlanStatus.Excluded, symbol: 'AMD', reason: JevEntryExclusion.DeterministicSignal },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' },
+      ],
+      selectionExclusions,
+    })
+    const unverifiedBySymbol = new Map(unverified.exclusions.map((entry) => [entry.symbol, entry]))
+    expect(unverifiedBySymbol.get('AMD')).toMatchObject({
+      category: 'UNKNOWN',
+      stage: 'HISTORICAL_INPUT_UNAVAILABLE',
+    })
+    expect(unverifiedBySymbol.get('NVDA')).toMatchObject({
+      category: 'EXPIRY',
+      stage: 'SUBMISSION_CUTOFF_REACHED',
+    })
+    expect(
+      auditScheduledSessionExclusions({
+        session,
+        decisionDelaySeconds: protocol.decisionDelaySeconds,
+        schedule,
+        attempts: [unverified],
+      }).rankDisplacementCohort,
+    ).toEqual({
+      distinctDisplacedAlternatives: 0,
+      byStage: {},
+      rankingExperimentSupported: false,
+    })
+  })
 })
