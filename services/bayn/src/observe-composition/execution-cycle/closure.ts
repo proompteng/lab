@@ -248,16 +248,17 @@ const readTerminalCloseReconciliation = <R>(
     let settledAt = rawSettledAt
     let refreshed = yield* Effect.result(reconcile)
     if (Result.isSuccess(refreshed)) {
+      const initialReconciliation = refreshed.success
       settledAt = yield* effectiveTerminalCloseSettledAt(
         document,
         entries,
-        refreshed.success,
+        initialReconciliation,
         rawSettledAt,
         ownedSymbols,
       )
-      if (!isTerminalCloseReconciliationReady(refreshed.success, settledAt, ownedSymbols)) {
+      if (!isTerminalCloseReconciliationReady(initialReconciliation, settledAt, ownedSymbols)) {
         refreshed = yield* Effect.result(refreshReconciliation)
-        if (Result.isSuccess(refreshed)) {
+        if (Result.isSuccess(refreshed) && refreshed.success !== initialReconciliation) {
           settledAt = yield* effectiveTerminalCloseSettledAt(
             document,
             entries,

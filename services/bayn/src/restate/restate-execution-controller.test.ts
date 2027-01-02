@@ -1252,7 +1252,7 @@ test.each([
               method: 'freshness',
               key: controllerKey,
               parameter: { sourceRevision, rejectedSnapshotHash: hash },
-              idempotencyKey: `broker-rejected:${sourceRevision}:${hash}`,
+              idempotencyKey: `broker-rejected:${sourceRevision}:${hash}:1:4`,
             }),
           ]
         : [],
@@ -1419,7 +1419,7 @@ test.each([
                 method: 'freshness',
                 key: controllerKey,
                 parameter: { sourceRevision, rejectedSnapshotHash: lastBrokerSnapshotHash },
-                idempotencyKey: `broker-rejected:${sourceRevision}:${lastBrokerSnapshotHash}`,
+                idempotencyKey: `broker-rejected:${sourceRevision}:${lastBrokerSnapshotHash}:1:4`,
               }),
             ]
           : [],
@@ -3354,7 +3354,7 @@ describe('native Restate execution controller', () => {
           method: 'freshness',
           key: controllerKey,
           parameter: { sourceRevision, rejectedSnapshotHash: staleHash },
-          idempotencyKey: `broker-rejected:${sourceRevision}:${staleHash}`,
+          idempotencyKey: `broker-rejected:${sourceRevision}:${staleHash}:7:12:${executionControllerAdvanceMaximumAttempts(false) - 1}`,
         }),
         expect.objectContaining({
           service: 'BaynExecutionController',
@@ -5484,6 +5484,7 @@ describe('native Restate execution controller', () => {
           sourceRevision,
           cycleId,
           supersededSnapshotHash: '9'.repeat(64),
+          consistencyNotBeforeMs: Date.parse(completedAt) + 1_000,
         },
       }),
     )
@@ -5549,5 +5550,98 @@ describe('native Restate execution controller', () => {
       checkedAt: completedAt,
       sequence: 4,
     })
+  })
+
+  test('scopes rejected-cut freshness idempotency keys per sequence and retry attempt instead of deduplicating permanently on snapshot hash', async () => {
+    const staleHash = 'a'.repeat(64)
+    const completedAt = '2026-08-13T18:00:01.000Z'
+    const nextWakeAt = '2026-08-13T18:00:02.000Z'
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 3,
+      nextSequence: 10,
+      lastBrokerSnapshotHash: staleHash,
+    })
+    const deliveries: Delivery[] = []
+    const object = controllerFixture(
+      config,
+      {
+        advance: async () => ({
+          completedAt,
+          observation: {
+            result: 'FAILURE',
+            operation: 'reconcile',
+            failure: 'market-data',
+            message: 'no admissible broker observation cut',
+            observedAt: completedAt,
+            brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Blocked,
+            receiptHash: 'd'.repeat(64),
+            nextDelayMs: 1_000,
+            nextWakeAt,
+          },
+        }),
+      },
+      [],
+      { currentTimeMillisUnsafe: () => Date.parse(completedAt) },
+    )
+    const ctx = mutableControllerContext(
+      () => state,
+      (next) => {
+        state = next
+      },
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        request: () => ({ id: 'seq-reject', attemptCompletedSignal: new AbortController().signal }),
+        date: { now: async () => Date.parse(completedAt) },
+      },
+    )
+    await object.tick(ctx, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 3, sequence: 10 })
+    await object.tick(ctx, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 3, sequence: 11 })
+
+    const freshnessKeys = deliveries
+      .filter((delivery) => delivery.method === 'freshness')
+      .map((delivery) => delivery.idempotencyKey)
+    expect(freshnessKeys).toEqual([
+      `broker-rejected:${sourceRevision}:${staleHash}:3:10`,
+      `broker-rejected:${sourceRevision}:${staleHash}:3:11`,
+    ])
+
+    // Repeated pre-activation-reconciliation-failed attempts on the same sequence also get distinct keys.
+    deliveries.length = 0
+    const preActivationFailure = Object.assign(new Error('research capital pre-activation reconciliation failed'), {
+      _tag: 'OperationalError',
+      operation: 'capital-activation',
+    })
+    const failingObject = controllerFixture(
+      config,
+      {
+        advance: async () => {
+          throw preActivationFailure
+        },
+      },
+      [],
+      { currentTimeMillisUnsafe: () => Date.parse(completedAt) },
+    )
+    await failingObject.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 3,
+      sequence: 12,
+      attempt: 0,
+    })
+    await failingObject.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 3,
+      sequence: 12,
+      attempt: 1,
+    })
+    expect(
+      deliveries.filter((delivery) => delivery.method === 'freshness').map((delivery) => delivery.idempotencyKey),
+    ).toEqual([
+      `broker-rejected:${sourceRevision}:${staleHash}:3:12:0`,
+      `broker-rejected:${sourceRevision}:${staleHash}:3:12:1`,
+    ])
   })
 })

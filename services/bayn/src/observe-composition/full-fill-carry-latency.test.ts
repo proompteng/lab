@@ -12,6 +12,7 @@ import {
   type BrokerReadShape,
   type Order as RawBrokerOrder,
 } from '../broker/alpaca/model'
+import { runReconciliation } from '../reconciliation/broker-reconciler-program'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
@@ -2631,5 +2632,196 @@ describe('full-fill carry latency regressions', () => {
       expect(preserveFlags[0]).not.toBe(true)
       expect(outcome._tag).toBe('PostMutationReconciliation')
     }
+  })
+
+  test('steady-cut close tick reuses committed preflight without running duplicate bayn.reconciliation.run in ensureExecutionCycleClosure', async () => {
+    const setup = await makeCommittedCloseFixture()
+    const entryDecision = setup.baseEntryDoc.deltaRisk[0]!.evaluation.decision
+    const laterSettledAt = utcInstantFromEpochMillis(Date.parse(setup.reconciledAt) + 500)
+    const records = new Map<string, StoredIntent>([
+      [
+        setup.fixture.intent.intentId,
+        {
+          ...storedIntent(
+            { ...setup.fixture.intent, riskDecisionId: entryDecision.decisionId },
+            IntentState.Terminal,
+            setup.baseEntryDoc.createdAt,
+            TerminalOutcome.Filled,
+          ),
+          decision: entryDecision,
+        },
+      ],
+      [
+        setup.closeIntent.intentId,
+        {
+          ...storedIntent(setup.closeIntent, IntentState.Terminal, laterSettledAt, TerminalOutcome.Canceled),
+          decision: setup.closeRiskDecision,
+        },
+      ],
+    ])
+    const services = makeExactReconciliationServices(Authority.Execution)
+    let cutCurrent = true
+    const baseSnapshot = observedBrokerSnapshotFixture(accountId, setup.reconciledAt, setup.reconciledAt).snapshot
+    const cleanSnapshot = {
+      ...baseSnapshot,
+      positions: { ...baseSnapshot.positions, value: [] },
+      history: {
+        orders: { rows: [], observedAt: setup.reconciledAt },
+        fills: [],
+        fees: [],
+      },
+    }
+    const projectedBroker: BrokerReadShape = {
+      ...services.brokerRead,
+      projection: {
+        fresh: services.brokerRead,
+        invalidate: Effect.void,
+        withMutation: (effect) => effect,
+        submissionSnapshot: () => Effect.die('A source wait cannot submit'),
+        reconciliationSnapshot: Effect.succeed({
+          snapshot: cleanSnapshot,
+          cut: { generation: 1, snapshotHash: '1'.repeat(64) },
+          complete: Effect.void,
+        }),
+        isReconciliationCurrent: () => Effect.sync(() => cutCurrent),
+      },
+    }
+    const persisted = {
+      equityFees: [],
+      reentryFills: [],
+      reconciliation: setup.reconciliation.report.reconciliation,
+      metrics: setup.reconciliation.report.metrics,
+      accountingHash: setup.reconciliation.brokerState.accountingHash,
+      riskContext: setup.reconciliation.riskContext,
+    }
+    const preflight = await Effect.runPromise(
+      runReconciliation({
+        read: projectedBroker,
+        store: {
+          events: services.executionStore,
+          accounting: services.executionStore,
+          valuation: services.executionStore,
+          reconciliation: {
+            ...services.executionStore,
+            reconcile: (_aid, snapshot) => snapshot.pipe(Effect.map((s) => ({ snapshot: s, persisted }))),
+          },
+          authorityRestriction: services.executionStore,
+        },
+        fence: services.writerFence,
+        now: Effect.succeed(setup.reconciledAt),
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    const authority = preflight.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in reconciliation fixture')
+
+    let fullReconcileCalls = 0
+    let mutationReads = 0
+    const closureStore: ExecutionCycleClosureStoreShape = {
+      read: () => Effect.succeed(Option.some(setup.closure)),
+      readLatestReplan: () => Effect.succeed(Option.none()),
+      bind: () => Effect.die(new Error('unexpected bind')),
+      bindReplan: () => Effect.die(new Error('unexpected bindReplan')),
+      containsIntent: () => Effect.succeed(false),
+    }
+
+    const outcome = await Effect.runPromise(
+      atTestTime(Date.parse(laterSettledAt) + 100, () =>
+        Effect.gen(function* () {
+          const cache = yield* reconciliationForPreparation(
+            preflight,
+            Effect.sync(() => {
+              fullReconcileCalls += 1
+              return preflight
+            }),
+            Effect.succeed(authority),
+            30_000,
+          )
+          return yield* ensureExecutionCycleClosure({
+            input: { ...setup.fixture.input, executionCycleClosureStore: closureStore },
+            preparation: setup.fixture.preparation,
+            policy: setup.fixture.policy,
+            cycle: setup.fixture.boundCycle,
+            entryDocument: setup.baseEntryDoc,
+            closeWindow: setup.closeWindow,
+            reconcile: cache.read,
+            refreshReconciliation: cache.refresh,
+            existing: setup.closure,
+          })
+        }),
+      ).pipe(
+        Effect.provideService(
+          IntentStore,
+          intentStoreFixture({
+            ...noProtection,
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(records.get(id))),
+          }),
+        ),
+        Effect.provideService(
+          MutationStore,
+          mutationStoreFixture({
+            latest: () =>
+              Effect.sync(() => {
+                mutationReads += 1
+                return undefined
+              }),
+          }),
+        ),
+        Effect.provideService(BrokerRead, projectedBroker),
+        withExecutionStores(unusedExecutionStores),
+        Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+        withEmptyCandidateObservations,
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(outcome).toMatchObject({ _tag: 'Wait', waitReason: 'BROKER_OBSERVATION_PENDING' })
+    expect(fullReconcileCalls).toBe(0)
+    expect(mutationReads).toBe(2)
+
+    cutCurrent = false
+    const advancedOutcome = await Effect.runPromise(
+      atTestTime(Date.parse(laterSettledAt) + 200, () =>
+        Effect.gen(function* () {
+          const cache = yield* reconciliationForPreparation(
+            preflight,
+            Effect.sync(() => {
+              fullReconcileCalls += 1
+              return preflight
+            }),
+            Effect.succeed(authority),
+            30_000,
+          )
+          return yield* ensureExecutionCycleClosure({
+            input: { ...setup.fixture.input, executionCycleClosureStore: closureStore },
+            preparation: setup.fixture.preparation,
+            policy: setup.fixture.policy,
+            cycle: setup.fixture.boundCycle,
+            entryDocument: setup.baseEntryDoc,
+            closeWindow: setup.closeWindow,
+            reconcile: cache.read,
+            refreshReconciliation: cache.refresh,
+            existing: setup.closure,
+          })
+        }),
+      ).pipe(
+        Effect.provideService(
+          IntentStore,
+          intentStoreFixture({
+            ...noProtection,
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(records.get(id))),
+          }),
+        ),
+        Effect.provideService(MutationStore, mutationStoreFixture({ latest: () => Effect.as(Effect.void, undefined) })),
+        Effect.provideService(BrokerRead, projectedBroker),
+        withExecutionStores(unusedExecutionStores),
+        Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
+        withEmptyCandidateObservations,
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(advancedOutcome).toMatchObject({ _tag: 'Wait', waitReason: 'BROKER_OBSERVATION_PENDING' })
+    expect(fullReconcileCalls).toBe(1)
   })
 })
