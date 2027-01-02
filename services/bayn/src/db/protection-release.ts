@@ -28,7 +28,9 @@ import {
 import { protectionWrite, WriterFence, withWriterFence } from '../execution/writer-fence'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import { createBoundedLruMap } from '../lru'
-import { JevExitTargetSchema, type JevExitTarget } from '../jev/exit'
+import { JevExitTargetSchema, makeJevExitTargetSchema, type JevExitTarget } from '../jev/exit'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { currentAccountPostingBasis, readReconciliationRiskContext } from './reconciliation'
 import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbValue } from './jsonb-paths'
@@ -43,13 +45,30 @@ import {
   strictParseOptions,
 } from '../schemas'
 
-const LatchRows = Schema.Array(
-  Schema.Struct({
-    command: NativeProtectionCancelCommandSchema,
-    acceptedAt: UtcInstantSchema,
-    trigger: JevExitTargetSchema,
-  }),
-)
+export interface ProtectionReleasePolicyOptions {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
+
+const policyVersionHashOf = (options?: ProtectionReleasePolicyOptions): string =>
+  (options?.servingPolicy ?? incumbentXenonPolicyDescriptor).policyVersionHash
+
+const hasCustomServingPolicy = (options?: ProtectionReleasePolicyOptions): boolean =>
+  options?.servingPolicy !== undefined &&
+  options.servingPolicy.policyVersionHash !== incumbentXenonPolicyDescriptor.policyVersionHash
+
+const exitTargetSchemaFor = (options?: ProtectionReleasePolicyOptions) =>
+  hasCustomServingPolicy(options) ? makeJevExitTargetSchema(options) : JevExitTargetSchema
+
+const makeLatchRowsSchema = (options?: ProtectionReleasePolicyOptions) =>
+  Schema.Array(
+    Schema.Struct({
+      command: NativeProtectionCancelCommandSchema,
+      acceptedAt: UtcInstantSchema,
+      trigger: exitTargetSchemaFor(options),
+    }),
+  )
+
+const LatchRows = makeLatchRowsSchema()
 
 const FillRows = Schema.Array(
   Schema.Struct({
@@ -685,6 +704,7 @@ export const readProtectionReleaseBasis = (
     readonly maximumAgeMs: number
     readonly onRejection?: (reason: string) => void
   },
+  options?: ProtectionReleasePolicyOptions,
 ) =>
   Effect.gen(function* () {
     const reject = (reason: string) => {
@@ -692,6 +712,7 @@ export const readProtectionReleaseBasis = (
       return rejectProtectionProbe(reason, probe !== undefined)
     }
     const sql = yield* PgClient.PgClient
+    const latchSchema = hasCustomServingPolicy(options) ? makeLatchRowsSchema(options) : LatchRows
     const [latch] = yield* sql`
       WITH latest AS (
         SELECT c.* FROM native_protection_cancel_commands c JOIN intents i USING (intent_id, account_id)
@@ -711,7 +732,7 @@ export const readProtectionReleaseBasis = (
         AND e.reconciliation_id = c.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,reconciliationId}'
         AND e.content_hash = c.exit_target #>> '{evidence,portfolio,brokerState,reconciliation,contentHash}'
       WHERE c.exit_target IS NOT NULL
-    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(LatchRows, strictParseOptions)))
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(latchSchema, strictParseOptions)))
     if (latch === undefined) return yield* reject('no-latch')
     if (latch.command.requestedAt >= latch.trigger.commitDeadlineAt) return yield* reject('commit-deadline')
 
@@ -949,15 +970,20 @@ export const recordProtectionReleaseProof = (
     }),
   )
 
-const CachedProtectionReleaseProofSchema = Schema.Struct({
-  tupleVersion: StrictNonEmptyStringSchema,
-  evidence: Schema.NullOr(ProtectionReleaseEvidence),
-  trigger: Schema.NullOr(JevExitTargetSchema),
-  clientOrderId: StrictNonEmptyStringSchema,
-  symbol: StrictNonEmptyStringSchema,
-  quantityAtoms: UnsignedMicrosSchema,
-  protection: Schema.NullOr(NativeProtectionSchema),
-})
+const makeCachedProtectionReleaseProofRowsSchema = (options?: ProtectionReleasePolicyOptions) =>
+  Schema.Array(
+    Schema.Struct({
+      tupleVersion: StrictNonEmptyStringSchema,
+      evidence: Schema.NullOr(ProtectionReleaseEvidence),
+      trigger: Schema.NullOr(exitTargetSchemaFor(options)),
+      clientOrderId: StrictNonEmptyStringSchema,
+      symbol: StrictNonEmptyStringSchema,
+      quantityAtoms: UnsignedMicrosSchema,
+      protection: Schema.NullOr(NativeProtectionSchema),
+    }),
+  )
+
+const CachedProtectionReleaseProofRows = makeCachedProtectionReleaseProofRowsSchema()
 
 interface CachedProtectionReleaseProof {
   readonly tupleVersion: string
@@ -973,6 +999,7 @@ export interface DeferredProtectionReleaseProofBinding {
   readonly accountId: string
   readonly entryDecisionHash: string
   readonly maximumInputAgeMs: number
+  readonly policyVersionHash?: string
 }
 
 interface DeferredProtectionReleaseProofScope {
@@ -1068,12 +1095,17 @@ const verifyAndConsumeProtectionReleaseProof = <A, E, R>(
   },
   maximumObservationAgeMs: number,
   consume: (evidence: typeof ProtectionReleaseEvidence.Type, trigger: JevExitTarget) => Effect.Effect<A, E, R>,
+  options?: ProtectionReleasePolicyOptions,
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    const cacheKey = `${scope.accountId}:${scope.cycleId}:${scope.proofId}`
+    const policyVersionHash = policyVersionHashOf(options)
+    const cacheKey = `${policyVersionHash}:${scope.accountId}:${scope.cycleId}:${scope.proofId}`
     const cached = verifiedProtectionReleaseProofCache.get(cacheKey)
     const retainedTupleVersion = cached?.tupleVersion ?? null
+    const proofRowsSchema = hasCustomServingPolicy(options)
+      ? makeCachedProtectionReleaseProofRowsSchema(options)
+      : CachedProtectionReleaseProofRows
     const [row] = yield* sql`
       WITH proof_read AS MATERIALIZED (
         SELECT
@@ -1106,9 +1138,7 @@ const verifyAndConsumeProtectionReleaseProof = <A, E, R>(
         CASE WHEN "tupleVersion" IS NOT DISTINCT FROM ${retainedTupleVersion}::text THEN NULL ELSE trigger END AS trigger,
         "clientOrderId", symbol, "quantityAtoms", protection
       FROM proof_read
-    `.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(CachedProtectionReleaseProofSchema), strictParseOptions)),
-    )
+    `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(proofRowsSchema, strictParseOptions)))
     if (row === undefined || row.protection === null) return undefined
     let evidence: typeof ProtectionReleaseEvidence.Type
     let trigger: JevExitTarget
@@ -1173,7 +1203,8 @@ export const withCurrentProtectionReleaseProof = <A, E, R>(
   },
   maximumObservationAgeMs: number,
   consume: (evidence: typeof ProtectionReleaseEvidence.Type, trigger: JevExitTarget) => Effect.Effect<A, E, R>,
-) => withWriterFence(verifyAndConsumeProtectionReleaseProof(scope, maximumObservationAgeMs, consume))
+  options?: ProtectionReleasePolicyOptions,
+) => withWriterFence(verifyAndConsumeProtectionReleaseProof(scope, maximumObservationAgeMs, consume, options))
 
 const ProtectionSubmitRows = Schema.Array(
   Schema.Struct({
@@ -1197,6 +1228,7 @@ export const readProtectionSubmit = (
   proofId: string,
   phase: 'admission' | 'transmission',
   submitExpiresAt?: string,
+  options?: ProtectionReleasePolicyOptions,
 ) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
@@ -1259,6 +1291,7 @@ export const readProtectionSubmit = (
         : undefined
     const maximumAgeMs =
       deferredBinding === undefined ? row.maximumAgeMs : Math.min(row.maximumAgeMs, deferredBinding.maximumInputAgeMs)
+    const expectedPolicyVersionHash = policyVersionHashOf(options)
     return yield* withCurrentProtectionReleaseProof(
       {
         proofId,
@@ -1274,7 +1307,9 @@ export const readProtectionSubmit = (
             (deferredBinding.proofId !== proofId ||
               deferredBinding.cycleId !== row.cycleId ||
               deferredBinding.accountId !== row.accountId ||
-              evidence.entryDecisionHash !== deferredBinding.entryDecisionHash)
+              evidence.entryDecisionHash !== deferredBinding.entryDecisionHash ||
+              (deferredBinding.policyVersionHash ?? incumbentXenonPolicyDescriptor.policyVersionHash) !==
+                expectedPolicyVersionHash)
           )
             return undefined
           const proven = deriveProtectionCloseBasis(proofId, evidence)
@@ -1297,6 +1332,7 @@ export const readProtectionSubmit = (
           }
           return evidence.readback
         }),
+      options,
     )
   })
 
@@ -1305,45 +1341,50 @@ export const readCurrentProtectionClose = (
   accountId: string,
   maximumObservationAgeMs: number,
   replayOpening?: ReplayOpeningEquity,
+  options?: ProtectionReleasePolicyOptions,
 ) =>
   withReadOnlySnapshot(
-    verifyAndConsumeProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
-      Effect.gen(function* () {
-        const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
-        const commitDeadlineAt = Result.isSuccess(basis)
-          ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
-          : undefined
-        const brokerState = trigger.evidence.portfolio.brokerState
-        const now = yield* currentUtcInstant
-        if (
-          Result.isFailure(basis) ||
-          commitDeadlineAt === undefined ||
-          reference.checkedAt !== basis.success.checkedAt ||
-          trigger.entryDecisionHash !== evidence.entryDecisionHash ||
-          brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
-          now >= commitDeadlineAt
-        )
-          return undefined
-        const sql = yield* PgClient.PgClient
-        const riskContext = yield* readReconciliationRiskContext(
-          sql,
-          { now: sql`${now}::timestamptz` },
-          accountId,
-          evidence.baselineReconciledAt,
-          0,
-          replayOpening,
-        )
-        if (
-          riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||
-          String(riskContext.authority.version) !== evidence.frontier.authorityVersion
-        )
-          return undefined
-        return {
-          _tag: 'ProtectionRelease' as const,
-          trigger,
-          protectionClose: basis.success,
-          reconciliation: { brokerState, riskContext },
-        }
-      }),
+    verifyAndConsumeProtectionReleaseProof(
+      { ...reference, accountId },
+      maximumObservationAgeMs,
+      (evidence, trigger) =>
+        Effect.gen(function* () {
+          const basis = deriveProtectionCloseBasis(reference.proofId, evidence)
+          const commitDeadlineAt = Result.isSuccess(basis)
+            ? protectionReleaseCommitDeadlineAt(trigger, basis.success.checkedAt)
+            : undefined
+          const brokerState = trigger.evidence.portfolio.brokerState
+          const now = yield* currentUtcInstant
+          if (
+            Result.isFailure(basis) ||
+            commitDeadlineAt === undefined ||
+            reference.checkedAt !== basis.success.checkedAt ||
+            trigger.entryDecisionHash !== evidence.entryDecisionHash ||
+            brokerState.reconciliation.reconciliationId !== evidence.baselineReconciliationId ||
+            now >= commitDeadlineAt
+          )
+            return undefined
+          const sql = yield* PgClient.PgClient
+          const riskContext = yield* readReconciliationRiskContext(
+            sql,
+            { now: sql`${now}::timestamptz` },
+            accountId,
+            evidence.baselineReconciledAt,
+            0,
+            replayOpening,
+          )
+          if (
+            riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||
+            String(riskContext.authority.version) !== evidence.frontier.authorityVersion
+          )
+            return undefined
+          return {
+            _tag: 'ProtectionRelease' as const,
+            trigger,
+            protectionClose: basis.success,
+            reconciliation: { brokerState, riskContext },
+          }
+        }),
+      options,
     ),
   )

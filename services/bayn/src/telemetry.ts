@@ -228,6 +228,35 @@ const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) => {
   }).pipe(Layer.provide(Layer.mergeAll(exporterHttpClient(options, 'traces'), OtlpSerialization.layerProtobuf)))
 }
 
+const metricAttributes = (options: TelemetryRuntimeOptions) => ({
+  namespace: options.namespace ?? 'bayn',
+  service: options.serviceName,
+  source_revision: options.serviceVersion ?? 'development',
+})
+
+const runtimeMetricsLayer = (options: TelemetryRuntimeOptions, includeHeartbeat = false) =>
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const attributes = metricAttributes(options)
+      yield* observeSchedulerDelay.pipe(
+        Effect.provideService(Metric.CurrentMetricAttributes, attributes),
+        Effect.forkScoped,
+      )
+      const record = (
+        includeHeartbeat
+          ? Clock.currentTimeMillis.pipe(
+              Effect.flatMap((now) =>
+                Metric.update(telemetryHeartbeat.pipe(Metric.withAttributes(attributes)), now / 1000),
+              ),
+              Effect.andThen(recordProcessMemory),
+            )
+          : recordProcessMemory
+      ).pipe(Effect.provideService(Metric.CurrentMetricAttributes, attributes))
+      yield* record
+      yield* Effect.sleep('15 seconds').pipe(Effect.andThen(record), Effect.forever, Effect.forkScoped)
+    }),
+  )
+
 const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
   Layer.mergeAll(
     OtlpMetrics.layer({
@@ -240,40 +269,7 @@ const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
       exportInterval: '15 seconds',
       shutdownTimeout: '3 seconds',
     }).pipe(Layer.provide(Layer.mergeAll(exporterHttpClient(options, 'metrics'), OtlpSerialization.layerProtobuf))),
-    Layer.effectDiscard(
-      Effect.gen(function* () {
-        yield* observeSchedulerDelay.pipe(
-          Effect.provideService(Metric.CurrentMetricAttributes, {
-            namespace: options.namespace ?? 'bayn',
-            service: options.serviceName,
-            source_revision: options.serviceVersion ?? 'development',
-          }),
-          Effect.forkScoped,
-        )
-        const record = Clock.currentTimeMillis.pipe(
-          Effect.flatMap((now) =>
-            Metric.update(
-              telemetryHeartbeat.pipe(
-                Metric.withAttributes({
-                  namespace: options.namespace ?? 'bayn',
-                  service: options.serviceName,
-                  source_revision: options.serviceVersion ?? 'development',
-                }),
-              ),
-              now / 1000,
-            ),
-          ),
-          Effect.andThen(recordProcessMemory),
-          Effect.provideService(Metric.CurrentMetricAttributes, {
-            namespace: options.namespace ?? 'bayn',
-            service: options.serviceName,
-            source_revision: options.serviceVersion ?? 'development',
-          }),
-        )
-        yield* record
-        yield* Effect.sleep('15 seconds').pipe(Effect.andThen(record), Effect.forever, Effect.forkScoped)
-      }),
-    ),
+    runtimeMetricsLayer(options, true),
   )
 
 const optionalText = (name: string) =>
@@ -356,13 +352,11 @@ export const makeTelemetryRuntimeLayer = (options: TelemetryRuntimeOptions) => {
   return Layer.mergeAll(
     logger,
     telemetry.pipe(Layer.provide(logger)),
-    Layer.succeed(Metric.CurrentMetricAttributes, {
-      namespace: options.namespace ?? 'bayn',
-      service: options.serviceName,
-      source_revision: options.serviceVersion ?? 'development',
-    }),
+    Layer.succeed(Metric.CurrentMetricAttributes, metricAttributes(options)),
   )
 }
+
+export const makeRuntimeMetricsLayer = (options: TelemetryRuntimeOptions) => runtimeMetricsLayer(options)
 
 export const makeMetricsRuntimeLayer = (options: TelemetryRuntimeOptions) => {
   const endpoint = decodeOtlpMetricsEndpoint(options.metricsEndpoint)
@@ -379,6 +373,9 @@ export const makeMetricsRuntimeLayer = (options: TelemetryRuntimeOptions) => {
 
 export const makeConfiguredTelemetryRuntimeLayer = (serviceName: string) =>
   Layer.unwrap(telemetryRuntimeConfig(serviceName).pipe(Effect.map(makeTelemetryRuntimeLayer)))
+
+export const makeConfiguredRuntimeMetricsLayer = (serviceName: string) =>
+  Layer.unwrap(telemetryRuntimeConfig(serviceName).pipe(Effect.map(makeRuntimeMetricsLayer)))
 
 export const makeConfiguredMetricsRuntimeLayer = (serviceName: string) =>
   Layer.unwrap(telemetryRuntimeConfig(serviceName).pipe(Effect.map(makeMetricsRuntimeLayer)))

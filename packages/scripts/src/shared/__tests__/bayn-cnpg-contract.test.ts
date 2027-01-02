@@ -47,14 +47,14 @@ test('Bayn workloads retain two revisions and use bounded memory scratch on read
   }
 })
 
-test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
+test('Bayn owns a protected three-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
 
   expect(cluster.metadata.name).toBe('bayn-db')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']).toBe('-5')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-options']).toBe('Prune=false,Delete=false')
   expect(cluster.spec).toMatchObject({
-    instances: 2,
+    instances: 3,
     enablePDB: true,
     enableSuperuserAccess: false,
     managed: {
@@ -437,6 +437,17 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
   })
 
   expect(controller.spec.replicas).toBe(2)
+  expect(controller.spec.template.spec.containers[0].ports).toContainEqual({
+    name: 'probe',
+    containerPort: 9081,
+    protocol: 'TCP',
+  })
+  expect(controller.spec.template.spec.containers[0].readinessProbe).toEqual({
+    httpGet: { path: '/startup-ready', port: 9081 },
+    periodSeconds: 5,
+    timeoutSeconds: 2,
+    failureThreshold: 2,
+  })
   expect(controller.spec.template.spec.containers[0].env).toContainEqual({
     name: 'BAYN_REPORTING_ALLOWED',
     value: 'false',

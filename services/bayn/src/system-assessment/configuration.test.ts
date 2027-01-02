@@ -1,7 +1,19 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { registrationFixture } from './fixtures.test-support'
-import { captureQualificationRuntime, qualificationDeadlines, QualificationRuntimeSchema } from './configuration'
+import {
+  captureQualificationRuntime,
+  configuredQualificationRuntime,
+  qualificationDeadlines,
+  QualificationRuntimeSchema,
+} from './configuration'
+import {
+  makeResearchStrategyBinding,
+  ResearchStrategyEngine,
+  ServingResearchStrategyBindingSchema,
+} from './strategy-binding'
+import { candidateJevProtocolV60Document, candidateJevProtocolV61Document } from '../jev/protocol'
+import { config as runtimeConfig } from '../testing/runtime-fixtures'
 import { currentEntryMarkets } from '../execution/trading-scope'
 import { MarketKind } from '../instruments'
 import { executionControllerPlanHash } from '../execution/controller-plan'
@@ -213,5 +225,67 @@ describe('runtime-derived qualification deadlines', () => {
     const result = Result.getOrThrow(evaluateSystemAssessment({ ...input, registration: unknown }, verifiedSources))
     expect(result.missing).toContain('MISSING_CONTROLLER_PLAN_BINDING')
     expect(result.verdict).not.toBe('QUALIFIED_PAPER')
+  })
+
+  test('configuredQualificationRuntime resolves an explicit serving binding without consulting global default', () => {
+    const base = registrationFixture().obligations.configuration
+    const explicit = Schema.decodeUnknownSync(
+      ServingResearchStrategyBindingSchema,
+      strictParseOptions,
+    )(
+      Result.getOrThrow(
+        makeResearchStrategyBinding({
+          engine: ResearchStrategyEngine.Jev,
+          parameters: candidateJevProtocolV60Document,
+        }),
+      ),
+    )
+    const registeredV3 = {
+      schemaVersion: 'bayn.qualification-runtime.v3' as const,
+      decisionTrigger: 'streaming' as const,
+      controllerPlanHash: executionControllerPlanHash,
+      operationTimeoutMs: base.operationTimeoutMs,
+      reconciliationIntervalMs: base.reconciliationIntervalMs,
+      reconciliationStaleThresholdMs: base.reconciliationStaleThresholdMs,
+      unknownMutationThresholdMs: base.unknownMutationThresholdMs,
+      protocol: candidateJevProtocolV60Document,
+      entryMarkets: currentEntryMarkets,
+      strategyBinding: explicit,
+    }
+    const loadedConfig = {
+      ...runtimeConfig,
+      operationTimeoutMs: base.operationTimeoutMs,
+      reconciliationStaleThresholdMs: base.reconciliationStaleThresholdMs,
+      unknownMutationThresholdMs: base.unknownMutationThresholdMs,
+      alpaca: { reconciliationIntervalMs: base.reconciliationIntervalMs },
+    } as Parameters<typeof configuredQualificationRuntime>[0]
+    const resolved = Result.getOrThrow(configuredQualificationRuntime(loadedConfig, registeredV3, explicit))
+    expect(resolved.schemaVersion).toBe('bayn.qualification-runtime.v3')
+    if (resolved.schemaVersion !== 'bayn.qualification-runtime.v3') throw new Error('Expected v3 runtime')
+    expect(resolved.strategyBinding.protocolHash).toBe(explicit.protocolHash)
+    expect(resolved.protocol.equityPolicyHash).toBe(candidateJevProtocolV60Document.equityPolicyHash)
+
+    const explicitV61 = Schema.decodeUnknownSync(
+      ServingResearchStrategyBindingSchema,
+      strictParseOptions,
+    )(
+      Result.getOrThrow(
+        makeResearchStrategyBinding({
+          engine: ResearchStrategyEngine.Jev,
+          parameters: candidateJevProtocolV61Document,
+        }),
+      ),
+    )
+    const registeredV61 = {
+      ...registeredV3,
+      protocol: candidateJevProtocolV61Document,
+      strategyBinding: explicitV61,
+    }
+    const resolvedV61 = Result.getOrThrow(configuredQualificationRuntime(loadedConfig, registeredV61, explicitV61))
+    expect(resolvedV61.schemaVersion).toBe('bayn.qualification-runtime.v3')
+    if (resolvedV61.schemaVersion !== 'bayn.qualification-runtime.v3') throw new Error('Expected v3 runtime')
+    expect(resolvedV61.strategyBinding.protocolHash).toBe(explicitV61.protocolHash)
+    expect(resolvedV61.strategyBinding.protocolHash).not.toBe(explicit.protocolHash)
+    expect(resolvedV61.protocol.equityPolicyHash).toBe(candidateJevProtocolV61Document.equityPolicyHash)
   })
 })

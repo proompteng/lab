@@ -9,8 +9,16 @@ import {
   usesSetupPolicyBinding,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { incumbentJevServingPolicy } from './serving-policy'
-import { hashRecordedEntryFlags, verifyJevSetupProposalBinding, type JevSetupProposalBinding } from './setup-binding'
+import { incumbentXenonPolicyDescriptor } from './serving-policy'
+import {
+  hashRecordedEntryFlags,
+  servingPolicyHashForCompiledPolicy,
+  verifyJevSetupProposalBinding,
+} from './setup-binding'
+import { decodeSetupCandidateNumericalContext, extractSetupBindingFromNumericalState } from './setup-candidate'
+import { lookupVerifiedSetupBuilderRevisionForSetup } from './setups/builder-identity'
+import { lookupSetupById } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { v59XenonJevPolicyHash, v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
@@ -31,6 +39,7 @@ import {
   decodePreparedJevEvaluationRequest,
   decodePreparedJevEvaluationReceipt,
   isPreparedJevEvaluationRequest,
+  isPreparedJevEvaluationRequestObject,
   isVerifiedJevEvaluationReceipt,
   type PreparedJevEvaluationRequest,
   JevEvaluationReceiptSchema,
@@ -156,21 +165,50 @@ export interface PreparedJevBatchPlan {
 }
 
 const preparedJevBatchPlanFlag = createInternalFlag('bayn.jev.preparedJevBatchPlan')
-const preparedPlanByPlanSlot = createInternalSlot<PreparedJevBatchPlan>('bayn.jev.preparedPlanByPlan')
-const verifiedBatchResultSlot = createInternalSlot<{ readonly planBatchId: string; readonly result: JevBatchResult }>(
-  'bayn.jev.verifiedBatchResult',
-)
+const preparedPlanByPlanSlot = createInternalSlot<{
+  readonly prepared: PreparedJevBatchPlan
+  readonly policyVersionHash: string
+}>('bayn.jev.preparedPlanByPlan')
+const verifiedBatchResultSlot = createInternalSlot<{
+  readonly planBatchId: string
+  readonly result: JevBatchResult
+  readonly policyVersionHash: string
+}>('bayn.jev.verifiedBatchResult')
+
+const batchPolicyVersionHash = (servingPolicy?: CompiledServingPolicy<AnySetupDefinition>): string =>
+  (servingPolicy ?? incumbentXenonPolicyDescriptor).policyVersionHash
 
 export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
   preparedJevBatchPlanFlag.has(value)
 
-export const isVerifiedJevBatchPlan = (value: unknown): value is JevBatchPlan =>
-  isFrozenEvidence(value) && preparedPlanByPlanSlot.has(value)
+export const isVerifiedJevBatchPlan = (
+  value: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): value is JevBatchPlan => {
+  if (!isFrozenEvidence(value)) return false
+  const record = preparedPlanByPlanSlot.get(value)
+  return (
+    record !== undefined &&
+    (servingPolicy === undefined || record.policyVersionHash === servingPolicy.policyVersionHash)
+  )
+}
 
-export const isVerifiedJevBatchResult = (plan: JevBatchPlan, value: unknown): value is JevBatchResult => {
-  if (!isFrozenEvidence(plan) || !preparedPlanByPlanSlot.has(plan) || !isFrozenEvidence(value)) return false
+export const isVerifiedJevBatchResult = (
+  plan: JevBatchPlan,
+  value: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): value is JevBatchResult => {
+  if (!isFrozenEvidence(plan) || !isFrozenEvidence(value)) return false
+  const planRecord = preparedPlanByPlanSlot.get(plan)
+  if (planRecord === undefined) return false
   const verified = verifiedBatchResultSlot.get(value)
-  return verified !== undefined && verified.result === value && verified.planBatchId === plan.batchId
+  const expectedPolicyHash = servingPolicy?.policyVersionHash ?? planRecord.policyVersionHash
+  return (
+    verified !== undefined &&
+    verified.result === value &&
+    verified.planBatchId === plan.batchId &&
+    verified.policyVersionHash === expectedPolicyHash
+  )
 }
 
 /** Transfers verified batch-result ownership onto a detached top-level copy before freezing. */
@@ -179,8 +217,13 @@ export const preserveVerifiedJevBatchResult = (
   source: JevBatchResult,
   target: JevBatchResult,
 ): void => {
-  if (isVerifiedJevBatchResult(plan, source)) {
-    verifiedBatchResultSlot.attach(target, { planBatchId: plan.batchId, result: target })
+  const verified = isFrozenEvidence(source) ? verifiedBatchResultSlot.get(source) : undefined
+  if (verified !== undefined && verified.result === source && isVerifiedJevBatchResult(plan, source)) {
+    verifiedBatchResultSlot.attach(target, {
+      planBatchId: plan.batchId,
+      result: target,
+      policyVersionHash: verified.policyVersionHash,
+    })
   }
 }
 
@@ -209,8 +252,11 @@ const sealJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
   proposed: readonly (PreparedJevBatchCandidate | typeof StoredCandidatePlanSchema.Type)[],
   declaredQuestionSetHash?: string,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
+    const activePolicy = servingPolicy ?? incumbentXenonPolicyDescriptor
+    const expectedServingPolicyHash = servingPolicyHashForCompiledPolicy(activePolicy)
     const expiresAtMs = parseUtcMillis(binding.expiresAt)
     const observedAtMs = parseUtcMillis(binding.observedAt)
     const lifetime = expiresAtMs !== undefined && observedAtMs !== undefined ? expiresAtMs - observedAtMs : Number.NaN
@@ -227,9 +273,14 @@ const sealJevBatchPlan = (
         requests.push(undefined)
         continue
       }
-      const prepared = isPreparedJevEvaluationRequest(candidate.request)
-        ? candidate.request
-        : yield* decodePreparedJevEvaluationRequest(candidate.request)
+      const prepared =
+        isPreparedJevEvaluationRequest(candidate.request) &&
+        isPreparedJevEvaluationRequestObject(candidate.request.request, servingPolicy)
+          ? candidate.request
+          : yield* decodePreparedJevEvaluationRequest(
+              isPreparedJevEvaluationRequest(candidate.request) ? candidate.request.request : candidate.request,
+              servingPolicy,
+            )
       const request = prepared.request
       if (
         request.request.schemaVersion !==
@@ -247,36 +298,68 @@ const sealJevBatchPlan = (
       candidates.push({ status: JevCandidatePlanStatus.Requested, symbol: candidate.symbol, request })
       requests.push(prepared)
     }
+    for (const candidate of candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      const rawSetupCandidate = candidate.request.request.numericalState['setupCandidate']
+      if (rawSetupCandidate === undefined) continue
+      const sc = yield* decodeSetupCandidateNumericalContext(rawSetupCandidate).pipe(
+        Result.mapError(() => new JevEvidenceError({ message: 'Jev batch installed setup candidate is malformed' })),
+      )
+      const setup = yield* lookupSetupById(activePolicy, sc.setupId).pipe(
+        Result.mapError(
+          () =>
+            new JevEvidenceError({
+              message: `Jev batch candidate setup ${sc.setupId} is not registered in the active serving policy`,
+            }),
+        ),
+      )
+      if (
+        setup.workflow === undefined ||
+        setup.ref.versionHash !== sc.setupVersionHash ||
+        activePolicy.policyVersionHash !== sc.policyVersionHash ||
+        setup.tags?.includes(sc.tag) !== true
+      ) {
+        return yield* invalid('Jev batch installed setup candidate differs from the active serving policy')
+      }
+      yield* lookupVerifiedSetupBuilderRevisionForSetup(setup).pipe(
+        Result.mapError(
+          () =>
+            new JevEvidenceError({
+              message: `Jev batch candidate setup ${sc.setupId} builder revision verification failed`,
+            }),
+        ),
+      )
+    }
     const requestedSetupBound = candidates.some(
       (candidate) =>
         candidate.status === JevCandidatePlanStatus.Requested &&
         usesSetupPolicyBinding(candidate.request.request.protocol),
     )
     if (requestedSetupBound || binding.setupPolicyHash !== undefined) {
-      if (binding.setupPolicyHash !== incumbentJevServingPolicy.policyHash)
+      if (binding.setupPolicyHash !== expectedServingPolicyHash)
         return yield* invalid('Jev batch setupPolicyHash differs from the active serving policy')
       const expectedFlagsHash = hashRecordedEntryFlags(binding.featureFlags)
       for (const candidate of candidates) {
         if (candidate.status !== JevCandidatePlanStatus.Requested) continue
         if (!usesSetupPolicyBinding(candidate.request.request.protocol))
           return yield* invalid('Jev batch mixes setup-policy-bound and unbound candidate requests')
-        const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
-        const setupBinding =
-          typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
-            ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
-            : undefined
-        yield* verifyJevSetupProposalBinding(setupBinding, {
-          servingPolicyHash: binding.setupPolicyHash,
-          protocolHash: binding.protocolHash,
-          authorityGenerationHash: binding.authorityGenerationHash,
-          observationHash: binding.observationHash,
-          availableAt: binding.observedAt,
-          expiresAt: binding.expiresAt,
-          recordedFlagsHash: expectedFlagsHash,
-          symbol: candidate.symbol,
-          requestId: null,
-          batchId: null,
-        }).pipe(
+        const setupBinding = extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
+        yield* verifyJevSetupProposalBinding(
+          setupBinding,
+          {
+            servingPolicyHash: binding.setupPolicyHash,
+            protocolHash: binding.protocolHash,
+            authorityGenerationHash: binding.authorityGenerationHash,
+            observationHash: binding.observationHash,
+            availableAt: binding.observedAt,
+            expiresAt: binding.expiresAt,
+            recordedFlagsHash: expectedFlagsHash,
+            symbol: candidate.symbol,
+            requestId: null,
+            batchId: null,
+          },
+          activePolicy,
+        ).pipe(
           Result.mapError(
             () =>
               new JevEvidenceError({
@@ -286,7 +369,7 @@ const sealJevBatchPlan = (
         )
       }
     }
-    const questionSetHash = yield* hashJevBatchQuestionSet(candidates, requests)
+    const questionSetHash = yield* hashJevBatchQuestionSet(candidates, requests, activePolicy)
     if (declaredQuestionSetHash !== undefined && questionSetHash !== declaredQuestionSetHash)
       return yield* invalid('Jev batch question set differs from its sealed candidate requests')
     const material = { ...binding, questionSetHash, candidates }
@@ -297,7 +380,7 @@ const sealJevBatchPlan = (
       requests: Object.freeze(requests),
     }
     preparedJevBatchPlanFlag.mark(sealed)
-    preparedPlanByPlanSlot.attach(plan, sealed)
+    preparedPlanByPlanSlot.attach(plan, { prepared: sealed, policyVersionHash: activePolicy.policyVersionHash })
     freezeEvidence(plan)
     return Object.freeze(sealed)
   })
@@ -305,6 +388,7 @@ const sealJevBatchPlan = (
 export const prepareJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
   candidates: readonly PreparedJevBatchCandidate[],
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
     const decoded = yield* Schema.decodeUnknownResult(
@@ -337,14 +421,15 @@ export const prepareJevBatchPlan = (
         request: requested.request,
       })
     }
-    return yield* sealJevBatchPlan(decoded, verified)
+    return yield* sealJevBatchPlan(decoded, verified, undefined, servingPolicy)
   })
 
 const prepareStoredJevBatchMaterial = (
   { questionSetHash, candidates, ...binding }: typeof StoredPlanMaterialSchema.Type,
   malformedMessage: string,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
-  sealJevBatchPlan(binding, candidates, questionSetHash).pipe(
+  sealJevBatchPlan(binding, candidates, questionSetHash, servingPolicy).pipe(
     Result.mapError((error) =>
       error instanceof JevEvidenceError && error.message === 'Stored entry request is malformed or does not reproduce'
         ? new JevEvidenceError({ message: malformedMessage })
@@ -352,35 +437,44 @@ const prepareStoredJevBatchMaterial = (
     ),
   )
 
-export const makeJevBatchPlan = (input: unknown) =>
+export const makeJevBatchPlan = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
   Schema.decodeUnknownResult(
     StoredPlanMaterialSchema,
     strictParseOptions,
   )(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })),
-    Result.flatMap((material) => prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed')),
+    Result.flatMap((material) => prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed', servingPolicy)),
     Result.map(({ plan }) => plan),
   )
 
-const decodePreparedJevBatchPlan = (input: unknown) =>
+const decodePreparedJevBatchPlan = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
   Result.gen(function* () {
+    const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
     const existing = isFrozenEvidence(input) ? preparedPlanByPlanSlot.get(input) : undefined
-    if (existing !== undefined && existing.plan === input) return existing
+    if (
+      existing !== undefined &&
+      existing.prepared.plan === input &&
+      existing.policyVersionHash === expectedPolicyHash
+    ) {
+      return existing.prepared
+    }
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
       StoredJevBatchPlanSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Stored Jev batch plan is malformed' })))
-    const prepared = yield* prepareStoredJevBatchMaterial(material, 'Stored Jev batch plan is malformed')
+    const prepared = yield* prepareStoredJevBatchMaterial(material, 'Stored Jev batch plan is malformed', servingPolicy)
     if (prepared.plan.batchId !== batchId) return yield* invalid('Stored Jev batch identity differs')
     return prepared
   })
 
-export const decodeJevBatchPlan = (input: unknown) => Result.map(decodePreparedJevBatchPlan(input), ({ plan }) => plan)
+export const decodeJevBatchPlan = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
+  Result.map(decodePreparedJevBatchPlan(input, servingPolicy), ({ plan }) => plan)
 
 const sealJevBatchResult = (
   plan: JevBatchPlan,
   material: typeof ResultMaterialSchema.Type,
   requests?: PreparedJevBatchPlan['requests'],
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
     if (
@@ -389,6 +483,7 @@ const sealJevBatchResult = (
       material.candidates.length !== plan.candidates.length
     )
       return yield* invalid('Jev batch result must cover its entire plan after observation')
+    const verifiedCandidates: (typeof ResultMaterialSchema.Type)['candidates'][number][] = []
     for (const [index, candidate] of material.candidates.entries()) {
       const planned = plan.candidates[index]
       if (planned === undefined || planned.symbol !== candidate.symbol)
@@ -396,6 +491,7 @@ const sealJevBatchResult = (
       if (planned.status === JevCandidatePlanStatus.Excluded) {
         if (candidate.status !== JevCandidateResultStatus.Excluded)
           return yield* invalid('An excluded Jev candidate cannot acquire an inference')
+        verifiedCandidates.push(candidate)
         continue
       }
       if (candidate.status === JevCandidateResultStatus.Excluded || candidate.requestId !== planned.request.requestId)
@@ -403,6 +499,7 @@ const sealJevBatchResult = (
       if (candidate.status === JevCandidateResultStatus.Unattempted) {
         if (material.completedAt < plan.expiresAt)
           return yield* invalid('An unattempted Jev request cannot finalize before the batch deadline')
+        verifiedCandidates.push(candidate)
         continue
       }
       const prepared = requests?.[index]
@@ -410,18 +507,26 @@ const sealJevBatchResult = (
         candidate.receipt === null
           ? null
           : yield* prepared === undefined
-              ? decodeJevEvaluationReceipt(planned.request, candidate.receipt)
-              : decodePreparedJevEvaluationReceipt(prepared, candidate.receipt)
+              ? decodeJevEvaluationReceipt(planned.request, candidate.receipt, servingPolicy)
+              : decodePreparedJevEvaluationReceipt(prepared, candidate.receipt, servingPolicy)
       const resolution = yield* decodeJevResolution(planned.request, receipt, candidate.resolution)
       if (
         (receipt !== null && receipt.completedAt > material.completedAt) ||
         (resolution.status === JevResolutionStatus.Abandoned && resolution.abandonedAt > material.completedAt)
       )
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
+      verifiedCandidates.push({ ...candidate, receipt, resolution })
     }
-    const result = { ...material, resultHash: yield* hash(material) }
-    if (isFrozenEvidence(plan) && preparedPlanByPlanSlot.has(plan)) {
-      verifiedBatchResultSlot.attach(result, { planBatchId: plan.batchId, result })
+    const verifiedMaterial: typeof ResultMaterialSchema.Type = { ...material, candidates: verifiedCandidates }
+    const result = { ...verifiedMaterial, resultHash: yield* hash(verifiedMaterial) }
+    const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
+    const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
+    if (planRecord !== undefined && planRecord.policyVersionHash === expectedPolicyHash) {
+      verifiedBatchResultSlot.attach(result, {
+        planBatchId: plan.batchId,
+        result,
+        policyVersionHash: expectedPolicyHash,
+      })
       return freezeEvidence(result)
     }
     return result
@@ -451,7 +556,10 @@ const PreparedResultMaterialSchema = Schema.Struct({
 const decodePreparedResultMaterial = Schema.decodeUnknownResult(PreparedResultMaterialSchema, strictParseOptions)
 const decodeResultMaterial = Schema.decodeUnknownResult(ResultMaterialSchema, strictParseOptions)
 
-const allResolvedCandidatesVerified = (input: unknown): boolean => {
+const allResolvedCandidatesVerified = (
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): boolean => {
   if (typeof input !== 'object' || input === null || !('candidates' in input) || !Array.isArray(input.candidates))
     return false
   for (const candidate of input.candidates) {
@@ -467,7 +575,7 @@ const allResolvedCandidatesVerified = (input: unknown): boolean => {
     const rawReceipt = candidate.receipt
     let verifiedReceipt = null
     if (rawReceipt !== null) {
-      if (!isVerifiedJevEvaluationReceipt(candidate.requestId, rawReceipt)) return false
+      if (!isVerifiedJevEvaluationReceipt(candidate.requestId, rawReceipt, servingPolicy)) return false
       verifiedReceipt = rawReceipt
     }
     if (!isVerifiedJevResolution(candidate.requestId, verifiedReceipt, candidate.resolution)) return false
@@ -475,41 +583,60 @@ const allResolvedCandidatesVerified = (input: unknown): boolean => {
   return true
 }
 
-export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) => {
-  const preparedPlan = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
-  if (preparedPlan !== undefined && preparedPlan.plan === plan && allResolvedCandidatesVerified(input)) {
+export const makeJevBatchResult = (
+  plan: JevBatchPlan,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) => {
+  const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
+  const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
+  const preparedPlan =
+    planRecord !== undefined && planRecord.prepared.plan === plan && planRecord.policyVersionHash === expectedPolicyHash
+      ? planRecord.prepared
+      : undefined
+  if (preparedPlan !== undefined && allResolvedCandidatesVerified(input, servingPolicy)) {
     return decodePreparedResultMaterial(input).pipe(
       Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
       Result.flatMap((material) =>
-        sealJevBatchResult(plan, material as typeof ResultMaterialSchema.Type, preparedPlan.requests),
+        sealJevBatchResult(plan, material as typeof ResultMaterialSchema.Type, preparedPlan.requests, servingPolicy),
       ),
     )
   }
   return decodeResultMaterial(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch result is malformed' })),
-    Result.flatMap((material) => sealJevBatchResult(plan, material, preparedPlan?.requests)),
+    Result.flatMap((material) => sealJevBatchResult(plan, material, preparedPlan?.requests, servingPolicy)),
   )
 }
 
-const decodeBatchResult = (plan: JevBatchPlan, input: unknown, requests?: PreparedJevBatchPlan['requests']) =>
+const decodeBatchResult = (
+  plan: JevBatchPlan,
+  input: unknown,
+  requests?: PreparedJevBatchPlan['requests'],
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
   Result.gen(function* () {
-    if (isVerifiedJevBatchResult(plan, input)) return input
+    if (isVerifiedJevBatchResult(plan, input, servingPolicy)) return input
     const { resultHash, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchResultSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Stored Jev batch result is malformed' })))
-    const result = yield* sealJevBatchResult(plan, material, requests)
+    const result = yield* sealJevBatchResult(plan, material, requests, servingPolicy)
     if (result.resultHash !== resultHash) return yield* invalid('Stored Jev batch result identity differs')
     return result
   })
 
-export const decodeJevBatchResult = (plan: JevBatchPlan, input: unknown) => decodeBatchResult(plan, input)
+export const decodeJevBatchResult = (
+  plan: JevBatchPlan,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) => decodeBatchResult(plan, input, undefined, servingPolicy)
 
 export const usablePreparedJevBatchInferences = (
   prepared: PreparedJevBatchPlan,
   sourceResult: JevBatchResult,
   now: number,
   expectedVersion: JevBatchPlanVersion,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
     if (!isPreparedJevBatchPlan(prepared))
@@ -517,7 +644,7 @@ export const usablePreparedJevBatchInferences = (
     const { plan, requests } = prepared
     if (plan.schemaVersion !== expectedVersion)
       return yield* invalid('Entry batch belongs to a different selection policy', JevAvailabilityReason.PolicyMismatch)
-    const result = yield* decodeBatchResult(plan, sourceResult, requests)
+    const result = yield* decodeBatchResult(plan, sourceResult, requests, servingPolicy)
     const completedAtMs = parseUtcMillis(result.completedAt)
     const expiresAtMs = parseUtcMillis(plan.expiresAt)
     if (
@@ -581,9 +708,10 @@ export const usableEntryBatchInferences = (
   sourceResult: JevBatchResult,
   now: number,
   expectedVersion: JevBatchPlanVersion,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
-  Result.flatMap(decodePreparedJevBatchPlan(sourcePlan), (plan) =>
-    usablePreparedJevBatchInferences(plan, sourceResult, now, expectedVersion),
+  Result.flatMap(decodePreparedJevBatchPlan(sourcePlan, servingPolicy), (plan) =>
+    usablePreparedJevBatchInferences(plan, sourceResult, now, expectedVersion, servingPolicy),
   )
 
 type QuestionSetCandidate = { readonly symbol: string; readonly request?: { readonly request: EntryInferenceMaterial } }
@@ -591,8 +719,10 @@ type QuestionSetCandidate = { readonly symbol: string; readonly request?: { read
 const hashJevBatchQuestionSet = (
   candidates: readonly QuestionSetCandidate[],
   prepared?: PreparedJevBatchPlan['requests'],
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
+    const activePolicy = servingPolicy ?? incumbentXenonPolicyDescriptor
     const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
     if (protocols.some(usesXenonJevSystemOneFilter)) {
       if (!protocols.every(usesXenonJevSystemOneFilter)) return yield* invalid('Jev batch mixes Xenon question sets')
@@ -602,17 +732,14 @@ const hashJevBatchQuestionSet = (
         const candidateBindings = []
         for (const [index, candidate] of candidates.entries()) {
           if (candidate.request === undefined) continue
-          const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
-          const setupBinding =
-            typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
-              ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
-              : undefined
+          const setupBinding = extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
           if (setupBinding === undefined)
             return yield* invalid('Setup-policy-bound Jev batch candidate is missing setupBinding')
           candidateBindings.push({
             symbol: candidate.symbol,
             setupId: setupBinding.setupId,
             setupVersion: setupBinding.setupVersion,
+            builderRevision: setupBinding.builderRevision,
             proposalHash: setupBinding.proposalHash,
             companionSetHash: setupBinding.companionSetHash,
             questionSetHash: setupBinding.questionSetHash,
@@ -622,8 +749,63 @@ const hashJevBatchQuestionSet = (
         }
         return yield* hash({
           schemaVersion: 'bayn.jev-batch-question-set.v2',
-          servingPolicyHash: incumbentJevServingPolicy.policyHash,
+          servingPolicyHash: servingPolicyHashForCompiledPolicy(activePolicy),
           baseQuestionSetHash: v60OrderFlowXenonJevPolicyHash,
+          candidateBindings,
+        })
+      }
+      const hasInstalledSetupCandidate = candidates.some(
+        ({ request }) => request !== undefined && request.request.numericalState['setupCandidate'] !== undefined,
+      )
+      if (hasInstalledSetupCandidate) {
+        const candidateBindings = []
+        for (const [index, candidate] of candidates.entries()) {
+          if (candidate.request === undefined) continue
+          const rawSetupCandidate = candidate.request.request.numericalState['setupCandidate']
+          if (rawSetupCandidate !== undefined) {
+            const sc = yield* decodeSetupCandidateNumericalContext(rawSetupCandidate).pipe(
+              Result.mapError(
+                () => new JevEvidenceError({ message: 'Jev batch installed setup candidate is malformed' }),
+              ),
+            )
+            const setup = yield* lookupSetupById(activePolicy, sc.setupId).pipe(
+              Result.mapError(
+                () => new JevEvidenceError({ message: `Unknown setup ${sc.setupId} in active serving policy` }),
+              ),
+            )
+            const builderRevision = yield* lookupVerifiedSetupBuilderRevisionForSetup(setup).pipe(
+              Result.mapError(
+                () =>
+                  new JevEvidenceError({
+                    message: `Setup builder revision verification failed for ${sc.setupId}`,
+                  }),
+              ),
+            )
+            candidateBindings.push({
+              symbol: candidate.symbol,
+              kind: 'SETUP_POLICY' as const,
+              setupId: sc.setupId,
+              setupVersionHash: sc.setupVersionHash,
+              builderRevision,
+              tag: sc.tag,
+              proposalHash: sc.proposalHash,
+              questionSetId: setup.entry.questions.questionSetId,
+              questionNames: setup.entry.questions.questionNames,
+              requestHash:
+                prepared?.[index]?.input.requestHash ?? (yield* canonicalHashV1Result(candidate.request.request)),
+            })
+          } else {
+            candidateBindings.push({
+              symbol: candidate.symbol,
+              kind: 'INCUMBENT' as const,
+              requestHash:
+                prepared?.[index]?.input.requestHash ?? (yield* canonicalHashV1Result(candidate.request.request)),
+            })
+          }
+        }
+        return yield* hash({
+          schemaVersion: 'bayn.jev-batch-setup-question-set.v1',
+          policyVersionHash: activePolicy.policyVersionHash,
           candidateBindings,
         })
       }

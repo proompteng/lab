@@ -507,6 +507,7 @@ describe('Torghut manifest scheduling', () => {
     expect(data.TA_GROUP_ID).toBe('torghut-ta-live')
     expect(String(data.TA_GROUP_ID)).not.toContain('replay')
     expect(data.TA_AUTO_OFFSET_RESET).toBe('latest')
+    expect(data.TECHNICAL_FEATURE_SCHEMA_VERSION).toBe('v4')
 
     const deployment = parseManifest('argocd/applications/torghut/ta/flinkdeployment.yaml')
     const spec = getAtPath(deployment, ['spec'])

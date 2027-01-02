@@ -628,7 +628,9 @@ export const selectStreamingInputs = (state: LiveReadableProjection, query: Intr
         : []
     const webullRegularSession =
       source?.topics.webullBars !== undefined &&
-      request.purpose === undefined &&
+      (request.purpose === undefined ||
+        request.purpose === IntradaySnapshotPurpose.Liquidation ||
+        request.purpose === IntradaySnapshotPurpose.EntryPricing) &&
       request.feed === 'iex' &&
       !isContinuousMarket(request.calendar)
         ? regularEquitySessions(request.calendar).find((session) => session.date === request.sessionDate)

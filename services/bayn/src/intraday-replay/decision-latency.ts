@@ -183,18 +183,18 @@ export const makeReplayDecisionLatency = (
       ? store
       : {
           ...store,
-          begin: (batch) =>
+          begin: (batch, options) =>
             Effect.gen(function* () {
               const { plan } = batch
               const issuedAt = admitted.get(plan.batchId) ?? commandIssuedAt
               if (issuedAt === undefined) return yield* fail('Batch admission is outside its replay command')
-              const evidence = yield* store.begin(batch)
+              const evidence = yield* store.begin(batch, options)
               admitted.set(plan.batchId, issuedAt)
               return yield* release(evidence)
             }),
-          finish: (batchId) => store.finish(batchId).pipe(Effect.flatMap(release)),
-          complete: (plan, observation, result) =>
-            store.complete(plan, observation, result).pipe(Effect.flatMap(release)),
+          finish: (batchId, options) => store.finish(batchId, options).pipe(Effect.flatMap(release)),
+          complete: (plan, observation, result, options) =>
+            store.complete(plan, observation, result, options).pipe(Effect.flatMap(release)),
         }
 
   return {

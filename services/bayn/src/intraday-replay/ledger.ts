@@ -6,10 +6,12 @@ import { saleCostBasisMicros } from '../strategy/execution-model/cash'
 import { calculateSessionFees, receivedCryptoFee, type FeeInput } from '../strategy/execution-model/fees'
 import { notionalMicros } from '../strategy/execution-model/fixed-point'
 import { type ExecutionModelFailure } from '../strategy/execution-model/model'
-import { UtcInstantSchema } from '../schemas'
+import { UtcInstantSchema, UtcOrderTimestampSchema } from '../schemas'
 import { newYorkDateFromEpochMillis } from '../time'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { compareCodePoint } from '../compare'
+
+const ReplayFillTimestampSchema = Schema.Union([UtcInstantSchema, UtcOrderTimestampSchema])
 
 const MAX_U128 = (1n << 128n) - 1n
 const canonicalUnsigned = /^(?:0|[1-9][0-9]*)$/
@@ -117,7 +119,7 @@ const cumulativeFees = (
   Result.gen(function* () {
     const sessions = new Map<string, FeeInput[]>()
     for (const fill of fills) {
-      if (Result.isFailure(Schema.decodeUnknownResult(UtcInstantSchema)(fill.observedAt)))
+      if (Result.isFailure(Schema.decodeUnknownResult(ReplayFillTimestampSchema)(fill.observedAt)))
         return yield* invalid<bigint>('fill.observedAt', fill.observedAt, 'invalid-observed-at')
       const date = newYorkDateFromEpochMillis(Date.parse(fill.observedAt))
       const inputs = sessions.get(date) ?? []

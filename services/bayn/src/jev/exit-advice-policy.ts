@@ -13,9 +13,18 @@ export const JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES = Object.freeze([5, 10, 1
 export const JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION = 12
 export const JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS = 120_000
 export const JEV_EXIT_ADVICE_MAX_SPREAD_BPS = 35
+
+export const computeExitSpreadBps = (bid: number, ask: number): number => {
+  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) return Number.POSITIVE_INFINITY
+  const mid = 0.5 * (bid + ask)
+  return mid > 0 ? ((ask - bid) / mid) * 10_000 : Number.POSITIVE_INFINITY
+}
+
+export const isExitAdviceSpreadWithinCap = (quote: { readonly bidPrice: number; readonly askPrice: number }): boolean =>
+  computeExitSpreadBps(quote.bidPrice, quote.askPrice) <= JEV_EXIT_ADVICE_MAX_SPREAD_BPS
 export const JEV_EXIT_ADVICE_MIN_POST_FILL_BARS = 3
 export const JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS = 500
-export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 2_500
+export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 5_500
 export const JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS = 30_000
 export const JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS = 2_000
 export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v2' as const

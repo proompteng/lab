@@ -20,7 +20,7 @@ import {
   type RecordedRuntimeStrategyDecision,
 } from '../strategy/runtime-decision'
 import { TargetPlanResultSchema, TargetPlannerInputSchema, type TargetPlannerInput } from '../target-planner/index'
-import { PersistedIntradaySnapshotRowsSchema } from './market-data-binding'
+import { PersistedIntradaySnapshotRowsSchema, SnapshotExecutionMarketDataBindingSchema } from './market-data-binding'
 import { RecordedDeltaRisk, ShadowDecisionBindingsSchema } from './observe-shadow'
 
 export const executionCycleDecisionSchemaVersion = 'bayn.paper-cycle-decision.v2' as const
@@ -62,6 +62,12 @@ export const PersistedExecutionMarketDataRowsSchema = Schema.Struct({
 })
 export type PersistedExecutionMarketDataRows = typeof PersistedExecutionMarketDataRowsSchema.Type
 
+export const PersistedCloseCorroborationSnapshotSchema = Schema.Struct({
+  binding: SnapshotExecutionMarketDataBindingSchema,
+  rows: PersistedIntradaySnapshotRowsSchema,
+})
+export type PersistedCloseCorroborationSnapshot = typeof PersistedCloseCorroborationSnapshotSchema.Type
+
 export const ExecutionDecisionMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal(executionCycleDecisionSchemaVersion),
   mode: Schema.Literal(legacyExecutionAuthorityToken),
@@ -76,9 +82,14 @@ export const ExecutionDecisionMaterialSchema = Schema.Struct({
   /** Exact archive rows reverified before a durable intraday entry is accepted. */
   decisionMarketDataRows: Schema.optionalKey(PersistedIntradaySnapshotRowsSchema),
   executionMarketDataRows: Schema.optionalKey(PersistedExecutionMarketDataRowsSchema),
+  /** Exact supplemental EntryPricing snapshot used to corroborate a v62 passive protection-release close. */
+  closeCorroborationSnapshot: Schema.optionalKey(PersistedCloseCorroborationSnapshotSchema),
   /** Persist the exact risk policy so durable decoding can reproduce every gate and derived metric. */
   riskPolicy: Schema.optionalKey(PolicySchema),
   entryLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
+  entryLimitSlippageBpsBySymbol: Schema.optionalKey(
+    Schema.Record(SymbolSchema, Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
+  ),
   closeLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
   targetPlan: TargetPlanResultSchema,
   deltaRisk: Schema.Array(RecordedDeltaRisk),
@@ -97,6 +108,18 @@ export type ExecutionDecisionValidationMaterial = Omit<
 > & {
   readonly strategyDecision?: RecordedRuntimeStrategyDecision
 }
+
+export const executionDecisionLimitSlippageBpsForSymbol = (
+  document: Pick<
+    ExecutionDecisionValidationMaterial,
+    'entryLimitSlippageBps' | 'entryLimitSlippageBpsBySymbol' | 'closeLimitSlippageBps'
+  >,
+  symbol: string,
+): number =>
+  document.entryLimitSlippageBpsBySymbol?.[symbol] ??
+  document.entryLimitSlippageBps ??
+  document.closeLimitSlippageBps ??
+  0
 
 export const strategyDecisionBrokerState = (source: RecordedRuntimeStrategyDecision | undefined) => {
   if (isProtectedEntryTarget(source)) return source.evidence.observation.portfolio.brokerState

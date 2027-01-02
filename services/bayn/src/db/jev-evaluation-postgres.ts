@@ -6,6 +6,7 @@ import { canonicalJsonEqualV1 } from '../hash'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest, type JevEvaluationRequest } from '../jev/evidence'
 import { JevEvaluationStore, type JevEvaluationRecord } from '../jev/evaluation'
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from '../jev/resolution'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import { readJevEvaluationEvidence } from './jev-evaluation-read'
 
@@ -67,12 +68,19 @@ export const insertJevEvaluationResolutions = (
   SELECT request_id FROM inserted JOIN submitted USING (request_id, resolution_hash, payload)`
 
 /** Writes in the caller's transaction so final receipts and their batch share one commit. */
-export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: readonly JevEvaluationRecord[]) =>
+export const recordJevEvaluationReceipts = (
+  sql: PgClient.PgClient,
+  inputs: readonly JevEvaluationRecord[],
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) =>
   Effect.gen(function* () {
     const entries = yield* Effect.forEach(inputs, (input) =>
       Effect.gen(function* () {
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(input.request))
-        return { request, receipt: yield* Effect.fromResult(decodeJevEvaluationReceipt(request, input.receipt)) }
+        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(input.request, options?.servingPolicy))
+        return {
+          request,
+          receipt: yield* Effect.fromResult(decodeJevEvaluationReceipt(request, input.receipt, options?.servingPolicy)),
+        }
       }),
     )
     if (new Set(entries.map(({ request }) => request.requestId)).size !== entries.length)
@@ -112,7 +120,11 @@ export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: read
       if (!canonicalJsonEqualV1(stored.get(request.requestId), request))
         return yield* persistError('Receipt request differs from its committed payload')
     }
-    const { evidence } = yield* readJevEvaluationEvidence(sql, ids)
+    const { evidence } = yield* readJevEvaluationEvidence(
+      sql,
+      ids,
+      options?.servingPolicy === undefined ? undefined : { servingPolicy: options.servingPolicy },
+    )
     const insertedReceipts = yield* insertJevEvaluationReceipts(sql, entries)
     if (!hasAllInsertedRequestIds(insertedReceipts, ids)) {
       yield* Schema.decodeUnknownEffect(
@@ -156,52 +168,61 @@ export const recordJevEvaluationReceipts = (sql: PgClient.PgClient, inputs: read
     return resolutions
   }).pipe(Effect.mapError(persistError))
 
-export const makeJevEvaluationStore = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  const requireAutocommit = Effect.gen(function* () {
-    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
-      return yield* persistError('Jev evidence must commit independently before inference or decision use')
-  })
-  const read = (input: string) =>
-    readJevEvaluationEvidence(sql, [input]).pipe(Effect.map(({ evidence }) => evidence.get(input) ?? null))
-  const lockRequest = (request: JevEvaluationRequest) =>
-    sql`
+export const makeJevEvaluationStoreWithOptions = (options?: {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const servingPolicy = options?.servingPolicy
+    const readOptions = servingPolicy === undefined ? undefined : { servingPolicy }
+    const requireAutocommit = Effect.gen(function* () {
+      if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+        return yield* persistError('Jev evidence must commit independently before inference or decision use')
+    })
+    const read = (input: string) =>
+      readJevEvaluationEvidence(sql, [input], readOptions).pipe(
+        Effect.map(({ evidence }) => evidence.get(input) ?? null),
+      )
+    const lockRequest = (request: JevEvaluationRequest) =>
+      sql`
     SELECT payload=${sql.json(request)} AS matches FROM jev_evaluation_requests WHERE request_id=${request.requestId} FOR UPDATE
   `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)))
-  const insertResolution = (resolution: JevResolution) =>
-    sql`
+    const insertResolution = (resolution: JevResolution) =>
+      sql`
     INSERT INTO jev_evaluation_resolutions (request_id,resolution_hash,payload)
     VALUES (${resolution.requestId},${resolution.resolutionHash},${sql.json(resolution)})
   `.pipe(Effect.as(resolution))
-  return {
-    read,
-    recordAll: (entries: readonly JevEvaluationRecord[]) =>
-      Effect.gen(function* () {
-        yield* requireAutocommit
-        return yield* sql.withTransaction(recordJevEvaluationReceipts(sql, entries))
-      }).pipe(Effect.mapError(persistError)),
-    abandon: (input: JevEvaluationRequest, abandonedAt: string) =>
-      Effect.gen(function* () {
-        yield* requireAutocommit
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(input))
-        const resolution = yield* Effect.fromResult(
-          makeJevResolution(request, null, {
-            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-            requestId: request.requestId,
-            status: JevResolutionStatus.Abandoned,
-            abandonedAt,
-          }),
-        )
-        return yield* sql.withTransaction(
-          Effect.gen(function* () {
-            yield* lockRequest(request)
-            const existing = yield* read(request.requestId)
-            if (existing !== null && existing.resolution !== null) return existing.resolution
-            return yield* insertResolution(resolution)
-          }),
-        )
-      }).pipe(Effect.mapError(persistError)),
-  } satisfies typeof JevEvaluationStore.Service
-})
+    return {
+      read,
+      recordAll: (entries: readonly JevEvaluationRecord[]) =>
+        Effect.gen(function* () {
+          yield* requireAutocommit
+          return yield* sql.withTransaction(recordJevEvaluationReceipts(sql, entries, readOptions))
+        }).pipe(Effect.mapError(persistError)),
+      abandon: (input: JevEvaluationRequest, abandonedAt: string) =>
+        Effect.gen(function* () {
+          yield* requireAutocommit
+          const request = yield* Effect.fromResult(decodeJevEvaluationRequest(input, servingPolicy))
+          const resolution = yield* Effect.fromResult(
+            makeJevResolution(request, null, {
+              schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+              requestId: request.requestId,
+              status: JevResolutionStatus.Abandoned,
+              abandonedAt,
+            }),
+          )
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* lockRequest(request)
+              const existing = yield* read(request.requestId)
+              if (existing !== null && existing.resolution !== null) return existing.resolution
+              return yield* insertResolution(resolution)
+            }),
+          )
+        }).pipe(Effect.mapError(persistError)),
+    } satisfies typeof JevEvaluationStore.Service
+  })
+
+export const makeJevEvaluationStore = makeJevEvaluationStoreWithOptions()
 
 export const JevEvaluationStoreLive = Layer.effect(JevEvaluationStore, makeJevEvaluationStore)

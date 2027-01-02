@@ -1,29 +1,50 @@
+import { zstdDecompressSync } from 'node:zlib'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Effect, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
 import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
+import {
+  AssetClass,
+  AssetExchange,
+  OrderClass,
+  OrderSide as BrokerOrderSide,
+  OrderStatus as BrokerOrderStatus,
+  OrderType as BrokerOrderType,
+  PositionSide,
+  TimeInForce as BrokerTimeInForce,
+  type BrokerReadShape,
+} from '../broker/alpaca/model'
 import { BrokerEnvironment } from '../broker/identity'
 import { sourceTimestamp } from '../broker/observations'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { makeCycleStore } from '../cycle/store/postgres'
-import { IntentStore } from '../execution/intents/domain'
+import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { clientOrderIdForIntentId, IntentStore } from '../execution/intents/domain'
 import { IntentStoreLive } from '../execution/intents/postgres'
+import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
+import { readProtectionRelease } from '../execution/protection-release'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
-import { WriterFenceLive } from '../execution/writer-fence'
+import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
+import { bindCycleExecutionSession } from '../execution-session'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { InferencePurpose } from '../inference-costs'
 import { makeInferenceExpenseQuote } from '../inference-expense'
 import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
-import { decideJevExit, JevExitReason } from '../jev/exit'
+import { JevClientLive } from '../jev/client'
+import { decideJevExit, JevExitReason, makeJevExitTargetSchema } from '../jev/exit'
 import {
+  JevExitAdviceStore,
   buildJevExitAdviceRequest,
   prepareJevExitAdviceQuote,
   computeJevExitAdviceSnapshotId,
+  isIncumbentExitAdviceFacts,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   jevExitAdviceCooldownMinutes,
@@ -34,8 +55,44 @@ import {
   verifyJevExitAdviceTrigger,
   evaluateJevExitAdviceResponse,
 } from '../jev/exit-advice'
+import {
+  executeJevPositionExitConsultation,
+  makeJevExitContextLoader,
+  prepareJevPositionExitConsultation,
+} from '../jev/exit-consultation'
+import { decideJevPositionHold, type JevPositionHold } from '../jev/hold'
+import {
+  compileResearchOpeningRangePolicy,
+  createOpeningRangeBreakoutSetup,
+} from '../jev/setups/opening-range-breakout/registration'
+import { compileServingPolicy, incumbentXenonServingPolicy } from '../jev/setups/index'
+import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
+import { xenonTestSession } from '../jev/xenon-observed.test-support'
+import { adverseClosingQuotePrices, executionMarketDataBinding } from '../observe-composition/intraday-market-data'
+import { intradayReferencePrices } from '../observe-composition/decision-builder/reference-prices'
+import { executionRiskContext, reduceRiskInputs } from '../observe-composition/decision-builder/risk-inputs'
+import { constructExecutionDecision } from '../shadow-decision'
+import { verifyJevExitTargetOnce } from '../shadow-decision-contract'
+import { planTargets, quoteBoundTargetPlannerInputSchemaVersion } from '../target-planner'
+import { valkeyFixture } from '../testing/valkey-fixture'
+import { makeBrokerObservationStore } from './broker-observations'
+import { makeExecutionCycleClosure } from './execution-cycle-closure'
+import { makeExecutionCycleClosureStoreWithOptions } from './execution-cycle-closure-postgres'
+import { readProtectionEvidence } from './jev-position-postgres'
+import {
+  deferProtectionReleaseProofToAdmission,
+  readCurrentProtectionClose,
+  readPendingProtectionReleaseCycleId,
+  readProtectionReleaseBasis,
+  readProtectionSubmit,
+  recordProtectionReleaseProof,
+  withCurrentProtectionReleaseProof,
+  withDeferredProtectionReleaseProofAdmission,
+} from './protection-release'
+import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
+import { quantityScale } from '../quantity'
 import { nativeJevFixture } from '../jev/native.test-support'
-import { JevPurpose } from '../jev/portfolio'
+import { JevPurpose, currentProtectionEvidenceVersion } from '../jev/portfolio'
 import {
   candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV61Document,
@@ -56,6 +113,7 @@ import {
 } from '../testing/postgres-schema.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { utcInstantFromEpochMillis } from '../time'
 import { jevPricingQuery } from '../jev/runtime'
 import {
@@ -198,12 +256,16 @@ const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, t
     return native.draft.identity.cycleId
   })
 
-const seedV61CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, targetAccountId: string = accountId) =>
+const seedV61CycleAndAuthority = (
+  native: ReturnType<typeof nativeJevFixture>,
+  targetAccountId: string = accountId,
+  acquireAt: string = fillAt,
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const state = native.portfolio.brokerState
     const r = state.reconciliation
-    const initialAt = new Date(Date.parse(fillAt) - 2000).toISOString()
+    const initialAt = new Date(Date.parse(acquireAt) - 2000).toISOString()
     const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(targetAccountId, v61.universe))
     const policyHash = yield* Effect.fromResult(canonicalHashV1Result(policy))
     const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v61))
@@ -212,7 +274,7 @@ const seedV61CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, t
       VALUES (${parentGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${initialAt})
       ON CONFLICT DO NOTHING`
     yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
-      VALUES (${r.reconciliationId},${r.schemaVersion},${targetAccountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${fillAt})
+      VALUES (${r.reconciliationId},${r.schemaVersion},${targetAccountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${acquireAt})
       ON CONFLICT DO NOTHING`
     yield* sql`INSERT INTO authority_generations(
       generation_hash,schema_version,activation_schema_version,previous_generation_hash,maximum,authority_version,
@@ -225,7 +287,7 @@ const seedV61CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, t
       ${fixtureRuntime.provenance.sourceRevision},${fixtureRuntime.provenance.image.repository},${fixtureRuntime.provenance.image.digest},
       'jev',${candidateJevProtocolV61Identity.behaviorHash},${paramHash},${v61.schemaVersion},${candidateJevProtocolV61Identity.protocolHash},
       ${targetAccountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
-      ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${fillAt}
+      ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${acquireAt}
     ) ON CONFLICT DO NOTHING`
     yield* sql`INSERT INTO authority_state (
       singleton, schema_version, generation_hash, maximum, effective, kill_state, reason, version, updated_at
@@ -237,10 +299,10 @@ const seedV61CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, t
       kill_state = 'CLEAR',
       reason = NULL,
       version = 2,
-      updated_at = ${fillAt}
+      updated_at = ${acquireAt}
     WHERE singleton`
     const cycleStore = yield* makeCycleStore()
-    yield* cycleStore.acquire(native.draft, fillAt)
+    yield* cycleStore.acquire(native.draft, acquireAt)
     return native.draft.identity.cycleId
   })
 
@@ -917,6 +979,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         const pending = recovered.pendingExit!
         expect(pending.receipt.outcome.status).toBe('RECEIVED')
         if (pending.receipt.outcome.status !== 'RECEIVED') throw new Error('expected RECEIVED')
+        if (!isIncumbentExitAdviceFacts(pending.facts)) throw new Error('expected incumbent facts')
         const decision = evaluateJevExitAdviceResponse({
           facts: pending.facts,
           request: pending.request.request,
@@ -3240,6 +3303,1491 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(recovered.pendingExit!.subreason).toBe('FAILED_THESIS')
         expect(recovered.pendingExit!.contextSnapshotId).toBe(exitSlot.contextSnapshotId)
         expect(recovered.pendingExit!.facts).toEqual(exitSlot.facts)
+      }),
+    )
+  })
+
+  test('persists, recovers, validates, and transitions ORB setup EXIT through the real PostgreSQL store contract', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+
+        const orbSetup = createOpeningRangeBreakoutSetup({
+          candidateSymbols: ['AAPL', 'MSFT'],
+          protectiveStopBps: 120,
+          profitTargetBps: 240,
+        })
+        const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+        const symbol = 'AAPL'
+        const orbFillAt = xenonTestSession.at(17, 2_000)
+        const checkpoint1At = xenonTestSession.at(19, 1_000)
+        const checkpoint1EndAt = xenonTestSession.at(19, 0)
+        const insidePrice = 100.0
+        const fillPrice = 100.9
+
+        const rangeMaterial = {
+          symbol,
+          sessionDate: xenonTestSession.sessionDate,
+          windowStartAt: xenonTestSession.at(0, 0),
+          windowEndAt: xenonTestSession.at(15, 0),
+          open: 100.0,
+          high: 100.2,
+          low: 99.8,
+          close: 100.05,
+          barCount: 15,
+        }
+        const rangeHash = yield* Effect.fromResult(canonicalHashV1Result(rangeMaterial))
+        const frozenRange = { ...rangeMaterial, rangeHash }
+
+        const native = nativeJevFixture(JevPurpose.Manage, orbFillAt, accountId, candidateJevProtocolV61Document)
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        const cycleId = yield* seedV61CycleAndAuthority(native, accountId, xenonTestSession.at(17, 0))
+
+        const baseSymbol = native.portfolio.entryFills[0]!.symbol
+        const basePos = native.portfolio.brokerState.positions.find((p) => p.symbol === baseSymbol)!
+        const baseFill = native.portfolio.entryFills[0]!
+        const basePlan = native.portfolio.exitPolicy.plans[baseSymbol]!
+        const entryMicros = BigInt(Math.round(fillPrice * 1_000_000))
+        const stopMicros = BigInt(Math.round(fillPrice * 0.988 * 1_000_000))
+        const stopLimitMicros = BigInt(Math.round(fillPrice * 0.986 * 1_000_000))
+        const targetMicros = BigInt(Math.round(fillPrice * 1.024 * 1_000_000))
+        const qtyAtomsBig = 10n * quantityScale
+        const absCostMicros = ((qtyAtomsBig * entryMicros) / quantityScale).toString()
+        const exitPlan: FundedEntryExitPlan = {
+          schemaVersion: 'bayn.jev-funded-exit-plan.v4',
+          levels: {
+            ...basePlan.levels,
+            schemaVersion: 'bayn.jev-strategy-exit-plan.v4',
+            symbol,
+            sourceStartAt: xenonTestSession.at(0, 0),
+            sourceEndAt: xenonTestSession.at(17, 0),
+            maximumHoldingMinutes: 90,
+            maximumEntryPriceMicros: entryMicros.toString(),
+            stopPriceMicros: stopMicros.toString(),
+            stopLimitPriceMicros: stopLimitMicros.toString(),
+            profitLimitPriceMicros: targetMicros.toString(),
+            source: {
+              setup: 'SETUP_POLICY',
+              setupId: orbSetup.ref.setupId,
+              setupVersionHash: orbSetup.ref.versionHash,
+              tag: orbSetup.tags[0],
+              targetBasis: 'PROTECTIVE_BRACKET',
+              state: { frozenRange },
+            },
+          },
+          maximumQuantityAtoms: qtyAtomsBig.toString(),
+          acquisitionCostMicros: absCostMicros,
+          estimatedStopNetMicros: ((qtyAtomsBig * stopLimitMicros) / quantityScale).toString(),
+          estimatedTargetNetMicros: ((qtyAtomsBig * targetMicros) / quantityScale).toString(),
+        } as unknown as FundedEntryExitPlan
+        const exitPolicy = {
+          ...native.portfolio.exitPolicy,
+          plans: { [symbol]: exitPlan },
+        }
+        const positions = [
+          {
+            ...basePos,
+            symbol,
+            quantityAtoms: qtyAtomsBig.toString(),
+            averageEntryPriceMicros: entryMicros.toString(),
+            costBasisMicros: absCostMicros,
+            marketPriceMicros: entryMicros.toString(),
+            marketValueMicros: absCostMicros,
+            unrealizedPnlMicros: '0',
+            observedAt: checkpoint1At,
+          },
+        ]
+        const absBaseStr = (
+          BigInt(basePos.quantityAtoms) < 0n ? -BigInt(basePos.quantityAtoms) : BigInt(basePos.quantityAtoms)
+        ).toString()
+        const orders = native.portfolio.brokerState.orders
+          .map((order) => {
+            if (order.symbol !== baseSymbol) return { ...order, observedAt: checkpoint1At }
+            const nextFilled =
+              order.filledQuantityAtoms === absBaseStr ? qtyAtomsBig.toString() : order.filledQuantityAtoms
+            const minQty = order.status === 'CANCELED' ? BigInt(nextFilled) + quantityScale : BigInt(nextFilled)
+            const currentQty = order.quantityAtoms ?? '0'
+            const nextQty = BigInt(currentQty) > minQty ? currentQty : minQty.toString()
+            return {
+              ...order,
+              symbol,
+              quantityAtoms: nextQty,
+              filledQuantityAtoms: nextFilled,
+              observedAt: checkpoint1At,
+            }
+          })
+          .toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
+        const account = { ...native.portfolio.brokerState.account, observedAt: checkpoint1At }
+        const stateHash = yield* Effect.fromResult(
+          reconciledStateHash({
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            accountingHash: native.portfolio.brokerState.accountingHash,
+          }),
+        )
+        const portfolio = {
+          ...native.portfolio,
+          brokerState: {
+            ...native.portfolio.brokerState,
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            reconciliation: {
+              ...native.portfolio.brokerState.reconciliation,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: checkpoint1At,
+            },
+          },
+          entryFills: [
+            {
+              ...baseFill,
+              symbol,
+              side: 'BUY' as const,
+              quantityAtoms: qtyAtomsBig.toString(),
+              priceAtoms: (entryMicros * 1_000n).toString(),
+              feeMicros: '0',
+              occurredAt: orbFillAt,
+            },
+          ],
+          exitPolicy,
+        }
+        const pricingQuery = yield* Effect.fromResult(
+          jevPricingQuery(
+            { identity: native.draft.identity, window: native.draft.window },
+            v61,
+            xenonTestSession.calendar,
+            checkpoint1At,
+            [symbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const pricingRaw = makeIntradayMomentumTestSnapshot(
+          v61,
+          { ...pricingQuery, archiveWatermarks: [] },
+          { [symbol]: 0 },
+        )
+        const pricingQuotes = pricingRaw.quotes.map((q) => ({
+          ...q,
+          bidPrice: insidePrice - 0.01,
+          askPrice: insidePrice + 0.01,
+          bidSize: 500,
+          askSize: 500,
+          eventAt: utcInstantFromEpochMillis(Date.parse(checkpoint1At) - 200),
+          ingestedAt: utcInstantFromEpochMillis(Date.parse(checkpoint1At) - 100),
+        }))
+        const pricingSnapshot = streamingFixtureFromRaw({ ...pricingRaw, quotes: pricingQuotes }, pricingQuery).snapshot
+        const pricingRows = yield* Effect.fromResult(persistIntradayRecordRows(pricingSnapshot))
+        const hold = yield* Effect.fromResult(
+          decideJevPositionHold({
+            cycleId,
+            sessionDate: xenonTestSession.sessionDate,
+            protocol: v61,
+            portfolio: portfolio as never,
+            observedAt: checkpoint1At,
+            symbol,
+            authorityGenerationHash: generationHash,
+            source: { manifest: pricingSnapshot.manifest, rows: pricingRows },
+          }),
+        )
+        const activeCycle = { ...native.draft, state: 'ACTIVE' as const } as unknown as Parameters<
+          typeof prepareJevPositionExitConsultation
+        >[0]['cycle']
+
+        const makeOrbExitWire = (mode: 'EXIT' | 'HOLD') => ({
+          model: jevModel,
+          answers: {
+            orb_exit_evidence_identifiable: { type: 'noul', noul: 0.92 },
+            orb_reentry_posture: {
+              type: 'choice',
+              choice: mode === 'EXIT' ? 'failed_breakout' : 'shallow_retest',
+              confidence: 0.88,
+              probabilities:
+                mode === 'EXIT'
+                  ? { failed_breakout: 0.78, shallow_retest: 0.12, stalled_inside_band: 0.1 }
+                  : { failed_breakout: 0.12, shallow_retest: 0.76, stalled_inside_band: 0.12 },
+            },
+            orb_range_failure_confirmed: { type: 'noul', noul: mode === 'EXIT' ? 0.86 : 0.2 },
+          },
+          usage: { input_tokens: 240, output_tokens: 18 },
+        })
+        const marketData = {
+          check: Effect.void,
+          verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+          loadSnapshot: (query: typeof pricingQuery) =>
+            Effect.sync(() => {
+              const raw = makeIntradayMomentumTestSnapshot(v61, { ...query, archiveWatermarks: [] }, { [symbol]: 0 })
+              const bars = raw.bars.map((bar) => {
+                const t = Math.round((Date.parse(bar.eventAt) - xenonTestSession.openMs) / 60_000)
+                if (t <= 14) {
+                  const close = t % 2 === 0 ? 100.05 : 99.95
+                  return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000 }
+                }
+                if (t <= 16) {
+                  const close = 100.8 + (t - 15) * 0.1
+                  return { ...bar, open: close - 0.15, high: close + 0.05, low: close - 0.2, close, volume: 25_000 }
+                }
+                return {
+                  ...bar,
+                  open: insidePrice,
+                  high: insidePrice + 0.05,
+                  low: insidePrice - 0.05,
+                  close: insidePrice,
+                  volume: 15_000,
+                }
+              })
+              const quotes = raw.quotes.map((q) => ({
+                ...q,
+                bidPrice: insidePrice - 0.01,
+                askPrice: insidePrice + 0.01,
+                bidSize: 500,
+                askSize: 500,
+                eventAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 200),
+                ingestedAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 100),
+              }))
+              return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+            }),
+        }
+
+        const pgStore = yield* makeJevExitAdviceStore
+        const mockHttp = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const body = request.body as { readonly body?: Uint8Array }
+            const bytes = request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(body.body!) : body.body!
+            const parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) as {
+              readonly questions: Record<string, unknown>
+            }
+            expect('orb_range_failure_confirmed' in parsed.questions).toBe(true)
+            return HttpClientResponse.fromWeb(request, Response.json(makeOrbExitWire('EXIT')))
+          }),
+        )
+        const liveLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp)),
+          ),
+          Layer.succeed(JevExitAdviceStore, pgStore),
+        )
+
+        const exitTarget = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkpoint1At))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy,
+          })
+          expect(prepared?.mode).toBe('CONSULT')
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }).pipe(Effect.provide(liveLayer), Effect.provide(TestClock.layer()))
+
+        expect(exitTarget).toBeDefined()
+        expect(exitTarget!.reason).toBe(JevExitReason.JevExitAdvice)
+        const coldTarget = JSON.parse(JSON.stringify(exitTarget!))
+        expect(
+          Result.isSuccess(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(coldTarget)),
+        ).toBe(true)
+        expect(Result.isSuccess(verifyJevExitTargetOnce(coldTarget, { servingPolicy }))).toBe(true)
+
+        const advice =
+          exitTarget!.evidence.trigger.reason === JevExitReason.JevExitAdvice
+            ? exitTarget!.evidence.trigger.advice
+            : undefined
+        expect(advice?.schemaVersion).toBe('bayn.jev-setup-exit-advice.v1')
+        if (advice?.schemaVersion !== 'bayn.jev-setup-exit-advice.v1') throw new Error('expected setup advice')
+
+        const [authorized] = yield* sql<{ readonly allowed: boolean }>`
+          SELECT ${recordedExitAuthorization(sql, {
+            cycleId,
+            authorityGenerationHash: generationHash,
+            entryDecisionHash: hold.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            requestId: advice.requestId,
+            receiptHash: advice.receiptHash,
+            factsHash: advice.factsHash,
+            policyHash: advice.policyHash,
+            subreason: 'FAILED_THESIS',
+          })} AS allowed
+        `
+        expect(authorized?.allowed).toBe(true)
+
+        // Restart recovery via a brand-new PostgreSQL store instance and NO JevClient service!
+        const freshStore = yield* makeJevExitAdviceStore
+        const recoveredHistory = yield* freshStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: hold.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: checkpoint1EndAt,
+          observedAt: xenonTestSession.at(19, 2_000),
+        })
+        expect(recoveredHistory.evaluationCount).toBe(1)
+        expect(recoveredHistory.pendingExit).toBeDefined()
+        expect(recoveredHistory.pendingExit!.actionStatus).toBe('PENDING')
+        expect(recoveredHistory.pendingExit!.policyHash).toBe(orbSetup.workflow!.managementPolicyHash)
+        expect(recoveredHistory.pendingExit!.factsHash).toBe(advice.factsHash)
+        expect(recoveredHistory.pendingExit!.contextSnapshotId).toBe(advice.contextSnapshotId)
+        expect(recoveredHistory.pendingExit!.facts).toEqual(advice.facts as never)
+
+        const recoveryOnlyLayer = Layer.mergeAll(Logger.layer([]), Layer.succeed(JevExitAdviceStore, freshStore))
+        const recoveredTarget = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(xenonTestSession.at(19, 2_000)))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy,
+          })
+          expect(prepared?.mode).toBe('RECOVER')
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }).pipe(Effect.provide(recoveryOnlyLayer), Effect.provide(TestClock.layer()))
+
+        expect(recoveredTarget).toBeDefined()
+        expect(recoveredTarget!.reason).toBe(JevExitReason.JevExitAdvice)
+        expect(
+          Result.isSuccess(verifyJevExitTargetOnce(JSON.parse(JSON.stringify(recoveredTarget!)), { servingPolicy })),
+        ).toBe(true)
+
+        // Wrong servingPolicy (ORB omitted) fails closed with zero recovery.
+        const omittedResult = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(xenonTestSession.at(19, 2_000)))
+          return yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy: incumbentXenonServingPolicy,
+          })
+        }).pipe(Effect.provide(recoveryOnlyLayer), Effect.provide(TestClock.layer()))
+        expect(omittedResult).toBeUndefined()
+
+        // Negative DB contract checks: missing facts, wrong policyHash with ORB facts, and wrong symbol must fail.
+        const pending = recoveredHistory.pendingExit!
+        const missingFactsExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: advice.factsHash,
+            policyHash: advice.policyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(missingFactsExit)).toBe(true)
+
+        const wrongPolicyExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: advice.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: advice.contextSnapshotId,
+            facts: advice.facts as never,
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(wrongPolicyExit)).toBe(true)
+
+        const wrongSymbolFacts = { ...(advice.facts as Record<string, unknown>), symbol: 'MSFT' }
+        const wrongSymbolHash = yield* Effect.fromResult(canonicalHashV1Result(wrongSymbolFacts))
+        const wrongSymbolExit = yield* pgStore
+          .recordOutcome({
+            request: pending.request,
+            receipt: pending.receipt,
+            resolution: Result.getOrThrow(makeJevExitAdviceResolution(pending.request, pending.receipt)),
+            entryDecisionHash: hold.entryDecisionHash,
+            checkpointMinuteEndAt: checkpoint1EndAt,
+            factsHash: wrongSymbolHash,
+            policyHash: advice.policyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: advice.contextSnapshotId,
+            facts: wrongSymbolFacts as never,
+          })
+          .pipe(Effect.result)
+        expect(Result.isFailure(wrongSymbolExit)).toBe(true)
+
+        // Closing LIMIT intent for LONG ORB position (facts use `direction`, not `positionSide`) transitions actionStatus.
+        yield* sql`INSERT INTO intents (
+          intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+          quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at,
+          cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection
+        ) VALUES (
+          ${'e'.repeat(64)}, 'bayn.execution-intent.v5', ${accountId}, ${'orb-close-client-1'}, ${symbol},
+          'SELL', 'LIMIT', 'DAY', ${qtyAtomsBig.toString()}, ${'1000000000'}, ${'100000000'},
+          'PLANNED', ${xenonTestSession.at(19, 1_500)}::timestamptz, ${xenonTestSession.at(19, 1_500)}::timestamptz,
+          ${cycleId}, 'jev', ${'2'.repeat(64)}, ${'3'.repeat(64)}, ${generationHash}, NULL
+        )`
+        const afterClosingIntent = yield* freshStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: hold.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: checkpoint1EndAt,
+          observedAt: xenonTestSession.at(19, 2_000),
+        })
+        expect(afterClosingIntent.pendingExit?.actionStatus).toBe('CLOSING_INTENT_COMMITTED')
+      }),
+    )
+  })
+
+  test('threads servingPolicy end-to-end through PostgreSQL protection-release latch, proof, close, and submit', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const sourceManifestHash = 'c'.repeat(64)
+        const accountId = `replay-${sourceManifestHash}`
+
+        const orbSetup = createOpeningRangeBreakoutSetup({
+          candidateSymbols: ['AAPL', 'MSFT'],
+          protectiveStopBps: 120,
+          profitTargetBps: 240,
+        })
+        const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+        const policyWithoutOrb = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
+          requiredTags: XENON_ORDER_TAGS,
+        })
+        const symbol = 'AAPL'
+        const orbFillAt = xenonTestSession.at(17, 2_000)
+        const entryAt = xenonTestSession.at(17, 1_000)
+        const checkpoint1At = xenonTestSession.at(19, 1_000)
+        const insidePrice = 100.0
+        const fillPrice = 100.9
+
+        const rangeMaterial = {
+          symbol,
+          sessionDate: xenonTestSession.sessionDate,
+          windowStartAt: xenonTestSession.at(0, 0),
+          windowEndAt: xenonTestSession.at(15, 0),
+          open: 100.0,
+          high: 100.2,
+          low: 99.8,
+          close: 100.05,
+          barCount: 15,
+        }
+        const rangeHash = yield* Effect.fromResult(canonicalHashV1Result(rangeMaterial))
+        const frozenRange = { ...rangeMaterial, rangeHash }
+
+        const native = nativeJevFixture(JevPurpose.Manage, orbFillAt, accountId, candidateJevProtocolV61Document)
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        const cycleId = yield* seedV61CycleAndAuthority(native, accountId, xenonTestSession.at(17, 0))
+
+        const baseSymbol = native.portfolio.entryFills[0]!.symbol
+        const basePos = native.portfolio.brokerState.positions.find((p) => p.symbol === baseSymbol)!
+        const baseFill = native.portfolio.entryFills[0]!
+        const basePlan = native.portfolio.exitPolicy.plans[baseSymbol]!
+        const entryMicros = BigInt(Math.round(fillPrice * 1_000_000))
+        const stopMicros = BigInt(Math.round(fillPrice * 0.988 * 1_000_000))
+        const stopLimitMicros = BigInt(Math.round(fillPrice * 0.986 * 1_000_000))
+        const targetMicros = BigInt(Math.round(fillPrice * 1.024 * 1_000_000))
+        const qtyAtomsBig = 10n * quantityScale
+        const absCostMicros = ((qtyAtomsBig * entryMicros) / quantityScale).toString()
+
+        const entryIntentId = native.portfolio.entryIntentIds[0]!
+        const entryClientOrderId = clientOrderIdForIntentId(entryIntentId)
+        const parentBrokerOrderId = '11111111-1111-4111-8111-111111111101'
+        const profitBrokerOrderId = '11111111-1111-4111-8111-111111111102'
+        const stopBrokerOrderId = '11111111-1111-4111-8111-111111111103'
+
+        const exitPlan: FundedEntryExitPlan = {
+          schemaVersion: 'bayn.jev-funded-exit-plan.v4',
+          levels: {
+            ...basePlan.levels,
+            schemaVersion: 'bayn.jev-strategy-exit-plan.v4',
+            symbol,
+            sourceStartAt: xenonTestSession.at(0, 0),
+            sourceEndAt: xenonTestSession.at(17, 0),
+            maximumHoldingMinutes: 90,
+            maximumEntryPriceMicros: entryMicros.toString(),
+            stopPriceMicros: stopMicros.toString(),
+            stopLimitPriceMicros: stopLimitMicros.toString(),
+            profitLimitPriceMicros: targetMicros.toString(),
+            source: {
+              setup: 'SETUP_POLICY',
+              setupId: orbSetup.ref.setupId,
+              setupVersionHash: orbSetup.ref.versionHash,
+              tag: orbSetup.tags[0],
+              targetBasis: 'PROTECTIVE_BRACKET',
+              state: { frozenRange },
+            },
+          },
+          maximumQuantityAtoms: qtyAtomsBig.toString(),
+          acquisitionCostMicros: absCostMicros,
+          estimatedStopNetMicros: ((qtyAtomsBig * stopLimitMicros) / quantityScale).toString(),
+          estimatedTargetNetMicros: ((qtyAtomsBig * targetMicros) / quantityScale).toString(),
+        } as unknown as FundedEntryExitPlan
+        const exitPolicy = { ...native.portfolio.exitPolicy, plans: { [symbol]: exitPlan } }
+
+        const parentOrder = {
+          schemaVersion: 'bayn.order.v3' as const,
+          brokerOrderId: parentBrokerOrderId,
+          clientOrderId: entryClientOrderId,
+          intentId: entryIntentId,
+          accountId,
+          symbol,
+          side: OrderSide.Buy,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: qtyAtomsBig.toString(),
+          filledQuantityAtoms: qtyAtomsBig.toString(),
+          limitPriceMicros: entryMicros.toString(),
+          status: OrderStatus.Filled,
+          observedAt: checkpoint1At,
+        }
+        const profitOrder = {
+          schemaVersion: 'bayn.order.v3' as const,
+          brokerOrderId: profitBrokerOrderId,
+          parentBrokerOrderId,
+          clientOrderId: 'orb-tp-client',
+          intentId: entryIntentId,
+          accountId,
+          symbol,
+          side: OrderSide.Sell,
+          orderType: OrderType.Limit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: qtyAtomsBig.toString(),
+          filledQuantityAtoms: '0',
+          limitPriceMicros: targetMicros.toString(),
+          status: OrderStatus.New,
+          observedAt: checkpoint1At,
+        }
+        const stopOrder = {
+          schemaVersion: 'bayn.order.v3' as const,
+          brokerOrderId: stopBrokerOrderId,
+          parentBrokerOrderId,
+          clientOrderId: 'orb-stop-client',
+          intentId: entryIntentId,
+          accountId,
+          symbol,
+          side: OrderSide.Sell,
+          orderType: OrderType.StopLimit,
+          timeInForce: TimeInForce.Day,
+          quantityAtoms: qtyAtomsBig.toString(),
+          filledQuantityAtoms: '0',
+          limitPriceMicros: stopLimitMicros.toString(),
+          stopPriceMicros: stopMicros.toString(),
+          status: OrderStatus.Pending,
+          observedAt: checkpoint1At,
+        }
+        const orders = [parentOrder, profitOrder, stopOrder].toSorted((a, b) =>
+          a.brokerOrderId.localeCompare(b.brokerOrderId),
+        )
+        const positions = [
+          {
+            ...basePos,
+            symbol,
+            quantityAtoms: qtyAtomsBig.toString(),
+            averageEntryPriceMicros: entryMicros.toString(),
+            costBasisMicros: absCostMicros,
+            marketPriceMicros: entryMicros.toString(),
+            marketValueMicros: absCostMicros,
+            unrealizedPnlMicros: '0',
+            observedAt: checkpoint1At,
+          },
+        ]
+        const account = { ...native.portfolio.brokerState.account, observedAt: checkpoint1At }
+        const stateHash = yield* Effect.fromResult(
+          reconciledStateHash({
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            accountingHash: native.portfolio.brokerState.accountingHash,
+          }),
+        )
+        const reconciliation = {
+          ...native.portfolio.brokerState.reconciliation,
+          reconciliationId: 'a'.repeat(64),
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: checkpoint1At,
+        }
+        const entryFill = {
+          ...baseFill,
+          intentId: entryIntentId,
+          brokerOrderId: parentBrokerOrderId,
+          clientOrderId: entryClientOrderId,
+          symbol,
+          side: 'BUY' as const,
+          quantityAtoms: qtyAtomsBig.toString(),
+          priceAtoms: (entryMicros * 1_000n).toString(),
+          feeMicros: '0',
+          occurredAt: orbFillAt,
+        }
+        const portfolio = {
+          ...native.portfolio,
+          protectionEvidenceVersion: currentProtectionEvidenceVersion,
+          protectionIntentIds: [entryIntentId],
+          brokerState: {
+            ...native.portfolio.brokerState,
+            account,
+            positions,
+            positionsObservedAt: checkpoint1At,
+            orders,
+            ordersObservedAt: checkpoint1At,
+            reconciliation,
+          },
+          entryFills: [entryFill],
+          exitPolicy,
+        }
+
+        // Seed shadow decision, cycle activation, EXACT reconciliation, filled bracket entry intent, accounting, and working orders.
+        const entryDoc = {
+          schemaVersion: 'bayn.paper-cycle-decision.v2',
+          mode: 'PAPER',
+          dispatchable: true,
+          contentHash: portfolio.entryDecisionHash,
+          createdAt: entryAt,
+          bindings: {
+            cycleId,
+            accountId,
+            strategyDecisionHash: '2'.repeat(64),
+            policyHash: '3'.repeat(64),
+            authorityGenerationHash: generationHash,
+          },
+          strategyDecision: {
+            schemaVersion: 'bayn.jev-entry-target.v7',
+            exitPolicy,
+          },
+          orderedIntentIds: [entryIntentId],
+        }
+        yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
+          VALUES (${accountId}, ${sourceManifestHash}, ${entryAt}::timestamptz)`
+        const cycleStore = yield* makeCycleStore()
+        yield* cycleStore.activate(cycleId, entryAt)
+        const activeCycle = { ...native.draft, state: 'ACTIVE' as const } as unknown as Parameters<
+          typeof prepareJevPositionExitConsultation
+        >[0]['cycle']
+
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+              VALUES (${cycleId}, ${entryDoc.schemaVersion}, ${sql.json(entryDoc)}, ${entryAt})`
+            yield* sql`UPDATE autonomous_cycles SET snapshot_id = ${'4'.repeat(64)},
+              decision_hash = ${portfolio.entryDecisionHash}, state_version = state_version + 1,
+              updated_at = ${xenonTestSession.at(17, 1_001)} WHERE cycle_id = ${cycleId}`
+          }),
+        )
+        yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+          content_hash, status, discrepancies, reconciled_at)
+          VALUES (${reconciliation.reconciliationId}, ${reconciliation.schemaVersion}, ${accountId},
+            ${reconciliation.expectedHash}, ${reconciliation.observedHash}, ${reconciliation.contentHash},
+            'EXACT', '[]'::jsonb, ${checkpoint1At})`
+        const entryNotional = ((qtyAtomsBig * entryMicros) / quantityScale).toString()
+        const entryProtection = {
+          _tag: 'Bracket',
+          stopPriceMicros: stopMicros.toString(),
+          stopLimitPriceMicros: stopLimitMicros.toString(),
+          profitLimitPriceMicros: targetMicros.toString(),
+        }
+        const entryRiskPolicy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(accountId, v61.universe))
+        yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at,
+          cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
+          VALUES (${entryIntentId}, 'bayn.execution-intent.v5', ${accountId}, ${entryClientOrderId}, ${symbol},
+            'BUY', 'LIMIT', 'DAY', ${qtyAtomsBig.toString()}, ${entryNotional}, ${entryMicros.toString()},
+            'PLANNED', ${entryAt}, ${entryAt}, ${cycleId}, 'jev',
+            ${entryDoc.bindings.strategyDecisionHash}, ${entryDoc.bindings.policyHash}, ${generationHash},
+            ${sql.json(entryProtection)})`
+        const fillEventId = Result.getOrThrow(canonicalHashV1Result({ fillId: entryFill.fillId }))
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+              source_event_id, source_sequence, occurred_at, observed_at)
+              VALUES (${fillEventId}, 'bayn.paper-broker-event.v1', ${fillEventId}, 'FILL', 'ALPACA', ${accountId},
+                ${entryFill.fillId}, 1, ${orbFillAt}, ${orbFillAt})`
+            yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+              intent_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
+              VALUES (${fillEventId}, ${accountId}, ${entryFill.schemaVersion}, ${entryFill.fillId}, ${parentBrokerOrderId},
+                ${entryClientOrderId}, ${entryIntentId}, ${symbol}, 'BUY', ${qtyAtomsBig.toString()},
+                ${entryFill.priceAtoms}, '0', ${orbFillAt.replace('Z', '000000Z')})`
+            yield* sql`INSERT INTO accounting_transactions (transaction_id, schema_version, broker_event_id, intent_id, account_id,
+              symbol, side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
+              quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at)
+              VALUES (${fillEventId}, 'bayn.accounting-transaction.v2', ${fillEventId}, ${entryIntentId}, ${accountId},
+                ${symbol}, 'BUY', ${qtyAtomsBig.toString()}, ${entryFill.priceAtoms}, ${entryNotional}, '0', ${entryNotional}, '0',
+                ${qtyAtomsBig.toString()}, ${entryNotional}, ${'-' + entryNotional}, ${fillEventId}, ${fillEventId}, ${orbFillAt})`
+            yield* sql`INSERT INTO accounting_receipts (receipt_id, schema_version, intent_id, broker_event_id,
+              tigerbeetle_cluster_id, tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros,
+              content_hash, recorded_at)
+              VALUES (${fillEventId}, 'bayn.paper-accounting-receipt.v1', ${entryIntentId}, ${fillEventId},
+                1, 1, ARRAY[1,2]::numeric[], ARRAY[1]::numeric[], ${entryNotional}, ${entryNotional},
+                ${fillEventId}, ${orbFillAt})`
+          }),
+        )
+        const insertOrderEv = (
+          eventId: string,
+          seq: number,
+          atIso: string,
+          brokerOrderId: string,
+          clientOrderId: string,
+          side: 'BUY' | 'SELL',
+          orderType: 'LIMIT' | 'STOP_LIMIT',
+          filledAtoms: string,
+          limitMicros: string,
+          stopPriceMicrosVal: string | null,
+          status: 'FILLED' | 'NEW' | 'PENDING' | 'CANCELED',
+          parentId: string | null,
+        ) =>
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(atIso))
+              yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+                source_event_id, source_sequence, occurred_at, observed_at)
+                VALUES (${eventId}, 'bayn.paper-broker-event.v1', ${eventId}, 'ORDER', 'ALPACA', ${accountId},
+                  ${`order:${brokerOrderId}:${providerUpdatedAt}`}, ${seq}, ${atIso}, ${atIso})`
+              yield* sql`INSERT INTO orders (event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id,
+                symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, stop_price_micros,
+                status, broker_updated_at, parent_broker_order_id)
+                VALUES (${eventId}, ${accountId}, 'bayn.order.v3', ${brokerOrderId}, ${clientOrderId}, ${entryIntentId},
+                  ${symbol}, ${side}, ${orderType}, 'DAY', ${qtyAtomsBig.toString()}, ${filledAtoms}, ${limitMicros},
+                  ${stopPriceMicrosVal}, ${status}, ${providerUpdatedAt}, ${parentId})`
+            }),
+          )
+        yield* insertOrderEv(
+          '5'.repeat(64),
+          2,
+          orbFillAt,
+          parentBrokerOrderId,
+          entryClientOrderId,
+          'BUY',
+          'LIMIT',
+          qtyAtomsBig.toString(),
+          entryMicros.toString(),
+          null,
+          'FILLED',
+          null,
+        )
+        yield* insertOrderEv(
+          '6'.repeat(64),
+          3,
+          checkpoint1At,
+          profitBrokerOrderId,
+          'orb-tp-client',
+          'SELL',
+          'LIMIT',
+          '0',
+          targetMicros.toString(),
+          null,
+          'NEW',
+          parentBrokerOrderId,
+        )
+        yield* insertOrderEv(
+          '7'.repeat(64),
+          4,
+          checkpoint1At,
+          stopBrokerOrderId,
+          'orb-stop-client',
+          'SELL',
+          'STOP_LIMIT',
+          '0',
+          stopLimitMicros.toString(),
+          stopMicros.toString(),
+          'PENDING',
+          parentBrokerOrderId,
+        )
+
+        // Generate a real ORB JevExitAdvice exit target via the PostgreSQL advice store.
+        const pricingQuery = yield* Effect.fromResult(
+          jevPricingQuery(
+            { identity: native.draft.identity, window: native.draft.window },
+            v61,
+            xenonTestSession.calendar,
+            checkpoint1At,
+            [symbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const buildOrbSnapshot = (query: typeof pricingQuery) => {
+          const raw = makeIntradayMomentumTestSnapshot(v61, { ...query, archiveWatermarks: [] }, { [symbol]: 0 })
+          const bars = raw.bars.map((bar) => {
+            const t = Math.round((Date.parse(bar.eventAt) - xenonTestSession.openMs) / 60_000)
+            if (t <= 14) {
+              const close = t % 2 === 0 ? 100.05 : 99.95
+              return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000 }
+            }
+            if (t <= 16) {
+              const close = 100.8 + (t - 15) * 0.1
+              return { ...bar, open: close - 0.15, high: close + 0.05, low: close - 0.2, close, volume: 25_000 }
+            }
+            return {
+              ...bar,
+              open: insidePrice,
+              high: insidePrice + 0.05,
+              low: insidePrice - 0.05,
+              close: insidePrice,
+              volume: 15_000,
+            }
+          })
+          const quotes = raw.quotes.map((q) => ({
+            ...q,
+            bidPrice: insidePrice - 0.01,
+            askPrice: insidePrice + 0.01,
+            bidSize: 500,
+            askSize: 500,
+            eventAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 200),
+            ingestedAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 100),
+          }))
+          return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+        }
+        const pricingSnapshot = buildOrbSnapshot(pricingQuery)
+        const pricingRows = yield* Effect.fromResult(persistIntradayRecordRows(pricingSnapshot))
+        const hold = yield* Effect.fromResult(
+          decideJevPositionHold({
+            cycleId,
+            sessionDate: xenonTestSession.sessionDate,
+            protocol: v61,
+            portfolio: portfolio as never,
+            observedAt: checkpoint1At,
+            symbol,
+            authorityGenerationHash: generationHash,
+            source: { manifest: pricingSnapshot.manifest, rows: pricingRows },
+          }),
+        )
+        const marketData = {
+          check: Effect.void,
+          verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+          loadSnapshot: (query: typeof pricingQuery) => Effect.sync(() => buildOrbSnapshot(query)),
+        }
+        const pgAdviceStore = yield* makeJevExitAdviceStore
+        const mockHttp = HttpClient.make((request) =>
+          Effect.sync(() =>
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                model: jevModel,
+                answers: {
+                  orb_exit_evidence_identifiable: { type: 'noul', noul: 0.92 },
+                  orb_reentry_posture: {
+                    type: 'choice',
+                    choice: 'failed_breakout',
+                    confidence: 0.88,
+                    probabilities: { failed_breakout: 0.78, shallow_retest: 0.12, stalled_inside_band: 0.1 },
+                  },
+                  orb_range_failure_confirmed: { type: 'noul', noul: 0.86 },
+                },
+                usage: { input_tokens: 240, output_tokens: 18 },
+              }),
+            ),
+          ),
+        )
+        const adviceLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp)),
+          ),
+          Layer.succeed(JevExitAdviceStore, pgAdviceStore),
+        )
+        const exitTarget = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkpoint1At))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            hold: hold as JevPositionHold,
+            cycle: activeCycle,
+            calendar: xenonTestSession.calendar,
+            marketData,
+            loadContextSnapshot: makeJevExitContextLoader(marketData),
+            beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+            servingPolicy,
+          })
+          expect(prepared?.mode).toBe('CONSULT')
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }).pipe(Effect.provide(adviceLayer), Effect.provide(TestClock.layer()))
+        expect(exitTarget?.reason).toBe(JevExitReason.JevExitAdvice)
+        const orbExitTarget = exitTarget!
+
+        // Latch cancel command and acceptance receipt through the real IntentStore.
+        const cancelMs = Date.parse(checkpoint1At) + 123
+        const cancelRequestedAt = utcInstantFromEpochMillis(cancelMs)
+        const acceptMs = cancelMs + 50
+        const acceptAt = utcInstantFromEpochMillis(acceptMs)
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${cancelRequestedAt}::timestamptz WHERE account_id = ${accountId}`
+        const intentLayer = IntentStoreLive.pipe(Layer.provideMerge(WriterFenceLive))
+        const testEnv = yield* Effect.gen(function* () {
+          const intents = yield* IntentStore
+          const fence = yield* WriterFence
+          return { intents, fence }
+        }).pipe(Effect.provide(intentLayer))
+        const { intents, fence } = testEnv
+
+        const started = yield* intents.beginProtectionCancel(
+          entryIntentId,
+          profitBrokerOrderId,
+          cancelRequestedAt,
+          orbExitTarget,
+        )
+        expect(started._tag).toBe('New')
+        if (started._tag !== 'New') throw new Error(`Expected New cancel admission, got ${started._tag}`)
+        const accepted = yield* intents.recordProtectionCancelAccepted(started.command, {
+          brokerOrderId: profitBrokerOrderId,
+          requestHash: Result.getOrThrow(
+            canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: profitBrokerOrderId }),
+          ),
+          evidence: {
+            requestId: 'orb-cancel-receipt-1',
+            status: 204,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(null)),
+            observedAt: acceptAt,
+          },
+        })
+        expect(accepted._tag).toBe('Accepted')
+
+        const obsStore = makeBrokerObservationStore(sql, accountId, 'a'.repeat(40), 60_000, valkeyFixture().cache)
+        yield* obsStore.activate(0)
+        yield* sql`UPDATE broker_observations SET protection_read_expires_at = clock_timestamp() + interval '60 seconds',
+          protection_read_cost_ms = 600 WHERE account_id = ${accountId}`
+        yield* obsStore.invalidate
+
+        // Pending protection release discovery returns the ORB cycle.
+        expect(yield* readPendingProtectionReleaseCycleId(accountId)).toBe(cycleId)
+
+        // Emit terminal CANCELED broker order events for both working bracket legs.
+        const cancelEventAt = utcInstantFromEpochMillis(acceptMs + 50)
+        yield* insertOrderEv(
+          'a'.repeat(64),
+          5,
+          cancelEventAt,
+          profitBrokerOrderId,
+          'orb-tp-client',
+          'SELL',
+          'LIMIT',
+          '0',
+          targetMicros.toString(),
+          null,
+          'CANCELED',
+          parentBrokerOrderId,
+        )
+        yield* insertOrderEv(
+          'b'.repeat(64),
+          6,
+          cancelEventAt,
+          stopBrokerOrderId,
+          'orb-stop-client',
+          'SELL',
+          'STOP_LIMIT',
+          '0',
+          stopLimitMicros.toString(),
+          stopMicros.toString(),
+          'CANCELED',
+          parentBrokerOrderId,
+        )
+
+        // Readback succeeds ONLY under the authorized servingPolicy; omitted/default/wrong policies fail closed.
+        const readMs = acceptMs + 200
+        const readAt = utcInstantFromEpochMillis(readMs)
+        const basis = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(readMs)
+          return yield* readProtectionReleaseBasis(accountId, cycleId, undefined, { servingPolicy })
+        }).pipe(Effect.provideService(IntentStore, intents), Effect.provide(TestClock.layer()))
+        expect(basis).toBeDefined()
+        expect(basis!.trigger).toEqual(orbExitTarget)
+        for (const wrongOpts of [
+          undefined,
+          { servingPolicy: incumbentXenonServingPolicy },
+          { servingPolicy: policyWithoutOrb },
+        ]) {
+          const denied = yield* Effect.gen(function* () {
+            yield* TestClock.setTime(readMs)
+            return yield* readProtectionReleaseBasis(accountId, cycleId, undefined, wrongOpts)
+          }).pipe(Effect.provideService(IntentStore, intents), Effect.provide(TestClock.layer()), Effect.result)
+          expect(Result.isFailure(denied)).toBe(true)
+        }
+
+        // Readback proof & recording.
+        const claimId = 'orb-release-claim-1'
+        const paidAt = yield* obsStore.reserveProtectionRead(basis!.command, claimId, 1_800, 0)
+        expect(paidAt).toBeDefined()
+        const readEvidence = {
+          requestId: 'orb-readback-1',
+          status: 200,
+          contentHash: '8'.repeat(64),
+          observedAt: readAt,
+        }
+        const orderBase = {
+          accountId,
+          assetId: 'asset-aapl',
+          assetClass: AssetClass.UsEquity as const,
+          symbol,
+          orderClass: OrderClass.Bracket,
+          timeInForce: BrokerTimeInForce.Day,
+          extendedHours: false,
+          createdAt: entryAt,
+          updatedAt: readAt,
+          observedAt: readAt,
+        }
+        const readMock: Pick<BrokerReadShape, 'orderByClientId' | 'orderById' | 'orders' | 'positions' | 'account'> = {
+          orderById: () => Effect.die(new Error('unexpected orderById')),
+          account: shortEntryBrokerReads(account, readAt).account,
+          orders: () => Effect.succeed({ evidence: readEvidence, value: [] }),
+          positions: Effect.succeed({
+            evidence: readEvidence,
+            value: [
+              {
+                accountId,
+                assetId: 'asset-aapl',
+                symbol,
+                exchange: AssetExchange.Nasdaq,
+                assetClass: AssetClass.UsEquity,
+                side: PositionSide.Long,
+                quantityAtoms: qtyAtomsBig.toString(),
+                averageEntryPriceMicros: entryMicros.toString(),
+                costBasisMicros: absCostMicros,
+                marketPriceMicros: entryMicros.toString(),
+                marketValueMicros: absCostMicros,
+                unrealizedPnlMicros: '0',
+                observedAt: readAt,
+              },
+            ],
+          }),
+          orderByClientId: () =>
+            Effect.succeed({
+              evidence: readEvidence,
+              value: {
+                ...orderBase,
+                brokerOrderId: parentBrokerOrderId,
+                clientOrderId: entryClientOrderId,
+                quantityAtoms: qtyAtomsBig.toString(),
+                filledQuantityAtoms: qtyAtomsBig.toString(),
+                orderType: BrokerOrderType.Limit,
+                side: BrokerOrderSide.Buy,
+                limitPriceMicros: entryMicros.toString(),
+                status: BrokerOrderStatus.Filled,
+                filledAt: orbFillAt,
+                legs: [
+                  {
+                    ...orderBase,
+                    brokerOrderId: profitBrokerOrderId,
+                    parentBrokerOrderId,
+                    clientOrderId: 'orb-tp-client',
+                    quantityAtoms: qtyAtomsBig.toString(),
+                    filledQuantityAtoms: '0',
+                    orderType: BrokerOrderType.Limit,
+                    side: BrokerOrderSide.Sell,
+                    limitPriceMicros: targetMicros.toString(),
+                    status: BrokerOrderStatus.Canceled,
+                    canceledAt: readAt,
+                  },
+                  {
+                    ...orderBase,
+                    brokerOrderId: stopBrokerOrderId,
+                    parentBrokerOrderId,
+                    clientOrderId: 'orb-stop-client',
+                    quantityAtoms: qtyAtomsBig.toString(),
+                    filledQuantityAtoms: '0',
+                    orderType: BrokerOrderType.StopLimit,
+                    side: BrokerOrderSide.Sell,
+                    limitPriceMicros: stopLimitMicros.toString(),
+                    stopPriceMicros: stopMicros.toString(),
+                    status: BrokerOrderStatus.Canceled,
+                    canceledAt: readAt,
+                  },
+                ],
+              },
+            }),
+        }
+        const releaseOutcome = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(readMs)
+          return yield* readProtectionRelease(readMock, basis!, 60_000)
+        }).pipe(Effect.provide(TestClock.layer()))
+        expect(releaseOutcome._tag).toBe('VerifiedProtectionRelease')
+        if (releaseOutcome._tag !== 'VerifiedProtectionRelease') throw new Error('expected verified protection release')
+
+        const proofId = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(readMs)
+          return yield* recordProtectionReleaseProof(basis!, releaseOutcome, 60_000, claimId)
+        }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()))
+        expect(proofId).toBeDefined()
+
+        // withCurrentProtectionReleaseProof: cold read + warm cache hit succeed under servingPolicy;
+        // omitted/default policy STILL fail closed even after the cache is warm.
+        const scope = { proofId: proofId!, cycleId, accountId }
+        for (const attempt of ['cold', 'warm'] as const) {
+          const reopened = yield* Effect.gen(function* () {
+            yield* TestClock.setTime(readMs)
+            return yield* withCurrentProtectionReleaseProof(scope, 60_000, (_ev, trig) => Effect.succeed(trig), {
+              servingPolicy,
+            })
+          }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()))
+          expect(reopened, attempt).toEqual(orbExitTarget)
+        }
+        for (const wrongOpts of [
+          undefined,
+          { servingPolicy: incumbentXenonServingPolicy },
+          { servingPolicy: policyWithoutOrb },
+        ]) {
+          const deniedProof = yield* Effect.gen(function* () {
+            yield* TestClock.setTime(readMs)
+            return yield* withCurrentProtectionReleaseProof(
+              scope,
+              60_000,
+              (_ev, trig) => Effect.succeed(trig),
+              wrongOpts,
+            )
+          }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()), Effect.result)
+          expect(Result.isFailure(deniedProof)).toBe(true)
+        }
+
+        // readCurrentProtectionClose succeeds under servingPolicy and fails closed without it.
+        const longMarketValueMicros = (BigInt(account.equityMicros) - BigInt(account.cashMicros)).toString()
+        yield* sql`INSERT INTO valuations (valuation_id, schema_version, account_id, source_hash, cash_micros,
+          long_market_value_micros, short_market_value_micros, equity_micros, as_of)
+          VALUES (${'f'.repeat(64)}, 'bayn.paper-valuation.v1', ${accountId}, ${'e'.repeat(64)},
+            ${account.cashMicros}, ${longMarketValueMicros}, 0, ${account.equityMicros}, ${checkpoint1At}::timestamptz)
+          ON CONFLICT DO NOTHING`
+        const ref = { proofId: proofId!, cycleId, checkedAt: releaseOutcome.checkedAt }
+        const closeEvidence = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(readMs)
+          return yield* readCurrentProtectionClose(ref, accountId, 60_000, undefined, { servingPolicy })
+        }).pipe(Effect.provide(TestClock.layer()))
+        expect(closeEvidence?._tag).toBe('ProtectionRelease')
+        if (closeEvidence === undefined) throw new Error('expected ProtectionRelease close evidence')
+        expect(closeEvidence.trigger).toEqual(orbExitTarget)
+        const deniedClose = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(readMs)
+          return yield* readCurrentProtectionClose(ref, accountId, 60_000)
+        }).pipe(Effect.provide(TestClock.layer()), Effect.result)
+        expect(Result.isFailure(deniedClose)).toBe(true)
+
+        // Build a real closing ExecutionDecisionDocument + ExecutionCycleClosure under servingPolicy.
+        const closeAtMs = readMs + 10
+        const closeAt = utcInstantFromEpochMillis(closeAtMs)
+        const closePricingQuery = yield* Effect.fromResult(
+          jevPricingQuery(
+            { identity: native.draft.identity, window: native.draft.window },
+            v61,
+            xenonTestSession.calendar,
+            closeAt,
+            [symbol],
+            IntradaySnapshotPurpose.Liquidation,
+          ),
+        )
+        const closeSnapshot = buildOrbSnapshot(closePricingQuery)
+        const closeRows = yield* Effect.fromResult(persistIntradayRecordRows(closeSnapshot))
+        const closeBinding = yield* Effect.fromResult(executionMarketDataBinding(closeSnapshot))
+        const closeQuotePrices = yield* Effect.fromResult(
+          adverseClosingQuotePrices(closeSnapshot, [symbol], { positionSides: { [symbol]: 'LONG' } }),
+        )
+        const closePrices = yield* Effect.fromResult(
+          intradayReferencePrices(xenonTestSession.sessionDate, closeBinding, {
+            priceMicros: closeQuotePrices.askPriceMicros,
+            bidPriceMicros: closeQuotePrices.bidPriceMicros,
+            askPriceMicros: closeQuotePrices.askPriceMicros,
+          }),
+        )
+        const closeDecisionHash = yield* Effect.fromResult(canonicalHashV1Result(orbExitTarget))
+        const closeRiskPolicyHash = yield* Effect.fromResult(canonicalHashV1Result(entryRiskPolicy))
+        const persistedCycle = Option.getOrThrow(yield* cycleStore.read(cycleId))
+        const closeExecutionSession = yield* Effect.fromResult(
+          bindCycleExecutionSession({
+            cycle: persistedCycle,
+            executionSessionDate: persistedCycle.identity.executionSessionDate,
+            planningBrokerState: {
+              observedAt: closeEvidence.reconciliation.brokerState.account.observedAt,
+              contentHash: closeEvidence.reconciliation.brokerState.reconciliation.contentHash,
+            },
+            calendar: xenonTestSession.calendar,
+            executionModel: v61.executionModel,
+          }),
+        )
+        const closePlannerInput = {
+          schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+          protectionClose: closeEvidence.protectionClose,
+          strategyName: 'jev' as const,
+          cycleId,
+          decisionHash: closeDecisionHash,
+          policyHash: closeRiskPolicyHash,
+          accountId,
+          signalDate: xenonTestSession.sessionDate,
+          targetWeights: { [symbol]: 0 as const },
+          brokerState: closeEvidence.reconciliation.brokerState,
+          referencePrices: closePrices,
+          precision: {
+            quantityIncrementAtoms: '1',
+            priceIncrementMicros: v61.executionModel.precision.priceIncrementMicros,
+            minimumBuyNotionalMicros: v61.executionModel.precision.minimumBuyNotionalMicros,
+          },
+          allocationCapitalMicros: '0',
+          executionTerms: {
+            executionPurpose: 'forced-close' as const,
+            orderType: OrderType.Limit as const,
+            timeInForce: TimeInForce.Day as const,
+            priceReference: 'verified-adverse-quote-boundary' as const,
+            snapshotId: closeBinding.snapshotId,
+            snapshotContentHash: closeBinding.contentHash,
+            maximumBuyQuantityAtoms: { [symbol]: '0' },
+            maximumSellQuantityAtoms: { [symbol]: qtyAtomsBig.toString() },
+          },
+          maximumInputAgeMs: Math.min(entryRiskPolicy.maxBrokerStateAgeMs, entryRiskPolicy.maxMarketDataAgeMs),
+          submissionCutoffAt: native.draft.window.executionCloseAt,
+          observedAt: closeAt,
+        }
+        const closeTargetPlan = yield* Effect.fromResult(planTargets(closePlannerInput))
+        const closeAuthorityObservation = {
+          authority: {
+            schemaVersion: legacyAuthorityStateSchemaVersion,
+            generationHash,
+            effective: Authority.Execution,
+            maximum: Authority.Execution,
+            kill: KillState.Clear,
+            version: 2,
+            updatedAt: closeAt,
+          },
+          observedAt: closeAt,
+        }
+        const closeRiskInputs = yield* Effect.fromResult(
+          reduceRiskInputs({
+            limitSlippageBps: entryRiskPolicy.maxAdverseSlippageBps,
+            minimumSellPriceMicros: {},
+            maximumBuyPriceMicros: {},
+            executionModel: v61.executionModel,
+            reconciliation: closeEvidence.reconciliation,
+            authorityObservation: closeAuthorityObservation,
+            executionSession: closeExecutionSession,
+            targetPlan: closeTargetPlan,
+            snapshotContentHash: closeBinding.contentHash,
+            executionMarketData: closeBinding,
+            evaluatedAt: closeAt,
+            closeOnlyExpiresAt: native.draft.window.executionCloseAt,
+            protectionClose: closeEvidence.protectionClose,
+          }),
+        )
+        const closeDoc = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs)
+          return yield* constructExecutionDecision(
+            {
+              cycle: persistedCycle,
+              snapshot: {
+                snapshotId: '4'.repeat(64),
+                contentHash: '9'.repeat(64),
+                finalizedAt: entryAt,
+              },
+              compiledDecision: orbExitTarget,
+              decisionMarketDataRows: closeRows,
+              executionMarketDataRows: closeRows,
+              executionMarketData: closeBinding,
+              plannerInput: closePlannerInput,
+              targetPlan: closeTargetPlan,
+              policy: entryRiskPolicy,
+              closeLimitSlippageBps: entryRiskPolicy.maxAdverseSlippageBps,
+              riskInputs: closeRiskInputs,
+              authorityGenerationHash: generationHash,
+              riskContext: executionRiskContext(closeEvidence.reconciliation, closeAuthorityObservation),
+              executionSession: closeExecutionSession,
+              submissionCutoffAt: native.draft.window.executionCloseAt,
+            },
+            { servingPolicy },
+          )
+        }).pipe(Effect.provide(TestClock.layer()))
+        const closure = yield* Effect.fromResult(
+          makeExecutionCycleClosure({
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId,
+            entryDecisionHash: portfolio.entryDecisionHash,
+            document: closeDoc,
+            createdAt: closeDoc.createdAt,
+            expiresAt: closeDoc.expiresAt,
+          }),
+        )
+
+        // Stage, read staged, bind, and read committed closure via policy-aware closure store.
+        const closureStore = yield* makeExecutionCycleClosureStoreWithOptions({ servingPolicy }).pipe(
+          Effect.provideService(WriterFence, fence),
+        )
+        const defaultClosureStore = yield* makeExecutionCycleClosureStoreWithOptions().pipe(
+          Effect.provideService(WriterFence, fence),
+        )
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${closeAt}::timestamptz WHERE account_id = ${accountId}`
+        const staged = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs)
+          return yield* closureStore.stageProtectionClose!(closure)
+        }).pipe(Effect.provide(TestClock.layer()))
+        expect(staged).toBe(true)
+        const readStaged = yield* closureStore.readStagedProtectionClose!(proofId!, cycleId)
+        expect(readStaged._tag).toBe('Some')
+        expect(
+          Result.isFailure(yield* Effect.result(defaultClosureStore.readStagedProtectionClose!(proofId!, cycleId))),
+        ).toBe(true)
+
+        const bound = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs)
+          return yield* closureStore.bind(closure)
+        }).pipe(Effect.provide(TestClock.layer()))
+        expect(bound.contentHash).toBe(closure.contentHash)
+        const readCommitted = yield* closureStore.read(cycleId)
+        expect(readCommitted._tag).toBe('Some')
+        expect(Result.isFailure(yield* Effect.result(defaultClosureStore.read(cycleId)))).toBe(true)
+
+        // Commit approved close intent and verify readProtectionSubmit at admission (deferred policy check) and transmission.
+        const closeIntentId = closeDoc.orderedIntentIds[0]!
+        const closeTarget = closeDoc.targetPlan.intentTargets[0]!
+        const closeRisk = closeDoc.deltaRisk[0]!.evaluation.decision
+        const approvedAt = utcInstantFromEpochMillis(closeAtMs + 1)
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${approvedAt}::timestamptz WHERE account_id = ${accountId}`
+        yield* sql`INSERT INTO intents (intent_id, schema_version, account_id, client_order_id, symbol, side, order_type,
+          time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+          created_at, updated_at, cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection)
+          VALUES (${closeIntentId}, 'bayn.execution-intent.v5', ${accountId}, ${clientOrderIdForIntentId(closeIntentId)},
+            ${symbol}, ${closeTarget.side}, 'LIMIT', 'DAY', ${closeTarget.quantityAtoms},
+            ${closeDoc.deltaRisk[0]!.notionalLimitMicros}, ${closeDoc.deltaRisk[0]!.limitPriceMicros},
+            'PLANNED', ${closeAt}, ${closeAt}, ${cycleId}, 'jev',
+            ${closeDoc.bindings.strategyDecisionHash}, ${closeDoc.bindings.policyHash}, ${generationHash}, NULL)`
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO risk_decisions (decision_id, schema_version, input_hash, intent_id, policy_hash,
+              outcome, reason_codes, decided_at, expires_at)
+              VALUES (${closeRisk.decisionId}, ${closeRisk.schemaVersion}, ${closeRisk.inputHash},
+                ${closeIntentId}, ${closeRisk.policyHash}, ${closeRisk.outcome},
+                ARRAY(SELECT jsonb_array_elements_text(${sql.json(closeRisk.reasonCodes)})),
+                ${closeRisk.decidedAt}, ${closeRisk.expiresAt})`
+            yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${closeRisk.decisionId},
+              state_version = state_version + 1, updated_at = ${approvedAt}::timestamptz
+              WHERE intent_id = ${closeIntentId}`
+          }),
+        )
+
+        const submitExpiresAt = utcInstantFromEpochMillis(closeAtMs + 5_000)
+        // Mismatched deferred policyVersionHash returns undefined (fails closed) at admission.
+        const mismatchedAdmission = yield* fence
+          .transaction(
+            withDeferredProtectionReleaseProofAdmission(
+              proofId!,
+              Effect.gen(function* () {
+                yield* TestClock.setTime(closeAtMs + 1)
+                const deferredOk = yield* deferProtectionReleaseProofToAdmission({
+                  proofId: proofId!,
+                  cycleId,
+                  accountId,
+                  entryDecisionHash: portfolio.entryDecisionHash,
+                  maximumInputAgeMs: closePlannerInput.maximumInputAgeMs,
+                  policyVersionHash: incumbentXenonServingPolicy.policyVersionHash,
+                })
+                expect(deferredOk).toBe(true)
+                const proof = yield* readProtectionSubmit(closeIntentId, proofId!, 'admission', submitExpiresAt, {
+                  servingPolicy,
+                })
+                if (proof === undefined)
+                  return yield* Effect.fail(new Error('deferred policyVersionHash mismatch rejected'))
+                return proof
+              }),
+            ),
+          )
+          .pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()), Effect.result)
+        expect(Result.isFailure(mismatchedAdmission)).toBe(true)
+        if (Result.isFailure(mismatchedAdmission)) {
+          expect(mismatchedAdmission.failure).toBeInstanceOf(Error)
+          expect((mismatchedAdmission.failure as Error).message).toBe('deferred policyVersionHash mismatch rejected')
+        }
+
+        // Matching deferred policyVersionHash succeeds at admission; omitted policy fails closed.
+        const okAdmission = yield* fence
+          .transaction(
+            withDeferredProtectionReleaseProofAdmission(
+              proofId!,
+              Effect.gen(function* () {
+                yield* TestClock.setTime(closeAtMs + 1)
+                const deferredOk = yield* deferProtectionReleaseProofToAdmission({
+                  proofId: proofId!,
+                  cycleId,
+                  accountId,
+                  entryDecisionHash: portfolio.entryDecisionHash,
+                  maximumInputAgeMs: closePlannerInput.maximumInputAgeMs,
+                  policyVersionHash: servingPolicy.policyVersionHash,
+                })
+                expect(deferredOk).toBe(true)
+                return yield* readProtectionSubmit(closeIntentId, proofId!, 'admission', submitExpiresAt, {
+                  servingPolicy,
+                })
+              }),
+            ),
+          )
+          .pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()))
+        expect(okAdmission?._tag).toBe('VerifiedProtectionRelease')
+        const deniedAdmission = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs + 1)
+          return yield* readProtectionSubmit(closeIntentId, proofId!, 'admission', submitExpiresAt)
+        }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()), Effect.result)
+        expect(Result.isFailure(deniedAdmission)).toBe(true)
+
+        // Transition closing intent to IO_STARTED with SUBMIT_STARTED admission and verify transmission phase.
+        const submitStartedAt = utcInstantFromEpochMillis(closeAtMs + 2)
+        const submitEventId = 'c'.repeat(64)
+        const submitMutationId = 'd'.repeat(64)
+        const submitRequestHash = 'e'.repeat(64)
+        yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${submitStartedAt}::timestamptz WHERE account_id = ${accountId}`
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO mutation_events (
+              event_id, schema_version, mutation_id, intent_id, operation, sequence,
+              event_type, request_hash, consistency_delay_ms, occurred_at
+            ) VALUES (
+              ${submitEventId}, 'bayn.paper-mutation-event.v1', ${submitMutationId},
+              ${closeIntentId}, 'SUBMIT', 1, 'SUBMIT_STARTED', ${submitRequestHash}, 1000, ${submitStartedAt}::timestamptz
+            )`
+            yield* sql`UPDATE intents SET state = 'IO_STARTED', state_version = state_version + 1,
+              updated_at = ${submitStartedAt}::timestamptz WHERE intent_id = ${closeIntentId}`
+          }),
+        )
+        const okTransmission = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs + 2)
+          return yield* readProtectionSubmit(closeIntentId, proofId!, 'transmission', submitExpiresAt, {
+            servingPolicy,
+          })
+        }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()))
+        expect(okTransmission?._tag).toBe('VerifiedProtectionRelease')
+        const deniedTransmission = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(closeAtMs + 2)
+          return yield* readProtectionSubmit(closeIntentId, proofId!, 'transmission', submitExpiresAt)
+        }).pipe(Effect.provideService(WriterFence, fence), Effect.provide(TestClock.layer()), Effect.result)
+        expect(Result.isFailure(deniedTransmission)).toBe(true)
+
+        // readProtectionEvidence fallback (metadata bypassed via pg_temp.native_protection_cancel_commands) honors servingPolicy.
+        const fallbackRes = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE native_protection_cancel_commands ON COMMIT DROP AS
+                SELECT * FROM public.native_protection_cancel_commands WHERE intent_id = ${entryIntentId}`
+            const ok = yield* readProtectionEvidence(
+              sql,
+              cycleId,
+              portfolio.entryDecisionHash,
+              currentProtectionEvidenceVersion,
+              readAt,
+              symbol,
+              { servingPolicy },
+            )
+            const denied = yield* readProtectionEvidence(
+              sql,
+              cycleId,
+              portfolio.entryDecisionHash,
+              currentProtectionEvidenceVersion,
+              readAt,
+              symbol,
+            ).pipe(Effect.result)
+            return { ok, denied }
+          }),
+        )
+        expect(fallbackRes.ok.exitRequestedAt).toBe(cancelRequestedAt)
+        expect(Result.isFailure(fallbackRes.denied)).toBe(true)
       }),
     )
   })

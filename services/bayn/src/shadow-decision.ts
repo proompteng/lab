@@ -38,6 +38,7 @@ import {
 import {
   PersistedExecutionMarketDataRowsSchema,
   strategyDecisionBrokerState,
+  type PersistedCloseCorroborationSnapshot,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -69,17 +70,20 @@ import {
   verifiedJevExitTargetHash,
   verifyJevExitTargetOnce,
   verifyOwnedJevExitTarget,
+  type DecisionValidationPolicyOptions,
   type DeltaRiskEvaluation,
   type ExecutionMarketDataBinding,
   type ObserveShadowDecisionDocument,
   type ExecutionDecisionDocument,
 } from './shadow-decision-contract'
+import { incumbentXenonPolicyDescriptor } from './jev/setups/incumbent-policy'
 import type { JevExitTarget } from './jev/exit'
 import { hasOnlyInternalNonEnumerableDataSymbols } from './internal-brand'
 import type { Order } from './execution/contracts'
 import {
   RuntimeStrategyDecisionSchema,
   isFlatExecutionTarget,
+  makeRuntimeStrategyDecisionSchema,
   runtimeDecisionMatchesStrategy,
   type RuntimeStrategyDecision,
 } from './strategy/runtime-decision'
@@ -132,7 +136,9 @@ export interface ObserveShadowDecisionInput {
 export interface ExecutionDecisionInput extends ObserveShadowDecisionInput {
   readonly authorityGenerationHash: string
   readonly riskContext: NonNullable<ExecutionDecisionDocument['bindings']['riskContext']>
+  readonly closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot
   readonly entryLimitSlippageBps?: number
+  readonly entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>
   readonly closeLimitSlippageBps?: number
   /** The immutable signal/session binding retained for restart-safe close construction. */
   readonly executionSession: ExecutionSessionBinding
@@ -413,17 +419,27 @@ const decodeObserveShadowDecisionInputFast = (
   })
 }
 
-const compiledDecisionOf = (input: unknown): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> => {
-  if (verifiedJevEntryTargetHash(input) !== undefined) return Result.succeed(input as JevEntryTarget)
-  if (verifiedJevExitTargetHash(input) !== undefined) return Result.succeed(input as JevExitTarget)
+export type ShadowDecisionValidationOptions = DecisionValidationPolicyOptions
+
+const compiledDecisionOf = (
+  input: unknown,
+  options?: ShadowDecisionValidationOptions,
+): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> => {
+  if (verifiedJevEntryTargetHash(input, options) !== undefined) return Result.succeed(input as JevEntryTarget)
+  if (verifiedJevExitTargetHash(input, options) !== undefined) return Result.succeed(input as JevExitTarget)
   if (isPlainDataRecord(input) && input['schemaVersion'] === 'bayn.jev-exit-target.v5') {
-    const owned = verifyOwnedJevExitTarget(input)
+    const owned = verifyOwnedJevExitTarget(input, options)
     if (owned !== undefined) return Result.succeed(owned.target)
-    return Result.mapError(verifyJevExitTargetOnce(input), (cause) =>
+    return Result.mapError(verifyJevExitTargetOnce(input, options), (cause) =>
       error('contract', 'compiled strategy decision is invalid', cause),
     )
   }
-  return Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
+  const decodeDecision =
+    options?.servingPolicy !== undefined &&
+    options.servingPolicy.policyVersionHash !== incumbentXenonPolicyDescriptor.policyVersionHash
+      ? Schema.decodeUnknownResult(makeRuntimeStrategyDecisionSchema(options), strictParseOptions)
+      : decodeRuntimeStrategyDecisionResult
+  return Result.mapError(decodeDecision(input), (cause) =>
     error('contract', 'compiled strategy decision is invalid', cause),
   )
 }
@@ -853,12 +869,13 @@ interface PreparedShadowRisk {
 
 const decodeShadowDecisionContext = (
   inputValue: unknown,
+  options?: ShadowDecisionValidationOptions,
 ): Result.Result<ShadowDecisionContext, ShadowDecisionError> => {
   const decoded = Result.mapError(decodeObserveShadowDecisionInputFast(inputValue), (cause) =>
     error('contract', 'shadow decision input failed its domain contract', cause),
   )
   if (Result.isFailure(decoded)) return Result.fail(decoded.failure)
-  const compiledDecision = compiledDecisionOf(decoded.success.compiledDecision)
+  const compiledDecision = compiledDecisionOf(decoded.success.compiledDecision, options)
   if (Result.isFailure(compiledDecision)) return Result.fail(compiledDecision.failure)
   const executionMarketData =
     decoded.success.executionMarketData === undefined
@@ -945,7 +962,8 @@ const decodeShadowDecisionContext = (
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),
   }
   const knownStrategyDecisionHash =
-    verifiedJevEntryTargetHash(input.compiledDecision) ?? verifiedJevExitTargetHash(input.compiledDecision)
+    verifiedJevEntryTargetHash(input.compiledDecision, options) ??
+    verifiedJevExitTargetHash(input.compiledDecision, options)
   const strategyDecisionHash =
     knownStrategyDecisionHash !== undefined
       ? Result.succeed(knownStrategyDecisionHash)
@@ -1122,8 +1140,9 @@ const assembleShadowDecisionDocument = (
 
 const reduceObserveShadowDecision = (
   inputValue: unknown,
+  options?: ShadowDecisionValidationOptions,
 ): Result.Result<ObserveShadowDecisionDocument, ShadowDecisionError> =>
-  Result.flatMap(decodeShadowDecisionContext(inputValue), (context) =>
+  Result.flatMap(decodeShadowDecisionContext(inputValue, options), (context) =>
     context.input.plannerInput.entrySizingControl !== undefined
       ? Result.fail(error('binding', 'observe shadow decisions cannot bind a replay entry sizing control'))
       : context.input.plannerInput.freshAnchorControl !== undefined ||
@@ -1140,8 +1159,9 @@ const reduceObserveShadowDecision = (
 
 export const constructObserveShadowDecision = (
   input: unknown,
+  options?: ShadowDecisionValidationOptions,
 ): Effect.Effect<ObserveShadowDecisionDocument, ShadowDecisionError> =>
-  Effect.suspend(() => Effect.fromResult(reduceObserveShadowDecision(input))).pipe(
+  Effect.suspend(() => Effect.fromResult(reduceObserveShadowDecision(input, options))).pipe(
     withObservedStage('bayn.execution.decision-build', { operation: Authority.Observe }),
   )
 
@@ -1169,91 +1189,103 @@ const assembleExecutionDecisionDocument = (
   submissionCutoffAt: string,
   replanGenerationHash?: string,
   entryLimitSlippageBps?: number,
+  entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>,
   closeLimitSlippageBps?: number,
+  closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot,
+  options?: ShadowDecisionValidationOptions,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionError> => {
   const { input, policyHash, strategyDecisionHash } = context
   return Result.mapError(
-    makeExecutionDecisionDocument({
-      schemaVersion: executionCycleDecisionSchemaVersion,
-      mode: legacyExecutionAuthorityToken,
-      dispatchable: reduction.riskBlock === undefined,
-      bindings: {
-        strategyName: input.plannerInput.strategyName,
-        cycleId: input.cycle.identity.cycleId,
-        qualificationRunId: input.cycle.identity.qualificationRunId,
-        strategyProtocolHash: input.cycle.identity.strategyProtocolHash,
-        snapshotId: input.snapshot.snapshotId,
-        snapshotContentHash: input.snapshot.contentHash,
-        snapshotFinalizedAt: input.snapshot.finalizedAt,
-        strategyDecisionHash,
-        policyHash,
-        accountId: input.plannerInput.accountId,
-        planningBrokerStateHash: context.planningBrokerStateHash,
-        reconciliationId: input.plannerInput.brokerState.reconciliation.reconciliationId,
-        reconciliationHash: input.plannerInput.brokerState.reconciliation.contentHash,
-        authorityGenerationHash,
-        riskContext,
-        ...(input.decisionMarketData === undefined ? {} : { decisionMarketData: input.decisionMarketData }),
-        ...(input.executionMarketData === undefined ? {} : { executionMarketData: input.executionMarketData }),
+    makeExecutionDecisionDocument(
+      {
+        schemaVersion: executionCycleDecisionSchemaVersion,
+        mode: legacyExecutionAuthorityToken,
+        dispatchable: reduction.riskBlock === undefined,
+        bindings: {
+          strategyName: input.plannerInput.strategyName,
+          cycleId: input.cycle.identity.cycleId,
+          qualificationRunId: input.cycle.identity.qualificationRunId,
+          strategyProtocolHash: input.cycle.identity.strategyProtocolHash,
+          snapshotId: input.snapshot.snapshotId,
+          snapshotContentHash: input.snapshot.contentHash,
+          snapshotFinalizedAt: input.snapshot.finalizedAt,
+          strategyDecisionHash,
+          policyHash,
+          accountId: input.plannerInput.accountId,
+          planningBrokerStateHash: context.planningBrokerStateHash,
+          reconciliationId: input.plannerInput.brokerState.reconciliation.reconciliationId,
+          reconciliationHash: input.plannerInput.brokerState.reconciliation.contentHash,
+          authorityGenerationHash,
+          riskContext,
+          ...(input.decisionMarketData === undefined ? {} : { decisionMarketData: input.decisionMarketData }),
+          ...(input.executionMarketData === undefined ? {} : { executionMarketData: input.executionMarketData }),
+        },
+        executionSession,
+        strategyDecision: input.compiledDecision,
+        ...(input.decisionMarketDataRows === undefined ? {} : { decisionMarketDataRows: input.decisionMarketDataRows }),
+        ...(input.executionMarketDataRows === undefined
+          ? {}
+          : { executionMarketDataRows: input.executionMarketDataRows }),
+        ...(closeCorroborationSnapshot === undefined ? {} : { closeCorroborationSnapshot }),
+        plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
+        riskPolicy: input.policy,
+        ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
+        ...(entryLimitSlippageBpsBySymbol === undefined ? {} : { entryLimitSlippageBpsBySymbol }),
+        ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
+        targetPlan: input.targetPlan,
+        // validateRiskState has already verified every risk input against this exact planner snapshot.
+        deltaRisk:
+          isProtectedEntryTarget(input.compiledDecision) || isFlatExecutionTarget(input.compiledDecision)
+            ? reduction.deltaRisk.map((risk) =>
+                risk.facts === undefined
+                  ? risk
+                  : {
+                      ...risk,
+                      facts: { ...risk.facts, state: { ...risk.facts.state, orders: 'PLANNER' as const } },
+                    },
+              )
+            : reduction.deltaRisk,
+        orderedIntentIds: reduction.deltaRisk.map((risk) => risk.evaluation.input.intentId),
+        ...(reduction.riskBlock === undefined ? {} : { riskBlock: reduction.riskBlock }),
+        ...(replanGenerationHash === undefined ? {} : { replanGenerationHash }),
+        submissionCutoffAt,
+        expiresAt: submissionCutoffAt,
+        createdAt: input.plannerInput.observedAt,
       },
-      executionSession,
-      strategyDecision: input.compiledDecision,
-      ...(input.decisionMarketDataRows === undefined ? {} : { decisionMarketDataRows: input.decisionMarketDataRows }),
-      ...(input.executionMarketDataRows === undefined
-        ? {}
-        : { executionMarketDataRows: input.executionMarketDataRows }),
-      plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
-      riskPolicy: input.policy,
-      ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
-      ...(closeLimitSlippageBps === undefined ? {} : { closeLimitSlippageBps }),
-      targetPlan: input.targetPlan,
-      // validateRiskState has already verified every risk input against this exact planner snapshot.
-      deltaRisk:
-        isProtectedEntryTarget(input.compiledDecision) || isFlatExecutionTarget(input.compiledDecision)
-          ? reduction.deltaRisk.map((risk) =>
-              risk.facts === undefined
-                ? risk
-                : {
-                    ...risk,
-                    facts: { ...risk.facts, state: { ...risk.facts.state, orders: 'PLANNER' as const } },
-                  },
-            )
-          : reduction.deltaRisk,
-      orderedIntentIds: reduction.deltaRisk.map((risk) => risk.evaluation.input.intentId),
-      ...(reduction.riskBlock === undefined ? {} : { riskBlock: reduction.riskBlock }),
-      ...(replanGenerationHash === undefined ? {} : { replanGenerationHash }),
-      submissionCutoffAt,
-      expiresAt: submissionCutoffAt,
-      createdAt: input.plannerInput.observedAt,
-    }),
+      options,
+    ),
     (cause) => error('contract', 'execution decision document failed durable contract validation', cause),
   )
 }
 
 export const constructExecutionDecision = (
   input: ExecutionDecisionInput,
+  options?: ShadowDecisionValidationOptions,
 ): Effect.Effect<ExecutionDecisionDocument, ShadowDecisionError> =>
   Effect.suspend(() =>
     Effect.fromResult(
       Result.flatMap(
-        decodeShadowDecisionContext({
-          cycle: input.cycle,
-          snapshot: input.snapshot,
-          compiledDecision: input.compiledDecision,
-          ...(input.decisionMarketDataRows === undefined
-            ? {}
-            : { decisionMarketDataRows: input.decisionMarketDataRows }),
-          ...(input.executionMarketDataRows === undefined
-            ? {}
-            : { executionMarketDataRows: input.executionMarketDataRows }),
-          ...(input.decisionMarketData === undefined ? {} : { decisionMarketData: input.decisionMarketData }),
-          ...(input.executionMarketData === undefined ? {} : { executionMarketData: input.executionMarketData }),
-          plannerInput: input.plannerInput,
-          targetPlan: input.targetPlan,
-          policy: input.policy,
-          riskInputs: input.riskInputs,
-          ...(input.submissionCutoffAt === undefined ? {} : { submissionCutoffAt: input.submissionCutoffAt }),
-        }),
+        decodeShadowDecisionContext(
+          {
+            cycle: input.cycle,
+            snapshot: input.snapshot,
+            compiledDecision: input.compiledDecision,
+            ...(input.decisionMarketDataRows === undefined
+              ? {}
+              : { decisionMarketDataRows: input.decisionMarketDataRows }),
+            ...(input.executionMarketDataRows === undefined
+              ? {}
+              : { executionMarketDataRows: input.executionMarketDataRows }),
+            ...(input.decisionMarketData === undefined ? {} : { decisionMarketData: input.decisionMarketData }),
+            ...(input.executionMarketData === undefined ? {} : { executionMarketData: input.executionMarketData }),
+            plannerInput: input.plannerInput,
+            targetPlan: input.targetPlan,
+            policy: input.policy,
+            riskInputs: input.riskInputs,
+            ...(input.submissionCutoffAt === undefined ? {} : { submissionCutoffAt: input.submissionCutoffAt }),
+          },
+          options,
+        ),
         (context) =>
           Result.flatMap(validateShadowPlanningBindings(context), () =>
             Result.flatMap(prepareShadowRisk(context), (prepared) =>
@@ -1274,7 +1306,10 @@ export const constructExecutionDecision = (
                     input.submissionCutoffAt ?? input.cycle.window.submissionCutoffAt,
                     input.replanGenerationHash,
                     input.entryLimitSlippageBps,
+                    input.entryLimitSlippageBpsBySymbol,
                     input.closeLimitSlippageBps,
+                    input.closeCorroborationSnapshot,
+                    options,
                   ),
               ),
             ),

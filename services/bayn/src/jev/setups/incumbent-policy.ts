@@ -6,6 +6,7 @@ import { quantityScale } from '../../quantity'
 import { defaultXenonIntradayCorePolicy as policy } from '../../strategy/xenon-intraday-core/policy'
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../../strategy/xenon-intraday-core/signals'
 import {
+  computeExitSpreadBps,
   JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   jevExitAdvicePolicy,
@@ -15,6 +16,7 @@ import { v60XenonAdmissionPolicy } from '../v47-equity-policy'
 import type { XenonSessionWindow } from '../v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES } from '../v59-xenon-prompt'
 import { isPaperXenonV60OrNewerProtocol } from '../xenon-rolling-flags'
+import { incumbentSetupBuilderIdentity } from './builder-identity'
 import {
   INCUMBENT_SETUP_IDS,
   OPENING_DIRECTIONAL_LEGS,
@@ -81,12 +83,6 @@ export interface IncumbentXenonSetupSpec extends AnySetupDefinition {
 }
 
 const roundBps = (value: number): number => Math.round(value * 100) / 100
-
-const computeExitSpreadBps = (bid: number, ask: number): number => {
-  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) return Number.POSITIVE_INFINITY
-  const mid = 0.5 * (bid + ask)
-  return mid > 0 ? ((ask - bid) / mid) * 10_000 : Number.POSITIVE_INFINITY
-}
 
 const computeDirectionalReturnBps = (entryPrice: number, exitPrice: number, side: 'LONG' | 'SHORT'): number => {
   if (entryPrice <= 0 || exitPrice <= 0) return 0
@@ -253,6 +249,7 @@ export const openingDirectionalSetupSpec: IncumbentXenonSetupSpec = Object.freez
       parameterHash: openingDirectionalParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.openingDirectional),
   priority: 300,
   schedule: OPENING_DIRECTIONAL_SCHEDULE,
   inputs: Object.freeze({
@@ -289,6 +286,7 @@ export const openingPairSetupSpec: IncumbentXenonSetupSpec = Object.freeze<Incum
       parameterHash: openingPairParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.openingPair),
   priority: 200,
   schedule: OPENING_PAIR_SCHEDULE,
   inputs: Object.freeze({
@@ -325,6 +323,7 @@ export const rollingSetupSpec: IncumbentXenonSetupSpec = Object.freeze<Incumbent
       parameterHash: rollingParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.rolling),
   priority: 100,
   schedule: ROLLING_SCHEDULE,
   inputs: Object.freeze({

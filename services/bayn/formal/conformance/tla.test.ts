@@ -6,7 +6,19 @@ import { Result, Schema } from 'effect'
 import { MutationOperation } from '../../src/broker/alpaca-mutations/model'
 import { AutonomousCycleSchema, CycleState } from '../../src/cycle/model'
 import { DecisionReadinessReason, type DecisionReadiness } from '../../src/cycle/runner/readiness'
-import { Authority, KillState, OrderSide, OrderType } from '../../src/execution/contracts'
+import {
+  AccountStatus,
+  Authority,
+  DiscrepancyKind,
+  IntentState,
+  KillState,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TimeInForce,
+} from '../../src/execution/contracts'
+import { ensureRecoveryDelay } from '../../src/execution/coordinator-decisions'
+import { compareOrders } from '../../src/reconciliation/broker-order-comparison'
 import { protectionCloseReducesPosition, type ProtectionCloseBasis } from '../../src/execution/protection-close-basis'
 import { reconciliationIncompleteRestrictionReason } from '../../src/execution/authority'
 import {
@@ -139,6 +151,11 @@ const MutationState = Schema.Struct({
   pendingA2: bool,
   pendingB1: bool,
   pendingB2: bool,
+  submitLease: Schema.Literals(['NONE', 'ACTIVE']),
+  submitClock: int,
+  submitLeaseActive: bool,
+  canRecoverStart: bool,
+  prematureRecovery: bool,
   authorityAllowed: bool,
   mayStart: bool,
   preflightValid: bool,
@@ -191,6 +208,11 @@ const BrokerExecutionRaceState = Schema.Struct({
   reconcileRequired: bool,
   reducesPosition: bool,
   mayAdmitSubmit: bool,
+  submitLease: Schema.Literals(['NONE', 'ACTIVE', 'EXPIRED']),
+  brokerOrderObserved: bool,
+  mutationDiscrepancy: bool,
+  orderPresenceDiscrepancy: bool,
+  prematureRecovery: bool,
 })
 const SelfImprovementGateState = Schema.Struct({
   state1: Schema.Literals(['PaperShadow', 'AuthorizedMicro', 'Qualified', 'CapitalAuthorized', 'Draining', 'Retired']),
@@ -448,6 +470,26 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
     ).toBe(true)
     expect(cases.some((s) => !s.authorityAllowed)).toBe(true)
     expect(cases.some((s) => s.worker === 2 && s.starts === 1)).toBe(true)
+    expect(
+      cases.some(
+        (s) =>
+          s.operation === MutationOperation.Submit &&
+          s.phase === MutationEventType.SubmitStarted &&
+          s.submitClock === 1 &&
+          s.submitLeaseActive &&
+          !s.canRecoverStart,
+      ),
+    ).toBe(true)
+    expect(
+      cases.some(
+        (s) =>
+          s.operation === MutationOperation.Submit &&
+          s.phase === MutationEventType.SubmitStarted &&
+          s.submitClock === 2 &&
+          !s.submitLeaseActive &&
+          s.canRecoverStart,
+      ),
+    ).toBe(true)
     for (const s of cases) {
       const authority = decideMutationAuthority(
         s.operation,
@@ -504,6 +546,17 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
       if (s.phase !== 'NONE') {
         expect(allowsOutcomeEvent(s.phase, MutationEventType.SubmitStarted)).toBe(false)
         expect(allowsOutcomeEvent(s.phase, MutationEventType.CancelStarted)).toBe(false)
+      }
+      if (
+        s.operation === MutationOperation.Submit &&
+        s.phase === MutationEventType.SubmitStarted &&
+        existing !== undefined
+      ) {
+        const startMs = Date.parse(existing.occurredAt)
+        const leaseExpiresAt = s.submitLease === 'ACTIVE' ? at(35) : undefined
+        const nowMs = s.submitClock === 0 ? startMs + 500 : s.submitClock === 1 ? startMs + 2_000 : startMs + 35_000
+        const recoveryReady = ensureRecoveryDelay(MutationOperation.Submit, existing, nowMs, leaseExpiresAt)
+        expect(Result.isSuccess(recoveryReady)).toBe(s.canRecoverStart)
       }
     }
   }, 20_000)
@@ -669,7 +722,111 @@ describe.skipIf(directory === undefined)('TLC reachable states conform to produc
     expect(cases.some((s) => s.killed && s.closeOnly && s.mayAdmitSubmit && s.position > 0 && s.side === 'SELL')).toBe(
       true,
     )
+    expect(
+      cases.some(
+        (s) =>
+          s.brokerPhase === 'SUBMIT_STARTED' &&
+          s.submitLease === 'ACTIVE' &&
+          s.brokerOrderObserved &&
+          !s.mutationDiscrepancy &&
+          !s.orderPresenceDiscrepancy,
+      ),
+    ).toBe(true)
+    expect(
+      cases.some(
+        (s) =>
+          s.brokerPhase === 'SUBMIT_STARTED' &&
+          s.submitLease === 'EXPIRED' &&
+          s.brokerOrderObserved &&
+          s.mutationDiscrepancy &&
+          s.orderPresenceDiscrepancy,
+      ),
+    ).toBe(true)
     for (const s of cases) {
+      if (s.brokerPhase === 'SUBMIT_STARTED' || s.brokerPhase === 'SUBMIT_UNKNOWN') {
+        const qtyAtoms = String(BigInt(s.qty) * 1_000_000_000n)
+        const intentSide = s.side === 'BUY' ? OrderSide.Buy : OrderSide.Sell
+        const leaseExpiresAt = s.submitLease === 'ACTIVE' ? at(35) : s.submitLease === 'EXPIRED' ? at(1) : undefined
+        const reconciledAt = at(2)
+        const comparison = Result.getOrThrow(
+          compareOrders({
+            accountId: 'account',
+            stateHash: hash,
+            account: {
+              schemaVersion: 'bayn.paper-account-snapshot.v2',
+              accountId: 'account',
+              status: AccountStatus.Active,
+              currency: 'USD',
+              cashMicros: '1000000000',
+              equityMicros: '1000000000',
+              buyingPowerMicros: '1000000000',
+              cryptoFeeTier: null,
+              observedAt: reconciledAt,
+            },
+            positions: [],
+            orders: s.brokerOrderObserved
+              ? [
+                  {
+                    schemaVersion: 'bayn.order.v3',
+                    accountId: 'account',
+                    brokerOrderId: 'broker-order-1',
+                    clientOrderId: 'client-order-1',
+                    intentId: hash,
+                    symbol: 'GOOGL',
+                    side: intentSide,
+                    orderType: OrderType.Limit,
+                    timeInForce: TimeInForce.Day,
+                    quantityAtoms: qtyAtoms,
+                    filledQuantityAtoms: '0',
+                    limitPriceMicros: '100000000',
+                    status: OrderStatus.New,
+                    observedAt: reconciledAt,
+                  },
+                ]
+              : [],
+            fills: [],
+            intents: [
+              {
+                intentId: hash,
+                clientOrderId: 'client-order-1',
+                symbol: 'GOOGL',
+                side: intentSide,
+                orderType: OrderType.Limit,
+                submittedOrderType: OrderType.Limit,
+                submittedQuantityAtoms: qtyAtoms,
+                submittedLimitPriceMicros: '100000000',
+                timeInForce: TimeInForce.Day,
+                quantityAtoms: qtyAtoms,
+                state: s.brokerPhase === 'SUBMIT_STARTED' ? IntentState.IoStarted : IntentState.Unknown,
+                expectsBrokerOrder: false,
+                unknownSince: at(0),
+                ...(leaseExpiresAt === undefined ? {} : { submitLeaseExpiresAt: leaseExpiresAt }),
+              },
+            ],
+            durableFills: [],
+            projectedPositions: [],
+            expectedCashMicros: '1000000000',
+            valuation: {
+              schemaVersion: 'bayn.paper-valuation.v1',
+              valuationId: hash,
+              accountId: 'account',
+              sourceHash: hash,
+              cashMicros: '1000000000',
+              longMarketValueMicros: '0',
+              shortMarketValueMicros: '0',
+              equityMicros: '1000000000',
+              asOf: reconciledAt,
+            },
+            accountingHash: hash,
+            ledgerExact: true,
+            reconciledAt,
+          }),
+        )
+        expect(comparison.some((item) => item.kind === DiscrepancyKind.Mutation)).toBe(s.mutationDiscrepancy)
+        expect(
+          comparison.some((item) => item.kind === DiscrepancyKind.Order && item.identity.endsWith(':presence')),
+        ).toBe(s.orderPresenceDiscrepancy)
+      }
       if (s.position === 0) {
         expect(s.reducesPosition).toBe(false)
         continue

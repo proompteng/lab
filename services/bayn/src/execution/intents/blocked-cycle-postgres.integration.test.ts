@@ -1956,6 +1956,12 @@ const seedUntouchedExpiry = Effect.gen(function* () {
     operation text, event_type text, request_hash text, request_body jsonb, consistency_delay_ms integer,
     broker_order_id text, request_id text, response_status integer, response_content_hash text, occurred_at timestamptz, denial_reason text, routing jsonb, execution_build jsonb, execution_build_digest text
   )`
+  yield* sql`CREATE TABLE intent_submit_leases (
+    intent_id text PRIMARY KEY REFERENCES intents(intent_id),
+    account_id text NOT NULL,
+    lease_expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`
   yield* sql`CREATE TABLE orders (intent_id text)`
   yield* sql`CREATE TABLE fills (intent_id text)`
   yield* sql`CREATE FUNCTION execution_account_now(text) RETURNS timestamptz LANGUAGE sql STABLE

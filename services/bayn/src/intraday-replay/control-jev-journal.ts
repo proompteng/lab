@@ -11,7 +11,7 @@ import {
   type JevBatchPlan,
   type JevBatchResult,
 } from '../jev/batch'
-import { type JevBatchEvidence, JevBatchStore } from '../jev/batch-evaluation'
+import { type JevBatchEvidence, type JevBatchStorePolicyOptions, JevBatchStore } from '../jev/batch-evaluation'
 import {
   decodeJevEvaluationReceipt,
   decodeJevEvaluationRequest,
@@ -26,7 +26,8 @@ import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
 import { JevEvaluationStore, makeJevDispatch } from '../jev/evaluation'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { JevPurpose } from '../jev/portfolio'
-import { JevEntryTargetSchema } from '../jev/decision'
+import { JevEntryTargetSchema, makeJevEntryTargetSchema } from '../jev/decision'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import {
   decodeJevResolution,
   JevResolutionStatus,
@@ -56,9 +57,11 @@ import type { ReplayInferenceCall } from './inference-timing'
 
 const TerminalSchema = Schema.Struct({ receipt: Schema.NullOr(Schema.Unknown), resolution: Schema.Unknown })
 
-export const makeControlJevJournal = (directory: string, runId: string) =>
+export const makeControlJevJournal = (directory: string, runId: string, options?: JevBatchStorePolicyOptions) =>
   Effect.gen(function* () {
     yield* Schema.decodeUnknownEffect(Sha256Schema)(runId)
+    const storePolicy = options?.servingPolicy
+    const entryTargetSchema = storePolicy === undefined ? JevEntryTargetSchema : makeJevEntryTargetSchema(options)
     const fs = yield* FileSystem.FileSystem
     yield* fs.makeDirectory(directory)
     const permit = yield* Semaphore.make(1)
@@ -74,6 +77,16 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         message: 'Simulated control Jev evidence could not be durably verified',
         cause,
       })
+    const resolveJournalPolicy = (callPolicy?: CompiledServingPolicy<AnySetupDefinition>) => {
+      if (
+        storePolicy !== undefined &&
+        callPolicy !== undefined &&
+        storePolicy.policyVersionHash !== callPolicy.policyVersionHash
+      ) {
+        return Effect.fail(failure('Control journal servingPolicy conflicts with configured servingPolicy'))
+      }
+      return Effect.succeed(callPolicy ?? storePolicy)
+    }
     const atomic = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
       permit
         .withPermit(
@@ -114,11 +127,15 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
           yield* parent.sync
         }).pipe(Effect.scoped)
       })
-    const readEvaluation = (id: string): Effect.Effect<JevEvaluationEvidence | null, OperationalError> =>
+    const readEvaluation = (
+      id: string,
+      policy?: CompiledServingPolicy<AnySetupDefinition>,
+    ): Effect.Effect<JevEvaluationEvidence | null, OperationalError> =>
       Effect.gen(function* () {
+        const effectivePolicy = yield* resolveJournalPolicy(policy)
         const raw = yield* read('request', id)
         if (raw === null) return null
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(raw))
+        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(raw, effectivePolicy))
         if (request.requestId !== id) return yield* failure('Stored request identity differs')
         const terminal = yield* read('terminal', id)
         if (terminal === null) return { request, receipt: null, resolution: null }
@@ -126,7 +143,9 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         const late = yield* read('late-receipt', id)
         const rawReceipt = late ?? decoded.receipt
         const receipt =
-          rawReceipt === null ? null : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, rawReceipt))
+          rawReceipt === null
+            ? null
+            : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, rawReceipt, effectivePolicy))
         if (receipt?.outcome.status === JevOutcome.Completed) {
           const handoff = yield* Effect.fromResult(
             decodeEntryHandoff(
@@ -135,6 +154,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
                 input: request.request,
                 observedAt: request.observedAt,
                 expiresAt: request.expiresAt,
+                ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
               },
               yield* read('handoff', id),
             ),
@@ -147,9 +167,9 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
           return yield* failure('Only an abandoned request may retain a late receipt')
         return { request, receipt, resolution }
       }).pipe(Effect.mapError(failure))
-    const requireEvaluation = (request: JevEvaluationRequest) =>
+    const requireEvaluation = (request: JevEvaluationRequest, policy?: CompiledServingPolicy<AnySetupDefinition>) =>
       Effect.gen(function* () {
-        const evidence = yield* readEvaluation(request.requestId)
+        const evidence = yield* readEvaluation(request.requestId, policy)
         if (
           evidence === null ||
           (yield* Effect.fromResult(canonicalHashV1Result(evidence.request))) !==
@@ -176,11 +196,13 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
     const recordEvaluation = (
       rawRequest: JevEvaluationRequest,
       rawReceipt: import('../jev/evidence').JevEvaluationReceipt,
+      policy?: CompiledServingPolicy<AnySetupDefinition>,
     ) =>
       Effect.gen(function* () {
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(rawRequest))
-        const receipt = yield* Effect.fromResult(decodeJevEvaluationReceipt(request, rawReceipt))
-        const saved = yield* requireEvaluation(request)
+        const effectivePolicy = yield* resolveJournalPolicy(policy)
+        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(rawRequest, effectivePolicy))
+        const receipt = yield* Effect.fromResult(decodeJevEvaluationReceipt(request, rawReceipt, effectivePolicy))
+        const saved = yield* requireEvaluation(request, effectivePolicy)
         if (
           receipt.outcome.status === JevOutcome.Failed &&
           receipt.outcome.failure === JevFailure.NotDispatched &&
@@ -195,6 +217,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
                 input: request.request,
                 observedAt: request.observedAt,
                 expiresAt: request.expiresAt,
+                ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
               },
               yield* read('handoff', request.requestId),
             ),
@@ -242,30 +265,38 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         if (observation.contentHash !== id) return yield* failure('Observation hash differs')
         return raw
       })
-    const readBatchSource = (decoded: JevBatchPlan) =>
+    const readBatchSource = (decoded: JevBatchPlan, policy?: CompiledServingPolicy<AnySetupDefinition>) =>
       Effect.gen(function* () {
+        const effectivePolicy = yield* resolveJournalPolicy(policy)
         const raw = yield* read('observation', decoded.observationHash)
         if (raw === null) return yield* failure('Batch observation is missing')
         // Reproduce the freshly read bytes once; the result proves both the source hash and batch identity.
         const { observation, plan } = yield* Effect.fromResult(
-          reproduceJevTradingSignalBatchEvidence(raw, decoded, recordedJevBatchPlanSignalOptions(decoded)),
+          reproduceJevTradingSignalBatchEvidence(raw, decoded, {
+            ...recordedJevBatchPlanSignalOptions(decoded),
+            ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
+          }),
         )
         if (observation.contentHash !== decoded.observationHash) return yield* failure('Observation hash differs')
         return plan
       })
-    const readBatch = (id: string): Effect.Effect<JevBatchEvidence | null, OperationalError> =>
+    const readBatch = (
+      id: string,
+      readOptions?: JevBatchStorePolicyOptions,
+    ): Effect.Effect<JevBatchEvidence | null, OperationalError> =>
       Effect.gen(function* () {
+        const effectivePolicy = yield* resolveJournalPolicy(readOptions?.servingPolicy)
         const raw = yield* read('batch', id)
         if (raw === null) return null
-        const decoded = yield* Effect.fromResult(decodeJevBatchPlan(raw))
-        const plan = yield* readBatchSource(decoded)
+        const decoded = yield* Effect.fromResult(decodeJevBatchPlan(raw, effectivePolicy))
+        const plan = yield* readBatchSource(decoded, effectivePolicy)
         if (plan.batchId !== id) return yield* failure('Batch identity differs')
         const rawResult = yield* read('batch-result', id)
         if (rawResult === null) return { plan, result: null }
-        const result = yield* Effect.fromResult(decodeJevBatchResult(plan, rawResult))
+        const result = yield* Effect.fromResult(decodeJevBatchResult(plan, rawResult, effectivePolicy))
         for (const candidate of result.candidates) {
           if (candidate.status === JevCandidateResultStatus.Excluded) continue
-          const evidence = yield* readEvaluation(candidate.requestId)
+          const evidence = yield* readEvaluation(candidate.requestId, effectivePolicy)
           if (candidate.status === JevCandidateResultStatus.Unattempted) {
             if (evidence !== null) return yield* failure('An unattempted candidate has a committed request')
           } else if (
@@ -277,7 +308,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         return { plan, result }
       }).pipe(Effect.mapError(failure))
     const batchStore: JevBatchStore['Service'] = {
-      read: (id) => atomic(readBatch(id)),
+      read: (id, readOptions) => atomic(readBatch(id, readOptions)),
       pending: (cycleId, authorityGenerationHash) =>
         atomic(
           Effect.gen(function* () {
@@ -295,13 +326,16 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
             return pending.sort()
           }),
         ),
-      begin: (batch) =>
+      begin: (batch, beginOptions) =>
         atomic(
           Effect.gen(function* () {
+            const effectivePolicy = yield* resolveJournalPolicy(beginOptions?.servingPolicy)
+            const policyOptions: JevBatchStorePolicyOptions | undefined =
+              effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
             if (!isPreparedJevBatch(batch)) return yield* failure('Jev control admission requires a prepared batch')
             yield* recordObservation({ contentHash: batch.plan.observationHash, payload: batch.source.payload })
-            const plan = yield* readBatchSource(batch.plan)
-            const saved = yield* readBatch(plan.batchId)
+            const plan = yield* readBatchSource(batch.plan, effectivePolicy)
+            const saved = yield* readBatch(plan.batchId, policyOptions)
             if (saved !== null) return { ...saved, dispatches: [] }
             const claimedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
             yield* write('batch', plan.batchId, plan)
@@ -311,7 +345,13 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
               if (candidate.status === JevCandidatePlanStatus.Requested) {
                 yield* write('request', candidate.request.requestId, candidate.request)
                 plannedRequests.set(candidate.request.requestId, candidate.request)
-                const dispatch = yield* Effect.fromResult(makeJevDispatch({ request: candidate.request, claimedAt }))
+                const dispatch = yield* Effect.fromResult(
+                  makeJevDispatch({
+                    request: candidate.request,
+                    claimedAt,
+                    ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
+                  }),
+                )
                 if (dispatch.visualClaim !== null) {
                   const admitted = yield* recordClaim(dispatch.visualClaim)
                   if (!admitted.dispatchAllowed)
@@ -323,14 +363,20 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
             return { plan, result: null, dispatches }
           }),
         ),
-      complete: (plan, observation, result) =>
+      complete: (plan, observation, result, completeOptions) =>
         atomic(
           Effect.gen(function* () {
+            const effectivePolicy = yield* resolveJournalPolicy(completeOptions?.servingPolicy)
+            const policyOptions: JevBatchStorePolicyOptions | undefined =
+              effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
             yield* Effect.fromResult(
-              reproduceJevTradingSignalBatch(observation, plan, recordedJevBatchPlanSignalOptions(plan)),
+              reproduceJevTradingSignalBatch(observation, plan, {
+                ...recordedJevBatchPlanSignalOptions(plan),
+                ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
+              }),
             )
-            yield* Effect.fromResult(decodeJevBatchResult(plan, result))
-            const saved = yield* readBatch(plan.batchId)
+            yield* Effect.fromResult(decodeJevBatchResult(plan, result, effectivePolicy))
+            const saved = yield* readBatch(plan.batchId, policyOptions)
             if (saved === null) return yield* failure('Completion has no admitted batch')
             yield* same(saved.plan, plan)
             for (const candidate of result.candidates) {
@@ -342,7 +388,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
                 candidate.receipt === null
               )
                 return yield* failure('Batch completion is missing a requested receipt')
-              const resolution = yield* recordEvaluation(request.request, candidate.receipt)
+              const resolution = yield* recordEvaluation(request.request, candidate.receipt, effectivePolicy)
               yield* same(resolution, candidate.resolution)
             }
             if (saved.result !== null) {
@@ -354,10 +400,13 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
             return { plan, result }
           }),
         ),
-      finish: (id) =>
+      finish: (id, finishOptions) =>
         atomic(
           Effect.gen(function* () {
-            const saved = yield* readBatch(id)
+            const effectivePolicy = yield* resolveJournalPolicy(finishOptions?.servingPolicy)
+            const policyOptions: JevBatchStorePolicyOptions | undefined =
+              effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+            const saved = yield* readBatch(id, policyOptions)
             if (saved === null) return yield* failure('Cannot finish an absent batch')
             if (saved.result !== null) return saved
             const now = yield* Clock.currentTimeMillis
@@ -365,7 +414,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
             const evidence = new Map<string, JevEvaluationEvidence | null>()
             for (const candidate of saved.plan.candidates) {
               if (candidate.status === JevCandidatePlanStatus.Excluded) continue
-              const value = yield* readEvaluation(candidate.request.requestId)
+              const value = yield* readEvaluation(candidate.request.requestId, effectivePolicy)
               if (now < Date.parse(saved.plan.expiresAt) && value?.resolution == null) return saved
               evidence.set(candidate.request.requestId, value)
             }
@@ -395,12 +444,16 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
               })
             }
             const result = yield* Effect.fromResult(
-              makeJevBatchResult(saved.plan, {
-                schemaVersion: 'bayn.jev-batch-result.v1',
-                batchId: id,
-                completedAt,
-                candidates,
-              }),
+              makeJevBatchResult(
+                saved.plan,
+                {
+                  schemaVersion: 'bayn.jev-batch-result.v1',
+                  batchId: id,
+                  completedAt,
+                  candidates,
+                },
+                effectivePolicy,
+              ),
             )
             yield* write('batch-result', id, result)
             pendingBatches.delete(id)
@@ -455,7 +508,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
         }
         const skip = yield* read('base-start-skip', request.requestId)
         if (skip !== null) skips.push(skip)
-        return yield* Effect.fromResult(decodeStagedCheckpoint(request, { claims, terminals, skips }))
+        return yield* Effect.fromResult(decodeStagedCheckpoint(request, { claims, terminals, skips }, storePolicy))
       })
     const same = (left: unknown, right: unknown) =>
       Effect.gen(function* () {
@@ -467,13 +520,19 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
       })
     const recordClaim = (input: StagedDispatchClaim) =>
       Effect.gen(function* () {
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(yield* read('request', input.requestId)))
+        const request = yield* Effect.fromResult(
+          decodeJevEvaluationRequest(yield* read('request', input.requestId), storePolicy),
+        )
         const checkpoint = yield* staged(request)
         yield* Effect.fromResult(
-          decodeStagedCheckpoint(request, {
-            ...checkpoint,
-            claims: [...checkpoint.claims.filter((row) => row.stage !== input.stage), input],
-          }),
+          decodeStagedCheckpoint(
+            request,
+            {
+              ...checkpoint,
+              claims: [...checkpoint.claims.filter((row) => row.stage !== input.stage), input],
+            },
+            storePolicy,
+          ),
         )
         const existing = yield* read(`visual-claim-${input.stage}`, input.requestId)
         if (existing !== null) {
@@ -494,13 +553,19 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
       })
     const recordTerminal = (input: StagedTerminalReceipt) =>
       Effect.gen(function* () {
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(yield* read('request', input.requestId)))
+        const request = yield* Effect.fromResult(
+          decodeJevEvaluationRequest(yield* read('request', input.requestId), storePolicy),
+        )
         const checkpoint = yield* staged(request)
         yield* Effect.fromResult(
-          decodeStagedCheckpoint(request, {
-            ...checkpoint,
-            terminals: [...checkpoint.terminals.filter((row) => row.stage !== input.stage), input],
-          }),
+          decodeStagedCheckpoint(
+            request,
+            {
+              ...checkpoint,
+              terminals: [...checkpoint.terminals.filter((row) => row.stage !== input.stage), input],
+            },
+            storePolicy,
+          ),
         )
         const existing = yield* read(`visual-terminal-${input.stage}`, input.requestId)
         if (existing === null) yield* write(`visual-terminal-${input.stage}`, input.requestId, input)
@@ -509,7 +574,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
     const recordHandoff = (input: EntryHandoff) =>
       Effect.gen(function* () {
         const raw = yield* read('request', input.requestId)
-        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(raw))
+        const request = yield* Effect.fromResult(decodeJevEvaluationRequest(raw, storePolicy))
         const handoff = yield* Effect.fromResult(
           decodeEntryHandoff(
             {
@@ -517,6 +582,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
               input: request.request,
               observedAt: request.observedAt,
               expiresAt: request.expiresAt,
+              ...(storePolicy === undefined ? {} : { servingPolicy: storePolicy }),
             },
             input,
           ),
@@ -585,7 +651,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
       retainEntryDecision: (raw: unknown) =>
         atomic(
           Effect.gen(function* () {
-            const decision = yield* Schema.decodeUnknownEffect(JevEntryTargetSchema, strictParseOptions)(raw)
+            const decision = yield* Schema.decodeUnknownEffect(entryTargetSchema, strictParseOptions)(raw)
             const storedBatch = yield* readBatch(decision.evidence.batchPlan.batchId)
             if (storedBatch?.result?.resultHash !== decision.evidence.batchResult.resultHash)
               return yield* failure('Entry decision has no identical committed batch result')
@@ -654,6 +720,7 @@ export const makeControlJevJournal = (directory: string, runId: string) =>
                       input: request.request,
                       observedAt: request.observedAt,
                       expiresAt: request.expiresAt,
+                      ...(storePolicy === undefined ? {} : { servingPolicy: storePolicy }),
                     },
                     raw,
                   ),

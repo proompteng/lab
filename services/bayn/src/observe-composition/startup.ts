@@ -1,7 +1,10 @@
 import { Effect, Result } from 'effect'
 import type { BrokerEnvironment } from '../broker/identity'
+import { embeddedRuntimeIdentity } from '../build'
 import { entryAblationBehaviorHash, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { jevBehaviorHashForProtocol } from '../jev/protocol'
+import { usesSetupPolicyBinding } from '../jev/protocol-features'
+import { verifyEmbeddedSetupBuilderIdentity } from '../jev/setups/builder-identity'
 import { makeRepeatedMomentumPolicy, repeatedMomentumBehaviorHash } from '../strategy/repeated-momentum/policy'
 import {
   intradayAlphaBehaviorHash,
@@ -118,6 +121,19 @@ export const prepareObserveStartup = (
         ...(Result.isFailure(sourceProtocolHashes) ? { cause: sourceProtocolHashes.failure } : {}),
       }),
     )
+  }
+  if (usesSetupPolicyBinding(definition.parameters) && embeddedRuntimeIdentity !== undefined) {
+    const verifiedBuilders = verifyEmbeddedSetupBuilderIdentity(undefined, true)
+    if (Result.isFailure(verifiedBuilders)) {
+      return Result.fail(
+        operationalError({
+          component: 'strategy',
+          operation: 'cycle-policy',
+          message: 'embedded setup builder identity does not match compiled serving builders',
+          cause: verifiedBuilders.failure,
+        }),
+      )
+    }
   }
   const executionModel = strategyTradingProtocol(input.strategy).executionModel
   return Result.flatMap(

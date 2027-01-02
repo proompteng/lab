@@ -31,6 +31,7 @@ import { readIntentBindings } from './intent-bindings'
 import { MutationOperation, unknownOutcome, type SubmitReceipt } from '../broker/alpaca-mutations/model'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { ExecutionFailure, recover } from '../execution/coordinator'
+import { defaultSubmitLeaseDurationMs } from '../execution/coordinator-decisions'
 import { MutationEventType, MutationStore, MutationStoreError } from '../execution/mutations/model'
 import { makeMutationEventPostgres } from '../execution/mutations/postgres/events'
 import { makeMutationStartPostgres } from '../execution/mutations/postgres/start'
@@ -275,12 +276,25 @@ describeNativeJevPostgres((postgres) => {
                   expect((yield* admit(position.quantityAtoms))._tag).toBe('New')
                   return
                 }
+                // Scheduled releases serialize strictly per symbol: a pending release on distinct symbol SMH
+                // never blocks AAPL, whereas a second active release command on AAPL itself is rejected.
+                const sameSymbolId = '8'.repeat(64)
+                yield* sql`CREATE TEMP TABLE same_symbol ON COMMIT DROP AS SELECT * FROM intents WHERE intent_id=${intentId}`
+                yield* sql`UPDATE same_symbol SET intent_id=${sameSymbolId},cycle_id=${sameSymbolId},symbol='AAPL'`
+                yield* sql`INSERT INTO intents SELECT * FROM same_symbol`
+                yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles WHERE cycle_id=${nativeInput.cycleId}`
+                yield* sql`UPDATE autonomous_cycles SET cycle_id=${sameSymbolId}
+                  WHERE ctid = (SELECT ctid FROM autonomous_cycles WHERE cycle_id=${nativeInput.cycleId} LIMIT 1)`
+                yield* sql`INSERT INTO native_protection_cancel_commands(intent_id,account_id,broker_order_id,requested_at,reanchor)
+                  VALUES (${sameSymbolId},${replayAccountId},'aapl-sibling-child',${observedAt},false)`
                 expect((yield* admit(position.quantityAtoms))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000'))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000', JevExitReason.XenonPhaseClose))._tag).toBe('NotEligible')
                 expect((yield* admit('-1000000000', JevExitReason.XenonRebalance))._tag).toBe('NotEligible')
-                expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
-                expect((yield* admit('0'))._tag).toBe('New')
+                expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 2 }])
+                // Clearing the same-symbol pending command while keeping distinct-symbol SMH pending admits AAPL.
+                yield* sql`DELETE FROM native_protection_cancel_commands WHERE intent_id=${sameSymbolId}`
+                expect((yield* admit(position.quantityAtoms))._tag).toBe('New')
                 expect((yield* admit(position.quantityAtoms))._tag).toBe('PendingUnknown')
               }),
             )
@@ -2145,7 +2159,21 @@ describeNativeJevPostgres((postgres) => {
       await postgres.restartRuntime()
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          const eligible = Date.parse(latest.occurredAt) + latest.consistencyDelayMs
+          const mutations = yield* MutationStore
+          const submitLeaseExpiresAt =
+            mutations.readSubmitLease === undefined ? undefined : yield* mutations.readSubmitLease(intent.intentId)
+          if (scenario === 'process crash') {
+            if (submitLeaseExpiresAt === undefined) throw new Error('Expected durable submit lease after process crash')
+            expect(Date.parse(submitLeaseExpiresAt)).toBeGreaterThanOrEqual(
+              Date.parse(latest.occurredAt) + defaultSubmitLeaseDurationMs - 1_000,
+            )
+          } else {
+            expect(submitLeaseExpiresAt).toBeUndefined()
+          }
+          const eligible = Math.max(
+            Date.parse(latest.occurredAt) + latest.consistencyDelayMs,
+            submitLeaseExpiresAt === undefined ? 0 : Date.parse(submitLeaseExpiresAt),
+          )
           yield* TestClock.setTime(eligible - 1)
           const observedAt = utcInstantFromEpochMillis(eligible)
           const sql = yield* PgClient.PgClient

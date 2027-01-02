@@ -23,6 +23,7 @@ import {
 } from '../schemas'
 import { BPS, MICROS } from '../strategy/execution-model/model'
 import { EXCLUDED_SPARSE_IEX_SYMBOLS, MEGA_CAP_ADV_TIER_SYMBOLS } from './short-liquidity-gate'
+import { computeV62AdaptiveEntryCollarBps } from './v62-risk-policy'
 
 export const DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS = 5
 
@@ -1029,4 +1030,47 @@ export const evaluateTradeAnchoredEntryPrice = (input: {
   const { policy, policyHash } = decodeCachedPolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
   const observation = decodeObservationSync(input.observation)
   return evaluateDecoded(observation, policy, policyHash).decision
+}
+
+/**
+ * Dormant `v62` non-trade-anchored entry limit collar helper:
+ * Applies the bounded `2–5 bp` adaptive entry collar strictly when `!allTradeAnchored`
+ * (capped by `maximumEntryLimitSlippageBps` and `maxAdverseSlippageBps`), and adds `0 bp`
+ * whenever `allTradeAnchored === true` so trade-anchored orders are never double-slipped.
+ */
+export const computeV62NonAnchoredEntryLimitMicros = (input: {
+  readonly symbol: string
+  readonly side: TradeAnchoredEntrySide
+  readonly bidPriceMicros: bigint
+  readonly askPriceMicros: bigint
+  readonly allTradeAnchored: boolean
+  readonly maximumEntryLimitSlippageBps: number
+  readonly maxAdverseSlippageBps: number
+  readonly volatilityBps?: number
+}): { readonly collarBps: number; readonly limitPriceMicros: bigint } => {
+  const twiceMid = input.bidPriceMicros + input.askPriceMicros
+  const displayedSpreadBps =
+    input.bidPriceMicros > 0n && input.askPriceMicros >= input.bidPriceMicros && twiceMid > 0n
+      ? Number((2n * (input.askPriceMicros - input.bidPriceMicros) * BPS + twiceMid - 1n) / twiceMid)
+      : undefined
+  const collarBps = computeV62AdaptiveEntryCollarBps({
+    allTradeAnchored: input.allTradeAnchored,
+    maximumEntryLimitSlippageBps: input.maximumEntryLimitSlippageBps,
+    maxAdverseSlippageBps: input.maxAdverseSlippageBps,
+    ...(displayedSpreadBps === undefined ? {} : { displayedSpreadBps }),
+    ...(input.volatilityBps === undefined ? {} : { volatilityBps: input.volatilityBps }),
+  })
+  const collar = BigInt(collarBps)
+  if (input.side === TradeAnchoredEntrySide.Long) {
+    const raw = (input.askPriceMicros * (BPS + collar)) / BPS
+    return {
+      collarBps,
+      limitPriceMicros: quantizeInstrumentPriceMicros(input.symbol, raw, 'DOWN'),
+    }
+  }
+  const raw = (input.bidPriceMicros * (BPS - collar) + BPS - 1n) / BPS
+  return {
+    collarBps,
+    limitPriceMicros: quantizeInstrumentPriceMicros(input.symbol, raw, 'UP'),
+  }
 }

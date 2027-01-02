@@ -8,8 +8,9 @@ import { jevSignalWindowEndMs } from './observation-query'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
-import { isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV62OrNewer } from './protocol-features'
 import { jevEntryQuoteExclusion } from './trading-signals'
+import { entryDriftLimitsForV62Symbol } from './v62-risk-policy'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
@@ -322,10 +323,18 @@ export const jevPendingEntryBoundaryCrossed = (
         new JevContractError({ message: 'Pending entry cancellation evidence cannot precede its decision or quote' }),
       )
     if (!jevProtectiveQuoteIsFresh(quote, evaluatedAt, protocol.maximumQuoteAgeMs)) return false
-    if (yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))) {
+    const isV62 = isJevProtocolV62OrNewer(protocol)
+    if (
+      yield* jevEligibleEntryBoundaryCrossed(
+        { ...plan.levels, short },
+        quote,
+        isJevProtocolV52OrNewer(protocol) || isV62,
+      )
+    ) {
       return true
     }
-    if (!isPaperXenonV60OrNewerProtocol(protocol)) return false
+    if (!isPaperXenonV60OrNewerProtocol(protocol) && !isV62) return false
+    const driftPolicy = isV62 ? entryDriftLimitsForV62Symbol(symbol) : v60EntryDriftPolicy
     const obsRangeEndMs = Date.parse(String(target.evidence.observation.manifest['rangeEndAt']))
     const evaluatedAtMs = Date.parse(evaluatedAt)
     if (!Number.isFinite(obsRangeEndMs) || !Number.isFinite(evaluatedAtMs)) {
@@ -363,7 +372,7 @@ export const jevPendingEntryBoundaryCrossed = (
       maxTradeAgeMs,
     )
     const isP2Mid = isXenonMiddayContinuationPlan(plan)
-    const checkSignalBarReversal = isP2Mid && v60EntryDriftPolicy.enforceOriginatingSignalBarReversal
+    const checkSignalBarReversal = isP2Mid && driftPolicy.enforceOriginatingSignalBarReversal
     const startMs = Date.parse(observationSnapshot.manifest.rangeStartAt)
     const endMs = Date.parse(observationSnapshot.manifest.rangeEndAt)
     const session = isContinuousMarket(observationSnapshot.manifest.calendar)
@@ -397,11 +406,11 @@ export const jevPendingEntryBoundaryCrossed = (
         : undefined
     const evaluation = yield* evaluateJevEntryEvidenceDrift({
       short,
-      maximumChaseDriftBps: v60EntryDriftPolicy.maximumChaseDriftBps,
-      maximumReversalDriftBps: isP2Mid ? v60EntryDriftPolicy.maximumReversalDriftBps : null,
+      maximumChaseDriftBps: driftPolicy.maximumChaseDriftBps,
+      maximumReversalDriftBps: isP2Mid ? driftPolicy.maximumReversalDriftBps : null,
       observationQuote: originalQuote,
       pricingQuote: quote,
-      maximumTightQuoteSpreadBps: v60EntryDriftPolicy.maximumTightQuoteSpreadBps,
+      maximumTightQuoteSpreadBps: driftPolicy.maximumTightQuoteSpreadBps,
       observationObservedAt: observationSnapshot.manifest.observedAt,
       observationMaximumQuoteAgeMs: observationSnapshot.manifest.maximumQuoteAgeMs,
       pricingObservedAt: snapshot.manifest.observedAt,

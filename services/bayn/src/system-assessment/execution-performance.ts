@@ -202,6 +202,9 @@ export interface PerformanceComparisonReport {
   readonly inconclusiveReasons: readonly string[]
 }
 
+const isValidMeasuredLatency = (value: number | null): value is number =>
+  value !== null && Number.isFinite(value) && value >= 0
+
 const median = (values: readonly number[]): number | null => {
   if (values.length === 0) return null
   const sorted = values.toSorted((a, b) => a - b)
@@ -238,6 +241,30 @@ export const comparePerformanceRuns = (input: {
   const tailFloor = input.tailFloor ?? DEFAULT_TAIL_SAMPLE_FLOOR
   const pairCount = Math.min(input.baseRuns.length, input.candidateRuns.length)
 
+  let hasMetadataMismatch = false
+  for (let i = 0; i < input.baseRuns.length; i++) {
+    const base = input.baseRuns[i]!
+    if (base.scenario !== input.scenario) {
+      failures.push(`SCENARIO_MISMATCH:base-${i}`)
+      hasMetadataMismatch = true
+    }
+    if (base.phase !== input.phase) {
+      failures.push(`PHASE_MISMATCH:base-${i}`)
+      hasMetadataMismatch = true
+    }
+  }
+  for (let i = 0; i < input.candidateRuns.length; i++) {
+    const candidate = input.candidateRuns[i]!
+    if (candidate.scenario !== input.scenario) {
+      failures.push(`SCENARIO_MISMATCH:candidate-${i}`)
+      hasMetadataMismatch = true
+    }
+    if (candidate.phase !== input.phase) {
+      failures.push(`PHASE_MISMATCH:candidate-${i}`)
+      hasMetadataMismatch = true
+    }
+  }
+
   if (input.baseRuns.length !== input.candidateRuns.length) {
     inconclusiveReasons.push('UNMATCHED_RUN_COUNT')
   }
@@ -248,6 +275,23 @@ export const comparePerformanceRuns = (input: {
     if (candidate.duplicatePaidCalls > 0) failures.push(`DUPLICATE_PAID_CALLS:pair-${i}`)
     if (candidate.extraOrders > 0) failures.push(`EXTRA_ORDERS:pair-${i}`)
     if (candidate.financialMismatches > 0) failures.push(`FINANCIAL_MISMATCH:pair-${i}`)
+  }
+
+  if (hasMetadataMismatch) {
+    return {
+      scenario: input.scenario,
+      phase: input.phase,
+      pairCount,
+      verdict: 'FAIL',
+      baseMedianP95Ms: null,
+      candidateMedianP95Ms: null,
+      baseRangeP95Ms: null,
+      candidateRangeP95Ms: null,
+      baseMedianP99Ms: null,
+      candidateMedianP99Ms: null,
+      failures: [...new Set(failures)],
+      inconclusiveReasons: [...new Set(inconclusiveReasons)],
+    }
   }
 
   if (pairCount === 0) {
@@ -269,6 +313,8 @@ export const comparePerformanceRuns = (input: {
   }
 
   let baseHasCensored = false
+  let allPairsHaveP95 = true
+  let allPairsHaveP99 = true
   for (let i = 0; i < pairCount; i++) {
     const base = input.baseRuns[i]!
     const candidate = input.candidateRuns[i]!
@@ -312,6 +358,14 @@ export const comparePerformanceRuns = (input: {
     } else {
       inconclusiveReasons.push(`WAL_UNMEASURED:pair-${i}`)
     }
+    if (!isValidMeasuredLatency(base.latency.p95Ms) || !isValidMeasuredLatency(candidate.latency.p95Ms)) {
+      allPairsHaveP95 = false
+      inconclusiveReasons.push(`P95_UNMEASURED:pair-${i}`)
+    }
+    if (!isValidMeasuredLatency(base.latency.p99Ms) || !isValidMeasuredLatency(candidate.latency.p99Ms)) {
+      allPairsHaveP99 = false
+      inconclusiveReasons.push(`P99_UNMEASURED:pair-${i}`)
+    }
     const baseCensored = Math.max(base.latency.censoredCount, base.latency.totalEligible - base.latency.count)
     const candidateCensored = Math.max(
       candidate.latency.censoredCount,
@@ -326,30 +380,20 @@ export const comparePerformanceRuns = (input: {
     }
   }
 
-  const baseP95s = input.baseRuns
-    .slice(0, pairCount)
-    .flatMap((run) => (run.latency.p95Ms === null ? [] : [run.latency.p95Ms]))
-  const candP95s = input.candidateRuns
-    .slice(0, pairCount)
-    .flatMap((run) => (run.latency.p95Ms === null ? [] : [run.latency.p95Ms]))
-  const baseP99s = input.baseRuns
-    .slice(0, pairCount)
-    .flatMap((run) => (run.latency.p99Ms === null ? [] : [run.latency.p99Ms]))
-  const candP99s = input.candidateRuns
-    .slice(0, pairCount)
-    .flatMap((run) => (run.latency.p99Ms === null ? [] : [run.latency.p99Ms]))
+  const baseP95s = allPairsHaveP95 ? input.baseRuns.slice(0, pairCount).map((run) => run.latency.p95Ms!) : []
+  const candP95s = allPairsHaveP95 ? input.candidateRuns.slice(0, pairCount).map((run) => run.latency.p95Ms!) : []
+  const baseP99s = allPairsHaveP99 ? input.baseRuns.slice(0, pairCount).map((run) => run.latency.p99Ms!) : []
+  const candP99s = allPairsHaveP99 ? input.candidateRuns.slice(0, pairCount).map((run) => run.latency.p99Ms!) : []
 
-  const baseMedianP95Ms = median(baseP95s)
-  const candidateMedianP95Ms = median(candP95s)
-  const baseMedianP99Ms = median(baseP99s)
-  const candidateMedianP99Ms = median(candP99s)
-  const baseRangeP95Ms = range(baseP95s)
-  const candidateRangeP95Ms = range(candP95s)
+  const baseMedianP95Ms = allPairsHaveP95 ? median(baseP95s) : null
+  const candidateMedianP95Ms = allPairsHaveP95 ? median(candP95s) : null
+  const baseMedianP99Ms = allPairsHaveP99 ? median(baseP99s) : null
+  const candidateMedianP99Ms = allPairsHaveP99 ? median(candP99s) : null
+  const baseRangeP95Ms = allPairsHaveP95 ? range(baseP95s) : null
+  const candidateRangeP95Ms = allPairsHaveP95 ? range(candP95s) : null
 
-  if (!baseHasCensored) {
-    if (baseMedianP95Ms === null || candidateMedianP95Ms === null) {
-      inconclusiveReasons.push('P95_UNMEASURED')
-    } else if (baseMedianP95Ms >= 0) {
+  if (!baseHasCensored && allPairsHaveP95) {
+    if (baseMedianP95Ms !== null && candidateMedianP95Ms !== null && baseMedianP95Ms >= 0) {
       if (candidateMedianP95Ms > baseMedianP95Ms * MAX_P95_REGRESSION_RATIO) {
         failures.push('P95_REGRESSION_EXCEEDED')
       } else if (
@@ -364,6 +408,7 @@ export const comparePerformanceRuns = (input: {
   }
   if (
     !baseHasCensored &&
+    allPairsHaveP99 &&
     inconclusiveReasons.every((reason) => !reason.startsWith('TAIL_BELOW_FLOOR')) &&
     baseMedianP99Ms !== null &&
     candidateMedianP99Ms !== null &&

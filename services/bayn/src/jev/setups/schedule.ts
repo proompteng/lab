@@ -268,30 +268,26 @@ const buildPolicySchedulePair = (
     const boundV60Session = v60Bound && totalMinutes !== undefined
     if (boundV60Session && (!Number.isInteger(totalMinutes) || totalMinutes <= 0)) return null
 
-    // 1. Check rolling setups first (matches incumbent originatingXenonDecisionMinute).
+    // 1. Determine chosenOrigin with incumbent precedence: rolling matches first,
+    // then earliest matching fixed minute across active setups. Collect ALL due setups
+    // independently of chosenOrigin so adding a rolling setup never drops an incumbent
+    // fixed setup's grace-window retry (e.g., opening pair minute 29 retried at 30/31).
+    let chosenOrigin: number | null = null
+    const dueIds: string[] = []
     if (rollingEnabled) {
-      const rollingDueIds: string[] = []
-      let rollingOrigin: number | null = null
       for (const setup of rollingSetups) {
         const matched = matchesSetupAtMinute(setup, minute, grace, totalMinutes, boundV60Session, true)
         if (matched !== null) {
-          if (rollingOrigin === null) rollingOrigin = matched
-          if (matched === rollingOrigin) rollingDueIds.push(setup.ref.setupId)
+          if (chosenOrigin === null) chosenOrigin = matched
+          if (!dueIds.includes(setup.ref.setupId)) dueIds.push(setup.ref.setupId)
         }
-      }
-      if (rollingOrigin !== null) {
-        return Object.freeze({ originatingMinute: rollingOrigin, dueSetupIds: Object.freeze(rollingDueIds) })
       }
     }
 
-    // 2. Check fixed minutes across setups in ascending minute order (matches [1, 29, 180]).
-    let chosenOrigin: number | null = null
-    const dueIds: string[] = []
     for (const { setup, minute: fixedMinute } of fixedCandidates) {
-      if (chosenOrigin !== null && fixedMinute !== chosenOrigin) continue
       const matched = matchesSetupAtMinute(setup, minute, grace, totalMinutes, boundV60Session, false)
       if (matched === fixedMinute) {
-        chosenOrigin = fixedMinute
+        if (chosenOrigin === null) chosenOrigin = fixedMinute
         if (!dueIds.includes(setup.ref.setupId)) dueIds.push(setup.ref.setupId)
       }
     }
@@ -650,6 +646,23 @@ export const attachPolicyScheduleVariants = <T extends CompiledServingPolicy>(po
     configurable: false,
   })
   return policy
+}
+
+export const originatingMinuteForSetup = (
+  setup: AnySetupDefinition,
+  minute: number,
+  totalMinutes: number | undefined,
+  protocol?: SetupProtocolIdentity,
+  graceOverride?: SetupGraceMinutes,
+): number | null => {
+  if (!Number.isInteger(minute) || minute < 0) return null
+  if (totalMinutes !== undefined && minute >= totalMinutes) return null
+  const variant = protocolVariantIndex(protocol)
+  const rollingEnabled = setup.schedule.rolling !== null && (variant & 4) !== 0
+  const v60Bound = (variant & 2) !== 0
+  const grace = graceOverride ?? ((variant & 1) !== 0 ? 2 : 0)
+  const boundV60Session = v60Bound && totalMinutes !== undefined
+  return matchesSetupAtMinute(setup, minute, grace, totalMinutes, boundV60Session, rollingEnabled)
 }
 
 export const compileSetupSchedule = (

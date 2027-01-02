@@ -7,7 +7,11 @@ import type { CycleRunnerError } from '../../cycle/runner/model'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
 import { buildExecutionDecision, type DecisionConstruction } from '../../decision-construction'
 import { OrderType, ReconciliationStatus, type Position } from '../../execution/contracts'
-import { GuardedExitPricingError, type ExitPositionSide } from '../../execution/exit-pricing'
+import {
+  GuardedExitPricingError,
+  type ExitPositionSide,
+  type GuardedExitPricingPolicy,
+} from '../../execution/exit-pricing'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import type { ProtectionCloseBasis } from '../../execution/protection-close-basis'
 import type { CycleExecutionModel } from '../../execution-model-contract'
@@ -18,12 +22,15 @@ import {
   JevExitReason,
   JevExitTargetSchema,
   jevMaximumHoldDueAt,
+  jevPlanMaximumHoldDueAt,
   jevProfitTargetLimitCeilings,
   jevProfitTargetLimitFloors,
   type JevExitTarget,
 } from '../../jev/exit'
 import { JevPurpose, type JevPortfolio } from '../../jev/portfolio'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from '../../jev/protocol-features'
 import { JevAwaitingEvidence, jevPricingQuery } from '../../jev/runtime'
+import { resolveV62ClosingPricingPlan, type V62ClosingPricingPlan } from '../../jev/v62-risk-policy'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../../market-data/intraday/model'
 import { isIntradaySnapshotPending } from '../../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../../market-data/intraday/verification'
@@ -37,6 +44,8 @@ import {
   reconciledPositionLiquidationBindingSchemaVersion,
   type ExecutionDecisionDocument,
 } from '../../shadow-decision-contract'
+import { effectiveClosingExitPricingPolicy } from '../../shadow-decision-contract/closing-anchors'
+import type { PersistedCloseCorroborationSnapshot } from '../../shadow-decision-contract/types'
 import {
   isIntradayAlphaTarget,
   isProtectedEntryTarget,
@@ -83,6 +92,53 @@ import {
  * Computes the archive-read timeout budget while reserving 2x elapsed prep time
  * for fallback reconciliation within the pass budget.
  */
+export interface ClosingPricingResolution {
+  readonly limitSlippageBps: number
+  readonly guardedExitPolicy: GuardedExitPricingPolicy | undefined
+  readonly v62Plan: V62ClosingPricingPlan | undefined
+}
+
+/**
+ * Resolves closing slippage and guarded exit policy by protocol version.
+ * - Under `v61` and earlier: preserves exact `policyMaxAdverseSlippageBps` and legacy behavior.
+ * - Under `v62`: routes scheduled/profit closes outside the EOD flatten window through stepped
+ *   `PASSIVE_TIMED` pricing while preserving 25 bp rescue collars for stop-gap rescues and EOD flattens.
+ */
+export const resolveClosingPricingForProtocol = (input: {
+  readonly protocol: ProtocolVersionInput
+  readonly policyMaxAdverseSlippageBps: number
+  readonly exitTarget?: Pick<JevExitTarget, 'reason' | 'observedAt' | 'evidence'>
+  readonly evaluatedAt: string
+  readonly isEodFlatten: boolean
+}): ClosingPricingResolution => {
+  if (!isJevProtocolV62OrNewer(input.protocol)) {
+    return {
+      limitSlippageBps: input.policyMaxAdverseSlippageBps,
+      guardedExitPolicy: undefined,
+      v62Plan: undefined,
+    }
+  }
+  const portfolio = input.exitTarget?.evidence?.portfolio
+  const profitExitRequested =
+    portfolio !== undefined && portfolio.purpose === JevPurpose.Manage && portfolio.profitExitRequested === true
+  const evaluatedMs = Date.parse(input.evaluatedAt)
+  const exitObservedMs = input.exitTarget === undefined ? Number.NaN : Date.parse(input.exitTarget.observedAt)
+  const elapsedCloseMs =
+    Number.isFinite(evaluatedMs) && Number.isFinite(exitObservedMs) ? Math.max(0, evaluatedMs - exitObservedMs) : 0
+  const v62Plan = resolveV62ClosingPricingPlan({
+    ...(input.exitTarget === undefined ? {} : { exitReason: input.exitTarget.reason }),
+    profitExitRequested,
+    isEodFlatten: input.isEodFlatten,
+    elapsedCloseMs,
+    policyMaxAdverseSlippageBps: input.policyMaxAdverseSlippageBps,
+  })
+  return {
+    limitSlippageBps: v62Plan.limitSlippageBps,
+    guardedExitPolicy: v62Plan.guardedExitPolicy,
+    v62Plan,
+  }
+}
+
 export const computeClosingArchiveTimeoutMs = (remainingMs: number, elapsedPrepMs: number | undefined): number => {
   if (!Number.isFinite(remainingMs) || remainingMs <= 1) return 1
   const halfRemaining = remainingMs / 2
@@ -207,10 +263,11 @@ export const managedExitHoldDueAt = (
       if (earliestFillAt === undefined || fill.occurredAt < earliestFillAt) earliestFillAt = fill.occurredAt
     }
     if (earliestFillAt === undefined) return undefined
-    const dueAt = jevMaximumHoldDueAt(
-      earliestFillAt,
-      portfolio.exitPolicy.plans[symbol]?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-    )
+    const plan = portfolio.exitPolicy.plans[symbol]
+    const dueAt =
+      plan !== undefined
+        ? jevPlanMaximumHoldDueAt(earliestFillAt, plan)
+        : jevMaximumHoldDueAt(earliestFillAt, portfolio.exitPolicy.maximumHoldingMinutes)
     if (latestDueAt === undefined || dueAt > latestDueAt) latestDueAt = dueAt
   }
   return latestDueAt
@@ -402,6 +459,16 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           return [symbol, currentQuantity > 0n ? String(currentQuantity) : '0']
         }),
     )
+    const evaluatedAtMs = Date.parse(evaluatedAt)
+    const isEodFlatten =
+      sessionEnded || (Number.isFinite(evaluatedAtMs) && evaluatedAtMs >= regularCloseMs - flatLeadMs)
+    const closingPricing = resolveClosingPricingForProtocol({
+      protocol: intradayParameters,
+      policyMaxAdverseSlippageBps: policy.maxAdverseSlippageBps,
+      ...(request.exitTarget === undefined ? {} : { exitTarget: request.exitTarget }),
+      evaluatedAt,
+      isEodFlatten,
+    })
     const closeExecutionMarketData = yield* Effect.gen(function* () {
       if (closingPass.kind === 'broker-position' || source === 'reconciled-position' || sessionEnded) {
         if (protectionClose !== undefined)
@@ -420,6 +487,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           bidPriceMicros: referencePrices.bidPriceMicros,
           askPriceMicros: referencePrices.askPriceMicros,
           decisionMarketDataRows: undefined,
+          closeCorroborationSnapshot: undefined,
           displayedSpreadBps: undefined,
         }
       }
@@ -495,7 +563,14 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
-      let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, { positionSides })
+      const closingUrgency = closingPricing.v62Plan?.urgency
+      const effectiveClosingPolicy = effectiveClosingExitPricingPolicy(snapshot, closingPricing.guardedExitPolicy)
+      let closeCorroborationSnapshot: PersistedCloseCorroborationSnapshot | undefined
+      let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
+        positionSides,
+        ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
+        ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
+      })
       if (
         Result.isFailure(quotePricesResult) &&
         protectionClose !== undefined &&
@@ -526,18 +601,25 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
               Effect.orElseSucceed(() => undefined),
             )
           })
+        const anchorOptions = {
+          maximumTradeAgeMs: effectiveClosingPolicy.maximumTradeAgeMs,
+          tightQuoteAnchorSpreadBps: effectiveClosingPolicy.tightSpreadThresholdBps,
+        }
         const entryPricingSnapshot = yield* loadCorroboratingSnapshot(symbols, IntradaySnapshotPurpose.EntryPricing)
         const entryAnchors =
           entryPricingSnapshot === undefined
             ? { trades: {}, priorBarCloseMicros: {} }
-            : extractSnapshotClosingAnchors(entryPricingSnapshot, symbols)
+            : extractSnapshotClosingAnchors(entryPricingSnapshot, symbols, anchorOptions)
         let priorBarCloseMicros: Readonly<Record<string, bigint>> = entryAnchors.priorBarCloseMicros
-        const missingBarSymbols = symbols.filter(
-          (symbol) =>
-            instrumentMarket(symbol) === MarketKind.Equity &&
-            entryAnchors.trades[symbol] === undefined &&
-            priorBarCloseMicros[symbol] === undefined,
-        )
+        const missingBarSymbols =
+          closingUrgency === 'PASSIVE_TIMED'
+            ? []
+            : symbols.filter(
+                (symbol) =>
+                  instrumentMarket(symbol) === MarketKind.Equity &&
+                  entryAnchors.trades[symbol] === undefined &&
+                  priorBarCloseMicros[symbol] === undefined,
+              )
         if (missingBarSymbols.length > 0) {
           const checkpointSnapshot = yield* loadCorroboratingSnapshot(
             missingBarSymbols,
@@ -546,16 +628,43 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           if (checkpointSnapshot !== undefined) {
             priorBarCloseMicros = {
               ...priorBarCloseMicros,
-              ...extractSnapshotClosingAnchors(checkpointSnapshot, missingBarSymbols).priorBarCloseMicros,
+              ...extractSnapshotClosingAnchors(checkpointSnapshot, missingBarSymbols, anchorOptions)
+                .priorBarCloseMicros,
             }
           }
         }
         if (Object.keys(entryAnchors.trades).length > 0 || Object.keys(priorBarCloseMicros).length > 0) {
           quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
             positionSides,
+            ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
+            ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
             trades: entryAnchors.trades,
             priorBarCloseMicros,
           })
+          if (
+            Result.isSuccess(quotePricesResult) &&
+            closingUrgency === 'PASSIVE_TIMED' &&
+            entryPricingSnapshot !== undefined
+          ) {
+            const corroborationBinding = yield* Effect.fromResult(
+              executionMarketDataBinding(entryPricingSnapshot),
+            ).pipe(
+              Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
+            )
+            if (!isSnapshotExecutionMarketDataBinding(corroborationBinding)) {
+              return yield* mutationRunnerError({
+                message: 'close corroboration snapshot requires a streaming or simulated binding',
+                failure: 'contract',
+              })
+            }
+            const corroborationRows = yield* Effect.fromResult(persistIntradayRecordRows(entryPricingSnapshot)).pipe(
+              Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
+            )
+            closeCorroborationSnapshot = {
+              binding: corroborationBinding,
+              rows: corroborationRows,
+            }
+          }
         }
       }
       const quotePrices = yield* Effect.fromResult(quotePricesResult).pipe(
@@ -585,7 +694,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const decisionMarketDataRows = yield* Effect.fromResult(persistIntradayRecordRows(snapshot)).pipe(
         Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
       )
-      return { binding, ...quotePrices, decisionMarketDataRows }
+      return { binding, ...quotePrices, decisionMarketDataRows, closeCorroborationSnapshot }
     })
     const policyHash = yield* Effect.fromResult(
       hashObserveMaterial('risk-policy-hash', 'execution close risk policy is not canonicalizable', policy),
@@ -643,7 +752,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const targetPlan = yield* Effect.fromResult(planTargets(plannerInput)).pipe(
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
-    const closeLimitSlippageBps = policy.maxAdverseSlippageBps
+    const closeLimitSlippageBps = closingPricing.limitSlippageBps
     const minimumSellPriceMicros = yield* Effect.fromResult(
       jevProfitTargetLimitFloors(request.exitTarget, evaluatedAt, targetPlan.targets),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
@@ -678,6 +787,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       ...(closeExecutionMarketData.decisionMarketDataRows === undefined
         ? {}
         : { decisionMarketDataRows: closeExecutionMarketData.decisionMarketDataRows }),
+      ...(closeExecutionMarketData.closeCorroborationSnapshot === undefined
+        ? {}
+        : { closeCorroborationSnapshot: closeExecutionMarketData.closeCorroborationSnapshot }),
       executionMarketData: closeExecutionMarketData.binding,
       plannerInput,
       targetPlan,

@@ -10,6 +10,7 @@ import {
   type JevRequest,
   type JevResponse,
 } from '../../contract'
+import { JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION } from '../../exit-advice-policy'
 import {
   checkSingleStageStateValue,
   decodeSingleStageJevResponse,
@@ -44,7 +45,7 @@ export const ORB_EXIT_CHOICE_COMPANION_NOULS: Readonly<Record<string, string>> =
   [ORB_EXIT_QUESTION_NAMES.reentryPosture]: ORB_EXIT_QUESTION_NAMES.evidenceIdentifiable,
 })
 
-export type OpeningRangeJevState = Readonly<Record<string, string>>
+export type OpeningRangeJevState = Readonly<Record<string, unknown>>
 
 export interface BuiltOpeningRangeJevRequest {
   readonly state: OpeningRangeJevState
@@ -311,6 +312,10 @@ export const presentOpeningRangeEntryFacts = (facts: OpeningRangeEntryFacts): Op
 
 export const presentOpeningRangeManagementFacts = (facts: OpeningRangeManagementFacts): OpeningRangeJevState =>
   freezeEvidence({
+    schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+    symbol: facts.symbol,
+    task: freezeEvidence({ decisionPurpose: 'MANAGE' as const }),
+    chart: 'UNAVAILABLE' as const,
     symbol_token: sanitizeSymbol(facts.symbol),
     direction: facts.direction === 'LONG' ? 'long_breakout' : 'short_breakout',
     range_posture: facts.rangePosture === 'RETURNED_INSIDE_RANGE' ? 'returned_inside_range' : 'broken_through_range',

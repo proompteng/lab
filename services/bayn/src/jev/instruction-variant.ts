@@ -4,6 +4,7 @@ import { GitSourceRevisionSchema, ImageDigestSchema, ImageRepositorySchema, Sha2
 import { JevInstructionsSchema } from './instructions-contract'
 import { NativeReplayIdentitySchema } from '../intraday-replay/native-policy'
 import { ResearchStrategyBindingSchema } from '../system-assessment/strategy-binding'
+import { SetupBuilderIdentityManifestSchema } from './setups/builder-identity'
 
 export const JevInstructionVariantSpecSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-instruction-variant.v1'),
@@ -59,8 +60,16 @@ export const JevCompilerDependencyReceiptV6Schema = Schema.Struct({
   applicationStrategyBinding: ResearchStrategyBindingSchema,
   compiledReplayStrategies: Schema.Array(ResearchStrategyBindingSchema).check(Schema.isMinLength(2)),
 })
+export const JevCompilerDependencyReceiptV7Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-compiler-dependencies.v7'),
+  ...compilerDependencyFields,
+  applicationStrategyBinding: ResearchStrategyBindingSchema,
+  compiledReplayStrategies: Schema.Array(ResearchStrategyBindingSchema).check(Schema.isMinLength(2)),
+  setupBuilderIdentity: SetupBuilderIdentityManifestSchema,
+})
 export const JevCompilerDependencyReceiptSchema = Schema.Union([
   JevCompilerDependencyReceiptV4Schema,
   JevCompilerDependencyReceiptV5Schema,
   JevCompilerDependencyReceiptV6Schema,
+  JevCompilerDependencyReceiptV7Schema,
 ])

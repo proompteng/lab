@@ -44,8 +44,10 @@ import {
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
-import { incumbentXenonEntryPolicy } from './setups/incumbent-entry'
-import { lookupSetupByTag } from './setups/registry'
+import { decodeSetupCandidateNumericalContext } from './setup-candidate'
+import { incumbentXenonEntryPolicy, type IncumbentXenonEntrySetup } from './setups/incumbent-entry'
+import { lookupSetupById, lookupSetupByTag } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
@@ -161,11 +163,64 @@ export interface EntryInferenceClaim {
   readonly observedAt: string
   readonly expiresAt: string
   readonly claimedAt: string
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }
+
+export interface PresentedInstalledSetupEntryRequest {
+  readonly jevRequest: JevRequest
+  readonly jevRequestHash: string
+  readonly chartHash: string
+}
+
+export const presentInstalledSetupEntryRequest = (
+  input: Pick<EntryInferenceMaterial, 'numericalState'>,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
+  Result.gen(function* () {
+    const candidate = yield* decodeSetupCandidateNumericalContext(input.numericalState['setupCandidate'])
+    const policy = servingPolicy ?? incumbentXenonEntryPolicy
+    if (policy.policyVersionHash !== candidate.policyVersionHash) {
+      return yield* Result.fail(
+        new EntryInferenceError({
+          category: 'INPUT',
+          message: 'Installed setup candidate policyVersionHash does not match the active servingPolicy',
+        }),
+      )
+    }
+    const setup = yield* lookupSetupById(policy, candidate.setupId).pipe(
+      Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })),
+    )
+    if (
+      setup.workflow === undefined ||
+      setup.ref.versionHash !== candidate.setupVersionHash ||
+      setup.tags?.includes(candidate.tag) !== true
+    ) {
+      return yield* Result.fail(
+        new EntryInferenceError({
+          category: 'INPUT',
+          message: `Installed setup ${candidate.setupId} does not match candidate version, tag, or workflow adapter`,
+        }),
+      )
+    }
+    const facts = yield* setup.workflow
+      .decodeEntryFacts(candidate.entryFacts)
+      .pipe(Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })))
+    const presented = yield* setup.workflow
+      .presentEntry(facts)
+      .pipe(Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })))
+    return {
+      jevRequest: presented.request,
+      jevRequestHash: presented.requestHash,
+      chartHash: presented.bindingHash,
+    } satisfies PresentedInstalledSetupEntryRequest
+  })
 
 export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
   Result.gen(function* () {
-    const prepared = yield* prepareEntryInferenceInput(claim.input)
+    const prepared = yield* prepareEntryInferenceInput(
+      claim.input,
+      claim.servingPolicy === undefined ? undefined : { servingPolicy: claim.servingPolicy },
+    )
     const observed = parseUtcMillis(claim.observedAt)
     const expires = parseUtcMillis(claim.expiresAt)
     const started = parseUtcMillis(claim.claimedAt)
@@ -189,6 +244,25 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+      if (prepared.input.numericalState['setupCandidate'] !== undefined) {
+        const installedSetupPrepared = yield* presentInstalledSetupEntryRequest(prepared.input, claim.servingPolicy)
+        return {
+          claim,
+          prepared,
+          chart: null,
+          visualRequest: null,
+          visualClaim: null,
+          xenonPrepared: null,
+          installedSetupPrepared,
+          sourceFeasibility: {
+            feasible: true,
+            reason: EntrySourceFeasibilityReason.Feasible,
+            supportBarCount: prepared.input.chartSource.bars.length,
+            resistanceBarCount: prepared.input.chartSource.bars.length,
+            baseWindowCount: 1,
+          },
+        }
+      }
       if (
         isPaperXenonV60OrNewerProtocol(prepared.input.protocol) &&
         classifyV60EntrySemantics(prepared.input) !== 'active'
@@ -208,7 +282,8 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           'tag' in rawXenonCandidate &&
           typeof rawXenonCandidate['tag'] === 'string'
         ) {
-          const resolvedSetup = lookupSetupByTag(incumbentXenonEntryPolicy, rawXenonCandidate['tag'])
+          const activeEntryPolicy = claim.servingPolicy ?? incumbentXenonEntryPolicy
+          const resolvedSetup = lookupSetupByTag(activeEntryPolicy, rawXenonCandidate['tag'])
           if (Result.isFailure(resolvedSetup)) {
             return Result.fail(
               new EntryInferenceError({
@@ -218,9 +293,17 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
               }),
             )
           }
-          return resolvedSetup.success.entry.present(prepared.input)
+          if (resolvedSetup.success.workflow !== undefined) {
+            return Result.fail(
+              new EntryInferenceError({
+                category: 'INPUT',
+                message: `Workflow setup tag ${rawXenonCandidate['tag']} cannot use incumbent Xenon entry presenter`,
+              }),
+            )
+          }
+          return (resolvedSetup.success as IncumbentXenonEntrySetup).entry.present(prepared.input, activeEntryPolicy)
         }
-        return buildV59XenonJevRequestFromEntryInput(prepared.input)
+        return buildV59XenonJevRequestFromEntryInput(prepared.input, claim.servingPolicy)
       })()
       return {
         claim,
@@ -229,6 +312,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         visualRequest: null,
         visualClaim: null,
         xenonPrepared,
+        installedSetupPrepared: null,
         sourceFeasibility: {
           feasible: true,
           reason: EntrySourceFeasibilityReason.Feasible,
@@ -257,7 +341,16 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           expiresAt: claim.expiresAt,
         })
       : null
-    return { claim, prepared, chart, visualRequest, visualClaim, xenonPrepared: null, sourceFeasibility }
+    return {
+      claim,
+      prepared,
+      chart,
+      visualRequest,
+      visualClaim,
+      xenonPrepared: null,
+      installedSetupPrepared: null,
+      sourceFeasibility,
+    }
   })
 
 export class EntryInferenceError extends Data.TaggedError('EntryInferenceError')<{

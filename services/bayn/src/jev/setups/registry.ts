@@ -2,6 +2,7 @@ import { Result } from 'effect'
 
 import { canonicalHashV1Result } from '../../hash'
 import { JevContractError } from '../contract'
+import { lookupVerifiedSetupBuilderRevisionForSetup } from './builder-identity'
 import { attachPolicyScheduleVariants } from './schedule'
 import type {
   AnySetupDefinition,
@@ -126,6 +127,9 @@ export const compileServingPolicyResult = <TSetup extends AnySetupDefinition = A
       if (setup.inputs.symbols.length === 0) {
         return yield* fail(`Setup ${setupId} must declare at least one symbol`)
       }
+      if (setup.builderIdentity !== undefined || setup.workflow !== undefined) {
+        yield* lookupVerifiedSetupBuilderRevisionForSetup(setup)
+      }
 
       setupById.set(setupId, setup)
       for (const symbol of setup.inputs.symbols) symbols.add(symbol)
@@ -167,9 +171,12 @@ export const compileServingPolicyResult = <TSetup extends AnySetupDefinition = A
       Result.mapError((cause) => new JevContractError({ message: 'Unable to hash serving policy', cause })),
     )
 
+    const workflowSetups = Object.freeze(setups.filter((setup) => setup.workflow !== undefined))
     const compiledPolicy: CompiledServingPolicy<TSetup> = {
       policyVersionHash,
       setups: Object.freeze([...setups]),
+      workflowSetups,
+      hasWorkflowSetups: workflowSetups.length > 0,
       setupById,
       setupByTag,
       symbols,

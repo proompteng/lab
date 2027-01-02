@@ -14,6 +14,7 @@ import {
 } from '../../../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../../../time'
 import { jevEntryQuoteIsFresh, jevMaximumHoldDueAt } from '../../exit'
+import { computeExitSpreadBps } from '../../exit-advice-policy'
 import { jevSignalIntervalMs, jevSignalWindowEndMs } from '../../observation-query'
 import {
   evaluateSessionReentryGate,
@@ -138,6 +139,7 @@ export type OpeningRangeExclusionReason =
   | 'DEGENERATE_OPENING_RANGE'
   | 'MISSING_CONFIRMATION_BAR'
   | 'NO_CONFIRMED_BREAKOUT'
+  | 'BREAKOUT_ALREADY_CONFIRMED'
   | 'EQUALITY_RESET'
   | 'OCCUPIED_SYMBOL'
   | 'MAX_POSITIONS_REACHED'
@@ -312,16 +314,8 @@ const isPausedDuringInterval = (
 }
 
 export const computeQuoteSpreadBps = (quote: OpeningRangeQuote): number | null => {
-  if (
-    !Number.isFinite(quote.bidPrice) ||
-    !Number.isFinite(quote.askPrice) ||
-    quote.bidPrice <= 0 ||
-    quote.askPrice < quote.bidPrice
-  ) {
-    return null
-  }
-  const mid = (quote.bidPrice + quote.askPrice) / 2
-  return mid > 0 ? ((quote.askPrice - quote.bidPrice) / mid) * 10_000 : null
+  const spread = computeExitSpreadBps(quote.bidPrice, quote.askPrice)
+  return Number.isFinite(spread) ? spread : null
 }
 
 const round2 = (value: number): number => Math.round(value * 100) / 100
@@ -466,7 +460,7 @@ const evaluateBreakoutStreak = (input: {
   if (prevBar === undefined || latestBar === undefined) {
     return Result.fail({ reason: 'MISSING_CONFIRMATION_BAR', detail: 'Confirmation pair incomplete' })
   }
-  if (longStreak >= OPENING_RANGE_CONFIRMATION_BARS) {
+  if (longStreak === OPENING_RANGE_CONFIRMATION_BARS) {
     return Result.succeed({
       direction: 'LONG',
       confirmationBars: [prevBar, latestBar],
@@ -474,12 +468,24 @@ const evaluateBreakoutStreak = (input: {
       latestClose: latestBar.close,
     })
   }
-  if (shortStreak >= OPENING_RANGE_CONFIRMATION_BARS) {
+  if (shortStreak === OPENING_RANGE_CONFIRMATION_BARS) {
     return Result.succeed({
       direction: 'SHORT',
       confirmationBars: [prevBar, latestBar],
       consecutiveBreakoutBars: shortStreak,
       latestClose: latestBar.close,
+    })
+  }
+  if (longStreak > OPENING_RANGE_CONFIRMATION_BARS) {
+    return Result.fail({
+      reason: 'BREAKOUT_ALREADY_CONFIRMED',
+      detail: `LONG breakout already confirmed on an earlier bar (streak=${longStreak}; proposals emit only on onset streak=${OPENING_RANGE_CONFIRMATION_BARS})`,
+    })
+  }
+  if (shortStreak > OPENING_RANGE_CONFIRMATION_BARS) {
+    return Result.fail({
+      reason: 'BREAKOUT_ALREADY_CONFIRMED',
+      detail: `SHORT breakout already confirmed on an earlier bar (streak=${shortStreak}; proposals emit only on onset streak=${OPENING_RANGE_CONFIRMATION_BARS})`,
     })
   }
   if (lastResetByEquality) {
@@ -546,6 +552,10 @@ const abstain = (
   exclusions: readonly OpeningRangeExclusion[],
 ): OpeningRangeEvaluationResult =>
   freezeEvidence({ kind: 'ABSTENTION', setupRef, observedAt, reason, detail, exclusions })
+
+/** Computes required buying power in micros: 100% notional for LONG, 150% Reg-T initial margin for SHORT. */
+export const requiredOpeningRangeBuyingPowerMicros = (direction: BreakoutDirection, notionalMicros: bigint): bigint =>
+  direction === 'SHORT' ? (notionalMicros * 3n + 1n) / 2n : notionalMicros
 
 export const evaluateOpeningRangeBreakout = (
   setupRef: SetupVersion,
@@ -622,6 +632,11 @@ export const evaluateOpeningRangeBreakout = (
     ? BigInt(input.funding.minimumOrderNotionalMicros)
     : null
   const occupiedSet = new Set(input.funding.occupiedSymbols)
+  const occupiedCount = occupiedSet.size
+  let remainingPositionSlots = Number.isFinite(input.funding.maxConcurrentPositions)
+    ? Math.max(0, Math.floor(input.funding.maxConcurrentPositions) - occupiedCount)
+    : 0
+  let remainingBuyingPower = availableBuyingPower
   const shortEligibleSet = new Set(input.funding.shortEligibleSymbols)
   const incompleteSet = new Set(input.reentry.sessionIncompleteSymbols)
   const sortedCandidates = [...new Set(params.candidateSymbols)].sort(compareCodePoint)
@@ -674,11 +689,12 @@ export const evaluateOpeningRangeBreakout = (
       exclusions.push({ symbol, reason: 'OCCUPIED_SYMBOL', detail: `${symbol} is already occupied` })
       continue
     }
-    if (occupiedSet.size >= input.funding.maxConcurrentPositions) {
+    if (remainingPositionSlots <= 0) {
+      const heldAndAdmitted = occupiedCount + proposals.length
       exclusions.push({
         symbol,
         reason: 'MAX_POSITIONS_REACHED',
-        detail: `Account already holds ${occupiedSet.size}/${input.funding.maxConcurrentPositions} positions`,
+        detail: `Account already holds or admitted ${heldAndAdmitted}/${input.funding.maxConcurrentPositions} positions`,
       })
       continue
     }
@@ -727,17 +743,18 @@ export const evaluateOpeningRangeBreakout = (
       })
       continue
     }
+    const requiredBuyingPowerMicros = requiredOpeningRangeBuyingPowerMicros(confirmation.direction, notionalMicros)
     if (
-      availableBuyingPower === null ||
+      remainingBuyingPower === null ||
       minNotional === null ||
       notionalMicros <= 0n ||
       notionalMicros < minNotional ||
-      availableBuyingPower < notionalMicros
+      remainingBuyingPower < requiredBuyingPowerMicros
     ) {
       exclusions.push({
         symbol,
         reason: 'INSUFFICIENT_FUNDING',
-        detail: `Available buying power ${input.funding.availableBuyingPowerMicros} insufficient`,
+        detail: `Remaining buying power ${remainingBuyingPower === null ? input.funding.availableBuyingPowerMicros : remainingBuyingPower.toString()} insufficient for ${confirmation.direction} required ${requiredBuyingPowerMicros.toString()}`,
       })
       continue
     }
@@ -798,6 +815,8 @@ export const evaluateOpeningRangeBreakout = (
         sessionFlattenAt,
       },
     })
+    remainingPositionSlots -= 1
+    remainingBuyingPower -= requiredBuyingPowerMicros
   }
 
   if (proposals.length === 0) {
@@ -918,7 +937,7 @@ export const evaluateFrozenRangeReentryCheckpoint = (input: {
   if (spreadBps === null) return { kind: 'UNAVAILABLE', detail: 'Invalid quote spread' }
 
   const stayedOutside =
-    input.direction === 'LONG' ? bar.close > input.frozenRange.high : bar.close < input.frozenRange.low
+    input.direction === 'LONG' ? bar.close >= input.frozenRange.high : bar.close <= input.frozenRange.low
   if (stayedOutside) return { kind: 'HOLD_OUTSIDE_RANGE' }
 
   const { posture, depth } = classifyDepthInsideRange(input.direction, bar.close, input.frozenRange)

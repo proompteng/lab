@@ -185,7 +185,11 @@ describe('typed Jev setup registry & startup validation', () => {
     expect(() => resolveExitControlsForExitPlanSource({ tag: unknown })).toThrow(/Unknown Jev setup leg tag/)
     // Non-Xenon legacy/chart Jev positions without a tag explicitly resolve to the default controls.
     expect(resolveManagementRuleForExitPlanSource({})).toBe(defaultExitAdviceManagementRule)
-    expect(resolveExitControlsForExitPlanSource({}).exit).toBe(defaultExitAdviceJevRule)
+    const defaultControls = resolveExitControlsForExitPlanSource({})
+    expect(defaultControls.kind).toBe('INCUMBENT')
+    if (defaultControls.kind === 'INCUMBENT') {
+      expect(defaultControls.exit).toBe(defaultExitAdviceJevRule)
+    }
   })
 
   test('resolves overlapping symbol conflicts by priority, abstains ties, and never splits required pairs', () => {

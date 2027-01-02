@@ -59,6 +59,14 @@ spec:
         - name: bayn
           image: bayn-main
           imagePullPolicy: IfNotPresent
+          # Cap PID 1's V8 heap inside the 6 GiB limit via CLI flags rather than NODE_OPTIONS so
+          # kubectl exec commands (e.g. bayn-forward-performance) do not inherit a process-wide V8
+          # flag that overrides worker_threads' 256 MiB resourceLimits.
+          command:
+            - node
+            - --max-old-space-size=4096
+            - --max-semi-space-size=32
+            - dist/index.js
           ports:
             - name: http
               containerPort: 8080

@@ -33,12 +33,14 @@ import {
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
 } from '../jev/protocol-features'
-import { incumbentJevServingPolicy } from '../jev/serving-policy'
+import { incumbentXenonPolicyDescriptor } from '../jev/serving-policy'
 import {
   hashRecordedEntryFlags,
+  servingPolicyHashForCompiledPolicy,
   verifyJevSetupProposalBinding,
-  type JevSetupProposalBinding,
 } from '../jev/setup-binding'
+import { extractSetupBindingFromNumericalState } from '../jev/setup-candidate'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { JevCandidatePlanStatus } from '../jev/batch'
 import { fundedExitPlanSetupBinding, isShortExitPlan } from '../strategy/funded-exit-plan'
 import { executionRiskParityMode, shortLiquidityGatePolicyForProtocol } from '../jev/v47-equity-policy'
@@ -144,6 +146,7 @@ export const intradayAlphaProtocolIdentityMatches = (
 export const jevEntryEvidenceIssues = (
   document: ExecutionDecisionValidationMaterial,
   expectedJevProtocol?: JevProtocol,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): readonly Schema.FilterIssue[] => {
   const target = document.strategyDecision
   const plannerInput = executionDecisionPlannerInput(document)
@@ -252,7 +255,8 @@ export const jevEntryEvidenceIssues = (
     // the final quote in canonical source order, so pricing needs no second full-history replay.
     if (target.selectedSymbols.length > 0) {
       const selectedSymbolSet = new Set(target.selectedSymbols)
-      const hasVerifiedTarget = verifiedJevEntryTargetHash(target) !== undefined
+      const hasVerifiedTarget =
+        verifiedJevEntryTargetHash(target, servingPolicy === undefined ? undefined : { servingPolicy }) !== undefined
       const candidateQuoteRows = hasVerifiedTarget
         ? observation.rows.quotes.filter(
             (row) =>
@@ -300,17 +304,27 @@ export const jevEntryEvidenceIssues = (
       }
     }
   }
+  const maxAllowanceForSymbol = (symbol: string) =>
+    isIntradayAlphaTarget(target)
+      ? target.policy.entryLimitSlippageBps
+      : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps
   if (
     target.selectedSymbols.some(
       (symbol) =>
-        (document.entryLimitSlippageBps ?? 0) >
-        (isIntradayAlphaTarget(target)
-          ? target.policy.entryLimitSlippageBps
-          : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps),
-    )
+        (document.entryLimitSlippageBpsBySymbol?.[symbol] ?? document.entryLimitSlippageBps ?? 0) >
+        maxAllowanceForSymbol(symbol),
+    ) ||
+    (document.entryLimitSlippageBpsBySymbol !== undefined &&
+      Object.entries(document.entryLimitSlippageBpsBySymbol).some(
+        ([symbol, bps]) => !target.selectedSymbols.includes(symbol) || bps > maxAllowanceForSymbol(symbol),
+      ))
   )
     issues.push({
-      path: ['entryLimitSlippageBps'],
+      path: [
+        document.entryLimitSlippageBpsBySymbol !== undefined
+          ? 'entryLimitSlippageBpsBySymbol'
+          : 'entryLimitSlippageBps',
+      ],
       issue: 'entry limit allowance exceeds the inference-bound cost ceiling',
     })
   const source = document.bindings.decisionMarketData ?? document.bindings.executionMarketData
@@ -418,10 +432,12 @@ export const jevEntryEvidenceIssues = (
         issue: 'setup-policy-bound protocol requires a native Jev entry target',
       })
     } else {
+      const activePolicy = servingPolicy ?? incumbentXenonPolicyDescriptor
+      const expectedServingPolicyHash = servingPolicyHashForCompiledPolicy(activePolicy)
       const batchPlan = target.evidence.batchPlan
       const expectedProtocolHash = canonicalHashV1Result(observation.protocol)
       const expectedFlagsHash = hashRecordedEntryFlags(batchPlan.featureFlags)
-      if (batchPlan.setupPolicyHash !== incumbentJevServingPolicy.policyHash) {
+      if (batchPlan.setupPolicyHash !== expectedServingPolicyHash) {
         issues.push({
           path: ['strategyDecision', 'evidence', 'batchPlan', 'setupPolicyHash'],
           issue: 'batch plan setupPolicyHash must match the active serving policy',
@@ -431,36 +447,53 @@ export const jevEntryEvidenceIssues = (
         const candidate = batchPlan.candidates.find(
           (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === symbol,
         )
-        const xenonCandidate =
-          candidate?.status === JevCandidatePlanStatus.Requested
-            ? candidate.request.request.numericalState['xenonCandidate']
-            : undefined
         const requestBinding =
-          typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
-            ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
+          candidate?.status === JevCandidatePlanStatus.Requested
+            ? extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
             : undefined
         const planBinding = fundedExitPlanSetupBinding(plan)
         const verified =
-          candidate?.status === JevCandidatePlanStatus.Requested &&
-          requestBinding !== undefined &&
-          Result.isSuccess(expectedProtocolHash)
-            ? verifyJevSetupProposalBinding(planBinding, {
-                servingPolicyHash: incumbentJevServingPolicy.policyHash,
-                protocolHash: expectedProtocolHash.success,
-                authorityGenerationHash: document.bindings.authorityGenerationHash,
-                observationHash: batchPlan.observationHash,
-                availableAt: batchPlan.observedAt,
-                expiresAt: batchPlan.expiresAt,
-                proposalHash: requestBinding.proposalHash,
-                companionSetHash: requestBinding.companionSetHash,
-                questionSetHash: requestBinding.questionSetHash,
-                recordedFlagsHash: expectedFlagsHash,
-                symbol,
-                side: requestBinding.side,
-                groupTag: requestBinding.groupTag,
-                requestId: candidate.request.requestId,
-                batchId: batchPlan.batchId,
-              })
+          candidate?.status === JevCandidatePlanStatus.Requested && Result.isSuccess(expectedProtocolHash)
+            ? verifyJevSetupProposalBinding(
+                requestBinding,
+                {
+                  servingPolicyHash: expectedServingPolicyHash,
+                  protocolHash: expectedProtocolHash.success,
+                  authorityGenerationHash: document.bindings.authorityGenerationHash,
+                  observationHash: batchPlan.observationHash,
+                  availableAt: batchPlan.observedAt,
+                  expiresAt: batchPlan.expiresAt,
+                  recordedFlagsHash: expectedFlagsHash,
+                  symbol,
+                  requestId: null,
+                  batchId: null,
+                },
+                activePolicy,
+              ).pipe(
+                Result.flatMap((verifiedRequestBinding) =>
+                  verifyJevSetupProposalBinding(
+                    planBinding,
+                    {
+                      servingPolicyHash: expectedServingPolicyHash,
+                      protocolHash: expectedProtocolHash.success,
+                      authorityGenerationHash: document.bindings.authorityGenerationHash,
+                      observationHash: batchPlan.observationHash,
+                      availableAt: batchPlan.observedAt,
+                      expiresAt: batchPlan.expiresAt,
+                      proposalHash: verifiedRequestBinding.proposalHash,
+                      companionSetHash: verifiedRequestBinding.companionSetHash,
+                      questionSetHash: verifiedRequestBinding.questionSetHash,
+                      recordedFlagsHash: expectedFlagsHash,
+                      symbol,
+                      side: verifiedRequestBinding.side,
+                      groupTag: verifiedRequestBinding.groupTag,
+                      requestId: candidate.request.requestId,
+                      batchId: batchPlan.batchId,
+                    },
+                    activePolicy,
+                  ),
+                ),
+              )
             : Result.fail(new JevContractError({ message: 'missing sealed candidate request for setupBinding' }))
         if (Result.isFailure(verified)) {
           issues.push({

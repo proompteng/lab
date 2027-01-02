@@ -189,6 +189,7 @@ export const makeExecutionCycleDriver = (
         },
         executionMode: mode,
         execution: {
+          operationTimeoutMs: plan.config.operationTimeoutMs,
           currentUtcInstant,
           verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
             verifyBrokerStateVersion(

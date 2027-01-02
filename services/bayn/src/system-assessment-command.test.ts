@@ -101,3 +101,32 @@ test('the offline sizing command requires independently pinned registration and 
   expect(Result.isFailure(parseForwardPerformanceCommandArgs(args))).toBe(true)
   expect(Result.isFailure(parseForwardPerformanceCommandArgs(observed))).toBe(true)
 })
+
+test('the offline policy comparison command requires pinned registration and evidence hashes', () => {
+  const registrationHash = 'd'.repeat(64)
+  const packetHash = 'e'.repeat(64)
+  const args = [
+    '--system-compare-policies',
+    '/private/comparison-evidence.json',
+    '--registration-sha256',
+    registrationHash,
+    '--packet-sha256',
+    packetHash,
+  ]
+  expect(Result.getOrThrow(parseSystemAssessmentCommandArgs(args))).toEqual({
+    _tag: 'SystemComparePolicies',
+    path: '/private/comparison-evidence.json',
+    registrationHash,
+    packetHash,
+  })
+  for (const invalid of [
+    args.slice(0, -2),
+    [...args.slice(0, -1), 'invalid'],
+    [...args.slice(0, 3), 'invalid', ...args.slice(4)],
+    [...args, '--extra'],
+    ['--system-compare-policies', ' ', '--registration-sha256', registrationHash, '--packet-sha256', packetHash],
+  ]) {
+    expect(Result.isFailure(parseSystemAssessmentCommandArgs(invalid))).toBe(true)
+  }
+  expect(Result.isFailure(parseForwardPerformanceCommandArgs(args))).toBe(true)
+})
