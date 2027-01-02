@@ -86,7 +86,30 @@ export const activeSharedExecutionPostgresPools = (
   return key === undefined ? undefined : sharedExecutionPostgresPools.get(key)
 }
 
-export const postgresPoolIdleTimeoutMs = 30_000
+export const postgresPoolMaxIdleTimeoutMs = 30_000
+
+export const postgresClientTimeouts = (config: Pick<PostgresClientConfig, 'operationTimeoutMs' | 'alpaca'>) => {
+  const passBudgetMs = Math.min(
+    config.operationTimeoutMs,
+    config.alpaca?.reconciliationIntervalMs ?? config.operationTimeoutMs,
+  )
+  // The SQL adapter can spend five seconds canceling a query. Let the server abort first and leave rollback time.
+  const statementTimeoutMs = Math.max(1, Math.floor(passBudgetMs - Math.min(5_000, passBudgetMs / 2)))
+  // Keep the socket inactivity deadline between statement_timeout and passBudgetMs so TCP-blackholed queries
+  // close before recovery needs the writer permit while healthy slow queries still abort server-side first.
+  const socketTimeoutMs = Math.max(1, Math.floor((statementTimeoutMs + passBudgetMs) / 2))
+  // Effect's usage-TTL pool sweeps once per idleTimeout, so an idle socket can wait up to 2 * idleTimeout before
+  // clean Terminate retirement. Keep 2 * idleTimeout strictly below socketTimeoutMs so idle pooled connections
+  // retire cleanly rather than hitting the blackhole socket inactivity deadline.
+  const idleTimeoutMs = Math.max(
+    1,
+    Math.min(
+      postgresPoolMaxIdleTimeoutMs,
+      Math.floor((socketTimeoutMs - Math.min(2_500, Math.floor(socketTimeoutMs / 4))) / 2),
+    ),
+  )
+  return { passBudgetMs, statementTimeoutMs, socketTimeoutMs, idleTimeoutMs } as const
+}
 
 export const PostgresClientLive = (
   config: PostgresClientConfig,
@@ -95,16 +118,7 @@ export const PostgresClientLive = (
     applicationName: 'bayn',
   },
 ) => {
-  const idleTimeoutMs = postgresPoolIdleTimeoutMs
-  const passBudgetMs = Math.min(
-    config.operationTimeoutMs,
-    config.alpaca?.reconciliationIntervalMs ?? config.operationTimeoutMs,
-  )
-  // The SQL adapter can spend five seconds canceling a query. Let the server abort first and leave rollback time.
-  const statementTimeoutMs = Math.max(1, Math.floor(passBudgetMs - Math.min(5_000, passBudgetMs / 2)))
-  // Keep the idle socket deadline above idleTimeoutMs and the reconciliation cadence so pooled sockets
-  // retire cleanly rather than being destroyed mid-checkout while statement_timeout bounds slow SQL.
-  const socketTimeoutMs = Math.max(idleTimeoutMs + 15_000, passBudgetMs + 10_000)
+  const { statementTimeoutMs, socketTimeoutMs, idleTimeoutMs } = postgresClientTimeouts(config)
   const sessionConnection = Effect.try({
     try: () => {
       const url = new URL(Redacted.value(config.postgres.url))

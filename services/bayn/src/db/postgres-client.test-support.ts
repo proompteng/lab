@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import * as actualNet from 'node:net'
 import { mock } from 'bun:test'
 import * as actualPostgres from '@effect/sql-pg'
-import { Effect, Exit, FileSystem, Redacted } from 'effect'
+import { Duration, Effect, Exit, FileSystem, Redacted } from 'effect'
 
 const netExports = { ...actualNet }
 const postgresExports = { ...actualPostgres }
@@ -84,6 +84,7 @@ try {
     readonly budgetMs: number
     readonly statementTimeoutMs: number
     readonly socketTimeoutMs: number
+    readonly idleTimeoutMs: number
     readonly destination: { readonly host: string; readonly port: number } | { readonly path: string }
     readonly clientTarget: {
       readonly host: string
@@ -99,7 +100,8 @@ try {
       tls: false,
       budgetMs: 30_000,
       statementTimeoutMs: 25_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 27_500,
+      idleTimeoutMs: 12_500,
       destination: { host: 'postgres.example', port: 5433 },
       clientTarget: { host: 'postgres.example', port: 5433, username: 'fixture', database: 'database' },
       options: '-c lock_timeout=1000 -c statement_timeout=25000',
@@ -110,10 +112,23 @@ try {
       tls: false,
       budgetMs: 60_000,
       statementTimeoutMs: 55_000,
-      socketTimeoutMs: 70_000,
+      socketTimeoutMs: 57_500,
+      idleTimeoutMs: 27_500,
       destination: { host: 'postgres.example', port: 5433 },
       clientTarget: { host: 'postgres.example', port: 5433, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=55000',
+    },
+    {
+      name: 'short-blackhole-budget',
+      url: 'postgresql://fixture@postgres.example:5433/database',
+      tls: false,
+      budgetMs: 2_000,
+      statementTimeoutMs: 1_000,
+      socketTimeoutMs: 1_500,
+      idleTimeoutMs: 562,
+      destination: { host: 'postgres.example', port: 5433 },
+      clientTarget: { host: 'postgres.example', port: 5433, username: 'fixture', database: 'database' },
+      options: '-c statement_timeout=1000',
     },
     {
       name: 'tls',
@@ -121,7 +136,8 @@ try {
       tls: true,
       budgetMs: 6_000,
       statementTimeoutMs: 3_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 4_500,
+      idleTimeoutMs: 1_687,
       destination: { host: 'secure-postgres.example', port: 5432 },
       clientTarget: { host: 'secure-postgres.example', port: 5432, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=3000',
@@ -133,7 +149,8 @@ try {
       servername: 'bayn-db-ro.bayn.svc.cluster.local',
       budgetMs: 6_000,
       statementTimeoutMs: 3_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 4_500,
+      idleTimeoutMs: 1_687,
       destination: { host: '127.0.0.1', port: 55432 },
       clientTarget: { host: '127.0.0.1', port: 55432, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=3000',
@@ -144,7 +161,8 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 7_500,
+      idleTimeoutMs: 2_812,
       destination: { path: '/tmp/fixture-pg/.s.PGSQL.5544' },
       clientTarget: { host: '/tmp/fixture-pg', port: 5544, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=5000',
@@ -155,7 +173,8 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 7_500,
+      idleTimeoutMs: 2_812,
       destination: { host: 'selected.example', port: 5545 },
       clientTarget: { host: 'selected.example', port: 5545, username: 'selected-user', database: 'selected-db' },
       options: '-c statement_timeout=5000',
@@ -166,7 +185,8 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 45_000,
+      socketTimeoutMs: 7_500,
+      idleTimeoutMs: 2_812,
       destination: { host: '::1', port: 5546 },
       clientTarget: { host: '::1', port: 5546, username: 'fixture owner', database: 'path database' },
       options: '-c statement_timeout=5000',
@@ -208,6 +228,12 @@ try {
       fixture.clientTarget,
     )
     assert.equal(options.connectTimeout, fixture.statementTimeoutMs)
+    assert.ok(options.idleTimeout !== undefined)
+    const configuredIdleMs = Duration.toMillis(Duration.fromInputUnsafe(options.idleTimeout))
+    assert.equal(configuredIdleMs, fixture.idleTimeoutMs)
+    assert.equal(configuredIdleMs * 2 < fixture.socketTimeoutMs, true)
+    assert.equal(fixture.statementTimeoutMs < fixture.socketTimeoutMs, true)
+    assert.equal(fixture.socketTimeoutMs < fixture.budgetMs, true)
     assert.equal(new URL(Redacted.value(options.url)).searchParams.get('options'), fixture.options)
     const expectedSsl = fixture.tls
       ? {

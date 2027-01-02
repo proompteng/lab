@@ -14,8 +14,17 @@ test('PostgreSQL trace targets match deadline sockets and URL startup identity',
   const line = stdout.split('\n').find((value) => value.startsWith('POSTGRES_SOCKET_RESULT='))
   if (line === undefined) throw new Error(`PostgreSQL socket worker returned no result: ${stdout}`)
   expect(JSON.parse(line.slice('POSTGRES_SOCKET_RESULT='.length))).toEqual({
-    cases: ['tcp', 'long-budget', 'tls', 'tls-servername', 'unix', 'target-overrides', 'encoded-target'],
-    sockets: 14,
+    cases: [
+      'tcp',
+      'long-budget',
+      'short-blackhole-budget',
+      'tls',
+      'tls-servername',
+      'unix',
+      'target-overrides',
+      'encoded-target',
+    ],
+    sockets: 16,
     sharedPoolSummary: {
       createdPools: 2,
       rwApplicationName: 'bayn-exec-rw',
