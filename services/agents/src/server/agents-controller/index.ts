@@ -5,12 +5,19 @@ import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-b
 import { createPostgresDeploymentReceiptStore } from '../../deployment-mcp/receipts'
 import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
+import { createDurableCheckpointStore } from '../durable-agent-run/checkpoints'
+import { executionIdentity, isStandaloneRestateRun } from '../durable-agent-run/launch'
 import {
   createManagedWorkflowControlClient,
   isManagedExecutionEnabled,
   launchManagedAgentRun,
   type ManagedInterruptReasonCode,
 } from '../durable-agent-run/managed'
+import {
+  createCheckpointRecoveryBridge,
+  reconcileExecution,
+  type DurableCheckpointStore,
+} from '../durable-agent-run/reconcile'
 import { DURABLE_NEEDS_RECONCILIATION_PHASE } from '../durable-agent-run/reconcile-recovery'
 import { createWorkflowDurableExecutionHooks } from '../durable-agent-run/workflow-hooks'
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
@@ -200,6 +207,9 @@ export type AgentsControllerTerminalStatusHookInput = {
 
 export type AgentsControllerRuntimeDependencies = {
   createPrimitivesStore?: () => AgentsPrimitivesStoreRef
+  createDurableCheckpointStore?: (kube: ReturnType<typeof createKubernetesClient>) => DurableCheckpointStore | undefined
+  durableDispatchFallbackMs?: number
+  durableRecoveryFallbackMs?: number
   onAgentRunTerminalStatus?: (input: AgentsControllerTerminalStatusHookInput) => Promise<void> | void
   resolveBooleanFeatureToggle?: (request: BooleanFeatureToggleRequest) => Promise<boolean>
 }
@@ -1008,6 +1018,10 @@ const wakeCapacityWaiters = (
   }
 }
 
+const canScheduleRunRetry = (run: Record<string, unknown>) =>
+  !readNested(run, ['metadata', 'deletionTimestamp']) &&
+  (isQueuedRun(run) || readNested(run, ['status', 'phase']) === 'Running')
+
 const enqueueRun = (
   kube: ReturnType<typeof createKubernetesClient>,
   namespace: string,
@@ -1053,12 +1067,7 @@ const enqueueRun = (
       const retryAt = await reconcileAgentRunWithMetrics(kube, run, namespace, memories, state.runs, concurrency)
       if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
       const current = state.runs.get(namespace, name)
-      if (
-        typeof retryAt === 'number' &&
-        current &&
-        isQueuedRun(current) &&
-        !readNested(current, ['metadata', 'deletionTimestamp'])
-      ) {
+      if (typeof retryAt === 'number' && current && canScheduleRunRetry(current)) {
         scheduleRunRetry(kube, namespace, name, state, concurrency, retryAt)
       } else {
         cancelRunRetry(namespace, name)
@@ -1214,6 +1223,11 @@ const resyncAgentRunsForNamespace = async (
       readNested(run, ['status', 'runtimeRef', 'managed']) === true &&
       (readNested(run, ['status', 'phase']) === 'Running' ||
         readNested(run, ['status', 'phase']) === DURABLE_NEEDS_RECONCILIATION_PHASE)
+    const isStandaloneDurableActive = isStandaloneRestateRun(run) && readNested(run, ['status', 'phase']) === 'Running'
+    const isRunningJobWatchRestart =
+      reason === 'watch_restart' &&
+      readNested(run, ['status', 'phase']) === 'Running' &&
+      readNested(run, ['status', 'runtimeRef', 'type']) === 'job'
     if (reasons.length > 0) {
       candidateRuns.push({ name, reasons })
     } else if (
@@ -1221,6 +1235,8 @@ const resyncAgentRunsForNamespace = async (
       (readNested(run, ['metadata', 'deletionTimestamp']) && hasRuntimeFinalizer) ||
       hasPendingWorkflowStep ||
       isManagedActive ||
+      isStandaloneDurableActive ||
+      isRunningJobWatchRestart ||
       isQueuedRun(run)
     ) {
       // Relists may advance runListVersion past watch events for updated non-terminal runs,
@@ -1466,6 +1482,13 @@ const { reconcileWorkflowRun } = createWorkflowReconciler({
   },
 })
 
+const resolveDurableFallbackMs = (envName: string, override: number | undefined, fallback: number): number => {
+  if (override !== undefined && Number.isFinite(override) && override >= 0) return Math.floor(override)
+  const parsed = parseOptionalNumber(process.env[envName])
+  if (parsed !== undefined && Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed)
+  return fallback
+}
+
 const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconciler({
   setStatus,
   nowIso,
@@ -1497,6 +1520,42 @@ const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconcile
   workflowDurableEnabled: isWorkflowDurableExecutionConfigured,
   swarmDurableEnabled: isSwarmDurableExecutionConfigured,
   managedDurableEnabled: isManagedDurableExecutionConfigured,
+  durableDispatchFallbackMs: () =>
+    resolveDurableFallbackMs(
+      'AGENTS_DURABLE_DISPATCH_FALLBACK_MS',
+      runtimeDependencies.durableDispatchFallbackMs,
+      15_000,
+    ),
+  durableRecoveryFallbackMs: () =>
+    resolveDurableFallbackMs(
+      'AGENTS_DURABLE_RECOVERY_FALLBACK_MS',
+      runtimeDependencies.durableRecoveryFallbackMs,
+      45_000,
+    ),
+  reconcileDurableExecution: async (kube, agentRun, runtimeRef) => {
+    const invocationId = asString(runtimeRef.restateInvocationId)
+    if (!invocationId) return 'Superseded'
+    let identity: ReturnType<typeof executionIdentity>
+    try {
+      identity = executionIdentity(agentRun)
+    } catch {
+      return 'Superseded'
+    }
+    const db = getDb()
+    const checkpointStore = runtimeDependencies.createDurableCheckpointStore
+      ? runtimeDependencies.createDurableCheckpointStore(kube)
+      : db
+        ? createCheckpointRecoveryBridge({
+            store: createDurableCheckpointStore(db),
+            kube,
+            env: process.env,
+          })
+        : undefined
+    return reconcileExecution(kube, [identity.namespace], identity, invocationId, {
+      checkpointStore,
+      nowIso,
+    })
+  },
   submitManagedRun: async (input) => {
     const db = getDb()
     if (!db) {
@@ -1728,7 +1787,7 @@ const startNamespaceWatches = async (
     nsState.runChangesDuringRead?.set(runName, { resource, deleted })
     const next = deleted ? null : resource
     state.runs.update(namespace, runName, next)
-    if (!next || !isQueuedRun(next) || readNested(next, ['metadata', 'deletionTimestamp'])) {
+    if (!next || !canScheduleRunRetry(next)) {
       cancelRunRetry(namespace, runName)
     }
     if (releasesRunCapacity(previous, next)) wakeCapacityWaiters(kube, state, concurrency)
@@ -1877,6 +1936,10 @@ const startNamespaceWatches = async (
       labelSelector: 'agents.proompteng.ai/agent-run',
       onEvent: handleJobEvent,
       onError: (error) => console.warn('[agents] agent job watch failed', error),
+      onRestart: (restartReason) => {
+        if (restartReason === 'closed') return
+        queueAgentRunResync(kube, namespace, state, concurrency, 'watch_restart')
+      },
     }),
   )
 
