@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { copyFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -737,11 +737,6 @@ describe('policy comparison runnable replay and public CLI', () => {
     }
   }
 
-  beforeAll(async () => {
-    buildReplayFixture()
-    await getCliPath()
-  })
-
   const singleWindowInput = (
     base: ReturnType<typeof buildReplayFixture>,
     options?: {
@@ -1017,6 +1012,26 @@ describe('policy comparison runnable replay and public CLI', () => {
     }
   }
 
+  test('missing retained response stays INCONCLUSIVE and wrong-arm retained response fails closed', () => {
+    const f = buildReplayFixture()
+    const baseInput = singleWindowInput(f)
+    const missing = {
+      ...baseInput,
+      retainedResponses: baseInput.retainedResponses.slice(1),
+    }
+    const missingReport = Result.getOrThrow(runPolicyComparisonReplay(missing, f.registrationHash, f.artifacts))
+    expect(missingReport.verdict).toBe('INCONCLUSIVE')
+    expect(missingReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(true)
+
+    const wrongArm = {
+      ...baseInput,
+      retainedResponses: baseInput.retainedResponses.map((entry, idx) =>
+        idx === 0 ? { ...entry, protocolHash: sha256('wrong-arm-protocol') } : entry,
+      ),
+    }
+    expect(Result.isFailure(runPolicyComparisonReplay(wrongArm, f.registrationHash, f.artifacts))).toBe(true)
+  })
+
   test('executes isolated multi-session replay directly with expected funnel, zero-trade, and divergence', () => {
     const direct = getBaselineFullReport()
     expect(direct.scope).toBe('RESEARCH_ONLY')
@@ -1036,21 +1051,26 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(direct.arms.control.totalNetProfitMicros).not.toBe(direct.arms.treatment.totalNetProfitMicros)
   })
 
-  test('executes isolated multi-session replay through compiled --system-compare-policies CLI and rejects tampered hash', async () => {
+  test('executes isolated multi-session replay through compiled --system-compare-policies CLI', async () => {
     const f = buildReplayFixture()
     const direct = getBaselineFullReport()
-    await withCompiledCompareCli(
-      f.replayInput,
-      f.artifacts,
-      'bayn-policy-replay-packet-',
-      ({ cli, packetPath, packetSha, runCli }) => {
-        const first = runCli(f.registrationHash)
-        expect(first.reportHash).toBe(direct.reportHash)
-        expect(first.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
-        expect(first.arms.treatment.sessions[0]?.selectionFunnel.unchangedWindowCount).toBe(1)
-        expect(first.arms.treatment.sessions[1]?.zeroTradeSession).toBe(true)
+    await withCompiledCompareCli(f.replayInput, f.artifacts, 'bayn-policy-replay-packet-', ({ runCli }) => {
+      const first = runCli(f.registrationHash)
+      expect(first.reportHash).toBe(direct.reportHash)
+      expect(first.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
+      expect(first.arms.treatment.sessions[0]?.selectionFunnel.unchangedWindowCount).toBe(1)
+      expect(first.arms.treatment.sessions[1]?.zeroTradeSession).toBe(true)
+    })
+  })
 
-        // Tampered registration hash fails closed with non-zero exit code.
+  test('compiled --system-compare-policies CLI rejects tampered registration hash', async () => {
+    const f = buildReplayFixture()
+    const single = singleWindowInput(f)
+    await withCompiledCompareCli(
+      single,
+      f.artifacts,
+      'bayn-policy-replay-tamper-',
+      ({ cli, packetPath, packetSha }) => {
         expect(() =>
           execFileSync(
             'node',
@@ -1079,26 +1099,6 @@ describe('policy comparison runnable replay and public CLI', () => {
       expect(first.reportHash).toBe(second.reportHash)
       expect(first.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
     })
-  })
-
-  test('missing retained response stays INCONCLUSIVE and wrong-arm retained response fails closed', () => {
-    const f = buildReplayFixture()
-    const baseInput = singleWindowInput(f)
-    const missing = {
-      ...baseInput,
-      retainedResponses: baseInput.retainedResponses.slice(1),
-    }
-    const missingReport = Result.getOrThrow(runPolicyComparisonReplay(missing, f.registrationHash, f.artifacts))
-    expect(missingReport.verdict).toBe('INCONCLUSIVE')
-    expect(missingReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(true)
-
-    const wrongArm = {
-      ...baseInput,
-      retainedResponses: baseInput.retainedResponses.map((entry, idx) =>
-        idx === 0 ? { ...entry, protocolHash: sha256('wrong-arm-protocol') } : entry,
-      ),
-    }
-    expect(Result.isFailure(runPolicyComparisonReplay(wrongArm, f.registrationHash, f.artifacts))).toBe(true)
   })
 
   test('unsorted checkpoint order produces identical reportHash', () => {
