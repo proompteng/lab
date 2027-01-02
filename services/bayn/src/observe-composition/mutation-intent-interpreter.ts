@@ -47,7 +47,7 @@ import {
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { jevPricingQuery } from '../jev/runtime'
 import { jevPendingEntryBoundaryCrossed } from '../jev/entry-invalidation'
-import { isV60PaperXenonProtocol } from '../jev/xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from '../jev/xenon-rolling-flags'
 import {
   isProtectedEntryTarget,
   protectedEntryBuyPriceCeilings,
@@ -472,7 +472,10 @@ export const effectiveEntryOrderExpiresAt = (
 ): string => {
   const base = executionSubmitExpiresAt(submissionCutoffAt, riskDecisionExpiresAt)
   const entryTarget = document.strategyDecision
-  if (isProtectedEntryTarget(entryTarget) && isV60PaperXenonProtocol(entryTarget.evidence.observation.protocol)) {
+  if (
+    isProtectedEntryTarget(entryTarget) &&
+    isPaperXenonV60OrNewerProtocol(entryTarget.evidence.observation.protocol)
+  ) {
     const rangeEndMs = Date.parse(String(entryTarget.evidence.observation.manifest['rangeEndAt']))
     if (Number.isFinite(rangeEndMs)) {
       const rolloverAt = utcInstantFromEpochMillis(

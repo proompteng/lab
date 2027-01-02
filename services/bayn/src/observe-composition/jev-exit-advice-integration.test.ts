@@ -3,6 +3,7 @@ import { Clock, Deferred, Effect, Fiber, Option, Redacted, Result } from 'effect
 import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '../broker/identity'
+import { retryableOperationalError } from '../errors'
 import {
   IntentState,
   KillState,
@@ -31,7 +32,7 @@ import {
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { candidateJevProtocolV59Document, candidateJevProtocolV60Document, decodeJevProtocol } from '../jev/protocol'
-import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../market-data/intraday/model'
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -125,6 +126,10 @@ const makeRawAdviceResponse = (
 const makeInMemoryExitAdviceStore = () => {
   const claimedSlots = new Set<string>()
   const recorded: JevExitAdviceStoreRecordOutcomeInput[] = []
+  const actionStatusByRequestId = new Map<
+    string,
+    'PENDING' | 'PROTECTION_CANCEL_ACCEPTED' | 'CLOSING_INTENT_COMMITTED'
+  >()
   const store: JevExitAdviceStore['Service'] = {
     readPositionHistory: (input): Effect.Effect<JevExitAdvicePositionHistory> =>
       Effect.sync(() => {
@@ -138,9 +143,38 @@ const makeInMemoryExitAdviceStore = () => {
           .map((r) => r.checkpointMinuteEndAt)
           .toSorted()
           .at(-1)
+        const pendingRow =
+          input.observedAt === undefined
+            ? undefined
+            : positionRows
+                .filter(
+                  (r) =>
+                    r.action === 'EXIT' &&
+                    r.facts !== undefined &&
+                    r.subreason !== null &&
+                    r.receipt.outcome.status === 'RECEIVED' &&
+                    r.request.expiresAt > input.observedAt!,
+                )
+                .toSorted((a, b) => b.checkpointMinuteEndAt.localeCompare(a.checkpointMinuteEndAt))[0]
         return {
           evaluationCount: positionRows.length,
           latestCheckpointMinuteEndAt: latest ?? null,
+          ...(pendingRow === undefined
+            ? {}
+            : {
+                pendingExit: {
+                  request: pendingRow.request,
+                  receipt: pendingRow.receipt,
+                  entryDecisionHash: pendingRow.entryDecisionHash,
+                  checkpointMinuteEndAt: pendingRow.checkpointMinuteEndAt,
+                  contextSnapshotId: pendingRow.contextSnapshotId ?? null,
+                  facts: pendingRow.facts!,
+                  factsHash: pendingRow.factsHash,
+                  policyHash: pendingRow.policyHash,
+                  subreason: pendingRow.subreason!,
+                  actionStatus: actionStatusByRequestId.get(pendingRow.request.requestId) ?? 'PENDING',
+                },
+              }),
         }
       }),
     claimRequest: (input) =>
@@ -155,7 +189,7 @@ const makeInMemoryExitAdviceStore = () => {
         recorded.push(input)
       }),
   }
-  return { store, recorded, claimedSlots }
+  return { store, recorded, claimedSlots, actionStatusByRequestId }
 }
 
 const makeMarketService = (
@@ -1074,7 +1108,14 @@ describe('Jev exit advice integration with position protection', () => {
     expect(adviceDb.claimedSlots.size).toBe(0)
   })
 
-  const runMultiSymbolHoldScenario = async (checkAt: string) => {
+  const runMultiSymbolHoldScenario = async (
+    checkAt: string,
+    options?: {
+      readonly recordOutcomeDelayMs?: number
+      readonly adviceDb?: ReturnType<typeof makeInMemoryExitAdviceStore>
+      readonly jevCallsRef?: { count: number }
+    },
+  ) => {
     const nflx = await buildScenario({
       accountId: 'v60-exit-advice-multi',
       symbol: 'NFLX',
@@ -1321,7 +1362,20 @@ describe('Jev exit advice integration with position protection', () => {
         }),
     }
 
-    const adviceDb = makeInMemoryExitAdviceStore()
+    const adviceDb = options?.adviceDb ?? makeInMemoryExitAdviceStore()
+    const recordOutcomeDelayMs = options?.recordOutcomeDelayMs ?? 0
+    const recordOutcomeStarted = Effect.runSync(Deferred.make<void>())
+    const adviceStore: JevExitAdviceStore['Service'] =
+      recordOutcomeDelayMs <= 0
+        ? adviceDb.store
+        : {
+            ...adviceDb.store,
+            recordOutcome: (input) =>
+              Deferred.succeed(recordOutcomeStarted, undefined).pipe(
+                Effect.andThen(Effect.sleep(recordOutcomeDelayMs)),
+                Effect.andThen(adviceDb.store.recordOutcome(input)),
+              ),
+          }
     const consultedSymbols: string[] = []
     const cancels: string[] = []
     const canceledReasons: (JevExitReason | undefined)[] = []
@@ -1329,6 +1383,7 @@ describe('Jev exit advice integration with position protection', () => {
     const jevClient: JevClient['Service'] = {
       evaluate: (rawRequest, budget) =>
         Effect.sync(() => {
+          if (options?.jevCallsRef !== undefined) options.jevCallsRef.count += 1
           const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
           budgets.push(budget)
           consultedSymbols.push((request.state as { symbol: string }).symbol)
@@ -1348,7 +1403,7 @@ describe('Jev exit advice integration with position protection', () => {
     const outcome = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(checkAt))
-        return yield* advancePositionProtection({
+        const fiber = yield* advancePositionProtection({
           input: {
             accountId: nflx.fx.accountId,
             authorityGenerationHash: nflx.fx.generationHash,
@@ -1385,7 +1440,13 @@ describe('Jev exit advice integration with position protection', () => {
           },
           closeDue: false,
           closeExpiresAt: nflx.fx.cycle.window.executionCloseAt,
-        })
+        }).pipe(Effect.forkChild)
+        if (recordOutcomeDelayMs > 0) {
+          yield* Deferred.await(recordOutcomeStarted)
+          yield* Effect.yieldNow
+          yield* TestClock.adjust(recordOutcomeDelayMs)
+        }
+        return yield* Fiber.join(fiber)
       }).pipe(
         withFixtureIntentStore({
           read: (id) => Effect.succeed(Option.fromUndefinedOr(protective.find((r) => r.intent.intentId === id))),
@@ -1404,7 +1465,7 @@ describe('Jev exit advice integration with position protection', () => {
         withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
         Effect.provideService(JevPositionStore, { read: () => Effect.succeed(portfolio) }),
         Effect.provideService(JevClient, jevClient),
-        Effect.provideService(JevExitAdviceStore, adviceDb.store),
+        Effect.provideService(JevExitAdviceStore, adviceStore),
         Effect.provide(BaynFeatureFlagsStatic({ xenonTripleRisk: true })),
         Effect.provide(TestClock.layer()),
       ),
@@ -1416,6 +1477,7 @@ describe('Jev exit advice integration with position protection', () => {
       budgets,
       cancels,
       canceledReasons,
+      recorded: adviceDb.recorded,
       nflxCancelKey: `${nflx.protective[0]!.intent.intentId}:${nflxOrders.profit.brokerOrderId}`,
       intcCancelKey: `${intcEntryIntent.intentId}:${intcProfit.brokerOrderId}`,
       contextLoads,
@@ -1450,6 +1512,336 @@ describe('Jev exit advice integration with position protection', () => {
     expect(dueNow.contextLoads).toBe(0)
     expect(dueNow.cancels).toEqual([dueNow.intcCancelKey])
     expect(dueNow.canceledReasons).toEqual([JevExitReason.MaximumHold])
+  })
+
+  test('Regression 1: preserves EXIT receipt when recordOutcome overruns INTC reserve by 500ms without cancelling NFLX', async () => {
+    const adviceDb = makeInMemoryExitAdviceStore()
+    const jevCallsRef = { count: 0 }
+    // At 16:57:59.250Z, NFLX has 750 ms before INTC's 30s reserve (16:58:00.000Z).
+    // Delaying recordOutcome by 1,250 ms finishes at 16:58:00.500Z (29,500 ms before INTC deadline).
+    const delayed = await runMultiSymbolHoldScenario('2026-09-04T16:57:59.250Z', {
+      recordOutcomeDelayMs: 1_250,
+      adviceDb,
+      jevCallsRef,
+    })
+    expect(jevCallsRef.count).toBe(1)
+    expect(delayed.budgets).toEqual([750])
+    expect(delayed.recorded.length).toBe(1)
+    expect(delayed.recorded[0]?.action).toBe('EXIT')
+    expect(delayed.recorded[0]?.facts).toBeDefined()
+    expect(delayed.cancels).toEqual([])
+    expect(delayed.outcome).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'JEV_POSITION_HELD' } })
+
+    // Fresh pass at 16:58:00.500Z skips optional advice inside INTC's reserve.
+    const freshPass = await runMultiSymbolHoldScenario('2026-09-04T16:58:00.500Z', { adviceDb, jevCallsRef })
+    expect(jevCallsRef.count).toBe(1)
+    expect(freshPass.cancels).toEqual([])
+
+    // At 16:58:30.000Z mandatory instant, INTC wins.
+    const mandatory = await runMultiSymbolHoldScenario('2026-09-04T16:58:30.000Z', { adviceDb, jevCallsRef })
+    expect(jevCallsRef.count).toBe(1)
+    expect(mandatory.cancels).toEqual([mandatory.intcCancelKey])
+    expect(mandatory.canceledReasons).toEqual([JevExitReason.MaximumHold])
+  })
+
+  test.each([
+    { delayMs: 749, expectedCancel: true },
+    { delayMs: 750, expectedCancel: false },
+    { delayMs: 751, expectedCancel: false },
+  ])(
+    'reserve boundary around recordOutcome delay=$delayMs ms cancels=$expectedCancel',
+    async ({ delayMs, expectedCancel }) => {
+      const result = await runMultiSymbolHoldScenario('2026-09-04T16:57:59.250Z', {
+        recordOutcomeDelayMs: delayMs,
+      })
+      expect(result.recorded.length).toBe(1)
+      expect(result.recorded[0]?.action).toBe('EXIT')
+      expect(result.cancels).toEqual(expectedCancel ? [result.nflxCancelKey] : [])
+    },
+  )
+
+  test('Regression 2: recovers and reprices recorded EXIT 1s after failed liquidation refresh before cooldown suppresses inference', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-reprice-recovery' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const closes = Array.from({ length: 16 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const lastClose = closes.at(-1)!
+    const t0 = sc.checkAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const adviceDb = makeInMemoryExitAdviceStore()
+    let calls = 0
+    const jevClient: JevClient['Service'] = {
+      evaluate: (rawRequest) =>
+        Effect.sync(() => {
+          calls += 1
+          const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+          const raw = makeRawAdviceResponse(request)
+          const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          return {
+            requestHash,
+            responseHash,
+            startedAt: t0,
+            completedAt: t0,
+            response: authenticateJevResponse(requestHash, responseHash, decoded),
+          }
+        }),
+    }
+    const baseMd0 = makeMarketService(sc.symbol, sc.entryAt, t0, closes, lastClose - 0.01, lastClose + 0.01)
+    const failLiquidationMd: IntradayMarketDataService = {
+      ...baseMd0,
+      loadSnapshot: (query) =>
+        query.purpose === IntradaySnapshotPurpose.Liquidation && adviceDb.recorded.length > 0
+          ? Effect.fail(
+              retryableOperationalError({
+                component: 'market-data',
+                operation: 'load-liquidation',
+                message: 'transient liquidation snapshot outage',
+              }),
+            )
+          : baseMd0.loadSnapshot(query),
+    }
+
+    // Pass 1: Jev returns EXIT and persists it, then liquidation quote refresh fails.
+    const orders0 = sc.makeBracketOrders(t0)
+    const cancels0: string[] = []
+    await runWithAdvice({
+      sc,
+      at: t0,
+      orders: [orders0.parent, orders0.profit, orders0.stop],
+      marketData: failLiquidationMd,
+      jevClient,
+      adviceStore: adviceDb.store,
+      cancels: cancels0,
+    })
+    expect(calls).toBe(1)
+    expect(adviceDb.recorded.length).toBe(1)
+    expect(adviceDb.recorded[0]?.action).toBe('EXIT')
+    expect(cancels0).toEqual([])
+
+    // Pass 2: 1s later quotes are restored with identical position -> recovers and cancels once without calling Jev again.
+    const orders1 = sc.makeBracketOrders(t1)
+    const cancels1: string[] = []
+    const targets1: (JevExitTarget | undefined)[] = []
+    const md1 = makeMarketService(sc.symbol, sc.entryAt, t1, closes, lastClose - 0.01, lastClose + 0.01)
+    await runWithAdvice({
+      sc,
+      at: t1,
+      orders: [orders1.parent, orders1.profit, orders1.stop],
+      marketData: md1,
+      jevClient,
+      adviceStore: adviceDb.store,
+      cancels: cancels1,
+      canceledTargets: targets1,
+    })
+    expect(calls).toBe(1)
+    expect(adviceDb.recorded.length).toBe(1)
+    expect(cancels1.length).toBe(1)
+    expect(targets1[0]?.reason).toBe(JevExitReason.JevExitAdvice)
+
+    // Pass 3: after broker cancel is accepted, does not re-cancel or re-call Jev.
+    adviceDb.actionStatusByRequestId.set(adviceDb.recorded[0]!.request.requestId, 'PROTECTION_CANCEL_ACCEPTED')
+    const cancels2: string[] = []
+    const pass3 = await runWithAdvice({
+      sc,
+      at: utcInstantFromEpochMillis(Date.parse(t1) + 500),
+      orders: [orders1.parent, orders1.profit, orders1.stop],
+      marketData: makeMarketService(
+        sc.symbol,
+        sc.entryAt,
+        utcInstantFromEpochMillis(Date.parse(t1) + 500),
+        closes,
+        lastClose - 0.01,
+        lastClose + 0.01,
+      ),
+      jevClient,
+      adviceStore: adviceDb.store,
+      cancels: cancels2,
+    })
+    expect(calls).toBe(1)
+    expect(cancels2).toEqual([])
+    expect(pass3).toMatchObject({ _tag: 'Step', step: { _tag: 'Wait', waitReason: 'PROTECTION_PUBLICATION_PENDING' } })
+  })
+
+  test('crash injection matrix: after claim, after response before persist, and after persistence', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-crash-matrix' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const closes = Array.from({ length: 16 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const lastClose = closes.at(-1)!
+    const t0 = sc.checkAt
+    const t1 = utcInstantFromEpochMillis(Date.parse(t0) + 1_000)
+    const orders0 = sc.makeBracketOrders(t0)
+    const orders1 = sc.makeBracketOrders(t1)
+    const md0 = makeMarketService(sc.symbol, sc.entryAt, t0, closes, lastClose - 0.01, lastClose + 0.01)
+    const md1 = makeMarketService(sc.symbol, sc.entryAt, t1, closes, lastClose - 0.01, lastClose + 0.01)
+
+    // 1. Crash after claim (before Jev response): slot stays claimed -> no duplicate Jev call on restart.
+    const claimedOnly = makeInMemoryExitAdviceStore()
+    let callsClaim = 0
+    await runWithAdvice({
+      sc,
+      at: t0,
+      orders: [orders0.parent, orders0.profit, orders0.stop],
+      marketData: md0,
+      jevClient: {
+        evaluate: () => {
+          callsClaim += 1
+          return Effect.fail(new JevError({ failure: JevFailure.Timeout, message: 'simulated crash' }))
+        },
+      },
+      adviceStore: claimedOnly.store,
+      cancels: [],
+    })
+    const cancelsAfterClaim: string[] = []
+    await runWithAdvice({
+      sc,
+      at: t1,
+      orders: [orders1.parent, orders1.profit, orders1.stop],
+      marketData: md1,
+      jevClient: {
+        evaluate: () => {
+          callsClaim += 1
+          return Effect.die(new Error('must not repeat claimed slot'))
+        },
+      },
+      adviceStore: claimedOnly.store,
+      cancels: cancelsAfterClaim,
+    })
+    expect(callsClaim).toBe(1)
+    expect(cancelsAfterClaim).toEqual([])
+
+    // 2. Crash after response before persistence: no unauthorized cancel, slot stays claimed.
+    const lostPersist = makeInMemoryExitAdviceStore()
+    const failingPersistStore: JevExitAdviceStore['Service'] = {
+      ...lostPersist.store,
+      recordOutcome: () => Effect.fail(new Error('simulated crash before commit') as never),
+    }
+    let callsLost = 0
+    const cancelsLost: string[] = []
+    await runWithAdvice({
+      sc,
+      at: t0,
+      orders: [orders0.parent, orders0.profit, orders0.stop],
+      marketData: md0,
+      jevClient: {
+        evaluate: (rawRequest) =>
+          Effect.sync(() => {
+            callsLost += 1
+            const { request, requestHash } = Result.getOrThrow(prepareJevRequest(rawRequest))
+            const raw = makeRawAdviceResponse(request)
+            const decoded = Result.getOrThrow(decodeJevResponse(request, raw))
+            const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+            return {
+              requestHash,
+              responseHash,
+              startedAt: t0,
+              completedAt: t0,
+              response: authenticateJevResponse(requestHash, responseHash, decoded),
+            }
+          }),
+      },
+      adviceStore: failingPersistStore,
+      cancels: cancelsLost,
+    })
+    expect(callsLost).toBe(1)
+    expect(lostPersist.recorded.length).toBe(0)
+    expect(cancelsLost).toEqual([])
+  })
+
+  test('once protection release has started, follows ProtectionReleased even after advice expiry and inside optional reserve', async () => {
+    const sc = await buildScenario({ accountId: 'v60-exit-advice-post-release' })
+    const entryPrice = Number(sc.entryMicros) / 1_000_000
+    const closes = Array.from({ length: 16 }, (_, i) => entryPrice * (1 - i * 0.0003))
+    const lastClose = closes.at(-1)!
+    const releaseAt = utcInstantFromEpochMillis(Date.parse(sc.checkAt) + 15_000)
+    const afterExpiry = utcInstantFromEpochMillis(Date.parse(sc.checkAt) + 20_000)
+    const orders = sc.makeBracketOrders(afterExpiry)
+    const recon = sc.makeRecon(afterExpiry, [orders.parent, orders.profit, orders.stop])
+    const basePortfolio = sc.makePortfolio(recon)
+    const releasedPortfolio = { ...basePortfolio, exitRequestedAt: releaseAt }
+    const adviceDb = makeInMemoryExitAdviceStore()
+    const cancels: string[] = []
+    const canceledReasons: (JevExitReason | undefined)[] = []
+    let jevCalls = 0
+    const md = makeMarketService(sc.symbol, sc.entryAt, afterExpiry, closes, lastClose - 0.01, lastClose + 0.01)
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(afterExpiry))
+        return yield* advancePositionProtection({
+          input: {
+            accountId: sc.fx.accountId,
+            authorityGenerationHash: sc.fx.generationHash,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            reconciliationIntervalMs: 30_000,
+            reconciliationPassTimeoutMs: 30_000,
+            strategy: fixtureRuntime,
+            intradayMarketData: md,
+          },
+          cycle: sc.fx.cycle,
+          document: sc.document,
+          policy: sc.v8Policy,
+          protocol: sc.protocol,
+          reconciliation: recon as unknown as ReconciliationPassResult,
+          capability: {
+            _tag: 'Mutation',
+            executionProgram: {
+              ...sandboxExecutionProgram(sc.fx.generationHash),
+              cancelProtectionOrder: (intentId, brokerOrderId, exitTarget) =>
+                Effect.sync(() => {
+                  cancels.push(`${intentId}:${brokerOrderId}`)
+                  canceledReasons.push(exitTarget?.reason)
+                  return {
+                    _tag: 'Accepted' as const,
+                    phase: 'Fresh' as const,
+                    receipt: {
+                      command: { intentId, brokerOrderId, accountId: sc.fx.accountId, requestedAt: afterExpiry },
+                      requestHash: 'f'.repeat(64),
+                      evidence: {
+                        requestId: 'cancel-released',
+                        status: 204,
+                        contentHash: 'c'.repeat(64),
+                        observedAt: afterExpiry,
+                      },
+                    },
+                  }
+                }),
+            },
+          },
+          closeDue: false,
+          closeExpiresAt: utcInstantFromEpochMillis(Date.parse(afterExpiry) + 15_000),
+        })
+      }).pipe(
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(sc.protective.find((r) => r.intent.intentId === id))),
+          protectionForCycle: () => Effect.succeed(sc.protective),
+          commitClosing: (planned, risk) =>
+            Effect.succeed({
+              record: {
+                intent: { ...planned, state: IntentState.Approved, riskDecisionId: risk.decisionId },
+                decision: risk,
+                stateVersion: 1,
+                updatedAt: afterExpiry,
+              },
+              deduplicated: false,
+            }),
+        }),
+        withFixtureMutationStore({ latest: () => Effect.as(Effect.void, undefined) }),
+        Effect.provideService(JevPositionStore, { read: () => Effect.succeed(releasedPortfolio) }),
+        Effect.provideService(JevClient, {
+          evaluate: () => {
+            jevCalls += 1
+            return Effect.die(new Error('must not consult Jev once protection release has started'))
+          },
+        }),
+        Effect.provideService(JevExitAdviceStore, adviceDb.store),
+        Effect.provide(BaynFeatureFlagsStatic({ xenonTripleRisk: true })),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(jevCalls).toBe(0)
+    expect(cancels.length).toBe(1)
+    expect(canceledReasons).toEqual([JevExitReason.ProtectionReleased])
   })
 
   test('repeated multi-position passes suppress repeat scans for non-actionable symbol while keeping mandatory close independent', async () => {

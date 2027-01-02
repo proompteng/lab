@@ -36,6 +36,7 @@ import { BlockedCycleIntentStoreLive } from '../../execution/intents/blocked-cyc
 import { canonicalHashV1Result } from '../../hash'
 import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
 import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum/protocol'
+import { candidateJevProtocolV61Identity } from '../../jev/protocol'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
 import {
   prepareClonedPostgres,
@@ -848,8 +849,8 @@ describePostgres('PostgreSQL intraday cycle store', () => {
             ${authorityGenerationHash}, 'bayn.authority-generation-history.v1',
             'bayn.paper-authority-generation.v3', ${parentAuthorityGenerationHash}, ${Authority.Execution}, 2,
             ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
-            'jev', ${'5'.repeat(64)}, ${'6'.repeat(64)},
-            'bayn.jev.protocol.v37', ${'7'.repeat(64)}, ${accountId},
+            'jev', ${candidateJevProtocolV61Identity.behaviorHash}, ${'6'.repeat(64)},
+            'bayn.jev.protocol.v61', ${'7'.repeat(64)}, ${accountId},
             'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${policyHash},
             ${'9'.repeat(64)}, ${reconciliationId}, ${reconciliationHash}, ${'b'.repeat(64)},
             ${authorityUpdatedAt}

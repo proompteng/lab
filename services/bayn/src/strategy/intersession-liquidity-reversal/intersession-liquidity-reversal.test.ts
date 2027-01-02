@@ -132,7 +132,7 @@ describe('intersession-liquidity-reversal policy and identity', () => {
   test('leaves active production strategy and v60 protocol untouched', () => {
     expect(activeStrategyName).toBe('jev')
     const activeProtocol = Result.getOrThrow(loadActiveStrategyProtocol())
-    expect(activeProtocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+    expect(activeProtocol.schemaVersion).toBe('bayn.jev.protocol.v61')
   })
 })
 

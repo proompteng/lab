@@ -8,6 +8,7 @@ import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { jevEquityEntryCutoffMs } from '../jev/v47-equity-policy'
 import { JevAwaitingEvidence } from '../jev/runtime'
+import type { CompiledSessionSchedule } from '../jev/setups/types'
 import { nextXenonEntryWindowDueAtMs } from '../jev/xenon-window'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { alphaObservationVersion, isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
@@ -47,6 +48,7 @@ export const nextEntryWindowReadiness = (
   protocol: JevProtocol,
   context: EntryWindowContext,
   intradayPolicy?: IntradayAlphaPolicy,
+  setupSchedule?: CompiledSessionSchedule,
 ) =>
   Effect.gen(function* () {
     const consumed =
@@ -105,12 +107,18 @@ export const nextEntryWindowReadiness = (
             const fills =
               readXenonWindow === undefined
                 ? null
-                : yield* readXenonWindow({ cycleId, session, protocol, rangeEndAt: utcInstantFromEpochMillis(end) })
+                : yield* readXenonWindow({
+                    cycleId,
+                    session,
+                    protocol,
+                    rangeEndAt: utcInstantFromEpochMillis(end),
+                    ...(setupSchedule === undefined ? {} : { setupSchedule }),
+                  })
             if (fills !== null && fills.length > 0 && fills.length < protocol.maximumPositions)
               return Option.none<EntryWindowReadiness>()
           }
         }
-        const nextDueMs = nextXenonEntryWindowDueAtMs(session, protocol, earliest)
+        const nextDueMs = nextXenonEntryWindowDueAtMs(session, protocol, earliest, setupSchedule)
         const closeCutoffMs = Date.parse(session.closeAt) - protocol.entryCutoffMinutesBeforeClose * 60_000
         if (nextDueMs === null || nextDueMs >= closeCutoffMs) {
           if (closeCutoffMs > now)

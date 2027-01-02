@@ -1,5 +1,6 @@
 import { isXenonProtocol, usesXenonExecutionParityV2 } from '../jev/protocol-features'
 import { isXenonDecisionOrGraceMinute } from '../jev/xenon-signals'
+import type { CompiledSessionSchedule } from '../jev/setups/types'
 import { loadXenonHistory } from '../market-data/intraday/xenon-history'
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { Effect, Option, Schema } from 'effect'
@@ -254,8 +255,9 @@ export const observeNativeAlphaEntry = (
  */
 export const isXenonEntryEligibilityRequired = (
   context: Pick<EntryObservationContext, 'calendar' | 'sessionDate' | 'query' | 'observation'>,
+  setupSchedule?: CompiledSessionSchedule,
 ): boolean => {
-  if (!isXenonProtocol(context.observation.protocol)) return true
+  if (setupSchedule === undefined && !isXenonProtocol(context.observation.protocol)) return true
   if (isContinuousMarket(context.calendar)) return true
   const session = regularEquitySessions(context.calendar).find((day) => day.date === context.sessionDate)
   if (session === undefined || session.openAt !== context.query.rangeStartAt) return true
@@ -264,7 +266,7 @@ export const isXenonEntryEligibilityRequired = (
   const minute = (Date.parse(context.query.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes) return true
   const graceMinutes = usesXenonExecutionParityV2(context.observation.protocol) ? 2 : 0
-  return isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes)
+  return isXenonDecisionOrGraceMinute(minute, graceMinutes, context.observation.protocol, totalMinutes, setupSchedule)
 }
 
 const chartEntryEligibility = (context: EntryObservationContext) =>

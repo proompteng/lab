@@ -8,6 +8,7 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 export const postgresIntegrationFiles: readonly string[] = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
   'tools/jev/receipt-observability-export.integration.test.ts',
+  'tools/operations/canonical-fill-latency.integration.test.ts',
   'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'tools/reports/live-profitability/overnight.integration.test.ts',
   'tools/reports/scorecard/execution-quality-postgres.integration.test.ts',
@@ -19,6 +20,8 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/candidate-observation-window.integration.test.ts',
   'src/db/current-authority-migration.integration.test.ts',
   'src/db/effective-entry-observe-cutover.integration.test.ts',
+  'src/db/v60-protocol-observe-settlement.integration.test.ts',
+  'src/db/jev-setup-policy-cutover.integration.test.ts',
   'src/db/remove-unused-schema.integration.test.ts',
   'src/db/current-jev-cycle-migration.integration.test.ts',
   'src/db/explicit-limit-migration.integration.test.ts',

@@ -117,6 +117,10 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [294, 'broker_order_versions'],
     [295, 'cycle_evidence_references'],
     [296, 'compact_controller_status'],
+    [297, 'jev_exit_advice_v2'],
+    [298, 'jev_exit_advice_recovery'],
+    [299, 'v60_protocol_observe_settlement'],
+    [300, 'jev_setup_policy_cutover'],
   ])
 })
 

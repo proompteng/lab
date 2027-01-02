@@ -13,7 +13,9 @@ import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocol } from './protocol'
 import type { JevTradingSignalOptions } from './trading-signals'
 import type { XenonHistory } from './xenon-history'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { openingDirectionalSetup, openingPairSetup } from './setups/incumbent'
+import { incumbentLegByTag } from './setups/incumbent-metadata'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { evaluateXenonPlanWithFullBasket, xenonDecisionWindow, type XenonSignalOptions } from './xenon-signals'
 
 export type XenonOpeningPrecommitDecision =
@@ -89,26 +91,38 @@ const classifyMissingSymbolsReadiness = (
 }
 
 const evaluateF1Pairing = (legs: readonly OpeningLeg[], hedgeHeld: boolean, dirHeld: boolean) => {
-  const hasHedge = legs.some((leg) => leg.tag === 'F1_MEGA_HEDGE')
-  const hasDir = legs.some((leg) => leg.tag.startsWith('F1_') && leg.tag !== 'F1_MEGA_HEDGE')
+  const evaluated = openingDirectionalSetup.evaluateOpeningPrecommit!({
+    legs,
+    hedgeHeld,
+    dirHeld,
+    filledLongs: 0,
+    filledShorts: 0,
+  })
   return {
-    pairable: (hasHedge || hasDir) && (hedgeHeld || hasHedge) && (dirHeld || hasDir),
-    needHedge: !hedgeHeld && !hasHedge,
-    needDir: !dirHeld && !hasDir,
+    pairable: evaluated.pairable,
+    needHedge: evaluated.needCompanion,
+    needDir: evaluated.needPrimary,
   }
 }
 
 const evaluateF3Pairing = (legs: readonly OpeningLeg[], filledLongs: number, filledShorts: number) => {
-  const longs = legs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'LONG').length
-  const shorts = legs.filter((leg) => leg.tag.startsWith('F3_W1A_') && leg.side === 'SHORT').length
-  const needLong = filledLongs <= filledShorts && longs === 0
-  const needShort = filledShorts <= filledLongs && shorts === 0
+  const evaluated = openingPairSetup.evaluateOpeningPrecommit!({
+    legs,
+    hedgeHeld: false,
+    dirHeld: false,
+    filledLongs,
+    filledShorts,
+  })
   return {
-    pairable: longs + shorts > 0 && !needLong && !needShort,
-    needLong,
-    needShort,
+    pairable: evaluated.pairable,
+    needLong: evaluated.needPrimary,
+    needShort: evaluated.needCompanion,
   }
 }
+
+const isF1LegTag = (tag: string): boolean => incumbentLegByTag.get(tag)?.sleeveFamily === 'OPENING_TREND_BASKET'
+const isF3PairLegTag = (tag: string): boolean => incumbentLegByTag.get(tag)?.isPairLeg === true
+const isF1HedgeLegTag = (tag: string): boolean => incumbentLegByTag.get(tag)?.isHedgeLeg === true
 
 const classifyOpeningWait = (input: {
   readonly observation: OpeningPrecommitObservation
@@ -122,7 +136,7 @@ const classifyOpeningWait = (input: {
   const structuralEligible = resolvedOptions?.structuralEligibleCandidate
   if (
     structuralEligible === undefined ||
-    !isV60PaperXenonProtocol(protocol) ||
+    !isPaperXenonV60OrNewerProtocol(protocol) ||
     portfolio.purpose !== JevPurpose.Entry ||
     isContinuousMarket(manifest.calendar)
   ) {
@@ -156,8 +170,8 @@ const classifyOpeningWait = (input: {
 
   const liveLegs = input.liveLegs.filter((leg) => !filledSet.has(leg.symbol) && heldSymbols?.has(leg.symbol) !== true)
   if (liveLegs.length > 0) {
-    const hasF1 = liveLegs.some((leg) => leg.tag.startsWith('F1_'))
-    const hasF3 = liveLegs.some((leg) => leg.tag.startsWith('F3_W1A_'))
+    const hasF1 = liveLegs.some((leg) => isF1LegTag(leg.tag))
+    const hasF3 = liveLegs.some((leg) => isF3PairLegTag(leg.tag))
     if (!hasF1 && !hasF3) return proceed
     if (hasF1 && evaluateF1Pairing(liveLegs, hedgeHeld, dirHeld).pairable) return proceed
     if (hasF3 && evaluateF3Pairing(liveLegs, filledLongs, filledShorts).pairable) return proceed
@@ -191,12 +205,10 @@ const classifyOpeningWait = (input: {
     (order): order is XenonPlannedEnterOrder => order.action === 'ENTER',
   )
   const isF1 =
-    structuralFullEnters.some((order) => order.tag.startsWith('F1_')) ||
-    liveLegs.some((leg) => leg.tag.startsWith('F1_'))
+    structuralFullEnters.some((order) => isF1LegTag(order.tag)) || liveLegs.some((leg) => isF1LegTag(leg.tag))
   const isF3W1a =
     !isF1 &&
-    (structuralFullEnters.some((order) => order.tag.startsWith('F3_W1A_')) ||
-      liveLegs.some((leg) => leg.tag.startsWith('F3_W1A_')))
+    (structuralFullEnters.some((order) => isF3PairLegTag(order.tag)) || liveLegs.some((leg) => isF3PairLegTag(leg.tag)))
   if (!isF1 && !isF3W1a) return proceed
 
   const structuralPairable = isF1
@@ -222,8 +234,8 @@ const classifyOpeningWait = (input: {
 
   if (isF1) {
     const { needHedge, needDir } = evaluateF1Pairing(liveLegs, hedgeHeld, dirHeld)
-    const barHedge = structuralFullEnters.find((order) => order.tag === 'F1_MEGA_HEDGE')
-    const barDir = structuralFullEnters.find((order) => order.tag !== 'F1_MEGA_HEDGE')
+    const barHedge = structuralFullEnters.find((order) => isF1HedgeLegTag(order.tag))
+    const barDir = structuralFullEnters.find((order) => !isF1HedgeLegTag(order.tag))
     const hedgeSide = barHedge?.side ?? (barDir === undefined ? undefined : barDir.side === 'SHORT' ? 'LONG' : 'SHORT')
     if (hedgeSide === undefined) return proceed
     const dirSide: XenonOrderSide = hedgeSide === 'SHORT' ? 'LONG' : 'SHORT'

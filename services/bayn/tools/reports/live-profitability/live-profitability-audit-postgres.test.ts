@@ -157,6 +157,7 @@ test('rejects a late commit that adds a decision before the original session cut
             jevPrograms.JEV_V59.strategyProtocol,
             jevPrograms.JEV_V60.strategyProtocol,
             candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+            jevPrograms.JEV_V61.strategyProtocol,
           ],
           endAt,
           endAt,
@@ -604,6 +605,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
           statement.includes('FROM intents') ||
+          statement.includes('has_table_privilege') ||
           statement.startsWith('WITH movements') ||
           statement.includes('FROM account_snapshots') ||
           statement.includes('FROM reconciliations') ||

@@ -5,6 +5,7 @@ import { resolveOrchestrationControllerConfig } from './controller-runtime-confi
 import { resolveRepositoryFromParameters } from './audit-logging'
 import { isRuntimeTestEnv } from './leader-election-config'
 import { resolveBooleanFeatureToggle } from './feature-flags'
+import { isJobTerminallyFailed } from './agents-controller/job-status'
 import { createKubeGateway, type KubeGateway } from './kube-gateway'
 import { startResourceWatch } from './kube-watch'
 import { asRecord, asString, readNested } from './primitives'
@@ -839,7 +840,10 @@ const reconcileToolRun = async (
         reason: 'Completed',
       }),
     })
-  } else if (failed > 0 && isJobFailed(job)) {
+  } else if (
+    (failed > 0 && isJobFailed(job)) ||
+    (await isJobTerminallyFailed(kube, asString(runtimeRef.namespace) ?? namespace, job))
+  ) {
     await setStatus(kube, toolRun, {
       observedGeneration: asRecord(toolRun.metadata)?.generation ?? 0,
       phase: 'Failed',

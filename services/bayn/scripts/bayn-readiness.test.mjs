@@ -900,9 +900,9 @@ test('Wednesday 2026-12-30 V60 cutover preopen fails closed on OBSERVE authority
   }
 })
 
-test('readiness script constants match the active V60 PAPER protocol contract', () => {
+test('readiness script constants match the active V61 PAPER protocol contract', () => {
   const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
-  expect(protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  expect(protocol.schemaVersion).toBe('bayn.jev.protocol.v61')
   const source = readFileSync(new URL('./bayn-readiness.mjs', import.meta.url), 'utf8')
   expect(source).toContain(`a.symbolCount === ${protocol.candidateSymbols.length}`)
   expect(source).toContain(`usage.model === '${protocol.model}'`)

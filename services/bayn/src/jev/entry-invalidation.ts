@@ -10,7 +10,7 @@ import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { JevEntryExclusion } from './batch'
 import { isJevProtocolV52OrNewer } from './protocol-features'
 import { jevEntryQuoteExclusion } from './trading-signals'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import type { IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
@@ -325,7 +325,7 @@ export const jevPendingEntryBoundaryCrossed = (
     if (yield* jevEligibleEntryBoundaryCrossed({ ...plan.levels, short }, quote, isJevProtocolV52OrNewer(protocol))) {
       return true
     }
-    if (!isV60PaperXenonProtocol(protocol)) return false
+    if (!isPaperXenonV60OrNewerProtocol(protocol)) return false
     const obsRangeEndMs = Date.parse(String(target.evidence.observation.manifest['rangeEndAt']))
     const evaluatedAtMs = Date.parse(evaluatedAt)
     if (!Number.isFinite(obsRangeEndMs) || !Number.isFinite(evaluatedAtMs)) {

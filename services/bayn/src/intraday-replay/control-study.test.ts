@@ -22,7 +22,7 @@ import {
   makeV7PaperExecutionRiskPolicy,
   makeV8PaperExecutionRiskPolicy,
 } from '../execution/risk-policy'
-import { activeJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import { activeJevProtocolDocument, jevBehaviorHashForProtocol } from '../jev/protocol'
 import { ControlExit, ControlPolicy } from './control-portfolio'
 import { EntryTurnoverPolicy } from '../execution/turnover-reserve'
 import { residualShockDefinition } from './residual-shock'
@@ -1096,7 +1096,7 @@ test('prepareControlStudy binds v60 strictly to V8 Sandbox and rejects V7, Live,
   const v7 = Result.getOrThrow(makeV7PaperExecutionRiskPolicy(accountId, universe))
   const v60Build = {
     ...base.input.backtest.build,
-    strategyBehaviorHash: jevBehaviorHash,
+    strategyBehaviorHash: jevBehaviorHashForProtocol(activeJevProtocolDocument),
     strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(activeJevProtocolDocument)),
   }
   const v60Input = {

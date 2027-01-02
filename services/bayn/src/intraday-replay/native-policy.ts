@@ -9,7 +9,8 @@ import {
   entryAblationStrategyIdentity,
   makeEntryAblationPolicy,
 } from '../jev/entry-ablation-policy'
-import { JevProtocolSchema, jevBehaviorHash, type JevProtocol } from '../jev/protocol'
+import { JevProtocolSchema, jevBehaviorHashForProtocol, type JevProtocol } from '../jev/protocol'
+import { installedJevResearchProtocolDocuments, loadSharedJevProtocol } from '../strategy'
 import {
   RepeatedMomentumPolicySchema,
   makeRepeatedMomentumPolicy,
@@ -77,7 +78,7 @@ export const nativeReplayPolicyIdentity = <ReplayPolicy extends NativeReplayPoli
       }
     const strategy = {
       name: 'jev' as const,
-      behaviorHash: jevBehaviorHash,
+      behaviorHash: jevBehaviorHashForProtocol(protocol),
       parameterHash: yield* canonicalHashV1Result(protocol),
       parameterSchemaVersion: protocol.schemaVersion,
     }
@@ -118,6 +119,44 @@ export const nativeReplayStrategyManifest = (protocol: JevProtocol) =>
     }),
   ])
 
+/**
+ * Full v6 compiled replay manifest: emits the single authenticated serving root plus distinct
+ * installed Jev research definitions sharing `ResearchStrategyEngine.Jev`, and every unrelated
+ * research engine built from `loadSharedJevProtocol()`.
+ */
+export const compiledReplayStrategyManifest = () =>
+  Result.gen(function* () {
+    const sharedProtocol = yield* loadSharedJevProtocol()
+    const jevBindings = yield* Result.all(
+      installedJevResearchProtocolDocuments.map((parameters) =>
+        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters }),
+      ),
+    )
+    const nonJevBindings = yield* Result.all([
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.IntradayAlpha,
+        parameters: makeIntradayAlphaPolicy(sharedProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.PureEtf,
+        parameters: makePureEtfPolicy(sharedProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.IntradayAlphaV4,
+        parameters: makeIntradayAlphaV4Policy(sharedProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.EntryAblation,
+        parameters: makeEntryAblationPolicy(sharedProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.RepeatedMomentum,
+        parameters: makeRepeatedMomentumPolicy(sharedProtocol),
+      }),
+    ])
+    return [...jevBindings, ...nonJevBindings]
+  })
+
 export const nativeReplayStrategyIdentity = (
   policy: NativeReplayPolicy,
   raw: ResearchStrategyBinding,
@@ -125,13 +164,19 @@ export const nativeReplayStrategyIdentity = (
 ) =>
   Result.gen(function* () {
     const binding = yield* validateResearchStrategyBinding(raw)
-    const compiled = yield* nativeReplayStrategyManifest(protocol)
-    const exact = compiled.find((entry) => entry.engine === binding.engine)
-    if (
-      !researchStrategyEngineMatchesRole(policy, binding.engine) ||
-      exact === undefined ||
-      (yield* canonicalHashV1Result(exact)) !== (yield* canonicalHashV1Result(binding))
-    )
+    const bindingHash = yield* canonicalHashV1Result(binding)
+    const compiledForProtocol = yield* nativeReplayStrategyManifest(protocol)
+    const compiledFull = yield* compiledReplayStrategyManifest()
+    const candidates = [...compiledForProtocol, ...compiledFull]
+    const exact = yield* Result.gen(function* () {
+      for (const entry of candidates) {
+        if (entry.engine === binding.engine && (yield* canonicalHashV1Result(entry)) === bindingHash) {
+          return entry
+        }
+      }
+      return undefined
+    })
+    if (!researchStrategyEngineMatchesRole(policy, binding.engine) || exact === undefined)
       return yield* Result.fail(
         new SystemAssessmentError({ message: 'Replay binding differs from its compiled engine or policy role' }),
       )

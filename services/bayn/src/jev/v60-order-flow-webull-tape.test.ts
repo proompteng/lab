@@ -9,7 +9,6 @@ import { reproduceStreamingSnapshot } from '../market-data/streaming/replay'
 import { JevCandidatePlanStatus } from './batch'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import {
-  activeJevProtocolDocument,
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
@@ -333,13 +332,13 @@ const makeEvidence = (overrides: Partial<ObservedWebullTapeEvidence> = {}): Obse
 
 describe('V60 Webull MQTT tape & depth corroboration', () => {
   test('preserves live signed PAPER authority hashes bit-for-bit', () => {
-    const parameterHash = Result.getOrThrow(canonicalHashV1Result(activeJevProtocolDocument))
+    const parameterHash = Result.getOrThrow(canonicalHashV1Result(candidateJevProtocolV60OrderFlowDocument))
     const protocolHash = Result.getOrThrow(
       makeStrategyProtocolHashResult({
         name: 'jev',
         behaviorHash: jevBehaviorHash,
         parameterHash,
-        parameterSchemaVersion: activeJevProtocolDocument.schemaVersion,
+        parameterSchemaVersion: candidateJevProtocolV60OrderFlowDocument.schemaVersion,
       }),
     )
     expect(v60OrderFlowEquityPolicyHash).toBe('e4379b47c0db32e01b6bb376a1c24b38d8bcd382d941833fe895e9fb2b3852c1')

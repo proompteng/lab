@@ -13,7 +13,8 @@ import {
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer } from '../../jev/protocol-features'
+import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -83,7 +84,7 @@ export const inspectBracketRiskBudget = (
   >,
 ): Result.Result<EntryRiskBudgetEvaluation, string> => {
   const protocol = { schemaVersion: input.protocolSchemaVersion }
-  const isV60 = isJevProtocolV60(protocol)
+  const isV60 = isJevProtocolV60OrNewer(protocol)
   const isV60Paper =
     isV60 &&
     (input.riskPolicySchemaVersion === undefined || input.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8')
@@ -167,7 +168,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   }
   const protocol = { schemaVersion: input.protocolSchemaVersion }
   const { account } = input.reconciliation.brokerState
-  const feeAt = isJevProtocolV60(protocol) ? account.observedAt : undefined
+  const feeAt = isJevProtocolV60OrNewer(protocol) ? account.observedAt : undefined
   const inspected = inspectBracketRiskBudget(input)
   if (Result.isFailure(inspected)) return Result.fail(inspected.failure)
   const budgetEval = inspected.success
@@ -178,7 +179,7 @@ export const constrainAllocationCapitalByBracketRisk = (
   if (remainingBudget <= 0n) {
     return Result.fail(`Remaining ${budgetEval.bindingAggregateBudget} risk budget is exhausted`)
   }
-  const paperLimits = isJevProtocolV60(protocol)
+  const paperLimits = isJevProtocolV60OrNewer(protocol)
     ? xenonPaperEntryLimits(input.equityMicros, committedTripleRisk(input.entryDecision))
     : undefined
   const maxOrderRiskLimit = budgetEval.maxOrderRiskMicros
@@ -257,11 +258,12 @@ export const constrainAllocationCapitalByBracketRisk = (
       protection,
       isBuy,
       isF3W1a:
-        isJevProtocolV60(protocol) &&
+        isJevProtocolV60OrNewer(protocol) &&
         typeof plan.levels.source === 'object' &&
         plan.levels.source !== null &&
         'tag' in plan.levels.source &&
-        (plan.levels.source.tag === 'F3_W1A_L' || plan.levels.source.tag === 'F3_W1A_S'),
+        typeof plan.levels.source.tag === 'string' &&
+        incumbentLegByTag.get(plan.levels.source.tag)?.isPairLeg === true,
       quantityIncrementAtoms:
         instrumentMarket(symbol) === MarketKind.Equity
           ? quantityScale.toString()

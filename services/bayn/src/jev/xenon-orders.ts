@@ -28,7 +28,7 @@ import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV60 } from './protocol-features'
+import { isJevProtocolV60OrNewer } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
 import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
@@ -61,12 +61,13 @@ import {
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import {
   conservativeXenonExposurePriceMicros,
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
 } from './xenon-economics'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
@@ -268,7 +269,7 @@ export const priceXenonEntry = (input: {
       quote.askSize > 0 &&
       (ask - bid) * 20_000n <= BigInt(tradeAnchoredPolicy.baselineFlatSpreadCapBps) * (ask + bid)
 
-    const isV60 = isJevProtocolV60(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol)
     const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
     const quoteLimit = () =>
       short
@@ -696,7 +697,8 @@ const sizeAndValidateV60XenonEntry = (input: {
       return null
 
     let displayedBidQuantityAtoms: bigint | undefined
-    const isF3W1aShort = short && order.tag === 'F3_W1A_S'
+    const shortTierRule = requireIncumbentLeg(order.tag).shortLiquidityTierRule
+    const isF3W1aShort = short && shortTierRule === 'F3_W1A_SHORT'
     const effectiveMaxSymbolWeightShares = short
       ? exposurePriceMicros > 0n
         ? (equity * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
@@ -704,7 +706,7 @@ const sizeAndValidateV60XenonEntry = (input: {
       : maxSymbolWeightShares
     let perOrderUpperShares =
       requestedShares < effectiveMaxSymbolWeightShares ? requestedShares : effectiveMaxSymbolWeightShares
-    if (short && order.tag.startsWith('P2_MID')) {
+    if (short && shortTierRule === 'P2_MID_SHORT') {
       let shortLiquidityMaxShares: bigint
       if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
         shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({
@@ -1075,7 +1077,7 @@ export const fundXenonEntry = (
         : regularEquitySessions(snapshot.manifest.calendar).find((day) => day.date === snapshot.manifest.sessionDate)
       const totalMinutes =
         session === undefined ? undefined : (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000
-      if (isV60PaperXenonProtocol(protocol)) {
+      if (isPaperXenonV60OrNewerProtocol(protocol)) {
         if (totalMinutes === undefined || !Number.isInteger(totalMinutes) || totalMinutes <= 0) return null
         const v60Hold = effectiveXenonHoldMinutes({ tag: order.tag, effectiveMinute, totalMinutes })
         if (v60Hold <= 0 || v60Hold > protocol.maximumHoldingMinutes || maxHoldMinutes < v60Hold) return null
@@ -1144,7 +1146,7 @@ export const fundXenonEntry = (
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
-      if (isJevProtocolV60(protocol)) {
+      if (isJevProtocolV60OrNewer(protocol)) {
         const v60 = yield* sizeAndValidateV60XenonEntry({
           observation,
           order,
@@ -1210,7 +1212,7 @@ export const fundXenonEntry = (
     }
 
     const notionalMicros = shares * entry
-    const v60ShortEconomics = isJevProtocolV60(protocol) && short ? finalizedEconomics : undefined
+    const v60ShortEconomics = isJevProtocolV60OrNewer(protocol) && short ? finalizedEconomics : undefined
     const weightTargetMicros =
       v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros : notionalMicros
     const weightUnitMicros = v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros / shares : entry
@@ -1272,7 +1274,7 @@ export const fundXenonEntry = (
         v60TargetEconomics?.side === 'SHORT'
           ? v60TargetEconomics.profitCostMicros
           : yield* shortCoverCostMicros({ ...economics, priceMicros: target })
-      if (isJevProtocolV60(protocol) && (proceeds >= stopCost || proceeds <= profitCost)) return null
+      if (isJevProtocolV60OrNewer(protocol) && (proceeds >= stopCost || proceeds <= profitCost)) return null
       const exitPlan = yield* Schema.decodeUnknownResult(ShortFundedExitPlanSchema)({
         schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
         levels: {
@@ -1310,7 +1312,7 @@ export const fundXenonEntry = (
         ? v60TargetEconomics.profitExit
         : yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
     if (
-      isJevProtocolV60(protocol) &&
+      isJevProtocolV60OrNewer(protocol) &&
       (stop.conservativeNetMicros >= acquisitionCostMicros || profit.conservativeNetMicros <= acquisitionCostMicros)
     )
       return null

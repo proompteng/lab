@@ -2323,6 +2323,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   })
 
   test('financial capture resolves each exact registered account and rejects scope substitution', async () => {
+    await restorePriorAdmission(296)
     const proposal = registration()
     const definitions = proposal.policies.toReversed()
     await runtime.runPromise(
@@ -2437,12 +2438,13 @@ postgres('PostgreSQL prospective system qualification', () => {
             yield* Effect.scoped(
               Effect.gen(function* () {
                 const peer = yield* Effect.acquireRelease(
-                  Effect.tryPromise(() => template.clone()),
+                  Effect.tryPromise(() => admissionTemplate.clone()),
                   (peer) => Effect.promise(() => peer.dispose()),
                 )
                 const paired = registerPairedSystemQualification(input, fixtureSources(input), sql)
                 yield* Effect.gen(function* () {
                   const candidate = yield* PgClient.PgClient
+                  yield* migratePostgresSchemaWhere((id) => id <= 296)
                   yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
                   const saved = yield* paired
                   expect(yield* paired).toEqual(saved)

@@ -16,7 +16,6 @@ import {
   type PositionSnapshotInput,
 } from '../broker/observations'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
-import { makeStrategyProtocolHashResult } from '../contracts'
 import type { RuntimeConfig } from '../config/model'
 import { operationalError, type OperationalError } from '../errors'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -110,7 +109,7 @@ import { makeCycleStore } from '../cycle/store/postgres'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { continuousMarketHours, continuousExecutionPolicy, tradingWindow } from '../market-hours'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { candidateJevProtocolV61Identity, defaultJevProtocolDocument } from '../jev/protocol'
 import {
   cashAccrualReportingOffsetMicros,
   prepareObservedCoinFees,
@@ -225,7 +224,15 @@ const overnightGrant = (config: RuntimeConfig, at: string) =>
     const sql = yield* PgClient.PgClient
     const generationHash = hash('overnight-fees')
     const store = yield* makeExecutionPersistence(
-      { ...config, alpaca: { expectedAccountId: accountId, authorityGenerationHash: generationHash } },
+      {
+        ...config,
+        build: {
+          ...config.build,
+          strategyBehaviorHash: candidateJevProtocolV61Identity.behaviorHash,
+          strategyParameterHash: candidateJevProtocolV61Identity.parameterHash,
+        },
+        alpaca: { expectedAccountId: accountId, authorityGenerationHash: generationHash },
+      },
       { now: sql`${at}::timestamptz` },
     )
     const observe = yield* store.authorityGeneration.readOrInitializeObserveAuthority({
@@ -233,7 +240,6 @@ const overnightGrant = (config: RuntimeConfig, at: string) =>
       maximum: Authority.Observe,
     })
     const planHash = hash('research-plan')
-    const { strategy } = provenance
     const activate = store.capitalGrantLifecycle.activateResearchCapitalGrant(
       {
         schemaVersion: 'bayn.research-paper-grant-proof.v1',
@@ -241,11 +247,11 @@ const overnightGrant = (config: RuntimeConfig, at: string) =>
         activationSourceRevision: provenance.sourceRevision,
         activationImageRepository: provenance.image.repository,
         activationImageDigest: provenance.image.digest,
-        strategyName: strategy.name,
-        strategyBehaviorHash: strategy.behaviorHash,
-        strategyParameterHash: strategy.parameterHash,
-        strategyParameterSchemaVersion: strategy.parameterSchemaVersion,
-        strategyProtocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(strategy)),
+        strategyName: 'jev',
+        strategyBehaviorHash: candidateJevProtocolV61Identity.behaviorHash,
+        strategyParameterHash: candidateJevProtocolV61Identity.parameterHash,
+        strategyParameterSchemaVersion: candidateJevProtocolV61Identity.schemaVersion,
+        strategyProtocolHash: candidateJevProtocolV61Identity.protocolHash,
         accountId,
         brokerIdentityHash: brokerIdentity.identityHash,
         riskPolicyHash: hash('risk'),

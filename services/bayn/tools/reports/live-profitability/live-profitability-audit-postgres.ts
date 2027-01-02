@@ -7,6 +7,7 @@ import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { readJevConsultationMetrics } from '@/src/db/jev-exit-advice-postgres'
 import { checkPinnedChartPngRuntime } from '@/src/jev/chart-runtime'
 import {
   JevPositionMarkSchema,
@@ -58,7 +59,29 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { isV60PaperXenonProtocol } from '@/src/jev/xenon-rolling-flags'
+import {
+  auditCandidateSelectionAttempt,
+  auditSavedJevBatchAttempt,
+  auditScheduledSessionExclusions,
+  type CandidateSelectionAttemptAudit,
+  type SavedJevBatchAuditInput,
+  type SessionExclusionAuditSummary,
+} from '@/src/jev/setups/exclusion-audit'
+import { incumbentXenonServingPolicy } from '@/src/jev/setups/incumbent'
+import { compileSetupSchedule } from '@/src/jev/setups/schedule'
+import { isPaperXenonV60OrNewerProtocol } from '@/src/jev/xenon-rolling-flags'
+
+export {
+  auditCandidateSelectionAttempt,
+  auditSavedJevBatchAttempt,
+  auditScheduledSessionExclusions,
+  type CandidateSelectionAttemptAudit,
+  type SavedJevBatchAuditInput,
+  type SessionExclusionAuditSummary,
+}
+
+export const compileIncumbentAuditSchedule = (protocol: Parameters<typeof compileSetupSchedule>[1]) =>
+  compileSetupSchedule(incumbentXenonServingPolicy, protocol)
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -372,7 +395,7 @@ const recordedXenonPolicy = (
   strategyProtocol,
   admissionMode: resolveV59XenonAdmissionMode({ protocol: observation.protocol, tag }),
   riskMultiplier: effectiveXenonRiskMultiplier(observation.protocol, featureFlags),
-  observedRanking: isV60PaperXenonProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
+  observedRanking: isPaperXenonV60OrNewerProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
 })
 
 export const extractXenonSystemOneDecisionAudit = (
@@ -2048,6 +2071,24 @@ const readSession = (
       return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
     })
 
+    const jevMetrics = yield* readJevConsultationMetrics(sql, account, date, endAt).pipe(
+      Effect.mapError((cause) => new AuditScopeError({ message: cause.message })),
+    )
+    const jevConsultationFields =
+      jevMetrics.status === 'UNAVAILABLE'
+        ? {
+            jevConsultations: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+            jevHttpStatusByPurpose: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+          }
+        : {
+            ...(jevMetrics.jevConsultations.total > 0 ? { jevConsultations: jevMetrics.jevConsultations } : {}),
+            ...(jevMetrics.jevHttpStatusByPurpose.ENTRY.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.MANAGE.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.OTHER.total > 0
+              ? { jevHttpStatusByPurpose: jevMetrics.jevHttpStatusByPurpose }
+              : {}),
+          }
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -2061,6 +2102,7 @@ const readSession = (
       entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
+      ...jevConsultationFields,
       orders,
       fills,
       available,

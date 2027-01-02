@@ -1,4 +1,4 @@
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
@@ -16,18 +16,21 @@ import {
   computeObservedAtr10Bps,
   evaluateObservedP2LegEconomics,
   observedP2ContinuationRejection,
+  type ObservedP2ExclusionCategory,
   type ObservedP2LegEconomicsRejectionKind,
+  type ObservedP2SelectionExclusion,
 } from '../strategy/xenon-intraday-core/observed-ranking'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
+import { compileSetupSchedule } from './setups/schedule'
+import type { CompiledSessionSchedule } from './setups/types'
 import {
   defaultXenonFrozenRankingInputs,
   defaultXenonIntradayCorePolicy as policy,
   effectiveXenonHoldMinutes,
   isRollingXenonMinute,
-  maxRollingXenonMinuteExclusive,
   rollingXenonSchedule,
   XENON_BASE_RISK_MULTIPLIER,
-  xenonFlattenMinute,
-  xenonP2ExitMinute,
   XENON_TRIPLE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
@@ -165,9 +168,14 @@ export const effectiveXenonRiskMultiplier = (
 
 export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
+  readonly setupSchedule?: CompiledSessionSchedule
   readonly featureFlags?: BaynFeatureFlags
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly classifyIneligible?: (
+    symbol: string,
+    side: XenonOrderSide,
+  ) => { readonly category: ObservedP2ExclusionCategory; readonly detail: string } | undefined
   readonly eligibleObservedP2Order?: (
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
@@ -196,51 +204,15 @@ export interface XenonCandidateFeatureContext {
   readonly originatingBarCloseMicros: bigint
 }
 
-const xenonDecisionMinutes = [1, 29, policy.p2MidEntryMinute] as const
-
 export const originatingXenonDecisionMinute = (
   minute: number,
   graceMinutes: XenonGraceMinutes = 0,
   protocol?: XenonObservation['protocol'],
   totalMinutes?: number,
+  schedule?: CompiledSessionSchedule,
 ): number | null => {
-  if (!Number.isInteger(minute) || minute < 0) return null
-  if (totalMinutes !== undefined && minute >= totalMinutes) return null
-  const boundV60Session = isV60PaperXenonProtocol(protocol) && totalMinutes !== undefined
-  if (boundV60Session && (!Number.isInteger(totalMinutes) || totalMinutes <= 0)) return null
-  const flattenMin = boundV60Session ? xenonFlattenMinute(totalMinutes) : undefined
-  const rollingLimit = boundV60Session
-    ? Math.min(maxRollingXenonMinuteExclusive(totalMinutes), xenonP2ExitMinute(totalMinutes))
-    : undefined
-  if (flattenMin !== undefined && minute >= flattenMin - 1) return null
-  if (protocol !== undefined && usesRollingXenon(protocol)) {
-    const start = minute - (minute % rollingXenonSchedule.intervalMinutes)
-    if (
-      isRollingXenonMinute(start, totalMinutes) &&
-      minute - start <= graceMinutes &&
-      (rollingLimit === undefined || minute < rollingLimit)
-    )
-      return start
-  }
-  const latestP2EntryExclusive =
-    totalMinutes === undefined
-      ? undefined
-      : totalMinutes - policy.hardFlatBeforeCloseMinutes - rollingXenonSchedule.minimumMinutesBeforeFlatten
-  for (const decisionMinute of xenonDecisionMinutes) {
-    if (flattenMin !== undefined) {
-      if (decisionMinute === 1 && 1 >= Math.min(150, flattenMin - 10)) continue
-      if (decisionMinute === 29 && flattenMin - 29 < 45) continue
-    }
-    if (
-      decisionMinute === policy.p2MidEntryMinute &&
-      (rollingLimit !== undefined
-        ? decisionMinute >= rollingLimit || minute >= rollingLimit
-        : latestP2EntryExclusive !== undefined && decisionMinute >= latestP2EntryExclusive)
-    )
-      continue
-    if (minute >= decisionMinute && minute <= decisionMinute + graceMinutes) return decisionMinute
-  }
-  return null
+  const compiled = schedule ?? compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+  return compiled.originatingMinuteFor(minute, totalMinutes, graceMinutes)?.originatingMinute ?? null
 }
 
 export const isXenonDecisionOrGraceMinute = (
@@ -248,7 +220,8 @@ export const isXenonDecisionOrGraceMinute = (
   graceMinutes: XenonGraceMinutes = 0,
   protocol?: XenonObservation['protocol'],
   totalMinutes?: number,
-): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes) !== null
+  schedule?: CompiledSessionSchedule,
+): boolean => originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes, schedule) !== null
 
 const rawSignalValueForOrder = (
   tag: string,
@@ -259,10 +232,7 @@ const rawSignalValueForOrder = (
     readonly rqBps: number | null
   },
 ): number => {
-  if (tag.startsWith('F1_')) return features.mac ?? 0
-  if (tag.startsWith('F3_W1A_')) return features.bar0Sc ?? 0
-  if (tag === 'F3_W1B_ETF') return features.mktEr ?? 0
-  return features.rqBps ?? 0
+  return features[requireIncumbentLeg(tag).rawSignalKey] ?? 0
 }
 
 const symbolIndexByName = new Map<string, number>(symbols.map(({ symbol }, index) => [symbol, index]))
@@ -288,7 +258,7 @@ const verifiedPriorWindowProtectedSymbols = (input: {
   if (
     !rollingEntry ||
     protocol === undefined ||
-    !isV60PaperXenonProtocol(protocol) ||
+    !isPaperXenonV60OrNewerProtocol(protocol) ||
     portfolio.purpose !== JevPurpose.Entry ||
     portfolio.concurrentDisjointPositions !== true ||
     portfolio.brokerState.orders === undefined
@@ -656,6 +626,7 @@ export const xenonDecisionWindow = (
   manifest: XenonObservation['snapshot']['manifest'],
   protocol: XenonObservation['protocol'],
   graceMinutes: XenonGraceMinutes,
+  schedule?: CompiledSessionSchedule,
 ) => {
   const { calendar, sessionDate } = manifest
   const session = isContinuousMarket(calendar)
@@ -669,7 +640,7 @@ export const xenonDecisionWindow = (
   const minute = (Date.parse(manifest.rangeEndAt) - open) / 60_000 - 1
   if (!Number.isInteger(minute) || minute < 0 || minute >= totalMinutes)
     return invalid('Invalid Xenon completed minute')
-  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes)
+  const originatingMinute = originatingXenonDecisionMinute(minute, graceMinutes, protocol, totalMinutes, schedule)
   return Result.succeed({ session, open, totalMinutes, minute, originatingMinute })
 }
 
@@ -806,6 +777,7 @@ export const evaluateXenonPlanWithFullBasket = (
     readonly observedP2ShortPeers?: readonly string[]
     readonly fullOriginatingOrders: readonly XenonPlannedOrder[]
     readonly featureContexts: readonly XenonCandidateFeatureContext[]
+    readonly selectionExclusions?: readonly ObservedP2SelectionExclusion[]
     readonly rqBps: number | null
     readonly rqBenchmarkAtr10Bps: number | null
   },
@@ -821,7 +793,7 @@ export const evaluateXenonPlanWithFullBasket = (
   } = observation
   const graceMinutes: XenonGraceMinutes = options?.graceMinutes ?? 0
   const { sessionDate } = manifest
-  const window = xenonDecisionWindow(manifest, protocol, graceMinutes)
+  const window = xenonDecisionWindow(manifest, protocol, graceMinutes, options?.setupSchedule)
   if (Result.isFailure(window)) return Result.fail(window.failure)
   const { open, totalMinutes, minute, originatingMinute } = window.success
   const reentryCutoffAt = manifest.observedAt ?? manifest.rangeEndAt
@@ -887,7 +859,7 @@ export const evaluateXenonPlanWithFullBasket = (
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, {
     riskMultiplier,
-    ...(isV60PaperXenonProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
+    ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
   })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
@@ -937,7 +909,7 @@ export const evaluateXenonPlanWithFullBasket = (
       : []
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled =
-    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+    isPaperXenonV60OrNewerProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
@@ -991,13 +963,23 @@ export const evaluateXenonPlanWithFullBasket = (
       : undefined
   const baseEligibleCandidate = options?.eligibleCandidate
   let eligibleCandidate = baseEligibleCandidate
+  let classifyIneligible = options?.classifyIneligible
   let observedQuotes: readonly (XenonObservedQuote | null)[] | undefined
   if (observedRankingEnabled && cutoffNanos !== null) {
     const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
     if (history !== undefined) {
+      const upstreamClassify = classifyIneligible
       eligibleCandidate = (symbol, side) => {
         if (baseEligibleCandidate !== undefined && !baseEligibleCandidate(symbol, side)) return false
         return side === undefined || xenonFilledSymbols.includes(symbol) || admitsReentry(symbol, side)
+      }
+      classifyIneligible = (symbol, side) => {
+        const upstream = upstreamClassify?.(symbol, side)
+        if (upstream !== undefined) return upstream
+        if (!xenonFilledSymbols.includes(symbol) && !admitsReentry(symbol, side)) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: 'Session reentry gate blocked this side' }
+        }
+        return undefined
       }
     }
     const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
@@ -1027,9 +1009,16 @@ export const evaluateXenonPlanWithFullBasket = (
   }
   if (priorProtectedSymbols !== null && priorProtectedSymbols.size > 0) {
     const upstreamEligibleCandidate = eligibleCandidate
+    const upstreamClassify = classifyIneligible
     eligibleCandidate = (symbol, side) => {
       if (priorProtectedSymbols.has(symbol)) return false
       return upstreamEligibleCandidate === undefined ? true : upstreamEligibleCandidate(symbol, side)
+    }
+    classifyIneligible = (symbol, side) => {
+      if (priorProtectedSymbols.has(symbol)) {
+        return { category: 'OCCUPIED_SYMBOL', detail: 'Symbol is already held in a prior protected position' }
+      }
+      return upstreamClassify?.(symbol, side)
     }
   }
   let peerResolved = false
@@ -1058,6 +1047,7 @@ export const evaluateXenonPlanWithFullBasket = (
   const executionEligibility = {
     ...(preferIndependent === undefined ? {} : { preferIndependent }),
     ...(eligibleCandidate === undefined ? {} : { eligibleCandidate }),
+    ...(classifyIneligible === undefined ? {} : { classifyIneligible }),
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
   let observedP2OrderError: JevContractError | undefined
@@ -1130,7 +1120,7 @@ export const evaluateXenonPlanWithFullBasket = (
     })
     if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
-    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+    if (rollingEntry && isPaperXenonV60OrNewerProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
@@ -1285,7 +1275,7 @@ export const evaluateXenonPlanWithFullBasket = (
           ...w1bCur29,
           positions,
           closes0to29,
-          ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+          ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
           ...w1bExecutionEligibility,
           ...observedOpeningInput,
         })
@@ -1310,7 +1300,7 @@ export const evaluateXenonPlanWithFullBasket = (
               ...w1bCur29,
               positions: preWindowPositions,
               closes0to29,
-              ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+              ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
               ...w1bExecutionEligibility,
               ...observedOpeningInput,
             })
@@ -1336,7 +1326,7 @@ export const evaluateXenonPlanWithFullBasket = (
     orders = orders.filter(admitsOrder)
   }
 
-  if (isV60PaperXenonProtocol(protocol)) {
+  if (isPaperXenonV60OrNewerProtocol(protocol)) {
     const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
       list.flatMap((order): readonly XenonPlannedOrder[] => {
         if (order.action !== 'ENTER') return [order]
@@ -1422,10 +1412,12 @@ export const evaluateXenonPlanWithFullBasket = (
         (xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT'),
     )
 
+  const selectionExclusions = planner.exportSelectionExclusions()
   return Result.succeed({
     orders,
     fullOriginatingOrders,
     featureContexts,
+    ...(selectionExclusions.length > 0 ? { selectionExclusions } : {}),
     ...(observedP2Active
       ? { observedP2ShortPeers: canReconcileObservedP2ShortPeers ? (observedP2?.shortEligibilitySymbols ?? []) : [] }
       : {}),

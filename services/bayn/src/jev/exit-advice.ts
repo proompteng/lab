@@ -1,6 +1,6 @@
 import { Context, Effect, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
 import type { IntradayQuote } from '../market-data/intraday/model'
@@ -11,6 +11,7 @@ import {
   NonNegativeFiniteSchema,
   Sha256Schema,
   StrictNonEmptyStringSchema,
+  strictParseOptions,
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
@@ -49,8 +50,11 @@ import {
   sameKeySet,
   shrinkScoreToMicros,
   SINGLE_STAGE_MAX_STATE_BYTES,
+  SINGLE_STAGE_MAX_WIRE_BYTES,
+  SINGLE_STAGE_PNG_BASE64_PATTERN,
+  SINGLE_STAGE_SHA256_PATTERN,
+  SingleStageChartLegendSchema,
   type SingleStageJaggednessLintIssue,
-  type SingleStageQuestion,
 } from './single-stage-kernel'
 import {
   buildJevExitAdviceEvidenceState,
@@ -66,85 +70,57 @@ import {
 } from './exit-advice-evidence'
 import { JevResolutionStatus, makeJevResolution, type JevResolution } from './resolution'
 
-export const JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES = 5
-export const JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES = Object.freeze([5, 10, 15] as const)
-export const JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION = 12
-export const JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS = 120_000
-export const JEV_EXIT_ADVICE_MAX_SPREAD_BPS = 35
-export const JEV_EXIT_ADVICE_MIN_POST_FILL_BARS = 3
-export const JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS = 500
-export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 2_500
-export const JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS = 30_000
-export const JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS = 2_000
-export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v1' as const
-export const JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-exit-advice.v1' as const
-export const JEV_EXIT_ADVICE_CHART_ASSET_PREFIX = 'bayn_chart_image_' as const
+import {
+  buildJevExitAdviceQuestions,
+  JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN,
+  JEV_EXIT_ADVICE_CHART_ASSET_PREFIX,
+  JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
+  JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES,
+  JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION,
+  JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+  JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS,
+  JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
+  JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES,
+  JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS,
+  JEV_EXIT_ADVICE_MIN_POST_FILL_BARS,
+  JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+  JEV_EXIT_ADVICE_QUESTION_NAMES,
+  JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+  jevExitAdvicePolicy,
+  jevExitAdvicePolicyHash,
+} from './exit-advice-policy'
+export {
+  buildJevExitAdviceQuestions,
+  JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN,
+  JEV_EXIT_ADVICE_CHART_ASSET_PREFIX,
+  JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
+  JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES,
+  JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION,
+  JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+  JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS,
+  JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
+  JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES,
+  JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS,
+  JEV_EXIT_ADVICE_MIN_POST_FILL_BARS,
+  JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+  JEV_EXIT_ADVICE_QUESTION_NAMES,
+  JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+  jevExitAdvicePolicy,
+  jevExitAdvicePolicyHash,
+}
 
-export const JEV_EXIT_ADVICE_QUESTION_NAMES = Object.freeze({
-  evidenceIdentifiable: 'exit_evidence_identifiable',
-  trajectoryRegime: 'exit_trajectory_regime',
-  thesisIntact: 'exit_thesis_intact',
-  adverseReversalConfirmed: 'exit_adverse_reversal_confirmed',
-  continuationLikely: 'exit_continuation_likely',
-  participationQuality: 'exit_participation_quality',
-  winnerExhaustion: 'exit_winner_exhaustion',
-} as const)
-
-export const JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS: Readonly<Record<string, string>> = Object.freeze({
-  [JEV_EXIT_ADVICE_QUESTION_NAMES.trajectoryRegime]: JEV_EXIT_ADVICE_QUESTION_NAMES.evidenceIdentifiable,
-})
+const JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN = /bayn_chart_image_[0-9a-f]{64}/g
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
 const TRAJECTORY_OPTIONS = Object.freeze({
   favorable_continuation: true,
   orderly_pullback: true,
   stalled_drift: true,
   adverse_reversal: true,
-})
-
-export const jevExitAdvicePolicy = Object.freeze({
-  schemaVersion: 'bayn.jev-exit-advice-policy.v1' as const,
-  model: jevModel,
-  stateSchemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
-  minElapsedMinutes: JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES,
-  cooldownScheduleMinutes: JEV_EXIT_ADVICE_COOLDOWN_SCHEDULE_MINUTES,
-  maxEvaluationsPerPosition: JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
-  minRemainingHoldMs: JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
-  maxSpreadBps: JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
-  minPostFillBars: JEV_EXIT_ADVICE_MIN_POST_FILL_BARS,
-  evidenceIdentifiableAtLeastMicros: 700_000n,
-  sustainedWinnerPeakMinNetBps: 30,
-  failedThesisZoneMaxNetBps: -10,
-  failedThesisZoneStallMinutes: 15,
-  failedThesisZoneStallMaxNetBps: 0,
-  winnerZoneMinNetBps: 6,
-  winnerZoneMinGivebackBps: 15,
-  winnerZoneMinBarGivebackBps: 10,
-  winnerZoneMinGivebackShare: 0.35,
-  failedThesisMaxThesisIntactMicros: 300_000n,
-  failedThesisMaxContinuationMicros: 350_000n,
-  failedThesisMinAdverseConfirmedMicros: 700_000n,
-  failedThesisMinAdverseProbMicros: 500_000n,
-  failedThesisMaxFavorableOrPullbackProbMicros: 300_000n,
-  failedThesisStallMinMinutes: 15,
-  failedThesisStallMaxNetBps: -15,
-  failedThesisStallMinAdverseOrStalledProbMicros: 700_000n,
-  failedThesisStallMaxFavorableProbMicros: 200_000n,
-  failedThesisStallMaxParticipationMicros: 350_000n,
-  protectWinnerMinPostFillBars: 5,
-  protectWinnerMinMinutes: 10,
-  protectWinnerMinNetBps: 6,
-  protectWinnerMinGivebackBps: 15,
-  protectWinnerMinBarGivebackBps: 10,
-  protectWinnerMinGivebackShare: 0.35,
-  protectWinnerMaxOrderlyPullbackProbMicros: 250_000n,
-  protectWinnerMaxFavorableProbMicros: 200_000n,
-  protectWinnerMaxContinuationMicros: 300_000n,
-  protectWinnerMinAdverseConfirmedMicros: 700_000n,
-  protectWinnerMinAdverseProbMicros: 550_000n,
-  protectWinnerMinExhaustionMicros: 700_000n,
-  protectWinnerMaxThesisIntactMicros: 350_000n,
-  protectWinnerMaxParticipationMicros: 400_000n,
-  protectWinnerMinAdverseOrStalledProbMicros: 650_000n,
 })
 
 const DirectionSchema = Schema.Literals(['LONG', 'SHORT'])
@@ -287,9 +263,28 @@ export const JevExitAdviceEvaluationReceiptSchema = Schema.Struct({
 })
 export type JevExitAdviceEvaluationReceipt = typeof JevExitAdviceEvaluationReceiptSchema.Type
 
+export type JevExitAdviceRecordedExitActionStatus =
+  | 'PENDING'
+  | 'PROTECTION_CANCEL_ACCEPTED'
+  | 'CLOSING_INTENT_COMMITTED'
+
+export interface JevExitAdviceRecordedExit {
+  readonly request: JevExitAdviceEvaluationRequest
+  readonly receipt: JevExitAdviceEvaluationReceipt
+  readonly entryDecisionHash: string
+  readonly checkpointMinuteEndAt: string
+  readonly contextSnapshotId: string | null
+  readonly facts: JevExitAdviceFacts
+  readonly factsHash: string
+  readonly policyHash: string
+  readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER'
+  readonly actionStatus: JevExitAdviceRecordedExitActionStatus
+}
+
 export interface JevExitAdvicePositionHistory {
   readonly evaluationCount: number
   readonly latestCheckpointMinuteEndAt: string | null
+  readonly pendingExit?: JevExitAdviceRecordedExit
 }
 
 export interface JevExitAdviceStoreRecordOutcomeInput {
@@ -302,6 +297,8 @@ export interface JevExitAdviceStoreRecordOutcomeInput {
   readonly policyHash: string
   readonly action: 'HOLD' | 'EXIT'
   readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
+  readonly contextSnapshotId?: string | null
+  readonly facts?: JevExitAdviceFacts
 }
 
 export class JevExitAdviceStore extends Context.Service<
@@ -312,248 +309,19 @@ export class JevExitAdviceStore extends Context.Service<
       readonly entryDecisionHash: string
       readonly symbol: string
       readonly checkpointMinuteEndAt?: string
+      readonly observedAt?: string
+      readonly protectionCancelTarget?: { readonly intentId: string; readonly brokerOrderId: string }
+      readonly timeoutMs?: number
     }) => Effect.Effect<JevExitAdvicePositionHistory, OperationalError>
     readonly claimRequest: (input: {
       readonly request: JevExitAdviceEvaluationRequest
       readonly entryDecisionHash: string
       readonly checkpointMinuteEndAt: string
+      readonly timeoutMs?: number
     }) => Effect.Effect<'CLAIMED' | 'DUPLICATE', OperationalError>
     readonly recordOutcome: (input: JevExitAdviceStoreRecordOutcomeInput) => Effect.Effect<void, OperationalError>
   }
 >()('@proompteng/bayn/JevExitAdviceStore') {}
-
-const freezeDeep = <T>(value: T): T => {
-  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-    Object.freeze(value)
-    for (const child of Object.values(value as Record<string, unknown>)) freezeDeep(child)
-  }
-  return value
-}
-
-const buildQuestionsUncached = (side: 'LONG' | 'SHORT'): Record<string, SingleStageQuestion> => {
-  const position = '`position`'
-  const tape = '`tape`'
-  const technical = '`technical`'
-  const market = '`market`'
-  const chart = '`chart`'
-  const dirWord = side === 'LONG' ? 'upward long' : 'downward short'
-  const favorable = side === 'LONG' ? 'upward' : 'downward'
-  const adverse = side === 'LONG' ? 'downward' : 'upward'
-
-  return {
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.evidenceIdentifiable]: {
-      type: 'noul',
-      instructions: {
-        question: `Does ${position} with ${tape} provide enough clear causal evidence to judge this open ${dirWord} trade?`,
-        inspect: [position, tape, technical, market],
-        focus:
-          'Check minute bar coverage, spread, depth, trailing print confirmation, peer coverage, treating unavailable optional feeds as unknown.',
-      },
-      criteria: {
-        true: 'Completed post-fill movement, quote quality, and participation fields give a clear coherent picture',
-        false: 'Evidence is predominantly unavailable, shallow, contradictory, or distorted by wide thin quotes',
-      },
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.trajectoryRegime]: {
-      type: 'choice',
-      instructions: {
-        question: `Which trajectory regime best characterizes the open ${dirWord} trade shown in ${position}?`,
-        inspect: [position, tape, technical, chart],
-        focus:
-          'Use directional bar path, volatility regime, trend alignment, subminute trend confirmation to distinguish calm pullbacks from forceful reversals.',
-      },
-      criteria: {
-        favorable_continuation: {
-          what: `Active ${favorable} progress holding near favorable levels with confirming momentum`,
-          not_for: `Sustained ${adverse} rejection erasing prior gains on fading participation`,
-          examples: [`Clean ${favorable} movement respecting favorable VWAP posture`],
-        },
-        orderly_pullback: {
-          what: 'Shallow controlled retracement inside an intact favorable trend on light opposing pressure',
-          not_for: 'Heavy multi-bar reversal breaking back through favorable structure',
-          examples: ['Mild dip on calm volume holding well above entry thesis'],
-        },
-        stalled_drift: {
-          what: 'Flat overlapping sideways movement losing momentum with weak participation',
-          not_for: `Strong decisive ${favorable} breakout expanding cleanly in trade direction`,
-          examples: ['Repeated choppy bars hovering flat with no follow-through'],
-        },
-        adverse_reversal: {
-          what: `Forceful ${adverse} turn breaking thesis structure with confirming adverse pressure`,
-          not_for: 'Single wide quote tick or brief calm pullback inside a winning trend',
-          examples: [`Consecutive ${adverse} bars with adverse VWAP posture and reversing peers`],
-        },
-      },
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.thesisIntact]: {
-      type: 'noul',
-      instructions: {
-        question: `Does the current evidence in ${position} keep the ${dirWord} entry thesis intact?`,
-        inspect: [position, technical, market, chart],
-        focus:
-          'Use trend alignment, VWAP posture, peer group leadership, benchmark regime, benchmark VWAP alignment, treating warming readings as unknown.',
-      },
-      criteria: {
-        true: `Trade retains favorable structure, intact ${favorable} bias, and constructive alignment`,
-        false: `Trade has lost its ${favorable} structure, shows failed follow-through, and invalidates the entry premise`,
-      },
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.adverseReversalConfirmed]: {
-      type: 'noul',
-      instructions: {
-        question: `Is a real ${adverse} reversal confirmed across the current tape in ${tape}?`,
-        inspect: [tape, technical, market, chart],
-        focus:
-          'Require corroborating adverse bar path, opposing order flow, trailing print confirmation, peer reversal, cross-venue agreement, discounting unconfirmed wide thin quotes.',
-      },
-      criteria: {
-        true: `Multiple confirming signs show forceful ${adverse} control with deteriorating participation`,
-        false: 'Price shows only minor noise, a wide quote artifact, or an ordinary shallow retracement',
-      },
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.continuationLikely]: {
-      type: 'noul',
-      instructions: {
-        question: `Is meaningful ${favorable} continuation likely from the current state in ${position}?`,
-        inspect: [position, tape, technical, market],
-        focus:
-          'Use trend alignment, short-window VWAP posture, subminute trend, sampled order flow, peer confirmation, treating unavailable readings as unknown.',
-      },
-      criteria: {
-        true: `Intact ${favorable} momentum, steady participation, and supportive context favor further gains`,
-        false: `Exhausted or broken ${favorable} momentum leaves little constructive follow-through`,
-      },
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.participationQuality]: {
-      type: 'score',
-      instructions: {
-        question: `How supportive is current market participation in ${tape} for continuing the ${dirWord} trade?`,
-        inspect: [tape, technical, market],
-        focus:
-          'Use volume participation, spread condition, executable depth, quote depth balance, end-depth balance with its cadence, sampled flow coverage, trailing print activity.',
-      },
-      criteria: [
-        {
-          what: 'Broken thin adverse participation with heavy opposing prints',
-          examples: ['Dry erratic tape with adverse print alignment and reversing peers'],
-        },
-        {
-          what: 'Weak fading participation failing to defend the position',
-          examples: ['Light volume drifting sideways with widening spreads'],
-        },
-        {
-          what: 'Mixed neutral participation offering no decisive confirmation',
-          examples: ['Normal volume with balanced prints and flat momentum'],
-        },
-        {
-          what: 'Steady supportive participation matching the trade direction',
-          examples: ['Normal to elevated volume with favorable alignment and tight spread'],
-        },
-        {
-          what: 'Strong institutional participation accelerating in the trade direction',
-          examples: ['Surging volume, tight spread, deep book, and confirming peers'],
-        },
-      ],
-    },
-    [JEV_EXIT_ADVICE_QUESTION_NAMES.winnerExhaustion]: {
-      type: 'noul',
-      instructions: {
-        question: `Does this sustained winning move in ${position} show clear exhaustion risk?`,
-        inspect: [position, tape, technical, chart],
-        focus:
-          'Use oscillator stretch, subminute oscillator posture, range location, giveback posture, fading participation, treating warming readings as unknown.',
-      },
-      criteria: {
-        true: `Substantial favorable move is stalling with meaningful giveback and fading ${favorable} pressure`,
-        false: `Move remains healthy with shallow pullback, or the trade never reached sustained winner status`,
-      },
-    },
-  }
-}
-
-const memoizedQuestions = new Map<'LONG' | 'SHORT', Record<string, SingleStageQuestion>>()
-export const buildJevExitAdviceQuestions = (side: 'LONG' | 'SHORT'): Record<string, SingleStageQuestion> => {
-  const existing = memoizedQuestions.get(side)
-  if (existing !== undefined) return existing
-  const built = buildQuestionsUncached(side)
-  const issues: SingleStageJaggednessLintIssue[] = []
-  lintSingleStageQuestions(
-    built,
-    {
-      maxQuestions: 16,
-      boxForbiddenDetail: 'exit advice forbids Box questions',
-      choiceCompanionNouls: JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
-    },
-    issues,
-  )
-  if (issues.length > 0) {
-    throw new Error(
-      `Static exit advice question template failed jaggedness lint: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
-    )
-  }
-  const frozen = freezeDeep(built)
-  memoizedQuestions.set(side, frozen)
-  return frozen
-}
-
-const policyHashResult = canonicalHashV1Result({
-  schemaVersion: jevExitAdvicePolicy.schemaVersion,
-  model: jevExitAdvicePolicy.model,
-  stateSchemaVersion: jevExitAdvicePolicy.stateSchemaVersion,
-  minElapsedMinutes: jevExitAdvicePolicy.minElapsedMinutes,
-  cooldownScheduleMinutes: [...jevExitAdvicePolicy.cooldownScheduleMinutes],
-  maxEvaluationsPerPosition: jevExitAdvicePolicy.maxEvaluationsPerPosition,
-  minRemainingHoldMs: jevExitAdvicePolicy.minRemainingHoldMs,
-  maxSpreadBps: jevExitAdvicePolicy.maxSpreadBps,
-  minPostFillBars: jevExitAdvicePolicy.minPostFillBars,
-  thresholds: {
-    evidenceIdentifiableAtLeastMicros: jevExitAdvicePolicy.evidenceIdentifiableAtLeastMicros.toString(),
-    sustainedWinnerPeakMinNetBps: jevExitAdvicePolicy.sustainedWinnerPeakMinNetBps,
-    failedThesisZoneMaxNetBps: jevExitAdvicePolicy.failedThesisZoneMaxNetBps,
-    failedThesisZoneStallMinutes: jevExitAdvicePolicy.failedThesisZoneStallMinutes,
-    failedThesisZoneStallMaxNetBps: jevExitAdvicePolicy.failedThesisZoneStallMaxNetBps,
-    winnerZoneMinNetBps: jevExitAdvicePolicy.winnerZoneMinNetBps,
-    winnerZoneMinGivebackBps: jevExitAdvicePolicy.winnerZoneMinGivebackBps,
-    winnerZoneMinBarGivebackBps: jevExitAdvicePolicy.winnerZoneMinBarGivebackBps,
-    winnerZoneMinGivebackShare: jevExitAdvicePolicy.winnerZoneMinGivebackShare,
-    failedThesisMaxThesisIntactMicros: jevExitAdvicePolicy.failedThesisMaxThesisIntactMicros.toString(),
-    failedThesisMaxContinuationMicros: jevExitAdvicePolicy.failedThesisMaxContinuationMicros.toString(),
-    failedThesisMinAdverseConfirmedMicros: jevExitAdvicePolicy.failedThesisMinAdverseConfirmedMicros.toString(),
-    failedThesisMinAdverseProbMicros: jevExitAdvicePolicy.failedThesisMinAdverseProbMicros.toString(),
-    failedThesisMaxFavorableOrPullbackProbMicros:
-      jevExitAdvicePolicy.failedThesisMaxFavorableOrPullbackProbMicros.toString(),
-    failedThesisStallMinMinutes: jevExitAdvicePolicy.failedThesisStallMinMinutes,
-    failedThesisStallMaxNetBps: jevExitAdvicePolicy.failedThesisStallMaxNetBps,
-    failedThesisStallMinAdverseOrStalledProbMicros:
-      jevExitAdvicePolicy.failedThesisStallMinAdverseOrStalledProbMicros.toString(),
-    failedThesisStallMaxFavorableProbMicros: jevExitAdvicePolicy.failedThesisStallMaxFavorableProbMicros.toString(),
-    failedThesisStallMaxParticipationMicros: jevExitAdvicePolicy.failedThesisStallMaxParticipationMicros.toString(),
-    protectWinnerMinPostFillBars: jevExitAdvicePolicy.protectWinnerMinPostFillBars,
-    protectWinnerMinMinutes: jevExitAdvicePolicy.protectWinnerMinMinutes,
-    protectWinnerMinNetBps: jevExitAdvicePolicy.protectWinnerMinNetBps,
-    protectWinnerMinGivebackBps: jevExitAdvicePolicy.protectWinnerMinGivebackBps,
-    protectWinnerMinBarGivebackBps: jevExitAdvicePolicy.protectWinnerMinBarGivebackBps,
-    protectWinnerMinGivebackShare: jevExitAdvicePolicy.protectWinnerMinGivebackShare,
-    protectWinnerMaxOrderlyPullbackProbMicros: jevExitAdvicePolicy.protectWinnerMaxOrderlyPullbackProbMicros.toString(),
-    protectWinnerMaxFavorableProbMicros: jevExitAdvicePolicy.protectWinnerMaxFavorableProbMicros.toString(),
-    protectWinnerMaxContinuationMicros: jevExitAdvicePolicy.protectWinnerMaxContinuationMicros.toString(),
-    protectWinnerMinAdverseConfirmedMicros: jevExitAdvicePolicy.protectWinnerMinAdverseConfirmedMicros.toString(),
-    protectWinnerMinAdverseProbMicros: jevExitAdvicePolicy.protectWinnerMinAdverseProbMicros.toString(),
-    protectWinnerMinExhaustionMicros: jevExitAdvicePolicy.protectWinnerMinExhaustionMicros.toString(),
-    protectWinnerMaxThesisIntactMicros: jevExitAdvicePolicy.protectWinnerMaxThesisIntactMicros.toString(),
-    protectWinnerMaxParticipationMicros: jevExitAdvicePolicy.protectWinnerMaxParticipationMicros.toString(),
-    protectWinnerMinAdverseOrStalledProbMicros:
-      jevExitAdvicePolicy.protectWinnerMinAdverseOrStalledProbMicros.toString(),
-  },
-  questions: {
-    LONG: buildJevExitAdviceQuestions('LONG'),
-    SHORT: buildJevExitAdviceQuestions('SHORT'),
-  },
-})
-if (Result.isFailure(policyHashResult)) {
-  throw new Error('Failed to compute canonical Jev exit advice policy hash')
-}
-export const jevExitAdvicePolicyHash: string = policyHashResult.success
 
 export const jevExitAdviceCooldownMinutes = (evaluationCount: number): number => {
   if (evaluationCount <= 0) return 0
@@ -1186,6 +954,245 @@ export const renderJevExitAdviceChart = (
   })
 }
 
+const decodeAndVerifyExitAdvicePngBase64 = (
+  pngBase64: string,
+  expectedPngHash: string,
+): Result.Result<{ readonly pngHash: string; readonly assetKey: string }, JevContractError> => {
+  if (!SINGLE_STAGE_PNG_BASE64_PATTERN.test(pngBase64) || pngBase64.length % 4 !== 0) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset must be valid base64-encoded PNG' }))
+  }
+  const pngBytes = Buffer.from(pngBase64, 'base64')
+  if (pngBytes.byteLength < PNG_SIGNATURE.byteLength || !pngBytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset bytes lack a valid PNG signature' }))
+  }
+  const pngHash = sha256(pngBytes)
+  if (!SINGLE_STAGE_SHA256_PATTERN.test(expectedPngHash) || expectedPngHash !== pngHash) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset pngHash mismatch' }))
+  }
+  return Result.succeed({ pngHash, assetKey: `${JEV_EXIT_ADVICE_CHART_ASSET_PREFIX}${pngHash}` })
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const countAssetHandleMatches = (value: unknown, pattern: RegExp): number => {
+  if (typeof value === 'string') return (value.match(pattern) ?? []).length
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + countAssetHandleMatches(item, pattern), 0)
+  if (isPlainObject(value)) {
+    return Object.entries(value).reduce(
+      (sum, [key, child]) => sum + countAssetHandleMatches(key, pattern) + countAssetHandleMatches(child, pattern),
+      0,
+    )
+  }
+  return 0
+}
+
+const decodeExitAdviceSymbol = Schema.decodeUnknownResult(SymbolSchema, strictParseOptions)
+const decodeExitAdviceLegend = Schema.decodeUnknownResult(SingleStageChartLegendSchema, strictParseOptions)
+
+/** Strict fail-closed validator for Jev System One MANAGE requests and chart asset bindings. */
+export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
+  const issues: SingleStageJaggednessLintIssue[] = []
+  if (!isPlainObject(request)) {
+    return [{ code: 'request', path: '$', detail: 'Request must be a JSON object' }]
+  }
+  if (request['model'] !== jevModel) {
+    issues.push({ code: 'model', path: '$.model', detail: `Expected pinned model ${jevModel}` })
+  }
+  const allowedTopKeys = new Set(['model', 'state', 'questions', 'assets'])
+  const extraTopKeys = Object.keys(request)
+    .filter((k) => !allowedTopKeys.has(k))
+    .sort()
+  if (extraTopKeys.length > 0) {
+    issues.push({ code: 'request', path: '$', detail: `Unexpected top-level keys: ${extraTopKeys.join(',')}` })
+  }
+  const serialized = JSON.stringify(request)
+  const wireBytes = Buffer.byteLength(serialized, 'utf8')
+  if (wireBytes > SINGLE_STAGE_MAX_WIRE_BYTES) {
+    issues.push({
+      code: 'payload',
+      path: '$',
+      detail: `Payload ${wireBytes} bytes exceeds ${SINGLE_STAGE_MAX_WIRE_BYTES}`,
+    })
+  }
+
+  let verifiedChartAssetKey: string | null = null
+  const hasAssets = 'assets' in request && request['assets'] !== undefined
+  if (hasAssets) {
+    const assets = request['assets']
+    if (!isPlainObject(assets)) {
+      issues.push({ code: 'assets', path: '$.assets', detail: 'assets must be an object containing 1 PNG asset' })
+    } else {
+      const assetEntries = Object.entries(assets)
+      if (assetEntries.length !== 1) {
+        issues.push({ code: 'assets', path: '$.assets', detail: 'Exit advice requires exactly 1 PNG asset when set' })
+      } else {
+        const [assetKey, assetVal] = assetEntries[0]!
+        if (!JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(assetKey)) {
+          issues.push({
+            code: 'assets',
+            path: `$.assets.${assetKey}`,
+            detail: 'Asset key must match bayn_chart_image_<sha256>',
+          })
+        } else if (!isPlainObject(assetVal)) {
+          issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: 'Invalid PNG asset object' })
+        } else {
+          const dataBase64 = assetVal['data_base64']
+          if (assetVal['type'] !== 'image' || assetVal['format'] !== 'png' || typeof dataBase64 !== 'string') {
+            issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: 'Invalid PNG base64 asset' })
+          } else {
+            const expectedHash = assetKey.slice(JEV_EXIT_ADVICE_CHART_ASSET_PREFIX.length)
+            const verified = decodeAndVerifyExitAdvicePngBase64(dataBase64, expectedHash)
+            if (Result.isFailure(verified)) {
+              issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: verified.failure.message })
+            } else {
+              verifiedChartAssetKey = verified.success.assetKey
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const state = request['state']
+  let side: 'LONG' | 'SHORT' | null = null
+  const stateStrings = new Set<string>()
+  if (!isPlainObject(state) || Object.keys(state).length === 0) {
+    issues.push({ code: 'state', path: '$.state', detail: 'State must be a non-empty object' })
+  } else {
+    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
+    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
+      issues.push({
+        code: 'state_size',
+        path: '$.state',
+        detail: `State ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+      })
+    }
+    if (state['schemaVersion'] !== JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION) {
+      issues.push({
+        code: 'state_schema',
+        path: '$.state.schemaVersion',
+        detail: `Expected ${JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION}`,
+      })
+    }
+    const task = state['task']
+    if (!isPlainObject(task) || task['decisionPurpose'] !== 'MANAGE') {
+      issues.push({
+        code: 'task_purpose',
+        path: '$.state.task.decisionPurpose',
+        detail: 'Exit advice requires decisionPurpose MANAGE',
+      })
+    }
+    if (Result.isFailure(decodeExitAdviceSymbol(state['symbol']))) {
+      issues.push({ code: 'symbol', path: '$.state.symbol', detail: 'Invalid symbol in exit advice state' })
+    }
+    const position = state['position']
+    if (isPlainObject(position) && (position['side'] === 'LONG' || position['side'] === 'SHORT')) {
+      side = position['side']
+    } else {
+      issues.push({ code: 'position_side', path: '$.state.position.side', detail: 'Expected LONG or SHORT' })
+    }
+
+    const { symbol: _symbol, ...stateWithoutSymbol } = state
+    checkSingleStageStateValue(
+      stateWithoutSymbol,
+      '$.state',
+      issues,
+      stateStrings,
+      verifiedChartAssetKey === null ? null : { path: '$.state.chart', value: verifiedChartAssetKey },
+    )
+
+    if (!hasAssets) {
+      if (state['chart'] !== 'UNAVAILABLE') {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: 'No-chart exit advice state must set chart to UNAVAILABLE',
+        })
+      }
+      if ('legend' in state && state['legend'] !== undefined) {
+        issues.push({
+          code: 'legend',
+          path: '$.state.legend',
+          detail: 'No-chart exit advice state must omit legend',
+        })
+      }
+      if (
+        countAssetHandleMatches(
+          { state, questions: request['questions'] },
+          JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN,
+        ) !== 0
+      ) {
+        issues.push({
+          code: 'assets',
+          path: '$.state',
+          detail: 'No-chart exit advice request must not reference any chart asset handle',
+        })
+      }
+    } else if (verifiedChartAssetKey !== null) {
+      if (state['chart'] !== verifiedChartAssetKey) {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: 'Asset key must match state.chart',
+        })
+      }
+      if (Result.isFailure(decodeExitAdviceLegend(state['legend']))) {
+        issues.push({
+          code: 'legend',
+          path: '$.state.legend',
+          detail: 'Chart exit advice state requires a valid legend',
+        })
+      }
+      const exactMatches = countAssetHandleMatches(
+        { state, questions: request['questions'] },
+        new RegExp(verifiedChartAssetKey, 'g'),
+      )
+      const totalMatches = countAssetHandleMatches(
+        { state, questions: request['questions'] },
+        JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN,
+      )
+      if (exactMatches !== 1 || totalMatches !== 1) {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: `Chart asset handle must appear exactly once (found exact=${exactMatches}, total=${totalMatches})`,
+        })
+      }
+    }
+  }
+
+  lintSingleStageQuestions(
+    request['questions'],
+    {
+      maxQuestions: 16,
+      boxForbiddenDetail: 'exit advice forbids Box questions',
+      choiceCompanionNouls: JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
+    },
+    issues,
+  )
+  if (side !== null && !canonicalJsonEqualV1(request['questions'], buildJevExitAdviceQuestions(side))) {
+    issues.push({
+      code: 'questions',
+      path: '$.questions',
+      detail: `Questions do not match expected ${side} exit advice template`,
+    })
+  }
+  return issues
+}
+
+export const validateJevExitAdviceRequest = (request: unknown): Result.Result<JevRequest, JevContractError> => {
+  const issues = lintJevExitAdviceRequest(request)
+  if (issues.length > 0) {
+    return Result.fail(
+      new JevContractError({
+        message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+      }),
+    )
+  }
+  return prepareJevRequest(request).pipe(Result.map((prepared) => prepared.request))
+}
+
 export const buildJevExitAdviceRequest = (
   facts: JevExitAdviceFacts,
 ): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
@@ -1210,7 +1217,7 @@ export const buildJevExitAdviceRequest = (
         holdStage: bucketHoldStage(facts.holdProgressFraction),
       },
       ...buildJevExitAdviceEvidenceState(facts),
-      chart: chart === null ? 'UNAVAILABLE' : 'AVAILABLE',
+      chart: chart === null ? 'UNAVAILABLE' : chart.assetKey,
       ...(chart === null
         ? {}
         : {
@@ -1223,19 +1230,6 @@ export const buildJevExitAdviceRequest = (
               directional_arrow: 'Held position direction indicator',
             },
           }),
-    }
-    const stateIssues: SingleStageJaggednessLintIssue[] = []
-    checkSingleStageStateValue(state, '$', stateIssues, new Set(), { path: '$.symbol', value: facts.symbol })
-    if (stateIssues.length > 0) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `Exit advice state failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
-        }),
-      )
-    }
-    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
-    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
-      return yield* Result.fail(new JevContractError({ message: 'Exit advice state exceeds maximum byte limit' }))
     }
     const candidate: JevRequest = {
       model: jevModel,
@@ -1252,6 +1246,14 @@ export const buildJevExitAdviceRequest = (
               },
             },
           }),
+    }
+    const issues = lintJevExitAdviceRequest(candidate)
+    if (issues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
     }
     const prepared = yield* prepareJevRequest(candidate)
     return { request: prepared.request, requestHash: prepared.requestHash }
@@ -1411,6 +1413,14 @@ export const makeJevExitAdviceEvaluationRequest = (input: {
     if (prepared.requestHash !== input.requestHash || prepared.request.model !== jevModel) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request hash or model mismatch' }))
     }
+    const issues = lintJevExitAdviceRequest(prepared.request)
+    if (issues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
+    }
     const lifetime = Date.parse(input.expiresAt) - Date.parse(input.observedAt)
     if (!Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 10_000) {
       return yield* Result.fail(
@@ -1542,6 +1552,17 @@ export const computeJevExitAdviceSnapshotId = (input: {
     factsHash: input.factsHash,
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Unable to hash exit advice snapshot', cause })))
 
+export const computeJevExitAdviceOptionalCutoffMs = (input: {
+  readonly expiresAtMs: number
+  readonly safetyDeadlineMs: number
+  readonly holdValidUntilMs: number
+}): number =>
+  Math.min(
+    input.expiresAtMs,
+    input.safetyDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+    input.holdValidUntilMs - JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
+  )
+
 export const computeJevExitAdviceInferenceBudgetMs = (input: {
   readonly protocolInferenceValidityMs: number
   readonly remainingHoldMs: number
@@ -1567,6 +1588,18 @@ export const verifyJevExitAdviceTrigger = (input: {
   readonly decisionDelaySeconds: number
   readonly inferenceValidityMs: number
   readonly advice: JevExitAdviceEvidence
+  readonly exitRule?: {
+    readonly present: typeof buildJevExitAdviceRequest
+    readonly interpret: (
+      answer: {
+        readonly request: JevRequest
+        readonly response: unknown
+        readonly requestHash?: string
+        readonly responseHash?: string
+      },
+      facts: JevExitAdviceFacts,
+    ) => JevExitAdviceDecision
+  }
 }): Result.Result<true, JevContractError> =>
   Result.gen(function* () {
     const { advice } = input
@@ -1615,7 +1648,9 @@ export const verifyJevExitAdviceTrigger = (input: {
         new JevContractError({ message: 'Exit advice causal timestamps are invalid or expired' }),
       )
     }
-    const rebuilt = yield* buildJevExitAdviceRequest(advice.facts)
+    const rebuilt = yield* input.exitRule !== undefined
+      ? input.exitRule.present(advice.facts)
+      : buildJevExitAdviceRequest(advice.facts)
     if (rebuilt.requestHash !== advice.requestHash || !canonicalJsonEqualV1(rebuilt.request, advice.request)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request does not reproduce from facts' }))
     }
@@ -1674,11 +1709,22 @@ export const verifyJevExitAdviceTrigger = (input: {
     if (expectedReceiptHash !== advice.receiptHash) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice receiptHash does not reproduce' }))
     }
-    const reevaluated = evaluateJevExitAdviceResponse({
-      facts: advice.facts,
-      request: advice.request,
-      rawResponse: advice.inference.response,
-    })
+    const reevaluated =
+      input.exitRule !== undefined
+        ? input.exitRule.interpret(
+            {
+              request: advice.request,
+              requestHash: advice.inference.requestHash,
+              responseHash: advice.inference.responseHash,
+              response: advice.inference.response,
+            },
+            advice.facts,
+          )
+        : evaluateJevExitAdviceResponse({
+            facts: advice.facts,
+            request: advice.request,
+            rawResponse: advice.inference.response,
+          })
     if (reevaluated.action !== 'EXIT' || !canonicalJsonEqualV1(reevaluated, advice.decision)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice decision does not reproduce as EXIT' }))
     }

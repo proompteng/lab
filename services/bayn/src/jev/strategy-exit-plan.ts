@@ -4,6 +4,7 @@ import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } f
 import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
+import { JevSetupProposalBindingSchema } from './setup-binding'
 
 const Price = Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/))
 
@@ -49,6 +50,7 @@ export const JevFundedExitPlanSchema = Schema.Struct({
   acquisitionCostMicros: Price,
   estimatedStopNetMicros: Price,
   estimatedTargetNetMicros: Price,
+  setupBinding: Schema.optionalKey(JevSetupProposalBindingSchema),
 }).check(
   Schema.makeFilter((plan) =>
     BigInt(plan.acquisitionCostMicros) > BigInt(plan.estimatedStopNetMicros) &&

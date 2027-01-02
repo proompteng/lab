@@ -1,5 +1,5 @@
 import { cappedMicros, committedTripleRisk, xenonPaperEntryLimits } from '../../jev/xenon-capital'
-import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from '../../jev/xenon-rolling-flags'
 import { Effect, Result } from 'effect'
 
 import type { BrokerRead } from '../../broker/alpaca/model'
@@ -21,7 +21,8 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
-import { isJevProtocolV60 } from '../../jev/protocol-features'
+import { isJevProtocolV60OrNewer } from '../../jev/protocol-features'
+import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
 import { quantityScale } from '../../quantity'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
@@ -312,7 +313,7 @@ export function buildCompiledCycleDecision<R>(
     const isV60XenonEntry =
       isProtectedEntryTarget(entryDecision) &&
       !isIntradayAlphaTarget(entryDecision) &&
-      isV60PaperXenonProtocol(entryDecision.evidence.observation.protocol)
+      isPaperXenonV60OrNewerProtocol(entryDecision.evidence.observation.protocol)
     const allTradeAnchored =
       isProtectedEntryTarget(entryDecision) &&
       entryDecision.selectedSymbols.length > 0 &&
@@ -617,7 +618,7 @@ export function buildCompiledCycleDecision<R>(
     if (
       requirements.authorityRequirement === Authority.Execution &&
       entryDecision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      isJevProtocolV60(entryDecision.evidence.observation.protocol) &&
+      isJevProtocolV60OrNewer(entryDecision.evidence.observation.protocol) &&
       entryDecision.selectedSymbols.length === 1 &&
       riskInputs.length === 1 &&
       targetPlan.intentTargets.length === 1
@@ -628,7 +629,8 @@ export function buildCompiledCycleDecision<R>(
       if (
         selectedPlan !== undefined &&
         'tag' in selectedPlan.levels.source &&
-        selectedPlan.levels.source.tag === 'F1_MEGA_HEDGE' &&
+        typeof selectedPlan.levels.source.tag === 'string' &&
+        incumbentLegByTag.get(selectedPlan.levels.source.tag)?.isHedgeLeg === true &&
         filledDirSymbols !== undefined &&
         filledDirSymbols.length > 0
       ) {
