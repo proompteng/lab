@@ -193,10 +193,14 @@ describe('TigerBeetle request client lifecycle', () => {
     expect(isUnrecoverableTigerBeetleClientError(new RequestError(ErrorCodes.ERR_CLIENT_RELEASE_TOO_LOW))).toBe(true)
     expect(isUnrecoverableTigerBeetleClientError(new RequestError(ErrorCodes.ERR_CLIENT_RELEASE_TOO_HIGH))).toBe(true)
     expect(isUnrecoverableTigerBeetleClientError(new RequestError(ErrorCodes.ERR_TOO_MUCH_DATA))).toBe(false)
+    expect(
+      isUnrecoverableTigerBeetleClientError(
+        Object.assign(new Error('too much data'), { code: ErrorCodes.ERR_TOO_MUCH_DATA }),
+      ),
+    ).toBe(false)
     expect(isUnrecoverableTigerBeetleClientError(new Error('Client was closed.'))).toBe(true)
     expect(isUnrecoverableTigerBeetleClientError(new Error('Client was evicted.'))).toBe(true)
-    expect(isUnrecoverableTigerBeetleClientError(new Error('temporary transport hiccup'))).toBe(false)
-    expect(isUnrecoverableTigerBeetleClientError('non-error')).toBe(false)
+    expect(isUnrecoverableTigerBeetleClientError(new Error('connection lost'))).toBe(true)
   })
 
   test('does not destroy the shared client on single-request timeout or fiber interruption while concurrent requests finish', async () => {

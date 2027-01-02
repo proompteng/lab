@@ -555,28 +555,21 @@ const invalidateTigerBeetleClient = (
     )
     .pipe(Effect.asVoid)
 
-const unrecoverableClientErrorPattern = /client was (?:closed|evicted)/i
-
+/**
+ * Native `tigerbeetle-node` retries transient network glitches internally and never rejects on
+ * single-request timeouts; the only client-preserving rejection from `binding.submit` is
+ * `ERR_TOO_MUCH_DATA`. Every other rejection from `execute(active.client)` indicates a broken
+ * client or transport and must invalidate the active client generation.
+ */
 export const isUnrecoverableTigerBeetleClientError = (cause: unknown): boolean => {
   if (cause instanceof RequestError) {
     return cause.code !== ErrorCodes.ERR_TOO_MUCH_DATA
   }
   if (cause instanceof Error) {
     const code = (cause as { readonly code?: unknown }).code
-    if (
-      code === ErrorCodes.ERR_CLIENT_CLOSED ||
-      code === ErrorCodes.ERR_CLIENT_EVICTED ||
-      code === ErrorCodes.ERR_CLIENT_RELEASE_TOO_LOW ||
-      code === ErrorCodes.ERR_CLIENT_RELEASE_TOO_HIGH
-    ) {
-      return true
-    }
-    if (code === ErrorCodes.ERR_TOO_MUCH_DATA) {
-      return false
-    }
-    return unrecoverableClientErrorPattern.test(cause.message)
+    return code !== ErrorCodes.ERR_TOO_MUCH_DATA
   }
-  return false
+  return true
 }
 
 export const tigerBeetleConsecutiveTimeoutRotationThreshold = 3
