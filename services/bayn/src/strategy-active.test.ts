@@ -13,6 +13,8 @@ import {
   candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV60Identity,
   candidateJevProtocolV60OrderFlowIdentity,
+  candidateJevProtocolV61Document,
+  candidateJevProtocolV61Identity,
   decodeJevProtocol,
   hasShortBidDepthGateProtocol,
   jevDocumentsByVersion,
@@ -69,9 +71,9 @@ describe('active strategy composition', () => {
 
     const runtime = makeJevStrategyRuntime(protocol, provenance)
 
-    expect(parameterHash).toBe(candidateJevProtocolV60OrderFlowIdentity.parameterHash)
+    expect(parameterHash).toBe(candidateJevProtocolV61Identity.parameterHash)
     expect(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy))).toBe(
-      candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+      candidateJevProtocolV61Identity.protocolHash,
     )
     expect(runtime.definition.name).toBe('jev')
     expect(runtime.definition.holdingPeriod).toBe('INTRADAY')
@@ -82,15 +84,16 @@ describe('active strategy composition', () => {
       name: 'jev',
       behaviorHash: activeStrategyBehaviorHash,
       parameterHash,
-      parameterSchemaVersion: 'bayn.jev.protocol.v60',
+      parameterSchemaVersion: 'bayn.jev.protocol.v61',
     })
   })
 
-  test('binds the two-phase Xenon 3x policy to the paper protocol and retains v58/v59 immutability', () => {
+  test('binds the two-phase Xenon 3x policy to the paper protocol and retains v58/v59/v60 immutability', () => {
     const protocol = Result.getOrThrow(loadActiveStrategyProtocol())
-    expect(protocol).toEqual(candidateJevProtocolV60OrderFlowDocument)
-    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v60'])
-    // Pin v58 and v59 hashes byte-for-byte immutable.
+    expect(protocol).toEqual(candidateJevProtocolV61Document)
+    expect(protocol).toEqual(jevDocumentsByVersion['bayn.jev.protocol.v61'])
+    expect(jevDocumentsByVersion['bayn.jev.protocol.v60']).toEqual(candidateJevProtocolV60OrderFlowDocument)
+    // Pin v58, v59, and v60 order-flow hashes byte-for-byte immutable.
     expect(candidateJevProtocolV58Identity).toMatchObject({
       equityPolicyHash: '206ec854bea5c3b8b35ed1d3a6c15832f8348b8d2a416ee5943754a26d994d8c',
       parameterHash: '74284354a2ffdd8275b35be229d029174e0c9734a1b24d07b787b3dc225e389c',
@@ -101,8 +104,14 @@ describe('active strategy composition', () => {
       parameterHash: 'e43431d317651d08b12cca7eea5b574910208163f952bc5584f98cb70dfdae72',
       protocolHash: 'f6b0f64f33020871a350e2e053285d614e4d85f695616bf78362b6578673d452',
     })
+    expect(candidateJevProtocolV60OrderFlowIdentity).toMatchObject({
+      equityPolicyHash: 'e4379b47c0db32e01b6bb376a1c24b38d8bcd382d941833fe895e9fb2b3852c1',
+      parameterHash: '50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825',
+      protocolHash: 'd1a99ff4ca0bc68559b28197e59d17a96127c3ac6a9b17ada781cd490c41f95a',
+    })
+    expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV61Identity.protocolHash)).toBe(true)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV60OrderFlowIdentity.protocolHash)).toBe(
-      true,
+      false,
     )
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV60Identity.protocolHash)).toBe(false)
     expect(matchesQualifyingJevProtocolIdentity(protocol, candidateJevProtocolV59Identity.protocolHash)).toBe(false)

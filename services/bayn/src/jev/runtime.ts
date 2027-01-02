@@ -12,7 +12,7 @@ import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -65,7 +65,7 @@ import {
   latestFreshTradeMicros,
 } from './entry-invalidation'
 import { evaluateXenonGraceAntiChaseGuard, isXenonPaperParityV2Protocol } from './xenon-orders'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { classifyXenonOpeningBatchWait, classifyXenonOpeningPreflightWait } from './opening-precommit'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
@@ -611,7 +611,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
           readiness: DecisionReadinessReason.SnapshotStale,
         })
       const canScopeXenon = isXenonProtocol(input.protocol) && input.portfolio.purpose === JevPurpose.Entry
-      const isV60 = isJevProtocolV60(input.protocol)
+      const isV60 = isJevProtocolV60OrNewer(input.protocol)
       const reentryGateActive = isXenonSessionReentryGateProtocol(input.protocol)
       const effectiveXenonFilledSymbols = xenonFilledSymbols ?? observationInput.xenonFilledSymbols
       const pinnedMega = effectiveXenonFilledSymbols?.find(
@@ -644,7 +644,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
       if (reentryGateActive && planned !== undefined && Result.isFailure(planned)) return yield* planned.failure
       if (planned !== undefined && Result.isSuccess(planned)) {
         if (
-          isV60PaperXenonProtocol(input.protocol) &&
+          isPaperXenonV60OrNewerProtocol(input.protocol) &&
           planned.success.orders.some((order) => order.action === 'EXIT' && order.tag === JevExitReason.XenonRebalance)
         ) {
           return yield* new JevAwaitingEvidence({
@@ -865,7 +865,7 @@ export const isStaleCrossMinuteV60Resume = (
   protocol: JevProtocol,
   originalRangeEndAt: string,
   currentRangeEndAt: string,
-): boolean => isV60PaperXenonProtocol(protocol) && originalRangeEndAt < currentRangeEndAt
+): boolean => isPaperXenonV60OrNewerProtocol(protocol) && originalRangeEndAt < currentRangeEndAt
 
 // Admit the durable decision window before materializing expensive signal history.
 // The supplied effect stays lazy; position protection is evaluated by the caller first.
@@ -1210,7 +1210,7 @@ const compileJevEntryCore = (
         : undefined
     const v60FlagsApply =
       decision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      isV60PaperXenonProtocol(decision.evidence.observation.protocol)
+      isPaperXenonV60OrNewerProtocol(decision.evidence.observation.protocol)
     if (!v60FlagsApply && hasEnabledBaynFeatureFlag(committed)) {
       return yield* Result.fail(
         new JevContractError({ message: 'Jev entry feature flags apply only to bayn.jev.protocol.v60' }),
@@ -1601,7 +1601,7 @@ const compileJevEntryCore = (
     }
 
     const isV60DriftGuarded =
-      !isIntradayAlpha && isV60PaperXenonProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)
+      !isIntradayAlpha && isPaperXenonV60OrNewerProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)
     const v60TradePolicy = isV60DriftGuarded ? tradeAnchoredEntryPolicyForProtocol(protocol) : undefined
     const observationTradeMicrosBySymbol = new Map<string, bigint | undefined>()
 
@@ -1880,7 +1880,7 @@ const compileJevEntryCore = (
     }
     if (
       !isIntradayAlpha &&
-      isV60PaperXenonProtocol(protocol) &&
+      isPaperXenonV60OrNewerProtocol(protocol) &&
       isXenonPaperParityV2Protocol(protocol) &&
       featureFlags?.xenonObservedRanking === true
     ) {
@@ -2180,7 +2180,8 @@ export const evaluateJevPositionManagement = (input: {
         portfolio,
       )
       const regimePolicy = intradayRegimePolicyForProtocol(input.protocol)
-      const isV60Rebalance = checkpoint === JevExitReason.XenonRebalance && isV60PaperXenonProtocol(input.protocol)
+      const isV60Rebalance =
+        checkpoint === JevExitReason.XenonRebalance && isPaperXenonV60OrNewerProtocol(input.protocol)
       const positionSideSign = BigInt(position.quantityAtoms) < 0n ? -1 : 1
       const sameSideHeldCount = portfolio.brokerState.positions.filter((entry) => {
         const qty = BigInt(entry.quantityAtoms)

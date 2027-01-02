@@ -5,9 +5,12 @@ import {
   hasBoxChartProtocol,
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
+  usesSetupPolicyBinding,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { incumbentJevServingPolicy } from './serving-policy'
+import { hashRecordedEntryFlags, verifyJevSetupProposalBinding, type JevSetupProposalBinding } from './setup-binding'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import { v59XenonJevPolicyHash, v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash } from './v59-xenon-jev-questions'
 import type { EntryInferenceMaterial } from './entry-inference-input'
@@ -89,6 +92,7 @@ const PlanBindingSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   observationHash: Sha256Schema,
   protocolHash: Sha256Schema,
+  setupPolicyHash: Schema.optionalKey(Sha256Schema),
   featureFlags: Schema.optionalKey(RecordedEntryFeatureFlagsSchema),
   sessionReentry: Schema.optionalKey(SessionReentryHistorySchema),
   snapshotId: Sha256Schema,
@@ -242,6 +246,45 @@ const sealJevBatchPlan = (
         return yield* invalid('Jev batch mixes candidate identity, observation, deadline or question set')
       candidates.push({ status: JevCandidatePlanStatus.Requested, symbol: candidate.symbol, request })
       requests.push(prepared)
+    }
+    const requestedSetupBound = candidates.some(
+      (candidate) =>
+        candidate.status === JevCandidatePlanStatus.Requested &&
+        usesSetupPolicyBinding(candidate.request.request.protocol),
+    )
+    if (requestedSetupBound || binding.setupPolicyHash !== undefined) {
+      if (binding.setupPolicyHash !== incumbentJevServingPolicy.policyHash)
+        return yield* invalid('Jev batch setupPolicyHash differs from the active serving policy')
+      const expectedFlagsHash = hashRecordedEntryFlags(binding.featureFlags)
+      for (const candidate of candidates) {
+        if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+        if (!usesSetupPolicyBinding(candidate.request.request.protocol))
+          return yield* invalid('Jev batch mixes setup-policy-bound and unbound candidate requests')
+        const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
+        const setupBinding =
+          typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
+            ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
+            : undefined
+        yield* verifyJevSetupProposalBinding(setupBinding, {
+          servingPolicyHash: binding.setupPolicyHash,
+          protocolHash: binding.protocolHash,
+          authorityGenerationHash: binding.authorityGenerationHash,
+          observationHash: binding.observationHash,
+          availableAt: binding.observedAt,
+          expiresAt: binding.expiresAt,
+          recordedFlagsHash: expectedFlagsHash,
+          symbol: candidate.symbol,
+          requestId: null,
+          batchId: null,
+        }).pipe(
+          Result.mapError(
+            () =>
+              new JevEvidenceError({
+                message: 'Jev batch candidate setup binding does not match sealed batch binding',
+              }),
+          ),
+        )
+      }
     }
     const questionSetHash = yield* hashJevBatchQuestionSet(candidates, requests)
     if (declaredQuestionSetHash !== undefined && questionSetHash !== declaredQuestionSetHash)
@@ -553,10 +596,41 @@ const hashJevBatchQuestionSet = (
     const protocols = candidates.flatMap(({ request }) => (request === undefined ? [] : [request.request.protocol]))
     if (protocols.some(usesXenonJevSystemOneFilter)) {
       if (!protocols.every(usesXenonJevSystemOneFilter)) return yield* invalid('Jev batch mixes Xenon question sets')
+      if (protocols.some(usesSetupPolicyBinding)) {
+        if (!protocols.every(usesSetupPolicyBinding))
+          return yield* invalid('Jev batch mixes setup-policy-bound and legacy Xenon question sets')
+        const candidateBindings = []
+        for (const [index, candidate] of candidates.entries()) {
+          if (candidate.request === undefined) continue
+          const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
+          const setupBinding =
+            typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
+              ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
+              : undefined
+          if (setupBinding === undefined)
+            return yield* invalid('Setup-policy-bound Jev batch candidate is missing setupBinding')
+          candidateBindings.push({
+            symbol: candidate.symbol,
+            setupId: setupBinding.setupId,
+            setupVersion: setupBinding.setupVersion,
+            proposalHash: setupBinding.proposalHash,
+            companionSetHash: setupBinding.companionSetHash,
+            questionSetHash: setupBinding.questionSetHash,
+            requestHash:
+              prepared?.[index]?.input.requestHash ?? (yield* canonicalHashV1Result(candidate.request.request)),
+          })
+        }
+        return yield* hash({
+          schemaVersion: 'bayn.jev-batch-question-set.v2',
+          servingPolicyHash: incumbentJevServingPolicy.policyHash,
+          baseQuestionSetHash: v60OrderFlowXenonJevPolicyHash,
+          candidateBindings,
+        })
+      }
       const policyHashFor = (protocol: (typeof protocols)[number]) =>
         usesXenonCompletedOrderFlow(protocol)
           ? v60OrderFlowXenonJevPolicyHash
-          : isJevProtocolV60(protocol)
+          : isJevProtocolV60OrNewer(protocol)
             ? v60XenonJevPolicyHash
             : v59XenonJevPolicyHash
       const firstHash = policyHashFor(protocols[0]!)

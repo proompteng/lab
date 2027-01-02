@@ -84,6 +84,7 @@ import {
   v59EquityPolicyHash,
   v60EquityPolicy,
   v60EquityPolicyHash,
+  v61EquityPolicyHash,
   v60XenonScaledSizingPolicy,
   xenonBaselineRiskSelection,
   xenonTripleRiskSelection,
@@ -323,6 +324,7 @@ describe('bayn.jev.protocol.v60 PAPER-only 3x risk contract', () => {
       v59EquityPolicyHash,
       v60EquityPolicyHash,
       v60OrderFlowEquityPolicyHash,
+      v61EquityPolicyHash,
     ])
 
     const v59 = candidateJevProtocolV59Document

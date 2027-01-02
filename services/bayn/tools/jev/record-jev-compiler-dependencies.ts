@@ -2,8 +2,9 @@ import { writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { compilerDependencyBytes } from '@/tools/jev/jev-compiler-dependencies'
 import { Result } from 'effect'
-import { nativeReplayStrategyManifest } from '@/src/intraday-replay/native-policy'
-import { loadActiveStrategyProtocol, loadSharedJevProtocol } from '@/src/strategy'
+import { canonicalHashV1Result } from '@/src/hash'
+import { compiledReplayStrategyManifest } from '@/src/intraday-replay/native-policy'
+import { loadActiveStrategyProtocol } from '@/src/strategy'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from '@/src/system-assessment/strategy-binding'
 
 const [outputFlag, output, sourceFlag, sourceRevision, ...args] = process.argv.slice(2)
@@ -56,20 +57,50 @@ const compiler = await Bun.build({
   define: { __BAYN_VARIANT_SOURCE_ROOT__: JSON.stringify(process.cwd()) },
 })
 if (!compiler.success || compiler.outputs.length !== 1) throw Error(JSON.stringify(compiler.logs))
+const applicationStrategyBinding = Result.getOrThrow(
+  Result.flatMap(loadActiveStrategyProtocol(), (parameters) =>
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters }),
+  ),
+)
+const compiledReplayStrategies = Result.getOrThrow(compiledReplayStrategyManifest())
+const files = dependencies.files()
+const controlFiles = controlDependencies.files()
+const compilerFiles = compilerDependencies.files()
+if (
+  Object.keys(files).length === 0 ||
+  Object.keys(controlFiles).length === 0 ||
+  Object.keys(compilerFiles).length === 0
+) {
+  throw Error('Compiler dependency receipt requires non-empty file maps')
+}
+const rootHash = Result.getOrThrow(canonicalHashV1Result(applicationStrategyBinding))
+const compiledHashes = compiledReplayStrategies.map((entry) => Result.getOrThrow(canonicalHashV1Result(entry)))
+if (!compiledHashes.includes(rootHash)) {
+  throw Error('Compiled replay strategies must include the exact application strategy binding root')
+}
+if (new Set(compiledHashes).size !== compiledHashes.length) {
+  throw Error('Compiled replay strategies contain duplicate canonical binding identities')
+}
+const protocolHashes = compiledReplayStrategies.map((entry) => entry.protocolHash)
+if (new Set(protocolHashes).size !== protocolHashes.length) {
+  throw Error('Compiled replay strategies contain duplicate protocolHash identities')
+}
+const nonJevEngines = compiledReplayStrategies
+  .filter((entry) => entry.engine !== ResearchStrategyEngine.Jev)
+  .map((entry) => entry.engine)
+if (new Set(nonJevEngines).size !== nonJevEngines.length) {
+  throw Error('Compiled replay strategies contain duplicate non-Jev engines')
+}
 await writeFile(
   join(dirname(output), 'jev-compiler-dependencies.json'),
   JSON.stringify({
-    schemaVersion: 'bayn.jev-compiler-dependencies.v5',
+    schemaVersion: 'bayn.jev-compiler-dependencies.v6',
     sourceRevision,
     bunVersion: '1.4.2',
-    files: dependencies.files(),
-    controlFiles: controlDependencies.files(),
-    compilerFiles: compilerDependencies.files(),
-    applicationStrategyBinding: Result.getOrThrow(
-      Result.flatMap(loadActiveStrategyProtocol(), (parameters) =>
-        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters }),
-      ),
-    ),
-    compiledReplayStrategies: Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayStrategyManifest)),
+    files,
+    controlFiles,
+    compilerFiles,
+    applicationStrategyBinding,
+    compiledReplayStrategies,
   }),
 )

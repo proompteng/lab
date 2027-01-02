@@ -20,7 +20,7 @@ import { JevPurpose, decodeJevPortfolio } from '../jev/portfolio'
 import {
   defaultJevProtocolDocument,
   hasShortBidDepthGateProtocol,
-  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
   sourceJevProtocolDocument,
   matchesQualifyingJevProtocolIdentity,
   type JevProtocol,
@@ -29,9 +29,18 @@ import {
 import {
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
+  usesSetupPolicyBinding,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
 } from '../jev/protocol-features'
+import { incumbentJevServingPolicy } from '../jev/serving-policy'
+import {
+  hashRecordedEntryFlags,
+  verifyJevSetupProposalBinding,
+  type JevSetupProposalBinding,
+} from '../jev/setup-binding'
+import { JevCandidatePlanStatus } from '../jev/batch'
+import { fundedExitPlanSetupBinding, isShortExitPlan } from '../strategy/funded-exit-plan'
 import { executionRiskParityMode, shortLiquidityGatePolicyForProtocol } from '../jev/v47-equity-policy'
 import { IntradaySnapshotPurpose, sameIntradaySource } from '../market-data/intraday/model'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
@@ -39,7 +48,6 @@ import { compareRecords, normalizeQuote } from '../market-data/intraday/verifica
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { sameMarketHours } from '../market-hours'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
-import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import {
   intradayAlphaStrategyIdentity,
   makeIntradayAlphaPolicy,
@@ -77,7 +85,7 @@ export const recordedJevProtocolIdentityMatches = (
     return false
   const identity = makeStrategyProtocolHashResult({
     name: 'jev',
-    behaviorHash: jevBehaviorHash,
+    behaviorHash: jevBehaviorHashForProtocol(protocol),
     parameterHash: parameters.success,
     parameterSchemaVersion: protocol.schemaVersion,
   })
@@ -403,6 +411,75 @@ export const jevEntryEvidenceIssues = (
       path: ['bindings'],
       issue: 'Jev execution requires fresh quote pricing from the same verified market source and session',
     })
+  if (usesSetupPolicyBinding(observation.protocol)) {
+    if (target.schemaVersion !== 'bayn.jev-entry-target.v7') {
+      issues.push({
+        path: ['strategyDecision', 'schemaVersion'],
+        issue: 'setup-policy-bound protocol requires a native Jev entry target',
+      })
+    } else {
+      const batchPlan = target.evidence.batchPlan
+      const expectedProtocolHash = canonicalHashV1Result(observation.protocol)
+      const expectedFlagsHash = hashRecordedEntryFlags(batchPlan.featureFlags)
+      if (batchPlan.setupPolicyHash !== incumbentJevServingPolicy.policyHash) {
+        issues.push({
+          path: ['strategyDecision', 'evidence', 'batchPlan', 'setupPolicyHash'],
+          issue: 'batch plan setupPolicyHash must match the active serving policy',
+        })
+      }
+      for (const [symbol, plan] of Object.entries(target.exitPolicy.plans)) {
+        const candidate = batchPlan.candidates.find(
+          (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === symbol,
+        )
+        const xenonCandidate =
+          candidate?.status === JevCandidatePlanStatus.Requested
+            ? candidate.request.request.numericalState['xenonCandidate']
+            : undefined
+        const requestBinding =
+          typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
+            ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
+            : undefined
+        const planBinding = fundedExitPlanSetupBinding(plan)
+        const verified =
+          candidate?.status === JevCandidatePlanStatus.Requested &&
+          requestBinding !== undefined &&
+          Result.isSuccess(expectedProtocolHash)
+            ? verifyJevSetupProposalBinding(planBinding, {
+                servingPolicyHash: incumbentJevServingPolicy.policyHash,
+                protocolHash: expectedProtocolHash.success,
+                authorityGenerationHash: document.bindings.authorityGenerationHash,
+                observationHash: batchPlan.observationHash,
+                availableAt: batchPlan.observedAt,
+                expiresAt: batchPlan.expiresAt,
+                proposalHash: requestBinding.proposalHash,
+                companionSetHash: requestBinding.companionSetHash,
+                questionSetHash: requestBinding.questionSetHash,
+                recordedFlagsHash: expectedFlagsHash,
+                symbol,
+                side: requestBinding.side,
+                groupTag: requestBinding.groupTag,
+                requestId: candidate.request.requestId,
+                batchId: batchPlan.batchId,
+              })
+            : Result.fail(new JevContractError({ message: 'missing sealed candidate request for setupBinding' }))
+        if (Result.isFailure(verified)) {
+          issues.push({
+            path: ['strategyDecision', 'exitPolicy', 'plans', symbol, 'setupBinding'],
+            issue: 'funded exit plan setupBinding must exactly match its sealed batch request and active generation',
+          })
+        }
+      }
+    }
+  } else {
+    for (const [symbol, plan] of Object.entries(target.exitPolicy.plans)) {
+      if (fundedExitPlanSetupBinding(plan) !== undefined) {
+        issues.push({
+          path: ['strategyDecision', 'exitPolicy', 'plans', symbol, 'setupBinding'],
+          issue: 'legacy protocol exit plan must not carry a setupBinding',
+        })
+      }
+    }
+  }
   issues.push(...streamingPricingEvidenceIssues(document, pricingSnapshot))
   return issues
 }

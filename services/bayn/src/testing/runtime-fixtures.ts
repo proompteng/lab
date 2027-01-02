@@ -7,7 +7,7 @@ import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
 import { Authority } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
 import type { RuntimeState } from '../runtime-state'
-import { jevBehaviorHash } from '../jev/protocol'
+import { jevBehaviorHashForProtocol } from '../jev/protocol'
 import { activeStrategyName, loadSharedJevProtocol, makeJevStrategyRuntime } from '../strategy'
 
 export const fixtureProtocol = Result.getOrThrow(loadSharedJevProtocol())
@@ -20,7 +20,7 @@ export const provenance = Result.getOrThrow(
     },
     strategy: {
       name: activeStrategyName,
-      behaviorHash: jevBehaviorHash,
+      behaviorHash: jevBehaviorHashForProtocol(fixtureProtocol),
       parameterHash: Result.getOrThrow(canonicalHashV1Result(fixtureProtocol)),
       parameterSchemaVersion: fixtureProtocol.schemaVersion,
     },

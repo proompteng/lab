@@ -57,6 +57,7 @@ import { makeCycleReadPrograms } from './cycle/store/read-program'
 import { cycleDecisionStoreEvidence } from './cycle/store/decision-contract'
 import { PostgresClientLive } from './db/postgres-client'
 import { postgresMigrations } from './db/postgres-migrations'
+import { candidateJevProtocolV61Identity } from './jev/protocol'
 import { baynTestPostgresUrl } from './test-environment.test-support'
 import { prepareClonedPostgres, type PostgresTestTemplate } from './testing/postgres-template.test-support'
 
@@ -1563,8 +1564,8 @@ describe('intraday shadow decision', () => {
           research_plan_hash, activated_at
         ) VALUES (${hash('6')}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
           ${hash('1')}, ${Authority.Execution}, 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
-          ${`sha256:${hash('4')}`}, 'jev', ${hash('5')}, ${hash('7')},
-          'bayn.jev.protocol.v37', ${input.cycle.identity.strategyProtocolHash}, ${accountId},
+          ${`sha256:${hash('4')}`}, 'jev', ${candidateJevProtocolV61Identity.behaviorHash}, ${hash('7')},
+          'bayn.jev.protocol.v61', ${input.cycle.identity.strategyProtocolHash}, ${accountId},
           'bayn.broker-identity.v2', ${hash('8')}, 'alpaca', 'sandbox', ${document.bindings.policyHash},
           ${hash('9')}, ${reconciliation.reconciliationId}, ${reconciliation.contentHash}, ${hash('b')}, ${brokerObservedAt})`
           yield* sql`INSERT INTO authority_state (schema_version, generation_hash, maximum, effective, kill_state, version, updated_at)

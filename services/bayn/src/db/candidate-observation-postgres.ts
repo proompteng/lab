@@ -25,7 +25,7 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from './jsonb-paths'
-import { jevBehaviorHash, qualifyingJevProtocolHash } from '../jev/protocol'
+import { jevBehaviorHashForProtocol, qualifyingJevProtocolHash } from '../jev/protocol'
 import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
@@ -67,7 +67,7 @@ const recordCandidateObservation = (
         (yield* Effect.fromResult(
           makeStrategyProtocolHashResult({
             name: 'jev',
-            behaviorHash: jevBehaviorHash,
+            behaviorHash: jevBehaviorHashForProtocol(reproduced.protocol),
             parameterHash,
             parameterSchemaVersion: reproduced.protocol.schemaVersion,
           }),

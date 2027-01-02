@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { MacroContextSchema } from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
@@ -130,7 +130,7 @@ export const compositeEntryContext = (state: EntryInferenceMaterial['numericalSt
   decodeCompositeEntryContext(state)
 
 export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: string) => {
-  if (!isV60PaperXenonProtocol(input.protocol)) return true
+  if (!isPaperXenonV60OrNewerProtocol(input.protocol)) return true
   const session = input.numericalState['session']
   return (
     typeof session === 'object' && session !== null && 'observedAt' in session && session['observedAt'] === observedAt

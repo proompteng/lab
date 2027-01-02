@@ -51,6 +51,7 @@ import {
   loadPureEtfPolicy,
   loadSharedJevProtocol,
   makeJevStrategyRuntime,
+  resolveInstalledJevProtocolByHash,
 } from '../strategy'
 import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
@@ -360,11 +361,11 @@ const prepareDecodedReplayInput = (
       const activeProtocol = yield* loadActiveStrategyProtocol()
       const activeParameterHash = yield* canonicalHashV1Result(activeProtocol)
       if (strategyBinding !== null) {
-        if (
-          strategyBinding.engine === ResearchStrategyEngine.Jev &&
-          (yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash
-        )
-          return activeProtocol
+        if (strategyBinding.engine === ResearchStrategyEngine.Jev) {
+          const installed = resolveInstalledJevProtocolByHash(strategyBinding.protocolHash)
+          if (installed !== undefined) return installed
+          if ((yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash) return activeProtocol
+        }
       } else if (
         (supplied.policy === JevResearchPolicy.Candidate || supplied.policy === JevResearchPolicy.Incumbent) &&
         supplied.build.strategyBehaviorHash === activeStrategyBehaviorHash &&

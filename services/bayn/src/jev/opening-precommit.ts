@@ -15,7 +15,7 @@ import type { JevTradingSignalOptions } from './trading-signals'
 import type { XenonHistory } from './xenon-history'
 import { openingDirectionalSetup, openingPairSetup } from './setups/incumbent'
 import { incumbentLegByTag } from './setups/incumbent-metadata'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { evaluateXenonPlanWithFullBasket, xenonDecisionWindow, type XenonSignalOptions } from './xenon-signals'
 
 export type XenonOpeningPrecommitDecision =
@@ -136,7 +136,7 @@ const classifyOpeningWait = (input: {
   const structuralEligible = resolvedOptions?.structuralEligibleCandidate
   if (
     structuralEligible === undefined ||
-    !isV60PaperXenonProtocol(protocol) ||
+    !isPaperXenonV60OrNewerProtocol(protocol) ||
     portfolio.purpose !== JevPurpose.Entry ||
     isContinuousMarket(manifest.calendar)
   ) {

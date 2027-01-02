@@ -15,7 +15,7 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { incumbentXenonServingPolicy } from './setups/incumbent'
 import { requireIncumbentLeg } from './setups/incumbent-metadata'
@@ -102,7 +102,7 @@ export const fundV59Order = (
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-  const isV60 = isV60PaperXenonProtocol(observation.protocol)
+  const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -148,7 +148,7 @@ export const selectFundedXenonBasket = (
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     if (
-      isV60PaperXenonProtocol(observation.protocol) &&
+      isPaperXenonV60OrNewerProtocol(observation.protocol) &&
       plan.fullOriginatingOrders.some((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
     ) {
       return { entryPlanRejections, selected: [] }
@@ -244,7 +244,7 @@ export const selectFundedXenonBasket = (
       }
     }
 
-    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
     const heldPositionBySymbol = new Map<
       string,
       NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number]
