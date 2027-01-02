@@ -7,7 +7,10 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -16,12 +19,82 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 
 private val brokerIdentityPattern = Regex("[a-f0-9]{64}")
 private val sourceRevisionPattern = Regex("[a-f0-9]{40}")
 private val publisherJson = Json { encodeDefaults = true }
 internal const val RESTATE_IDEMPOTENCY_HEADER = "idempotency-key"
 internal const val BROKER_SOURCE_PROJECTION_CONTRACT = "bayn.broker-source-projection.v1"
+internal const val DEFAULT_BROKER_QUEUE_CAPACITY = 64
+
+internal class OrderedBrokerQueue<T : Any>(
+  private val capacity: Int = DEFAULT_BROKER_QUEUE_CAPACITY,
+  private val coalesce: (existingTail: T, incoming: T) -> T? = { _, _ -> null },
+) {
+  init {
+    require(capacity > 0) { "broker delivery queue capacity must be positive" }
+  }
+
+  private val lock = Mutex()
+  private val items = ArrayDeque<T>()
+  private var closed = false
+  private val itemAvailable = Channel<Unit>(Channel.CONFLATED)
+  private val spaceAvailable = Channel<Unit>(Channel.CONFLATED)
+  private val coalescedCounter = AtomicLong(0)
+
+  val coalescedCount: Long
+    get() = coalescedCounter.get()
+
+  suspend fun enqueue(item: T) {
+    while (true) {
+      val enqueued =
+        lock.withLock {
+          check(!closed) { "broker delivery queue is closed" }
+          if (items.isNotEmpty()) {
+            val merged = coalesce(items.last(), item)
+            if (merged != null) {
+              items[items.lastIndex] = merged
+              coalescedCounter.incrementAndGet()
+              return
+            }
+          }
+          if (items.size < capacity) {
+            items.addLast(item)
+            itemAvailable.trySend(Unit)
+            true
+          } else {
+            false
+          }
+        }
+      if (enqueued) return
+      spaceAvailable.receive()
+    }
+  }
+
+  suspend fun receiveOrNull(): T? {
+    while (true) {
+      lock.withLock {
+        if (items.isNotEmpty()) {
+          val head = items.removeFirst()
+          spaceAvailable.trySend(Unit)
+          return head
+        }
+        if (closed) return null
+      }
+      itemAvailable.receive()
+    }
+  }
+
+  suspend fun close() {
+    lock.withLock {
+      if (closed) return
+      closed = true
+      itemAvailable.trySend(Unit)
+      spaceAvailable.trySend(Unit)
+    }
+  }
+}
 
 internal class BrokerIngressUnavailable(
   val stage: BrokerFeedStage,
@@ -55,7 +128,7 @@ internal class RestateBrokerPublisher(
   private val client: HttpClient,
   ingressUrl: String,
   private val sourceRevision: String,
-  private val retryDelaysMs: List<Long> = listOf(50, 200),
+  private val retryDelaysMs: List<Long> = listOf(50, 200, 500, 1_000),
 ) {
   private val ingressUrl = ingressUrl.trimEnd('/')
 

@@ -9,6 +9,8 @@ import {
   createClient,
   CreateTransferStatus,
   type CreateTransferResult,
+  ErrorCodes,
+  RequestError,
 } from 'tigerbeetle-node'
 import { Data, Effect, Option, Result, Scope, ScopedRef, Semaphore } from 'effect'
 
@@ -245,17 +247,73 @@ const resolveReplicaEndpoint = (
         Effect.flatMap((addresses) => replicaAddressBoundary(validateResolvedReplicaEndpoint(endpoint, addresses))),
       )
 
+export const replicaQuorumSize = (replicaCount: number): number => Math.floor(replicaCount / 2) + 1
+
+const isTransientReplicaResolutionFailure = (error: OperationalError): boolean =>
+  error instanceof TigerBeetleTransportError ||
+  (error instanceof ReplicaAddressOperationalError && error.validation.reason === 'no-ipv4-address')
+
 export const resolveReplicaAddresses = (
   configuredAddresses: readonly string[],
   resolveHostname: ResolveHostname = lookupIpv4,
 ): Effect.Effect<string[], OperationalError> =>
   replicaAddressBoundary(parseReplicaEndpoints(configuredAddresses)).pipe(
     Effect.flatMap((endpoints) =>
-      Effect.forEach(endpoints, (endpoint) => resolveReplicaEndpoint(endpoint, resolveHostname), {
+      Effect.forEach(endpoints, (endpoint) => Effect.result(resolveReplicaEndpoint(endpoint, resolveHostname)), {
         concurrency: 8,
-      }),
+      }).pipe(
+        Effect.flatMap((outcomes) =>
+          Effect.gen(function* () {
+            const resolved: string[] = []
+            const transientFailures: OperationalError[] = []
+            for (const outcome of outcomes) {
+              if (Result.isSuccess(outcome)) {
+                resolved.push(outcome.success)
+                continue
+              }
+              if (!isTransientReplicaResolutionFailure(outcome.failure)) {
+                return yield* outcome.failure
+              }
+              transientFailures.push(outcome.failure)
+            }
+            const validated =
+              resolved.length > 0 ? yield* replicaAddressBoundary(validateResolvedReplicaAddresses(resolved)) : []
+            const quorum = replicaQuorumSize(endpoints.length)
+            if (validated.length < quorum) {
+              const firstFailure = transientFailures[0]
+              if (transientFailures.length === 1 && firstFailure !== undefined) {
+                return yield* firstFailure
+              }
+              const transportFailure = transientFailures.find((failure) => failure instanceof TigerBeetleTransportError)
+              if (transportFailure !== undefined) {
+                return yield* new TigerBeetleTransportError(
+                  'resolve-replica-addresses',
+                  `resolved ${validated.length} of ${endpoints.length} TigerBeetle replicas (quorum requires ${quorum})`,
+                  transportFailure,
+                )
+              }
+              if (firstFailure !== undefined) {
+                return yield* firstFailure
+              }
+              return yield* replicaAddressBoundary(validateResolvedReplicaAddresses(validated))
+            }
+            if (validated.length < endpoints.length) {
+              yield* Effect.logWarning('TigerBeetle replica DNS resolved with quorum').pipe(
+                Effect.annotateLogs({
+                  component: 'journal',
+                  operation: 'resolve-replica-addresses',
+                  resolved: validated.length,
+                  configured: endpoints.length,
+                  quorum,
+                  unresolved: endpoints.length - validated.length,
+                }),
+              )
+            }
+            return validated
+          }),
+        ),
+      ),
     ),
-    Effect.flatMap((addresses) => replicaAddressBoundary(validateResolvedReplicaAddresses(addresses))),
   )
 
 export interface JournalDependencies {
@@ -361,7 +419,7 @@ const connectTigerBeetleClient = (
   config: Pick<RuntimeConfig, 'operationTimeoutMs' | 'tigerBeetle'>,
   dependencies: JournalDependencies,
 ): Effect.Effect<TigerBeetleClient, OperationalError> =>
-  dependencies.resolveReplicaAddresses(config.tigerBeetle.replicaAddresses).pipe(
+  Effect.suspend(() => dependencies.resolveReplicaAddresses(config.tigerBeetle.replicaAddresses)).pipe(
     Effect.flatMap((replicaAddresses) =>
       Effect.try({
         try: () =>
@@ -448,6 +506,30 @@ const invalidateTigerBeetleClient = (
     )
     .pipe(Effect.asVoid)
 
+const unrecoverableClientErrorPattern = /client was (?:closed|evicted)/i
+
+export const isUnrecoverableTigerBeetleClientError = (cause: unknown): boolean => {
+  if (cause instanceof RequestError) {
+    return cause.code !== ErrorCodes.ERR_TOO_MUCH_DATA
+  }
+  if (cause instanceof Error) {
+    const code = (cause as { readonly code?: unknown }).code
+    if (
+      code === ErrorCodes.ERR_CLIENT_CLOSED ||
+      code === ErrorCodes.ERR_CLIENT_EVICTED ||
+      code === ErrorCodes.ERR_CLIENT_RELEASE_TOO_LOW ||
+      code === ErrorCodes.ERR_CLIENT_RELEASE_TOO_HIGH
+    ) {
+      return true
+    }
+    if (code === ErrorCodes.ERR_TOO_MUCH_DATA) {
+      return false
+    }
+    return unrecoverableClientErrorPattern.test(cause.message)
+  }
+  return false
+}
+
 const tigerBeetleRequest = <A>(
   getClient: Effect.Effect<TigerBeetleClient, OperationalError>,
   invalidateClient: (active: TigerBeetleClient, trigger: string) => Effect.Effect<void>,
@@ -460,8 +542,13 @@ const tigerBeetleRequest = <A>(
         try: () => execute(active),
         catch: (cause) => new TigerBeetleTransportError(operation, `TigerBeetle ${operation} failed`, cause),
       }).pipe(
-        Effect.onInterrupt(() => invalidateClient(active, `interrupted:${operation}`)),
-        Effect.tapError(() => invalidateClient(active, `failed:${operation}`)),
+        // Keep the shared VSR session intact across single-request timeouts and fiber cancellation;
+        // destroy and replace only when the native client reports an unrecoverable failure.
+        Effect.tapError((error) =>
+          isUnrecoverableTigerBeetleClientError(error.cause)
+            ? invalidateClient(active, `failed:${operation}`)
+            : Effect.void,
+        ),
       ),
     ),
     withObservedStage('bayn.tigerbeetle.request', { dependency: 'tigerbeetle', operation }),
