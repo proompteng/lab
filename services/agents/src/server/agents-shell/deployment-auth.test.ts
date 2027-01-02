@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -5,14 +6,17 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
+import { Effect } from 'effect'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { parseAllDocuments } from 'yaml'
 
 import * as identity from '../../linear-mcp/identity'
 import * as kubernetes from '../kube-types'
 import { invokeAgentRunMcpTool } from '../mcp'
 import { connectProjectedMcpBridge } from '../projected-mcp-bridge'
-import { authorizeWorkloadIsolatedSubmissionRequest } from '../v1/agent-run-submit'
+import { authorizeWorkloadIsolatedSubmissionRequest, submitAgentRunEffect } from '../v1/agent-run-submit'
+import { postAgentRunsHandler } from '../v1/agent-runs'
 import { AuthVerifier } from './auth'
 import { testShellConfig } from './test-config'
 import { createAgentsShellRequestHandler } from './http'
@@ -215,4 +219,180 @@ it('submits through the signed-in MCP actor using only its rotating Deployment i
   review.audiences = [shellAudience]
   await expect(submit('science')).rejects.toThrow('invalid_token')
   await expect(authorize(new Request(gatewayUrl))).rejects.toThrow('bearer token required')
+})
+
+it('submits agy-ultra through Agents Shell with default job runtime and pinned runner image', async () => {
+  const ultraDocs = parseAllDocuments(
+    readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
+  ).map((doc) => doc.toJS() as Record<string, unknown>)
+  const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
+  const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+
+  const shellSubject = 'system:serviceaccount:agents:agents-shell'
+  const audience = 'agents.proompteng.ai/agent-run-submit'
+  const controller = (kind: string, name: string) => [
+    { apiVersion: 'apps/v1', controller: true, kind, name, uid: name },
+  ]
+  const spec = { serviceAccountName: 'agents-shell' }
+  const resources: Record<string, Record<string, unknown>> = {
+    'pod/agents-shell-pod': {
+      metadata: {
+        uid: 'shell-pod-uid',
+        labels: { 'app.kubernetes.io/name': 'agents-shell' },
+        ownerReferences: controller('ReplicaSet', 'agents-shell-rs'),
+      },
+      spec,
+      status: { phase: 'Running' },
+    },
+    'replicasets/agents-shell-rs': {
+      metadata: { uid: 'agents-shell-rs', ownerReferences: controller('Deployment', 'agents-shell') },
+    },
+    'deployment/agents-shell': { metadata: { uid: 'agents-shell' }, spec: { template: { spec } } },
+  }
+  const review = {
+    authenticated: true,
+    username: shellSubject,
+    groups: ['system:serviceaccounts:agents'],
+    audiences: [audience],
+    error: null,
+    extra: {
+      'authentication.kubernetes.io/pod-name': ['agents-shell-pod'],
+      'authentication.kubernetes.io/pod-uid': ['shell-pod-uid'],
+    },
+  }
+  const reviewToken = vi.fn(async () => review)
+  const checkResource = vi.fn(async () => true)
+  const get = vi.fn(async (kind: string, name: string, ns: string) => {
+    if (ns !== 'agents') return null
+    if (kind === kubernetes.RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
+    if (kind === kubernetes.RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+    return resources[`${kind}/${name}`] ?? null
+  })
+  const kube = {
+    ...kubernetes.createKubernetesClient(),
+    get,
+    list: vi.fn(async () => ({ items: [] })),
+    createManifest: vi.fn(),
+  } as unknown as kubernetes.KubernetesClient
+  const store = {
+    ready: Promise.resolve(),
+    close: async () => {},
+    listAgentRuns: async () => [],
+    getAgentRunByDeliveryId: async () => null,
+    getAgentRunIdempotencyKey: async () => null,
+    reserveAgentRunIdempotencyKey: async (input: { namespace: string; agentName: string; idempotencyKey: string }) => ({
+      created: true,
+      record: { ...input, agentRunName: null, agentRunUid: null, createdAt: new Date() },
+    }),
+    deleteAgentRunIdempotencyKey: async () => true,
+    assignAgentRunIdempotencyKey: async () => null,
+    createAgentRun: async () => ({ id: 'id-1' }),
+    createAuditEvent: async () => ({ id: 'audit-1' }),
+  }
+
+  const root = await mkdtemp(join(tmpdir(), 'shell-ultra-'))
+  const tokenPath = join(root, 'token')
+  vi.stubEnv('AGENTS_SUBMISSION_TOKEN_PATH', tokenPath)
+  vi.stubEnv('AGENTS_SUBMISSION_AUDIENCE', audience)
+  vi.stubEnv('MCP_DEPLOYMENT_BINDINGS', '{"agents":{"agents-shell":"agents-shell"}}')
+  onTestFinished(async () => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
+  })
+
+  const apiDeps = {
+    storeFactory: () => store as never,
+    kubeClient: kube,
+    runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+    authorizeWorkloadIsolatedSubmission: (
+      request: Request,
+      input: { namespace: string; providerName: string; kube: Pick<kubernetes.KubernetesClient, 'get'> },
+    ) =>
+      authorizeWorkloadIsolatedSubmissionRequest(request, {
+        ...input,
+        authenticator: { review: reviewToken, checkResource },
+      }),
+  }
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const request = new Request(url, init)
+    expect(request.redirect).toBe('error')
+    return postAgentRunsHandler(request, apiDeps)
+  })
+
+  const actor = { sender: 'greg', namespaces: new Set(['agents']) }
+  const invoke = (payload: Record<string, unknown>) =>
+    invokeAgentRunMcpTool(
+      'create_agent_run',
+      { deliveryId: 'ultra-shell-1', dryRun: true, payload },
+      gatewayUrl.href,
+      actor,
+    )
+
+  await writeFile(tokenPath, token('rotated-1', shellSubject))
+  const ok = await invoke({
+    namespace: 'agents',
+    agentRef: { name: 'agy-ultra' },
+    implementation: { text: 'Reply with AGY_READY.' },
+    vcsPolicy: { required: false, mode: 'none' },
+  })
+  expect(ok.structuredContent).toMatchObject({
+    ok: true,
+    result: {
+      dryRun: true,
+      providerName: 'agy-ultra',
+      resolvedWorkloadImage: 'registry.ide-newton.ts.net/lab/agents-runner:pinned',
+      resource: { spec: { runtime: { type: 'job' } } },
+    },
+  })
+  expect(reviewToken).toHaveBeenLastCalledWith(token('rotated-1', shellSubject), audience)
+
+  await expect(
+    invoke({
+      namespace: 'other',
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Reply with AGY_READY.' },
+      vcsPolicy: { mode: 'none' },
+    }),
+  ).rejects.toThrow('outside')
+
+  await expect(
+    invoke({
+      namespace: 'agents',
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Reply with AGY_READY.' },
+      vcsPolicy: { mode: 'none' },
+      workload: { image: 'alpine:3.20' },
+    }),
+  ).rejects.toThrow('pinned runner image')
+
+  review.audiences = [shellAudience]
+  await writeFile(tokenPath, token('wrong-aud', shellSubject))
+  await expect(
+    invoke({
+      namespace: 'agents',
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Reply with AGY_READY.' },
+      vcsPolicy: { mode: 'none' },
+    }),
+  ).rejects.toThrow('invalid_token')
+
+  // Verify direct submitAgentRunEffect also preserves the dependency contract used above.
+  const directCheck = await Effect.runPromise(
+    submitAgentRunEffect(
+      new Request('http://agents.local/v1/agent-runs?dryRun=true', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'idempotency-key': 'direct-unauth' },
+        body: JSON.stringify({
+          namespace: 'agents',
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'job' },
+          implementation: { text: 'Reply with AGY_READY.' },
+        }),
+      }),
+      apiDeps,
+    ).pipe(Effect.result),
+  )
+  expect(directCheck._tag).toBe('Failure')
+  expect(send).toHaveBeenCalled()
 })
