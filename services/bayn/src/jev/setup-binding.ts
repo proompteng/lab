@@ -11,6 +11,10 @@ import {
   lookupSetupByTag,
   requireSetupByTag,
 } from './serving-policy'
+import {
+  lookupVerifiedSetupBuilderRevisionForSetup,
+  verifiedSetupBuilderRevisionForSetup,
+} from './setups/builder-identity'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 export const JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION = 'bayn.jev-setup-proposal-binding.v1' as const
@@ -129,7 +133,7 @@ export const makeJevSetupProposalBinding = (
     setupFamily: setup.ref.family,
     setupVersion: setup.ref.version,
     setupVersionHash: setup.ref.versionHash,
-    builderRevision: setup.ref.behaviorHash,
+    builderRevision: verifiedSetupBuilderRevisionForSetup(setup),
     compiledServingPolicyHash: policy.policyVersionHash,
     servingPolicyHash: servingPolicyHashForCompiledPolicy(policy),
     protocolHash: input.protocolHash,
@@ -158,6 +162,7 @@ export const bindSetupProposalToBatchRequest = (
   })
 
 export interface SetupProposalExpectation {
+  readonly builderRevision?: string
   readonly compiledServingPolicyHash?: string
   readonly servingPolicyHash?: string
   readonly protocolHash?: string
@@ -194,14 +199,25 @@ export const verifyJevSetupProposalBinding = (
       }),
     )
   }
-  const ref = resolved.success.ref
+  const setup = resolved.success
+  const ref = setup.ref
+  const expectedBuilderRevision = lookupVerifiedSetupBuilderRevisionForSetup(setup)
+  if (Result.isFailure(expectedBuilderRevision)) {
+    return Result.fail(
+      new JevContractError({
+        message: `Setup builder revision verification failed for ${ref.setupId}`,
+        cause: expectedBuilderRevision.failure,
+      }),
+    )
+  }
   if (
     binding.schemaVersion !== JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION ||
     binding.setupId !== ref.setupId ||
     binding.setupFamily !== ref.family ||
     binding.setupVersion !== ref.version ||
     binding.setupVersionHash !== ref.versionHash ||
-    binding.builderRevision !== ref.behaviorHash ||
+    binding.builderRevision !== expectedBuilderRevision.success ||
+    (expected.builderRevision !== undefined && expected.builderRevision !== expectedBuilderRevision.success) ||
     binding.compiledServingPolicyHash !== (expected.compiledServingPolicyHash ?? policy.policyVersionHash) ||
     binding.servingPolicyHash !== (expected.servingPolicyHash ?? servingPolicyHashForCompiledPolicy(policy))
   ) {

@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { Result } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '@/src/contracts'
 import { makeBuildContractRiskPolicy } from '@/src/execution/risk-policy'
 import { canonicalHashV1Result } from '@/src/hash'
 import { activeStrategyBehaviorHash, activeStrategyName, loadActiveStrategyProtocol } from '@/src/strategy'
+import { verifyAllSetupBuilderCommitments } from '@/tools/jev/setup-builder-source'
 
 const identity = Result.getOrThrow(
   Result.gen(function* () {
@@ -32,3 +34,4 @@ for (const [name, actual] of Object.entries(identity)) {
   if (values.length !== 1 || values[0]?.[1] !== actual)
     throw new Error(`Bayn image ${name} does not match production source: expected ${actual}`)
 }
+verifyAllSetupBuilderCommitments(resolve(import.meta.dir, '../../../..'))

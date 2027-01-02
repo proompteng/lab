@@ -6,6 +6,9 @@ import { JevCompilerDependencyReceiptSchema } from '../jev/instruction-variant'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { JevProtocolSchema } from '../jev/protocol'
+import { usesSetupPolicyBinding } from '../jev/protocol-features'
+import { incumbentJevServingPolicy } from '../jev/serving-policy'
+import { verifySetupBuilderIdentityManifest } from '../jev/setups/builder-identity'
 import { RepeatedMomentumPolicySchema } from '../strategy/repeated-momentum/policy'
 import { EntryAblationPolicySchema } from '../jev/entry-ablation-policy'
 import { makeStrategyProtocolHashResult } from '../contracts'
@@ -136,13 +139,17 @@ export const bindReplayImagePolicy = (
   policy: Policy,
 ) =>
   Result.gen(function* () {
-    if (dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v6') {
+    if (
+      dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v6' ||
+      dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v7'
+    ) {
+      const receiptLabel = dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v7' ? 'v7' : 'v6'
       if (
         Object.keys(dependencies.files).length === 0 ||
         Object.keys(dependencies.controlFiles).length === 0 ||
         Object.keys(dependencies.compilerFiles).length === 0
       ) {
-        return yield* Result.fail(failure('Compiler dependency receipt v6 requires non-empty file maps'))
+        return yield* Result.fail(failure(`Compiler dependency receipt ${receiptLabel} requires non-empty file maps`))
       }
       const root = yield* validateResearchStrategyBinding(dependencies.applicationStrategyBinding)
       const entries = yield* Result.all(dependencies.compiledReplayStrategies.map(validateResearchStrategyBinding))
@@ -159,7 +166,7 @@ export const bindReplayImagePolicy = (
         !entryHashes.includes(rootHash)
       ) {
         return yield* Result.fail(
-          failure('Compiled replay v6 manifest has invalid root membership or duplicate identities'),
+          failure(`Compiled replay ${receiptLabel} manifest has invalid root membership or duplicate identities`),
         )
       }
       const explicit =
@@ -199,8 +206,27 @@ export const bindReplayImagePolicy = (
         selected.protocolHash !== policy.protocolHash
       ) {
         return yield* Result.fail(
-          failure('Compiled replay v6 manifest differs from the image root or registered complete policy'),
+          failure(`Compiled replay ${receiptLabel} manifest differs from the image root or registered complete policy`),
         )
+      }
+      if (dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v7') {
+        const requiredSetupIds =
+          root.engine === ResearchStrategyEngine.Jev && usesSetupPolicyBinding(root.parameters)
+            ? incumbentJevServingPolicy.orderedSetups.map((setup) => setup.ref.setupId)
+            : undefined
+        const verifiedBuilders = yield* verifySetupBuilderIdentityManifest(
+          dependencies.setupBuilderIdentity,
+          requiredSetupIds,
+        ).pipe(
+          Result.mapError((cause) =>
+            failure('Compiled replay v7 setup builder identity manifest failed verification', cause),
+          ),
+        )
+        if (labels['proompteng.ai/bayn.setup-builder-identity-hash'] !== verifiedBuilders.identityHash) {
+          return yield* Result.fail(
+            failure('Image setup builder identity label differs from compiled replay v7 manifest'),
+          )
+        }
       }
       return
     }

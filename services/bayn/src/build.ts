@@ -16,6 +16,10 @@ declare const __BAYN_BUILD_STRATEGY_PARAMETER_HASH__: string
 declare const __BAYN_BUILD_STRATEGY_NAME__: string
 declare const __BAYN_BUILD_STRATEGY_PROTOCOL_HASH__: string
 declare const __BAYN_BUILD_EXECUTION_RISK_POLICY_HASH__: string
+declare const __BAYN_BUILD_SETUP_BUILDER_IDENTITY_HASH__: string
+declare const __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_DIRECTIONAL__: string
+declare const __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_PAIR__: string
+declare const __BAYN_BUILD_SETUP_BUILDER_REVISION_ROLLING__: string
 
 export const ExecutionBuildSchema = Schema.Struct({
   sourceRevision: SourceRevision,
@@ -39,6 +43,19 @@ export const EmbeddedRuntimeIdentitySchema = Schema.Struct({
 })
 export type EmbeddedRuntimeIdentity = typeof EmbeddedRuntimeIdentitySchema.Type
 
+export const EmbeddedSetupBuilderRevisionsSchema = Schema.Struct({
+  'xenon-opening-directional': Sha256,
+  'xenon-opening-pair': Sha256,
+  'xenon-rolling': Sha256,
+})
+export type EmbeddedSetupBuilderRevisions = typeof EmbeddedSetupBuilderRevisionsSchema.Type
+
+export const EmbeddedSetupBuilderIdentitySchema = Schema.Struct({
+  setupBuilderIdentityHash: Sha256,
+  setupBuilderRevisions: EmbeddedSetupBuilderRevisionsSchema,
+})
+export type EmbeddedSetupBuilderIdentity = typeof EmbeddedSetupBuilderIdentitySchema.Type
+
 const sourceRevision =
   typeof __BAYN_BUILD_SOURCE_REVISION__ === 'undefined' ? undefined : __BAYN_BUILD_SOURCE_REVISION__
 const imageRepository =
@@ -54,6 +71,22 @@ const executionRiskPolicyHash =
   typeof __BAYN_BUILD_EXECUTION_RISK_POLICY_HASH__ === 'undefined'
     ? undefined
     : __BAYN_BUILD_EXECUTION_RISK_POLICY_HASH__
+const setupBuilderIdentityHash =
+  typeof __BAYN_BUILD_SETUP_BUILDER_IDENTITY_HASH__ === 'undefined'
+    ? undefined
+    : __BAYN_BUILD_SETUP_BUILDER_IDENTITY_HASH__
+const setupBuilderRevisionOpeningDirectional =
+  typeof __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_DIRECTIONAL__ === 'undefined'
+    ? undefined
+    : __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_DIRECTIONAL__
+const setupBuilderRevisionOpeningPair =
+  typeof __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_PAIR__ === 'undefined'
+    ? undefined
+    : __BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_PAIR__
+const setupBuilderRevisionRolling =
+  typeof __BAYN_BUILD_SETUP_BUILDER_REVISION_ROLLING__ === 'undefined'
+    ? undefined
+    : __BAYN_BUILD_SETUP_BUILDER_REVISION_ROLLING__
 
 const hasNoEmbeddedMetadata =
   sourceRevision === undefined &&
@@ -79,6 +112,23 @@ export const embeddedRuntimeIdentity: EmbeddedRuntimeIdentity | undefined = hasN
       strategyName: strategyName ?? 'incomplete',
       strategyProtocolHash: strategyProtocolHash ?? 'incomplete',
       executionRiskPolicyHash: executionRiskPolicyHash ?? 'incomplete',
+    }
+
+const hasNoEmbeddedSetupBuilderIdentity =
+  setupBuilderIdentityHash === undefined &&
+  setupBuilderRevisionOpeningDirectional === undefined &&
+  setupBuilderRevisionOpeningPair === undefined &&
+  setupBuilderRevisionRolling === undefined
+
+export const embeddedSetupBuilderIdentity: EmbeddedSetupBuilderIdentity | undefined = hasNoEmbeddedSetupBuilderIdentity
+  ? undefined
+  : {
+      setupBuilderIdentityHash: setupBuilderIdentityHash ?? 'incomplete',
+      setupBuilderRevisions: {
+        'xenon-opening-directional': setupBuilderRevisionOpeningDirectional ?? 'incomplete',
+        'xenon-opening-pair': setupBuilderRevisionOpeningPair ?? 'incomplete',
+        'xenon-rolling': setupBuilderRevisionRolling ?? 'incomplete',
+      },
     }
 
 export const verifyParameterHash = (
@@ -148,5 +198,35 @@ export const verifyExecutionRiskPolicyHash = (
           component: 'config',
           operation: 'provenance',
           message: 'compiled execution risk policy does not match build metadata',
+        }),
+      )
+
+export const verifySetupBuilderIdentityHash = (
+  identity: EmbeddedSetupBuilderIdentity,
+  actualIdentityHash: string,
+): Effect.Effect<void, OperationalError> =>
+  identity.setupBuilderIdentityHash === actualIdentityHash
+    ? Effect.void
+    : Effect.fail(
+        operationalError({
+          component: 'config',
+          operation: 'provenance',
+          message: 'compiled setup builder identity does not match build metadata',
+        }),
+      )
+
+export const verifySetupBuilderRevisions = (
+  identity: EmbeddedSetupBuilderIdentity,
+  actualRevisions: EmbeddedSetupBuilderRevisions,
+): Effect.Effect<void, OperationalError> =>
+  identity.setupBuilderRevisions['xenon-opening-directional'] === actualRevisions['xenon-opening-directional'] &&
+  identity.setupBuilderRevisions['xenon-opening-pair'] === actualRevisions['xenon-opening-pair'] &&
+  identity.setupBuilderRevisions['xenon-rolling'] === actualRevisions['xenon-rolling']
+    ? Effect.void
+    : Effect.fail(
+        operationalError({
+          component: 'config',
+          operation: 'provenance',
+          message: 'compiled setup builder revisions do not match build metadata',
         }),
       )

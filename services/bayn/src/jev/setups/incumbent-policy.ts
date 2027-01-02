@@ -16,6 +16,7 @@ import { v60XenonAdmissionPolicy } from '../v47-equity-policy'
 import type { XenonSessionWindow } from '../v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES } from '../v59-xenon-prompt'
 import { isPaperXenonV60OrNewerProtocol } from '../xenon-rolling-flags'
+import { incumbentSetupBuilderIdentity } from './builder-identity'
 import {
   INCUMBENT_SETUP_IDS,
   OPENING_DIRECTIONAL_LEGS,
@@ -248,6 +249,7 @@ export const openingDirectionalSetupSpec: IncumbentXenonSetupSpec = Object.freez
       parameterHash: openingDirectionalParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.openingDirectional),
   priority: 300,
   schedule: OPENING_DIRECTIONAL_SCHEDULE,
   inputs: Object.freeze({
@@ -284,6 +286,7 @@ export const openingPairSetupSpec: IncumbentXenonSetupSpec = Object.freeze<Incum
       parameterHash: openingPairParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.openingPair),
   priority: 200,
   schedule: OPENING_PAIR_SCHEDULE,
   inputs: Object.freeze({
@@ -320,6 +323,7 @@ export const rollingSetupSpec: IncumbentXenonSetupSpec = Object.freeze<Incumbent
       parameterHash: rollingParamHash,
     }),
   }),
+  builderIdentity: incumbentSetupBuilderIdentity(INCUMBENT_SETUP_IDS.rolling),
   priority: 100,
   schedule: ROLLING_SCHEDULE,
   inputs: Object.freeze({

@@ -4,11 +4,15 @@ import { Effect, Schema } from 'effect'
 import {
   embeddedBuildMetadata,
   embeddedRuntimeIdentity,
+  embeddedSetupBuilderIdentity,
   EmbeddedBuildMetadataSchema,
   EmbeddedRuntimeIdentitySchema,
+  EmbeddedSetupBuilderIdentitySchema,
   verifyBehaviorHash,
   verifyExecutionRiskPolicyHash,
   verifyParameterHash,
+  verifySetupBuilderIdentityHash,
+  verifySetupBuilderRevisions,
   verifyStrategyName,
   verifyStrategyProtocolHash,
 } from './build'
@@ -16,6 +20,10 @@ import { makeStrategyProtocolHashResult } from './contracts'
 import { operationalError } from './errors'
 import { canonicalHashV1Result } from './hash'
 import { makeBuildContractRiskPolicy } from './execution/risk-policy'
+import {
+  committedIncumbentSetupBuilderRevisions,
+  incumbentSetupBuilderIdentityHash,
+} from './jev/setups/builder-identity'
 import { strictParseOptions } from './schemas'
 import { activeStrategyBehaviorHash, activeStrategyName, loadActiveStrategyProtocol } from './strategy'
 
@@ -42,6 +50,19 @@ const program = Effect.gen(function* () {
         component: 'config',
         operation: 'provenance',
         message: 'production image is missing complete runtime identity',
+        cause,
+      }),
+    ),
+  )
+  const setupBuilderIdentity = yield* Schema.decodeUnknownEffect(
+    EmbeddedSetupBuilderIdentitySchema,
+    strictParseOptions,
+  )(embeddedSetupBuilderIdentity).pipe(
+    Effect.mapError((cause) =>
+      operationalError({
+        component: 'config',
+        operation: 'provenance',
+        message: 'production image is missing complete setup builder identity',
         cause,
       }),
     ),
@@ -100,6 +121,8 @@ const program = Effect.gen(function* () {
     verifyStrategyName(runtimeIdentity, activeStrategyName),
     verifyStrategyProtocolHash(runtimeIdentity, protocolHash),
     verifyExecutionRiskPolicyHash(runtimeIdentity, riskPolicyHash),
+    verifySetupBuilderIdentityHash(setupBuilderIdentity, incumbentSetupBuilderIdentityHash),
+    verifySetupBuilderRevisions(setupBuilderIdentity, committedIncumbentSetupBuilderRevisions),
   ])
 })
 
