@@ -3,6 +3,7 @@ package ai.proompteng.dorvud.webull
 import ai.proompteng.dorvud.platform.WEBULL_BARS_PATH
 import ai.proompteng.dorvud.platform.WEBULL_INSTRUMENTS_PATH
 import ai.proompteng.dorvud.platform.WebullSource
+import ai.proompteng.dorvud.platform.decodeWebullCapture
 import ai.proompteng.dorvud.platform.webullCapture
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -11,6 +12,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.apache.kafka.clients.producer.Callback
 import org.apache.kafka.clients.producer.MockProducer
 import org.apache.kafka.clients.producer.ProducerRecord
@@ -20,11 +25,14 @@ import java.io.ByteArrayOutputStream
 import java.time.Instant
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class WebullPublisherTest {
   private fun pbVarint(
@@ -291,27 +299,462 @@ class WebullPublisherTest {
       val progress = WebullProgress()
       val rawTopic = "dorvud.webull.raw.v1"
       val priorityTopic = "dorvud.webull.priority.v1"
-      val input = WebullPublisher(rawTopic, producer, progress, priorityTopic, setOf("AAPL"))
+      val input =
+        WebullPublisher(
+          topic = rawTopic,
+          producer = producer,
+          progress = progress,
+          priorityTopic = priorityTopic,
+          prioritySymbols = setOf("AAPL"),
+          retryDelayMs = 50L,
+        )
       val publisher = launch { input.publish() }
       try {
         input.enqueue(mqttTickCapture("AAPL"))
         withTimeout(5_000) { while (producer.history().size < 2) delay(10) }
         // Raw topic succeeds, priority topic fails once then succeeds on retry.
         producer.completeNext()
+        withTimeout(5_000) { while (progress.acknowledged.get() != 1L) delay(10) }
+        assertEquals(0L, progress.priorityAcknowledged.get())
         producer.errorNext(IllegalStateException("priority partition unavailable"))
-        withTimeout(7_000) { while (producer.history().size < 3) delay(10) }
+        withTimeout(5_000) { while (producer.history().size < 3) delay(10) }
         assertEquals(1, producer.history().count { it.topic() == rawTopic })
         assertEquals(2, producer.history().count { it.topic() == priorityTopic })
-        assertEquals(0L, progress.acknowledged.get())
+        assertEquals(1L, progress.acknowledged.get())
+        assertEquals(0L, progress.priorityAcknowledged.get())
         producer.completeNext()
         input.close()
         withTimeout(5_000) { publisher.join() }
         assertEquals(1L, progress.acknowledged.get())
-        assertEquals(1L, progress.kafkaFailures.get())
+        assertEquals(1L, progress.priorityAcknowledged.get())
+        assertEquals(0L, progress.kafkaFailures.get())
+        assertEquals(1L, progress.priorityKafkaFailures.get())
       } finally {
         input.close()
         publisher.cancelAndJoin()
         producer.close()
+      }
+    }
+
+  private fun malformedMqttTickCapture(symbol: String) =
+    webullCapture(
+      WebullSource.Mqtt(UUID.randomUUID().toString(), "tick"),
+      ByteArrayOutputStream()
+        .apply {
+          val basic =
+            ByteArrayOutputStream()
+              .apply {
+                write(pbString(1, symbol))
+                write(pbString(2, "inst-$symbol"))
+                write(pbString(3, "1793610298520"))
+                write(pbString(4, "RTH"))
+              }.toByteArray()
+          write(pbBytes(1, basic))
+          // Missing trade clock (field 2) and invalid decimal price (field 3).
+          write(pbString(3, "not-a-decimal"))
+          write(pbString(4, "25"))
+        }.toByteArray(),
+    )
+
+  private fun malformedMqttQuoteCapture(symbol: String) =
+    webullCapture(
+      WebullSource.Mqtt(UUID.randomUUID().toString(), "quote"),
+      ByteArrayOutputStream()
+        .apply {
+          val basic =
+            ByteArrayOutputStream()
+              .apply {
+                write(pbString(1, symbol))
+                write(pbString(2, "inst-$symbol"))
+                write(pbString(3, "1793610298520"))
+                write(pbString(4, "RTH"))
+              }.toByteArray()
+          write(pbBytes(1, basic))
+          val badLevel =
+            ByteArrayOutputStream()
+              .apply {
+                write(pbString(1, "invalid"))
+                write(pbString(2, "10"))
+              }.toByteArray()
+          write(pbBytes(2, badLevel))
+        }.toByteArray(),
+    )
+
+  private fun malformedBarBatchCapture(symbols: List<String>) =
+    webullCapture(
+      WebullSource.Http(
+        endpoint = WEBULL_BARS_PATH,
+        requestedSymbols = symbols,
+        requestBody = """{"bad":true}""",
+      ),
+      """{"result":[]}""".toByteArray(),
+    )
+
+  private fun parseGapJson(record: ProducerRecord<String, String>) =
+    Json.parseToJsonElement(decodeWebullCapture(record.value()).bytes().decodeToString()).jsonObject
+
+  @Test
+  fun `stalled priority topic keeps raw ingestion independent and emits ordered overflow gaps on recovery`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val rawTopic = "dorvud.webull.raw.v1"
+      val priorityTopic = "dorvud.webull.priority.v1"
+      val input =
+        WebullPublisher(
+          topic = rawTopic,
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = priorityTopic,
+          prioritySymbols = setOf("AAPL", "SPY"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 3,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        // First priority capture stalls on priorityProducer while >17 captures flow through raw.
+        val firstTick = mqttTickCapture("AAPL")
+        val queuedTick = mqttTickCapture("SPY")
+        val queuedBar = barBatchCapture(listOf("AAPL"))
+        val queuedMqtt2 = mqttTickCapture("AAPL")
+        input.enqueue(firstTick)
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+
+        input.enqueue(queuedTick)
+        input.enqueue(queuedBar)
+        input.enqueue(queuedMqtt2)
+
+        // Overflow priority queue with mixed MQTT ticks, bar batches, and raw-only records.
+        repeat(10) {
+          input.enqueue(mqttTickCapture("AAPL"))
+          input.enqueue(barBatchCapture(listOf("SPY")))
+          input.enqueue(mqttTickCapture("ZZZZ"))
+        }
+
+        // All 34 raw captures complete and acknowledge immediately despite stalled priority topic.
+        withTimeout(5_000) { while (progress.acknowledged.get() < 34L) delay(10) }
+        assertEquals(34, rawProducer.history().size)
+        assertEquals(1, priorityProducer.history().size)
+        assertEquals(20L, progress.priorityDropped.get())
+        assertEquals(0L, progress.priorityAcknowledged.get())
+
+        // Recover priority topic: drain existing items + synthetic overflow gaps.
+        val expectedPreOverflowIds = listOf(firstTick, queuedTick, queuedBar, queuedMqtt2).map { it.captureId }
+        val deliveredAfterRecovery = mutableListOf<ProducerRecord<String, String>>()
+        priorityProducer.completeNext()
+        withTimeout(5_000) { while (progress.priorityAcknowledged.get() < 1L) delay(10) }
+
+        // Drain the 3 pre-overflow items plus both synthetic overflow gaps (bars=10, mqtt=10).
+        while (progress.priorityAcknowledged.get() < 6L) {
+          val expectedAck = progress.priorityAcknowledged.get() + 1L
+          withTimeout(5_000) { while (priorityProducer.history().size < expectedAck.toInt()) delay(10) }
+          priorityProducer.completeNext()
+          withTimeout(5_000) { while (progress.priorityAcknowledged.get() < expectedAck) delay(10) }
+        }
+
+        // Post-recovery capture follows strictly after the synthetic overflow gaps.
+        val recoveryTick = mqttTickCapture("AAPL")
+        input.enqueue(recoveryTick)
+        withTimeout(5_000) { while (priorityProducer.history().size < 7) delay(10) }
+        priorityProducer.completeNext()
+
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        deliveredAfterRecovery += priorityProducer.history()
+        assertEquals(7, deliveredAfterRecovery.size)
+        assertEquals(
+          expectedPreOverflowIds,
+          deliveredAfterRecovery.take(4).map { decodeWebullCapture(it.value()).captureId },
+        )
+        val barsGap = parseGapJson(deliveredAfterRecovery[4])
+        val mqttGap = parseGapJson(deliveredAfterRecovery[5])
+        assertEquals("control", deliveredAfterRecovery[4].key())
+        assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
+        assertEquals("priority_topic", barsGap["scope"]?.jsonPrimitive?.content)
+        assertEquals(10L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals("control", deliveredAfterRecovery[5].key())
+        assertEquals("mqtt", mqttGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", mqttGap["reason"]?.jsonPrimitive?.content)
+        assertEquals("priority_topic", mqttGap["scope"]?.jsonPrimitive?.content)
+        assertEquals(10L, mqttGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(recoveryTick.captureId, decodeWebullCapture(deliveredAfterRecovery[6].value()).captureId)
+        assertEquals(2L, progress.priorityOverflowGaps.get())
+        assertEquals(7L, progress.priorityAcknowledged.get())
+        assertEquals(35L, progress.acknowledged.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `blocking priority producer send does not stall raw publication loop`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityEntered = CountDownLatch(1)
+      val releasePriority = CountDownLatch(1)
+      val priorityProducer =
+        object : MockProducer<String, String>(true, null, StringSerializer(), StringSerializer()) {
+          override fun send(
+            record: ProducerRecord<String, String>,
+            callback: Callback,
+          ): Future<RecordMetadata> {
+            priorityEntered.countDown()
+            releasePriority.await(5, TimeUnit.SECONDS)
+            return super.send(record, callback)
+          }
+        }
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 8,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        repeat(25) { input.enqueue(mqttTickCapture("AAPL")) }
+        assertTrue(priorityEntered.await(5, TimeUnit.SECONDS))
+        // All 25 raw captures complete and ack while priorityProducer.send() is still blocked.
+        withTimeout(5_000) { while (progress.acknowledged.get() < 25L) delay(10) }
+        assertEquals(25, rawProducer.history().size)
+        assertEquals(0L, progress.priorityAcknowledged.get())
+
+        releasePriority.countDown()
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+        assertEquals(25L, progress.acknowledged.get())
+        assertTrue(progress.priorityAcknowledged.get() + progress.priorityDropped.get() >= 25L)
+      } finally {
+        releasePriority.countDown()
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `priority retry preserves strict FIFO ordering for subsequent records and gaps`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL"),
+          priorityProducer = priorityProducer,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        val tick1 = mqttTickCapture("AAPL")
+        val tick2 = mqttTickCapture("AAPL")
+        val gap = webullCapture(WebullSource.Collector("gap"), """{"channel":"mqtt","reason":"reset"}""".toByteArray())
+        input.enqueue(tick1)
+        input.enqueue(tick2)
+        input.enqueue(gap)
+
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        assertEquals(1, priorityProducer.history().size)
+        priorityProducer.errorNext(IllegalStateException("temporary failure"))
+        withTimeout(5_000) { while (priorityProducer.history().size < 2) delay(10) }
+        // Tick 2 and gap must not overtake tick 1 retry.
+        assertEquals(2, priorityProducer.history().size)
+        assertEquals(
+          listOf(tick1.captureId, tick1.captureId),
+          priorityProducer.history().map { decodeWebullCapture(it.value()).captureId },
+        )
+        priorityProducer.completeNext()
+
+        withTimeout(5_000) { while (priorityProducer.history().size < 3) delay(10) }
+        priorityProducer.completeNext()
+        withTimeout(5_000) { while (priorityProducer.history().size < 4) delay(10) }
+        priorityProducer.completeNext()
+
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        assertEquals(
+          listOf(tick1.captureId, tick1.captureId, tick2.captureId, gap.captureId),
+          priorityProducer.history().map { decodeWebullCapture(it.value()).captureId },
+        )
+        assertEquals(3L, progress.priorityAcknowledged.get())
+        assertEquals(1L, progress.priorityKafkaFailures.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `malformed captures retain fail-closed signaling on priority stream while provably non-priority malformed captures are omitted`() =
+    runBlocking {
+      val producer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val rawTopic = "dorvud.webull.raw.v1"
+      val priorityTopic = "dorvud.webull.priority.v1"
+      val input = WebullPublisher(rawTopic, producer, progress, priorityTopic, setOf("AAPL", "SPY"))
+      val publisher = launch { input.publish() }
+      try {
+        val malformedPriorityTick = malformedMqttTickCapture("AAPL")
+        val malformedPriorityQuote = malformedMqttQuoteCapture("SPY")
+        val malformedNonPriorityTick = malformedMqttTickCapture("ZZZZ")
+        val corruptMqttTick = webullCapture(WebullSource.Mqtt(UUID.randomUUID().toString(), "tick"), byteArrayOf(0x12, 0x05, 0x01))
+        val malformedPriorityBars = malformedBarBatchCapture(listOf("ZZZZ", "AAPL"))
+        val malformedEmptyBars = malformedBarBatchCapture(emptyList())
+        val malformedNonPriorityBars = malformedBarBatchCapture(listOf("ZZZZ", "YYYY"))
+        val malformedGapNoChannel = webullCapture(WebullSource.Collector("gap"), """{"reason":"unknown"}""".toByteArray())
+        val malformedGapBadSymbols = webullCapture(WebullSource.Collector("gap"), """{"channel":"bars","symbols":[123]}""".toByteArray())
+        val validNonPriorityGap = webullCapture(WebullSource.Collector("gap"), """{"channel":"bars","symbols":["ZZZZ"]}""".toByteArray())
+
+        val all =
+          listOf(
+            malformedPriorityTick,
+            malformedPriorityQuote,
+            malformedNonPriorityTick,
+            corruptMqttTick,
+            malformedPriorityBars,
+            malformedEmptyBars,
+            malformedNonPriorityBars,
+            malformedGapNoChannel,
+            malformedGapBadSymbols,
+            validNonPriorityGap,
+          )
+        all.forEach { input.enqueue(it) }
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        val rawRecords = producer.history().filter { it.topic() == rawTopic }
+        val priorityRecords = producer.history().filter { it.topic() == priorityTopic }
+        assertEquals(all.size, rawRecords.size)
+        assertEquals(
+          listOf(
+            malformedPriorityTick.captureId to "AAPL",
+            malformedPriorityQuote.captureId to "SPY",
+            corruptMqttTick.captureId to "control",
+            malformedPriorityBars.captureId to "AAPL",
+            malformedEmptyBars.captureId to "control",
+            malformedGapNoChannel.captureId to "control",
+            malformedGapBadSymbols.captureId to "control",
+          ),
+          priorityRecords.map { decodeWebullCapture(it.value()).captureId to it.key() },
+        )
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        producer.close()
+      }
+    }
+
+  @Test
+  fun `dropping a malformed gap during priority overflow emits synthetic gaps for both channels on recovery`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 2,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        val inFlight = mqttTickCapture("AAPL")
+        val q1 = mqttTickCapture("AAPL")
+        val q2 = mqttTickCapture("AAPL")
+        val malformedGap = webullCapture(WebullSource.Collector("gap"), """{"reason":"corrupt_gap"}""".toByteArray())
+        input.enqueue(inFlight)
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        input.enqueue(q1)
+        input.enqueue(q2)
+        // Queue is full; dropping this malformed gap must record loss for both bars and mqtt.
+        input.enqueue(malformedGap)
+
+        withTimeout(5_000) { while (progress.acknowledged.get() < 4L) delay(10) }
+        assertEquals(1L, progress.priorityDropped.get())
+
+        // Complete inFlight, q1, q2, then both synthetic overflow gaps.
+        repeat(5) { idx ->
+          withTimeout(5_000) { while (priorityProducer.history().size < idx + 1) delay(10) }
+          priorityProducer.completeNext()
+        }
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        val history = priorityProducer.history()
+        assertEquals(5, history.size)
+        val barsGap = parseGapJson(history[3])
+        val mqttGap = parseGapJson(history[4])
+        assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(1L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals("mqtt", mqttGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", mqttGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(1L, mqttGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(2L, progress.priorityOverflowGaps.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `shutdown drains raw captures and exits within timeout when priority topic is stalled`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 4,
+          retryDelayMs = 50L,
+          priorityShutdownDrainTimeoutMs = 150L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        repeat(3) { input.enqueue(mqttTickCapture("AAPL")) }
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        input.close()
+        withTimeout(2_000) { publisher.join() }
+        assertEquals(3L, progress.acknowledged.get())
+        assertEquals(0L, progress.priorityAcknowledged.get())
+        assertEquals(3L, progress.priorityDropped.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
       }
     }
 }

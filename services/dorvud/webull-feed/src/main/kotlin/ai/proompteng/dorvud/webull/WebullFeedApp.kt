@@ -196,7 +196,25 @@ private suspend fun runWebullFeed(
     // Input cancellation must not cancel Kafka delivery of captures already accepted into the queue.
     val publisherOwner = Job()
     val producer = buildProducer(kafka)
-    val capturePublisher = WebullPublisher(topic, producer, progress, priorityTopic, prioritySymbols.toSet())
+    val resolvedPriorityTopic = priorityTopic?.takeIf { it.isNotBlank() && it != topic }
+    val priorityProducer =
+      try {
+        resolvedPriorityTopic?.let {
+          buildProducer(kafka.copy(clientId = "${kafka.clientId}-priority", lingerMs = 0))
+        }
+      } catch (failure: Throwable) {
+        runCatching { producer.close(java.time.Duration.ofSeconds(2)) }
+        throw failure
+      }
+    val capturePublisher =
+      WebullPublisher(
+        topic = topic,
+        producer = producer,
+        progress = progress,
+        priorityTopic = resolvedPriorityTopic,
+        prioritySymbols = prioritySymbols.toSet(),
+        priorityProducer = priorityProducer ?: producer,
+      )
 
     suspend fun control(
       operation: String,
@@ -453,7 +471,8 @@ private suspend fun runWebullFeed(
         publisherOwner.cancel()
         publisher.cancelAndJoin()
         server.stop(500, 2_000)
-        producer.close(java.time.Duration.ofSeconds(5))
+        runCatching { producer.close(java.time.Duration.ofSeconds(4)) }
+        priorityProducer?.let { runCatching { it.close(java.time.Duration.ofSeconds(2)) } }
       }
     }
   }

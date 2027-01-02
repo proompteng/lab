@@ -1000,3 +1000,163 @@ test('accepts non-default priority topic name across streaming snapshots and col
   const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
   expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
 })
+
+test('priority topic preserves fail-closed rejection for malformed MQTT captures and synthetic overflow gaps', () => {
+  const priorityTopic = 'dorvud.webull.priority.v1'
+  const priorityUniverse = { ...source, topics: { ...source.topics, webullBars: priorityTopic } }
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+  const sessionId = '11111111-1111-4111-8111-111111111111'
+
+  const makeRawMqttEnvelope = (offset: string, payload: Buffer, receivedAtMs: number) => ({
+    topic: priorityTopic,
+    partition: 0,
+    offset,
+    timestampMs: receivedAtMs,
+    value: JSON.stringify({
+      version: 1,
+      provider: 'webull',
+      feed: 'nasdaq_basic',
+      captureId: `ae8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+      receivedAt: new Date(receivedAtMs).toISOString(),
+      source: { type: 'mqtt', sessionId, topic: 'tick' },
+      payloadBase64: payload.toString('base64'),
+      payloadSha256: createHash('sha256').update(payload).digest('hex'),
+    }),
+  })
+
+  const makeOverflowGap = (offset: string, channel: 'mqtt' | 'bars', receivedAtMs: number) => {
+    const body = Buffer.from(
+      JSON.stringify({
+        channel,
+        reason: 'priority_buffer_overflow',
+        scope: 'priority_topic',
+        droppedCaptures: 10,
+      }),
+    )
+    return {
+      topic: priorityTopic,
+      partition: 0,
+      offset,
+      timestampMs: receivedAtMs,
+      value: JSON.stringify({
+        version: 1,
+        provider: 'webull',
+        feed: 'nasdaq_basic',
+        captureId: `be8cfeb4-538f-42bd-b2bf-${offset.padStart(12, '0')}`,
+        receivedAt: new Date(receivedAtMs).toISOString(),
+        source: { type: 'collector', operation: 'gap' },
+        payloadBase64: body.toString('base64'),
+        payloadSha256: createHash('sha256').update(body).digest('hex'),
+      }),
+    }
+  }
+
+  let state = emptyStreamingProjection('priority-test', undefined, priorityTopic)
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '0',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 2_000,
+        receivedAtMs: observedAtMs - 1_950,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_900,
+  )
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '1',
+        topic: 'tick',
+        symbol: 'SPY',
+        providerMessageAtMs: observedAtMs - 1_900,
+        receivedAtMs: observedAtMs - 1_850,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_800,
+  )
+
+  // Malformed AAPL tick (missing trade clock, valid Basic.symbol = AAPL) rejects only AAPL.
+  const malformedAaplBasic = Buffer.concat([
+    pbString(1, 'AAPL'),
+    pbString(2, 'inst-AAPL'),
+    pbString(3, String(observedAtMs - 1_700)),
+    pbString(4, 'RTH'),
+  ])
+  const malformedAaplPayload = Buffer.concat([pbBytes(1, malformedAaplBasic), pbString(3, '100.50'), pbString(4, '10')])
+  state = incorporateMarketRecord(
+    state,
+    makeRawMqttEnvelope('2', malformedAaplPayload, observedAtMs - 1_650),
+    priorityUniverse,
+    observedAtMs - 1_600,
+  )
+  expect(state.webull.mqttRejections.at(-1)?.symbols).toEqual(['AAPL'])
+  expect(selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual([
+    'SPY',
+  ])
+
+  // Corrupt MQTT tick with unreadable symbol rejects MQTT globally.
+  state = incorporateMarketRecord(
+    state,
+    makeRawMqttEnvelope('3', Buffer.from([0x12, 0x05, 0x01]), observedAtMs - 1_550),
+    priorityUniverse,
+    observedAtMs - 1_500,
+  )
+  expect(state.webull.mqttRejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullMqtt(state.webull, ['AAPL', 'SPY'], mqttQuery).ticks).toHaveLength(0)
+
+  // Synthetic priority_buffer_overflow gap rejects pre-gap observations while accepting post-gap observations.
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '4',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_400,
+        receivedAtMs: observedAtMs - 1_350,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 1_300,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makeOverflowGap('5', 'mqtt', observedAtMs - 1_200),
+    priorityUniverse,
+    observedAtMs - 1_200,
+  )
+  expect(selectWebullMqtt(state.webull, ['AAPL'], mqttQuery).ticks).toHaveLength(0)
+
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...makeMqttRecord({
+        offset: '6',
+        topic: 'tick',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_000,
+        receivedAtMs: observedAtMs - 950,
+        session: 'RTH',
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 900,
+  )
+  expect(selectWebullMqtt(state.webull, ['AAPL'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual(['AAPL'])
+})

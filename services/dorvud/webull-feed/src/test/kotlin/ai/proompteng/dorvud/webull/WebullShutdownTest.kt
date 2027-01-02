@@ -44,4 +44,47 @@ class WebullShutdownTest {
         publisherOwner.cancelAndJoin()
       }
     }
+
+  @Test
+  fun `drainWebullPublisher drains every raw capture and completes within timeout when priority producer is stalled`() =
+    runBlocking {
+      val ingress = Job()
+      val scope = CoroutineScope(coroutineContext + ingress)
+      val publisherOwner = Job()
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL"),
+          priorityProducer = priorityProducer,
+          retryDelayMs = 50L,
+          priorityShutdownDrainTimeoutMs = 150L,
+        )
+      val captures = (0 until 5).map { webullCapture(WebullSource.Collector("gap"), """{"channel":"mqtt"}""".toByteArray()) }
+      val queued = CompletableDeferred<Unit>()
+      val publisher = scope.launch(publisherOwner) { input.publish() }
+      try {
+        scope.launch {
+          captures.forEach { input.enqueue(it) }
+          queued.complete(Unit)
+        }
+        queued.await()
+        ingress.cancel()
+        withTimeout(2_000) { drainWebullPublisher(ingress, input, publisher) }
+        assertEquals(captures.map { it.captureId }, rawProducer.history().map { decodeWebullCapture(it.value()).captureId })
+        assertEquals(5L, progress.acknowledged.get())
+        assertEquals(0L, progress.priorityAcknowledged.get())
+        assertEquals(5L, progress.priorityDropped.get())
+      } finally {
+        ingress.cancelAndJoin()
+        publisherOwner.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
 }

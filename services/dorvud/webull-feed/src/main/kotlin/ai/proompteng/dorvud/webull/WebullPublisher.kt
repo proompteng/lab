@@ -7,37 +7,105 @@ import ai.proompteng.dorvud.platform.WebullPayload
 import ai.proompteng.dorvud.platform.WebullSource
 import ai.proompteng.dorvud.platform.encodeWebullCapture
 import ai.proompteng.dorvud.platform.inspectWebullCapture
+import ai.proompteng.dorvud.platform.isValidWebullSymbol
+import ai.proompteng.dorvud.platform.peekWebullMqttSymbol
+import ai.proompteng.dorvud.platform.webullCapture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
 import java.time.Duration
 import java.util.concurrent.TimeoutException
 
+internal const val DEFAULT_PRIORITY_QUEUE_CAPACITY = 64
+internal const val DEFAULT_ACK_TIMEOUT_MS = 70_000L
+internal const val DEFAULT_RETRY_DELAY_MS = 5_000L
+internal const val DEFAULT_PRIORITY_SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000L
+
+internal enum class PriorityLossScope { BARS, MQTT, BOTH }
+
+private fun parseGapBody(capture: WebullCapture): JsonObject? =
+  runCatching {
+    Json.parseToJsonElement(capture.bytes().decodeToString(throwOnInvalidSequence = true)).jsonObject
+  }.getOrNull()
+
+private fun isOptionalStringFieldValid(
+  body: JsonObject,
+  key: String,
+): Boolean {
+  val element = body[key] ?: return true
+  return element is JsonPrimitive && element.isString
+}
+
 internal fun isPriorityGapCapture(
   capture: WebullCapture,
   prioritySymbols: Set<String>,
 ): Boolean {
-  val body =
-    runCatching { Json.parseToJsonElement(capture.bytes().decodeToString(throwOnInvalidSequence = true)).jsonObject }
-      .getOrNull() ?: return true
-  val channel = (body["channel"] as? JsonPrimitive)?.content
+  val body = parseGapBody(capture) ?: return true
+  val channelElement = body["channel"] as? JsonPrimitive ?: return true
+  if (!channelElement.isString) return true
+  if (
+    !isOptionalStringFieldValid(body, "sessionId") ||
+    !isOptionalStringFieldValid(body, "reason") ||
+    !isOptionalStringFieldValid(body, "scope")
+  ) {
+    return true
+  }
+  val channel = channelElement.content
   if (channel != "bars" && channel != "mqtt") return false
   val symbolsElement = body["symbols"] ?: return true
-  val symbols = (symbolsElement as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: return true
+  val symbolsArray = symbolsElement as? JsonArray ?: return true
+  val symbols = mutableListOf<String>()
+  for (item in symbolsArray) {
+    val primitive = item as? JsonPrimitive ?: return true
+    if (!primitive.isString || !isValidWebullSymbol(primitive.content)) return true
+    symbols += primitive.content
+  }
   return symbols.any { it in prioritySymbols }
+}
+
+internal fun gapLossScope(capture: WebullCapture): PriorityLossScope {
+  val body = parseGapBody(capture) ?: return PriorityLossScope.BOTH
+  val channelElement = body["channel"] as? JsonPrimitive ?: return PriorityLossScope.BOTH
+  if (!channelElement.isString) return PriorityLossScope.BOTH
+  if (
+    !isOptionalStringFieldValid(body, "sessionId") ||
+    !isOptionalStringFieldValid(body, "reason") ||
+    !isOptionalStringFieldValid(body, "scope")
+  ) {
+    return PriorityLossScope.BOTH
+  }
+  val symbolsElement = body["symbols"]
+  if (symbolsElement != null) {
+    val symbolsArray = symbolsElement as? JsonArray ?: return PriorityLossScope.BOTH
+    if (symbolsArray.any { it !is JsonPrimitive || !it.isString || !isValidWebullSymbol(it.content) }) {
+      return PriorityLossScope.BOTH
+    }
+  }
+  return when (channelElement.content) {
+    "mqtt" -> PriorityLossScope.MQTT
+    "bars" -> PriorityLossScope.BARS
+    else -> PriorityLossScope.BOTH
+  }
 }
 
 internal class WebullPublisher(
@@ -46,7 +114,16 @@ internal class WebullPublisher(
   private val progress: WebullProgress,
   priorityTopic: String? = null,
   private val prioritySymbols: Set<String> = emptySet(),
+  private val priorityProducer: Producer<String, String> = producer,
+  private val priorityQueueCapacity: Int = DEFAULT_PRIORITY_QUEUE_CAPACITY,
+  private val ackTimeoutMs: Long = DEFAULT_ACK_TIMEOUT_MS,
+  private val retryDelayMs: Long = DEFAULT_RETRY_DELAY_MS,
+  private val priorityShutdownDrainTimeoutMs: Long = DEFAULT_PRIORITY_SHUTDOWN_DRAIN_TIMEOUT_MS,
 ) {
+  init {
+    require(priorityQueueCapacity >= 1) { "priorityQueueCapacity must be positive" }
+  }
+
   private val resolvedPriorityTopic: String? = priorityTopic?.takeIf { it.isNotBlank() && it != topic }
 
   // The preceding publisher retained 16 queued captures and one waiting for Kafka.
@@ -56,6 +133,14 @@ internal class WebullPublisher(
       progress.received.decrementAndGet()
       accepted.release()
     })
+
+  private val priorityLock = Any()
+  private val priorityQueue = ArrayDeque<PriorityWork>(priorityQueueCapacity)
+  private var priorityInFlight: PriorityWork? = null
+  private var overflowBarsDropped: Long = 0L
+  private var overflowMqttDropped: Long = 0L
+  private var priorityClosed: Boolean = false
+  private val prioritySignal = Channel<Unit>(Channel.CONFLATED)
 
   suspend fun enqueue(capture: WebullCapture) {
     accepted.acquire()
@@ -67,57 +152,202 @@ internal class WebullPublisher(
     input.close()
   }
 
-  private data class TargetAttempt(
-    val record: ProducerRecord<String, String>,
-    val firstAttempt: CompletableDeferred<Result<Unit>>,
-  )
-
-  private data class Publication(
+  private data class PriorityWork(
     val capture: WebullCapture,
-    val payload: WebullPayload?,
-    val primary: TargetAttempt,
-    val priority: TargetAttempt?,
+    val record: ProducerRecord<String, String>,
+    val metricChannel: String,
+    val lossScope: PriorityLossScope,
+    val syntheticOverflowChannel: String? = null,
+    val syntheticOverflowCount: Long = 0L,
   )
 
-  private fun priorityRecordFor(
+  private fun priorityWorkFor(
     capture: WebullCapture,
     parsed: WebullPayload?,
     encoded: String,
-  ): ProducerRecord<String, String>? {
+  ): PriorityWork? {
     val targetTopic = resolvedPriorityTopic ?: return null
-    val key =
+    val metricChannel = parsed?.channel ?: "malformed"
+    val (key, lossScope) =
       when (val source = capture.source) {
         is WebullSource.Mqtt -> {
           if (source.topic != "quote" && source.topic != "tick") return null
-          parsed?.observations?.firstOrNull { it.symbol in prioritySymbols }?.symbol ?: return null
+          val key =
+            if (parsed != null) {
+              parsed.observations.firstOrNull { it.symbol in prioritySymbols }?.symbol ?: return null
+            } else {
+              val peeked = peekWebullMqttSymbol(capture)
+              if (peeked != null && peeked !in prioritySymbols) return null
+              peeked ?: "control"
+            }
+          key to PriorityLossScope.MQTT
         }
         is WebullSource.Http -> {
           if (source.endpoint != WEBULL_BARS_PATH) return null
+          val validRequested =
+            source.requestedSymbols.size in 1..20 &&
+              source.requestedSymbols.all(::isValidWebullSymbol) &&
+              source.requestedSymbols.distinct().size == source.requestedSymbols.size
           val hasPriority =
             source.requestedSymbols.any { it in prioritySymbols } ||
               parsed?.observations?.any { it.symbol in prioritySymbols } == true
-          if (!hasPriority) return null
-          parsed?.observations?.firstOrNull { it.symbol in prioritySymbols }?.symbol
-            ?: source.requestedSymbols.firstOrNull { it in prioritySymbols }
-            ?: "control"
+          if (validRequested && !hasPriority) return null
+          val key =
+            parsed?.observations?.firstOrNull { it.symbol in prioritySymbols }?.symbol
+              ?: source.requestedSymbols.firstOrNull { it in prioritySymbols }
+              ?: "control"
+          key to PriorityLossScope.BARS
         }
         is WebullSource.Collector -> {
           if (source.operation != "gap") return null
           if (!isPriorityGapCapture(capture, prioritySymbols)) return null
-          "control"
+          "control" to gapLossScope(capture)
         }
       }
-    return ProducerRecord(targetTopic, key, encoded)
+    return PriorityWork(
+      capture = capture,
+      record = ProducerRecord(targetTopic, key, encoded),
+      metricChannel = metricChannel,
+      lossScope = lossScope,
+    )
   }
 
-  private suspend fun send(record: ProducerRecord<String, String>): CompletableDeferred<Result<Unit>> {
+  private fun syntheticOverflowGapWork(
+    targetTopic: String,
+    channel: String,
+    droppedCount: Long,
+  ): PriorityWork {
+    val body =
+      buildJsonObject {
+        put("channel", channel)
+        put("reason", "priority_buffer_overflow")
+        put("scope", "priority_topic")
+        put("droppedCaptures", droppedCount)
+      }.toString().toByteArray()
+    val capture = webullCapture(WebullSource.Collector("gap"), body)
+    val encoded = encodeWebullCapture(capture)
+    return PriorityWork(
+      capture = capture,
+      record = ProducerRecord(targetTopic, "control", encoded),
+      metricChannel = "gap",
+      lossScope = if (channel == "mqtt") PriorityLossScope.MQTT else PriorityLossScope.BARS,
+      syntheticOverflowChannel = channel,
+      syntheticOverflowCount = droppedCount,
+    )
+  }
+
+  private fun flushOverflowGapForChannelLocked(
+    targetTopic: String,
+    channel: String,
+    droppedCount: Long,
+  ): Boolean {
+    if (droppedCount <= 0L) return true
+    val tail = priorityQueue.lastOrNull()
+    if (tail != null && tail.syntheticOverflowChannel == channel) {
+      priorityQueue.removeLast()
+      priorityQueue.addLast(syntheticOverflowGapWork(targetTopic, channel, tail.syntheticOverflowCount + droppedCount))
+      return true
+    }
+    if (priorityQueue.size < priorityQueueCapacity) {
+      priorityQueue.addLast(syntheticOverflowGapWork(targetTopic, channel, droppedCount))
+      return true
+    }
+    return false
+  }
+
+  private fun flushOverflowGapsLocked(targetTopic: String) {
+    if (overflowBarsDropped > 0L && flushOverflowGapForChannelLocked(targetTopic, "bars", overflowBarsDropped)) {
+      overflowBarsDropped = 0L
+    }
+    if (overflowMqttDropped > 0L && flushOverflowGapForChannelLocked(targetTopic, "mqtt", overflowMqttDropped)) {
+      overflowMqttDropped = 0L
+    }
+  }
+
+  private fun offerPriority(
+    targetTopic: String,
+    work: PriorityWork,
+  ) {
+    var logFreshOverflow = false
+    synchronized(priorityLock) {
+      flushOverflowGapsLocked(targetTopic)
+      if (overflowBarsDropped == 0L && overflowMqttDropped == 0L && priorityQueue.size < priorityQueueCapacity) {
+        priorityQueue.addLast(work)
+        prioritySignal.trySend(Unit)
+        return
+      }
+      logFreshOverflow = overflowBarsDropped == 0L && overflowMqttDropped == 0L
+      when (work.lossScope) {
+        PriorityLossScope.BARS -> overflowBarsDropped++
+        PriorityLossScope.MQTT -> overflowMqttDropped++
+        PriorityLossScope.BOTH -> {
+          overflowBarsDropped++
+          overflowMqttDropped++
+        }
+      }
+    }
+    progress.priorityDropped.incrementAndGet()
+    Metrics.registry.counter("webull_priority_dropped_total", "channel", work.metricChannel).increment()
+    if (logFreshOverflow) {
+      logEvent(
+        "webull.priority.overflow",
+        mapOf(
+          "topic" to targetTopic,
+          "channel" to work.metricChannel,
+          "captureId" to work.capture.captureId,
+        ),
+      )
+    }
+  }
+
+  private fun pollPriorityWork(targetTopic: String): PriorityWork? =
+    synchronized(priorityLock) {
+      flushOverflowGapsLocked(targetTopic)
+      val item = priorityQueue.removeFirstOrNull()
+      if (item != null) {
+        priorityInFlight = item
+        flushOverflowGapsLocked(targetTopic)
+      }
+      item
+    }
+
+  private fun isPriorityDrainedAndClosed(): Boolean =
+    synchronized(priorityLock) {
+      priorityClosed && priorityQueue.isEmpty() && overflowBarsDropped == 0L && overflowMqttDropped == 0L
+    }
+
+  private fun closePriority(targetTopic: String) {
+    synchronized(priorityLock) {
+      priorityClosed = true
+      flushOverflowGapsLocked(targetTopic)
+      prioritySignal.trySend(Unit)
+    }
+  }
+
+  private fun abandonRemainingPriorityWork(): Long =
+    synchronized(priorityLock) {
+      val queuedNonSynthetic = priorityQueue.count { it.syntheticOverflowChannel == null }.toLong()
+      val inFlightNonSynthetic = if (priorityInFlight?.syntheticOverflowChannel == null && priorityInFlight != null) 1L else 0L
+      priorityQueue.clear()
+      priorityInFlight = null
+      overflowBarsDropped = 0L
+      overflowMqttDropped = 0L
+      queuedNonSynthetic + inFlightNonSynthetic
+    }
+
+  private suspend fun send(
+    targetProducer: Producer<String, String>,
+    record: ProducerRecord<String, String>,
+    isPriority: Boolean,
+  ): CompletableDeferred<Result<Unit>> {
     val delivered = CompletableDeferred<Result<Unit>>()
     val started = System.nanoTime()
+    val timerName = if (isPriority) "webull_priority_kafka_ack_seconds" else "webull_kafka_ack_seconds"
     try {
       runInterruptible(Dispatchers.IO) {
-        producer.send(record) { _, failure ->
+        targetProducer.send(record) { _, failure ->
           Metrics.registry
-            .timer("webull_kafka_ack_seconds", "outcome", if (failure == null) "success" else "failure")
+            .timer(timerName, "outcome", if (failure == null) "success" else "failure")
             .record(Duration.ofNanos(System.nanoTime() - started))
           delivered.complete(if (failure == null) Result.success(Unit) else Result.failure(failure))
         }
@@ -132,63 +362,133 @@ internal class WebullPublisher(
 
   suspend fun publish(): Unit =
     coroutineScope {
-      for (capture in input) {
-        val parsed = runCatching { inspectWebullCapture(capture) }.getOrNull()
-        val encoded = encodeWebullCapture(capture)
-        val key = parsed?.observations?.firstOrNull()?.symbol ?: "control"
-        val primaryRecord = ProducerRecord(topic, key, encoded)
-        val priorityRecord = priorityRecordFor(capture, parsed, encoded)
-        val publication =
-          Publication(
-            capture = capture,
-            payload = parsed,
-            primary = TargetAttempt(primaryRecord, send(primaryRecord)),
-            priority = priorityRecord?.let { TargetAttempt(it, send(it)) },
-          )
-        launch { acknowledge(publication) }
+      val priorityTopic = resolvedPriorityTopic
+      val priorityWorker: Job? = priorityTopic?.let { launch { runPriorityWorker(it) } }
+      var normalCompletion = false
+      try {
+        coroutineScope {
+          for (capture in input) {
+            val parsed = runCatching { inspectWebullCapture(capture) }.getOrNull()
+            val encoded = encodeWebullCapture(capture)
+            val key = parsed?.observations?.firstOrNull()?.symbol ?: "control"
+            val primaryRecord = ProducerRecord(topic, key, encoded)
+            val primaryAttempt = send(producer, primaryRecord, isPriority = false)
+            val priorityWork = priorityWorkFor(capture, parsed, encoded)
+            if (priorityTopic != null && priorityWork != null) {
+              offerPriority(priorityTopic, priorityWork)
+            }
+            launch { acknowledgePrimary(capture, parsed, primaryRecord, primaryAttempt) }
+          }
+        }
+        normalCompletion = true
+      } finally {
+        if (priorityTopic != null && priorityWorker != null) {
+          closePriority(priorityTopic)
+          withContext(NonCancellable) {
+            val drained =
+              if (normalCompletion) {
+                withTimeoutOrNull(priorityShutdownDrainTimeoutMs) {
+                  priorityWorker.join()
+                  true
+                } ?: false
+              } else {
+                false
+              }
+            if (!drained) {
+              priorityWorker.cancelAndJoin()
+              val remaining = abandonRemainingPriorityWork()
+              if (remaining > 0L) {
+                progress.priorityDropped.addAndGet(remaining)
+                Metrics.registry.counter("webull_priority_dropped_total", "channel", "shutdown").increment(remaining.toDouble())
+                logEvent(
+                  "webull.priority.shutdown.incomplete",
+                  mapOf(
+                    "topic" to priorityTopic,
+                    "droppedCaptures" to remaining.toString(),
+                  ),
+                )
+              }
+            }
+          }
+        }
       }
     }
 
-  private suspend fun acknowledge(publication: Publication) {
-    coroutineScope {
-      val primaryAck = launch { acknowledgeTarget(publication.capture, publication.primary) }
-      val priorityAck = publication.priority?.let { launch { acknowledgeTarget(publication.capture, it) } }
-      primaryAck.join()
-      priorityAck?.join()
-    }
-    progress.record(publication.capture, publication.payload)
-    val channel = publication.payload?.channel ?: "malformed"
+  private suspend fun acknowledgePrimary(
+    capture: WebullCapture,
+    payload: WebullPayload?,
+    record: ProducerRecord<String, String>,
+    firstAttempt: CompletableDeferred<Result<Unit>>,
+  ) {
+    acknowledgeTarget(capture, record, firstAttempt, isPriority = false)
+    progress.record(capture, payload)
+    val channel = payload?.channel ?: "malformed"
     Metrics.registry.counter("webull_captures_total", "channel", channel).increment()
-    if (publication.priority != null) {
-      Metrics.registry.counter("webull_priority_captures_total", "channel", channel).increment()
-    }
     accepted.release()
+  }
+
+  private suspend fun runPriorityWorker(targetTopic: String) {
+    while (true) {
+      val work = pollPriorityWork(targetTopic)
+      if (work == null) {
+        if (isPriorityDrainedAndClosed()) return
+        prioritySignal.receive()
+        continue
+      }
+      val attempt = send(priorityProducer, work.record, isPriority = true)
+      acknowledgeTarget(work.capture, work.record, attempt, isPriority = true)
+      // Only clear in-flight after acknowledgement so shutdown abandonment counts unacknowledged work.
+      synchronized(priorityLock) {
+        if (priorityInFlight === work) priorityInFlight = null
+      }
+      progress.priorityAcknowledged.incrementAndGet()
+      Metrics.registry.counter("webull_priority_captures_total", "channel", work.metricChannel).increment()
+      if (work.syntheticOverflowChannel != null) {
+        progress.priorityOverflowGaps.incrementAndGet()
+        Metrics.registry.counter("webull_priority_overflow_gaps_total", "channel", work.syntheticOverflowChannel).increment()
+        logEvent(
+          "webull.priority.overflow.gap",
+          mapOf(
+            "topic" to targetTopic,
+            "channel" to work.syntheticOverflowChannel,
+            "droppedCaptures" to work.syntheticOverflowCount.toString(),
+          ),
+        )
+      }
+    }
   }
 
   private suspend fun acknowledgeTarget(
     capture: WebullCapture,
-    target: TargetAttempt,
+    record: ProducerRecord<String, String>,
+    firstAttempt: CompletableDeferred<Result<Unit>>,
+    isPriority: Boolean,
   ) {
-    var attempt = target.firstAttempt
+    val targetProducer = if (isPriority) priorityProducer else producer
+    var attempt = firstAttempt
     while (true) {
       try {
-        val result = withTimeoutOrNull(70_000) { attempt.await() } ?: throw TimeoutException("Webull Kafka acknowledgement expired")
+        val result = withTimeoutOrNull(ackTimeoutMs) { attempt.await() } ?: throw TimeoutException("Webull Kafka acknowledgement expired")
         result.getOrThrow()
         return
       } catch (cancelled: CancellationException) {
         throw cancelled
       } catch (failure: Exception) {
-        progress.kafkaFailures.incrementAndGet()
+        if (isPriority) {
+          progress.priorityKafkaFailures.incrementAndGet()
+        } else {
+          progress.kafkaFailures.incrementAndGet()
+        }
         logEvent(
           "webull.kafka.retry",
           mapOf(
-            "topic" to target.record.topic(),
+            "topic" to record.topic(),
             "errorClass" to failure.javaClass.simpleName,
             "captureId" to capture.captureId,
           ),
         )
-        delay(5_000)
-        attempt = send(target.record)
+        delay(retryDelayMs)
+        attempt = send(targetProducer, record, isPriority)
       }
     }
   }
