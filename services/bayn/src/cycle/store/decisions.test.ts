@@ -3,6 +3,7 @@ import { Effect, Result } from 'effect'
 
 import { matchedCommittedDecisionFixture } from '../../intraday-replay/matched-entry.test-support'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../../jev/native.test-support'
+import { TargetPlanStatus } from '../../target-planner/index'
 import { CycleState, CycleTerminalReason, type AutonomousCycle } from '../model'
 import {
   decideAcquire,
@@ -13,6 +14,7 @@ import {
   makeInitialCycle,
   validateBlockedDecision,
   validateCompletionDocument,
+  validateCompletionMetadata,
 } from './decisions'
 
 const native = nativeJevFixture()
@@ -79,6 +81,92 @@ describe('current cycle store decisions', () => {
     if (decision._tag !== 'VerifyDecision') return expect.unreachable()
     expect(value(validateCompletionDocument(decision, [document], true))).toBeUndefined()
     expect(Result.isFailure(validateCompletionDocument(decision, [], true))).toBe(true)
+  })
+
+  test('validates completion metadata identically to full decision documents', () => {
+    const completed = value(decideCompletion(bound(), CycleState.Completed, at))
+    const noTrade = value(decideCompletion(bound(), CycleState.NoTrade, at))
+    if (completed._tag !== 'VerifyDecision' || noTrade._tag !== 'VerifyDecision') return expect.unreachable()
+
+    const basePaper = {
+      decisionHash: document.contentHash,
+      mode: 'PAPER' as const,
+      targetPlanStatus: TargetPlanStatus.Planned,
+      hasRiskBlock: false,
+      executionCompletionEvidenceMatches: true as boolean | null,
+    }
+
+    expect(value(validateCompletionMetadata(completed, [basePaper]))).toBeUndefined()
+    expect(
+      Result.isFailure(
+        validateCompletionMetadata(completed, [{ ...basePaper, executionCompletionEvidenceMatches: false }]),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        validateCompletionMetadata(completed, [{ ...basePaper, executionCompletionEvidenceMatches: null }]),
+      ),
+    ).toBe(true)
+    expect(Result.isFailure(validateCompletionMetadata(completed, [{ ...basePaper, hasRiskBlock: true }]))).toBe(true)
+    expect(
+      Result.isFailure(validateCompletionMetadata(completed, [{ ...basePaper, decisionHash: '0'.repeat(64) }])),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        validateCompletionMetadata(completed, [{ ...basePaper, targetPlanStatus: TargetPlanStatus.NoTrade }]),
+      ),
+    ).toBe(true)
+    expect(Result.isFailure(validateCompletionMetadata(completed, []))).toBe(true)
+    expect(Result.isFailure(validateCompletionMetadata(completed, [basePaper, basePaper]))).toBe(true)
+
+    expect(
+      value(
+        validateCompletionMetadata(noTrade, [
+          { ...basePaper, targetPlanStatus: TargetPlanStatus.NoTrade, executionCompletionEvidenceMatches: null },
+        ]),
+      ),
+    ).toBeUndefined()
+    expect(
+      Result.isFailure(
+        validateCompletionMetadata(noTrade, [
+          { ...basePaper, targetPlanStatus: TargetPlanStatus.NoTrade, hasRiskBlock: true },
+        ]),
+      ),
+    ).toBe(true)
+
+    expect(
+      value(
+        validateCompletionMetadata(completed, [
+          { ...basePaper, mode: 'OBSERVE', hasRiskBlock: false, executionCompletionEvidenceMatches: null },
+        ]),
+      ),
+    ).toBeUndefined()
+    expect(
+      value(
+        validateCompletionMetadata(noTrade, [
+          {
+            ...basePaper,
+            mode: 'OBSERVE',
+            targetPlanStatus: TargetPlanStatus.NoTrade,
+            hasRiskBlock: false,
+            executionCompletionEvidenceMatches: null,
+          },
+        ]),
+      ),
+    ).toBeUndefined()
+    expect(
+      Result.isFailure(
+        validateCompletionMetadata(completed, [
+          {
+            ...basePaper,
+            mode: 'OBSERVE',
+            targetPlanStatus: TargetPlanStatus.NoTrade,
+            hasRiskBlock: false,
+            executionCompletionEvidenceMatches: null,
+          },
+        ]),
+      ),
+    ).toBe(true)
   })
 
   test('preserves authority blocks and cannot turn a no-trade receipt into another blocked reason', () => {

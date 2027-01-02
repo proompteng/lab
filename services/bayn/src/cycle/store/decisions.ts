@@ -203,6 +203,36 @@ export const decideCompletion = (
     : Result.succeed({ _tag: 'VerifyDecision', cycle, decisionHash, state: next })
 }
 
+export interface CompletionDecisionMetadata {
+  readonly decisionHash: string
+  readonly mode: 'OBSERVE' | typeof legacyExecutionAuthorityToken
+  readonly targetPlanStatus: TargetPlanStatus | null
+  readonly hasRiskBlock: boolean
+  readonly executionCompletionEvidenceMatches: boolean | null
+}
+
+const completionFailure = () => fail('invariant', 'cycle terminal state must match its exact durable shadow decision')
+
+export const validateCompletionMetadata = (
+  decision: Extract<CompletionDecision, { readonly _tag: 'VerifyDecision' }>,
+  stored: readonly CompletionDecisionMetadata[],
+): Result.Result<void, CycleStoreDecisionFailure> => {
+  const row = stored[0]
+  const expectedStatus = decision.state === CycleState.Completed ? TargetPlanStatus.Planned : TargetPlanStatus.NoTrade
+  return stored.length === 1 &&
+    row !== undefined &&
+    row.decisionHash === decision.decisionHash &&
+    row.targetPlanStatus === expectedStatus &&
+    !(row.mode === legacyExecutionAuthorityToken && row.hasRiskBlock) &&
+    !(
+      row.mode === legacyExecutionAuthorityToken &&
+      decision.state === CycleState.Completed &&
+      row.executionCompletionEvidenceMatches !== true
+    )
+    ? Result.succeed(undefined)
+    : completionFailure()
+}
+
 export const validateCompletionDocument = (
   decision: Extract<CompletionDecision, { readonly _tag: 'VerifyDecision' }>,
   storedDocuments: readonly CycleDecisionDocument[],
@@ -226,7 +256,7 @@ export const validateCompletionDocument = (
       !completionEvidenceMatches
     )
     ? Result.succeed(undefined)
-    : fail('invariant', 'cycle terminal state must match its exact durable shadow decision')
+    : completionFailure()
 }
 
 export const decideBlock = (
