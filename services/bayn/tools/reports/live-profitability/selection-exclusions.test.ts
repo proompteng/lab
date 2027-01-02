@@ -5,8 +5,16 @@ import {
   makeJevBatchResult,
   JevCandidatePlanStatus,
   JevCandidateResultStatus,
+  type JevBatchPlan,
   type JevBatchResult,
 } from '@/src/jev/batch'
+import { JevFailure } from '@/src/jev/contract'
+import { JevOutcome, makeJevEvaluationReceipt } from '@/src/jev/evidence'
+import { JevResolutionStatus, makeJevResolution } from '@/src/jev/resolution'
+import { buildV59XenonJevRequestFromEntryInput } from '@/src/jev/v59-xenon-candidate-request'
+import { makeV59Response } from '@/src/jev/v59-xenon-cutover.test-support'
+import type { V59XenonJevRequest } from '@/src/jev/v59-xenon-jev-questions'
+import { canonicalHashV1Result } from '@/src/hash'
 import { candidateJevProtocolV60Document } from '@/src/jev/protocol'
 import {
   makeObservedEntryFixture,
@@ -205,7 +213,10 @@ describe('live-profitability candidate selection exclusion report', () => {
     expect(excl.rawAttemptCounts.OCCUPIED_SYMBOL).toBeGreaterThanOrEqual(2)
     expect(excl.distinctOpportunityCounts.OCCUPIED_SYMBOL).toBeLessThan(excl.rawAttemptCounts.OCCUPIED_SYMBOL)
     expect(excl.rawAttemptCounts.EXPIRY).toBe(first.requestedSymbols.length)
+    expect(excl.rawAttemptCounts.JEV_INFERENCE_FAILURE).toBe(0)
     expect(excl.rawAttemptCounts.JEV_REJECTION).toBe(retry.requestedSymbols.length > 1 ? 1 : 0)
+    expect(excl.distinctOpportunityCounts.JEV_REJECTION).toBe(retry.requestedSymbols.length > 1 ? 1 : 0)
+    expect(excl.distinctOpportunityCounts.EXPIRY).toBe(0)
     expect(excl.rawAttemptCounts.FUNDING_REJECTION).toBe(Math.max(0, retry.requestedSymbols.length - 2))
     expect(excl.rawAttemptCounts.RANK_DISPLACED).toBeGreaterThan(0)
     expect(excl.distinctOpportunityCounts.RANK_DISPLACED).toBeLessThan(excl.rawAttemptCounts.RANK_DISPLACED)
@@ -220,6 +231,8 @@ describe('live-profitability candidate selection exclusion report', () => {
     expect(md).toContain('**SUPPORTED**')
     expect(md).toContain('| RANK_DISPLACED |')
     expect(md).toContain('| OCCUPIED_SYMBOL |')
+    expect(md).toContain('| JEV_INFERENCE_FAILURE |')
+    expect(md).toContain('| JEV_REJECTION |')
     expect(md).toContain('| FRESHNESS |')
   })
 
@@ -401,5 +414,256 @@ describe('live-profitability candidate selection exclusion report', () => {
       verdict: 'INCONCLUSIVE',
       inconclusiveReason: 'NO_OBSERVED_ATTEMPTS',
     })
+  })
+
+  test('separates sealed production inference failures, expiries, valid rejections, and recovered retries end-to-end', () => {
+    type CandidateMode = 'FAILED_HTTP' | 'NOT_DISPATCHED' | 'ABANDONED' | 'UNATTEMPTED' | 'RECEIVED'
+    const buildSealedResult = (plan: JevBatchPlan, modeBySymbol: Readonly<Record<string, CandidateMode>>) => {
+      const startedMs = Date.parse(plan.observedAt)
+      const expiresAt = plan.expiresAt
+      const candidates = plan.candidates.map((candidate) => {
+        if (candidate.status === JevCandidatePlanStatus.Excluded) {
+          return { status: JevCandidateResultStatus.Excluded as const, symbol: candidate.symbol }
+        }
+        const req = candidate.request
+        const mode = modeBySymbol[candidate.symbol] ?? 'RECEIVED'
+        if (mode === 'UNATTEMPTED') {
+          return {
+            status: JevCandidateResultStatus.Unattempted as const,
+            symbol: candidate.symbol,
+            requestId: req.requestId,
+          }
+        }
+        if (mode === 'ABANDONED') {
+          const resolution = Result.getOrThrow(
+            makeJevResolution(req, null, {
+              schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+              requestId: req.requestId,
+              status: JevResolutionStatus.Abandoned,
+              abandonedAt: expiresAt,
+            }),
+          )
+          return {
+            status: JevCandidateResultStatus.Resolved as const,
+            symbol: candidate.symbol,
+            requestId: req.requestId,
+            receipt: null,
+            resolution,
+          }
+        }
+        const built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(req.request))
+        const v59Req = built.jevRequest as V59XenonJevRequest
+        const handoffMaterial = {
+          schemaVersion: 'bayn.entry-handoff.v6' as const,
+          requestId: req.requestId,
+          inputHash: req.requestHash,
+          visualRequestHash: built.chartHash,
+          recordedAt: new Date(startedMs + 20).toISOString(),
+          disposition: {
+            status: 'READY' as const,
+            jevRequest: v59Req,
+            jevRequestHash: built.jevRequestHash,
+          },
+        }
+        const handoff = {
+          ...handoffMaterial,
+          handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
+        }
+        const completion =
+          mode === 'FAILED_HTTP'
+            ? {
+                handoff,
+                completedAt: new Date(startedMs + 140).toISOString(),
+                jev: {
+                  status: 'FAILED' as const,
+                  failure: JevFailure.Status,
+                  httpStatus: 503,
+                  responseHash: null,
+                  usage: null,
+                },
+              }
+            : mode === 'NOT_DISPATCHED'
+              ? {
+                  handoff,
+                  completedAt: expiresAt,
+                  jev: { status: 'NOT_DISPATCHED' as const },
+                }
+              : (() => {
+                  const response = makeV59Response(v59Req)
+                  return {
+                    handoff,
+                    completedAt: new Date(startedMs + 140).toISOString(),
+                    jev: {
+                      status: 'RECEIVED' as const,
+                      inference: {
+                        requestHash: built.jevRequestHash,
+                        responseHash: Result.getOrThrow(canonicalHashV1Result(response)),
+                        startedAt: new Date(startedMs + 30).toISOString(),
+                        completedAt: new Date(startedMs + 130).toISOString(),
+                        response,
+                      },
+                    },
+                  }
+                })()
+        const receipt = Result.getOrThrow(
+          makeJevEvaluationReceipt(req, {
+            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+            requestId: req.requestId,
+            startedAt: new Date(startedMs + 10).toISOString(),
+            completedAt: mode === 'NOT_DISPATCHED' ? expiresAt : new Date(startedMs + 150).toISOString(),
+            outcome: { status: JevOutcome.Completed, completion },
+          }),
+        )
+        const resolution = Result.getOrThrow(
+          makeJevResolution(req, receipt, {
+            schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+            requestId: req.requestId,
+            status: JevResolutionStatus.Recorded,
+            receiptHash: receipt.receiptHash,
+          }),
+        )
+        return {
+          status: JevCandidateResultStatus.Resolved as const,
+          symbol: candidate.symbol,
+          requestId: req.requestId,
+          receipt,
+          resolution,
+        }
+      })
+      return Result.getOrThrow(
+        makeJevBatchResult(plan, {
+          schemaVersion: 'bayn.jev-batch-result.v1',
+          batchId: plan.batchId,
+          completedAt: expiresAt,
+          candidates,
+        }),
+      )
+    }
+
+    const retFor = (symbol: string) =>
+      symbol === 'AMD'
+        ? 95
+        : symbol === 'MRVL'
+          ? 90
+          : symbol === 'AVGO'
+            ? 88
+            : symbol === 'MSFT'
+              ? 85
+              : symbol === 'QQQ'
+                ? 35
+                : symbol === 'SPY'
+                  ? 25
+                  : 5
+    const firstFixture = makeObservedEntryFixture({
+      minute: 180,
+      protocolDocument: candidateJevProtocolV60Document,
+      retFor,
+    })
+    const retryFixture = makeObservedEntryFixture({
+      minute: 181,
+      protocolDocument: candidateJevProtocolV60Document,
+      retFor,
+    })
+    const first = prepareObservedBatchRequests(firstFixture, { featureFlags: OBSERVED_ON_FLAGS })
+    const retry = prepareObservedBatchRequests(retryFixture, { featureFlags: OBSERVED_ON_FLAGS })
+    expect(first.requestedSymbols.length).toBeGreaterThanOrEqual(3)
+    const [symA, symB, symC] = first.requestedSymbols as [string, string, string]
+
+    // Attempt 1: symA fails HTTP 503 (production Completed/jev.FAILED), symB not dispatched, symC unattempted.
+    const firstResult = buildSealedResult(first.plan, {
+      [symA]: 'FAILED_HTTP',
+      [symB]: 'NOT_DISPATCHED',
+      [symC]: 'UNATTEMPTED',
+    })
+    // Attempt 2 (grace retry): symA recovers & is selected, symB receives valid Jev rejection, symC abandoned.
+    const retryResult = buildSealedResult(retry.plan, {
+      [symA]: 'RECEIVED',
+      [symB]: 'RECEIVED',
+      [symC]: 'ABANDONED',
+    })
+
+    const extraFirstRejections = Object.fromEntries(
+      first.requestedSymbols.slice(3).map((sym) => [sym, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' as const]),
+    )
+    const extraRetryRejections = Object.fromEntries(
+      retry.requestedSymbols.slice(3).map((sym) => [sym, 'NO_FUNDED_CANDIDATES' as const]),
+    )
+
+    const input = Result.getOrThrow(
+      decodeAuditInput({
+        schemaVersion: 'bayn.live-profitability-evidence.v3',
+        sessions: [
+          makeBaseSession({
+            status: 'SAVED_BATCHES',
+            strategyProtocolHash: jevPrograms.JEV_V60.strategyProtocol,
+            batches: [
+              {
+                batchId: first.plan.batchId,
+                cycleId: first.plan.cycleId,
+                observationHash: first.plan.observationHash,
+                strategyProtocolHash: jevPrograms.JEV_V60.strategyProtocol,
+                plan: first.plan,
+                result: firstResult,
+                observation: firstFixture.observation.payload,
+                decision: {
+                  targetPlanStatus: 'NO_TRADE',
+                  targetPlanReason: null,
+                  selectedSymbols: [],
+                  entryPlanRejections: {
+                    [symA]: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+                    [symB]: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+                    ...extraFirstRejections,
+                  },
+                  featureFlags: formatRecordedEntryFeatureFlags(OBSERVED_ON_FLAGS),
+                },
+              },
+              {
+                batchId: retry.plan.batchId,
+                cycleId: retry.plan.cycleId,
+                observationHash: retry.plan.observationHash,
+                strategyProtocolHash: jevPrograms.JEV_V60.strategyProtocol,
+                plan: retry.plan,
+                result: retryResult,
+                observation: retryFixture.observation.payload,
+                decision: {
+                  targetPlanStatus: 'PLANNED',
+                  targetPlanReason: null,
+                  selectedSymbols: [symA],
+                  entryPlanRejections: {
+                    [symB]: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+                    ...extraRetryRejections,
+                  },
+                  featureFlags: formatRecordedEntryFeatureFlags(OBSERVED_ON_FLAGS),
+                },
+              },
+            ],
+          }),
+        ],
+      }),
+    )
+
+    const report = analyzeProfitability(input)
+    const verifiedReceipt = Result.getOrThrow(decodeReceipt(report))
+    const excl = verifiedReceipt.sessions[0]!.selectionExclusions
+    expect(excl?.status).toBe('AVAILABLE')
+    if (excl?.status !== 'AVAILABLE') throw new Error('Expected AVAILABLE selectionExclusions')
+
+    expect(excl.reconciled).toBe(true)
+    expect(excl.rawAttemptCounts.JEV_INFERENCE_FAILURE).toBe(1)
+    expect(excl.distinctOpportunityCounts.JEV_INFERENCE_FAILURE).toBe(0)
+    expect(excl.rawAttemptCounts.JEV_REJECTION).toBe(1 + Object.keys(extraFirstRejections).length)
+    expect(excl.distinctOpportunityCounts.JEV_REJECTION).toBe(1)
+    expect(excl.rawAttemptCounts.EXPIRY).toBe(3)
+    expect(excl.distinctOpportunityCounts.EXPIRY).toBe(1)
+    expect(excl.rawStageCounts['JEV_INFERENCE_FAILED']).toBe(1)
+    expect(excl.rawStageCounts['JEV_NOT_DISPATCHED_EXPIRY']).toBe(1)
+    expect(excl.rawStageCounts['BATCH_UNATTEMPTED_EXPIRY']).toBe(1)
+    expect(excl.rawStageCounts['BATCH_ABANDONED_EXPIRY']).toBe(1)
+    expect(excl.rawStageCounts['JEV_FILTER']).toBe(1 + Object.keys(extraFirstRejections).length)
+
+    const md = renderAuditMarkdown(report)
+    expect(md).toContain('| JEV_INFERENCE_FAILURE | 1 | 0 |')
+    expect(md).toContain(`| JEV_REJECTION | ${excl.rawAttemptCounts.JEV_REJECTION} | 1 |`)
+    expect(md).toContain('| EXPIRY | 3 | 1 |')
   })
 })

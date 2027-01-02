@@ -70,6 +70,7 @@ export type {
   AnySetupDefinition,
   CandidateExclusionCategory,
   CandidateSelectionExclusion,
+  SelectedCandidateOpportunity,
   CompiledServingPolicy,
   CompiledSessionSchedule,
   ConcurrentWindowRule,

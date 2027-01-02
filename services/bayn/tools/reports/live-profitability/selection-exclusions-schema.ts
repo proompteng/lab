@@ -22,10 +22,20 @@ export const CandidateExclusionCategorySchema = Schema.Literals([
   'OCCUPIED_SYMBOL',
   'RANK_DISPLACED',
   'FUNDING_REJECTION',
+  'JEV_INFERENCE_FAILURE',
   'JEV_REJECTION',
   'EXPIRY',
   'UNKNOWN',
 ])
+
+export const SelectedCandidateOpportunitySchema = Schema.Struct({
+  symbol: SymbolSchema,
+  side: Schema.NullOr(SideSchema),
+  setupFamily: Schema.NullOr(StrictNonEmptyStringSchema),
+  originatingMinute: Schema.NullOr(Count),
+  signalMinute: Schema.NullOr(Schema.Int),
+})
+export type SelectedCandidateOpportunity = typeof SelectedCandidateOpportunitySchema.Type
 
 export const CandidateSelectionExclusionSchema = Schema.Struct({
   symbol: SymbolSchema,
@@ -57,6 +67,7 @@ export const AuditedJevBatchAttemptSchema = Schema.Struct({
   originatingMinute: Schema.NullOr(Count),
   signalMinute: Schema.NullOr(Schema.Int),
   selectedCount: Count,
+  selectedOpportunities: Schema.Array(SelectedCandidateOpportunitySchema),
   verifiedInputsAvailable: Schema.Boolean,
   rawPlanCounts: RawBatchPlanCountsSchema,
   exclusions: Schema.Array(CandidateSelectionExclusionSchema),
@@ -149,6 +160,7 @@ const CategoryCountsSchema = Schema.Struct({
   EXECUTION_CONSTRAINT: Count,
   OCCUPIED_SYMBOL: Count,
   RANK_DISPLACED: Count,
+  JEV_INFERENCE_FAILURE: Count,
   JEV_REJECTION: Count,
   EXPIRY: Count,
   FUNDING_REJECTION: Count,

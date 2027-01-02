@@ -10,7 +10,8 @@ import {
   type JevBatchPlan,
   type JevBatchResult,
 } from '../batch'
-import { JevOutcome } from '../evidence'
+import { JevFailure } from '../contract'
+import { JevOutcome, type JevEvaluationReceipt } from '../evidence'
 import { JevResolutionStatus } from '../resolution'
 import { incumbentFamilyForTag } from './incumbent-metadata'
 import type {
@@ -18,7 +19,9 @@ import type {
   CandidateSelectionExclusion,
   CompiledSessionSchedule,
   ScheduledSessionWindow,
+  SelectedCandidateOpportunity,
   SetupFamilyId,
+  SetupSide,
 } from './types'
 
 export interface CandidateAuditBatchCandidate {
@@ -32,6 +35,7 @@ export interface CandidateAuditResultCandidate {
   readonly status: JevCandidateResultStatus
   readonly symbol: string
   readonly abandoned?: boolean
+  readonly notDispatched?: boolean
   readonly inferenceFailed?: boolean
 }
 
@@ -64,6 +68,7 @@ export interface CandidateSelectionAttemptAudit {
   readonly originatingMinute: number | null
   readonly signalMinute: number | null
   readonly selectedCount: number
+  readonly selectedOpportunities: readonly SelectedCandidateOpportunity[]
   readonly verifiedInputsAvailable: boolean
   readonly rawPlanCounts: RawBatchPlanCounts
   readonly exclusions: readonly CandidateSelectionExclusion[]
@@ -147,6 +152,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
   const selectedSet = new Set(input.selectedSymbols ?? [])
   const strategySelectedSet = new Set(input.strategySelectedSymbols ?? [])
   const exclusions: CandidateSelectionExclusion[] = []
+  const selectedOpportunities: SelectedCandidateOpportunity[] = []
   const excludedByReason = new Map<string, number>()
   let requestedCount = 0
   let selectedCount = 0
@@ -169,6 +175,15 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       selectedSet.has(symbol)
     ) {
       selectedCount += 1
+      selectedOpportunities.push(
+        Object.freeze({
+          symbol,
+          side: planned?.side ?? null,
+          setupFamily,
+          originatingMinute: input.originatingMinute,
+          signalMinute: input.signalMinute,
+        }),
+      )
       continue
     }
 
@@ -258,6 +273,22 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
+    if (res?.notDispatched === true) {
+      exclusions.push(
+        compactExclusion({
+          symbol,
+          side: planned?.side ?? null,
+          setupFamily,
+          originatingMinute: input.originatingMinute,
+          signalMinute: input.signalMinute,
+          category: 'EXPIRY',
+          stage: 'JEV_NOT_DISPATCHED_EXPIRY',
+          detail: 'Request expired before Jev inference dispatch',
+        }),
+      )
+      continue
+    }
+
     if (res?.inferenceFailed === true) {
       exclusions.push(
         compactExclusion({
@@ -266,7 +297,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
           setupFamily,
           originatingMinute: input.originatingMinute,
           signalMinute: input.signalMinute,
-          category: 'JEV_REJECTION',
+          category: 'JEV_INFERENCE_FAILURE',
           stage: 'JEV_INFERENCE_FAILED',
           detail: 'Jev inference failed before returning a usable decision',
         }),
@@ -350,6 +381,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
     originatingMinute: input.originatingMinute,
     signalMinute: input.signalMinute,
     selectedCount,
+    selectedOpportunities: Object.freeze(selectedOpportunities),
     verifiedInputsAvailable: input.verifiedInputsAvailable,
     rawPlanCounts: Object.freeze({
       requested: requestedCount,
@@ -368,6 +400,7 @@ const ALL_CATEGORIES: readonly CandidateExclusionCategory[] = Object.freeze([
   'EXECUTION_CONSTRAINT',
   'OCCUPIED_SYMBOL',
   'RANK_DISPLACED',
+  'JEV_INFERENCE_FAILURE',
   'JEV_REJECTION',
   'EXPIRY',
   'FUNDING_REJECTION',
@@ -382,6 +415,7 @@ const emptyCategoryCounts = (): Record<CandidateExclusionCategory, number> => ({
   EXECUTION_CONSTRAINT: 0,
   OCCUPIED_SYMBOL: 0,
   RANK_DISPLACED: 0,
+  JEV_INFERENCE_FAILURE: 0,
   JEV_REJECTION: 0,
   EXPIRY: 0,
   FUNDING_REJECTION: 0,
@@ -390,8 +424,9 @@ const emptyCategoryCounts = (): Record<CandidateExclusionCategory, number> => ({
 
 const CATEGORY_DEDUPE_PRIORITY: Readonly<Record<CandidateExclusionCategory, number>> = Object.freeze({
   FUNDING_REJECTION: 90,
-  EXPIRY: 85,
-  JEV_REJECTION: 80,
+  JEV_REJECTION: 85,
+  JEV_INFERENCE_FAILURE: 78,
+  EXPIRY: 75,
   RANK_DISPLACED: 70,
   OCCUPIED_SYMBOL: 60,
   EXECUTION_CONSTRAINT: 50,
@@ -401,6 +436,28 @@ const CATEGORY_DEDUPE_PRIORITY: Readonly<Record<CandidateExclusionCategory, numb
   MISSING_DATA: 20,
   UNKNOWN: 10,
 })
+
+const exclusionDedupePriority = (exclusion: Pick<CandidateSelectionExclusion, 'category' | 'stage'>): number =>
+  exclusion.stage === 'SUBMISSION_CUTOFF_REACHED' ? 88 : CATEGORY_DEDUPE_PRIORITY[exclusion.category]
+
+const opportunityBaseKey = (
+  entry: {
+    readonly originatingMinute: number | null
+    readonly setupFamily: SetupFamilyId | null
+    readonly symbol: string
+  },
+  rangeEndAt: string,
+): string => `${entry.originatingMinute ?? rangeEndAt}|${entry.setupFamily ?? 'NONE'}|${entry.symbol}`
+
+const opportunityKey = (
+  entry: {
+    readonly originatingMinute: number | null
+    readonly setupFamily: SetupFamilyId | null
+    readonly symbol: string
+    readonly side: SetupSide | null
+  },
+  rangeEndAt: string,
+): string => `${opportunityBaseKey(entry, rangeEndAt)}|${entry.side ?? 'NONE'}`
 
 export interface SessionExclusionAuditSummary {
   readonly sessionDate: string
@@ -473,11 +530,27 @@ export const auditScheduledSessionExclusions = (input: {
   let totalRawCandidateChecks = 0
   let totalSelectedRawChecks = 0
   const allExclusions: CandidateSelectionExclusion[] = []
-  const distinctByOpportunity = new Map<string, CandidateSelectionExclusion>()
+  const distinctByOpportunity = new Map<
+    string,
+    { readonly exclusion: CandidateSelectionExclusion; readonly rangeEndAt: string }
+  >()
+  const selectedExactKeys = new Set<string>()
+  const selectedAnyBaseKeys = new Set<string>()
+  const selectedNullSideBaseKeys = new Set<string>()
+  let selectedOpportunitiesMatchCount = true
 
   for (const attempt of input.attempts) {
     totalRawCandidateChecks += attempt.totalChecks
     totalSelectedRawChecks += attempt.selectedCount
+    if (attempt.selectedOpportunities.length !== attempt.selectedCount) {
+      selectedOpportunitiesMatchCount = false
+    }
+    for (const selected of attempt.selectedOpportunities) {
+      const baseKey = opportunityBaseKey(selected, attempt.rangeEndAt)
+      selectedAnyBaseKeys.add(baseKey)
+      selectedExactKeys.add(opportunityKey(selected, attempt.rangeEndAt))
+      if (selected.side === null) selectedNullSideBaseKeys.add(baseKey)
+    }
     if (attempt.verifiedInputsAvailable) verifiedReplayAttempts += 1
     else unverifiedReplayAttempts += 1
     rawRequestedCount += attempt.rawPlanCounts.requested
@@ -488,13 +561,10 @@ export const auditScheduledSessionExclusions = (input: {
       rawAttemptCounts[exclusion.category] += 1
       rawStageMap.set(exclusion.stage, (rawStageMap.get(exclusion.stage) ?? 0) + 1)
       allExclusions.push(exclusion)
-      const oppKey = `${exclusion.originatingMinute ?? attempt.rangeEndAt}|${exclusion.setupFamily ?? 'NONE'}|${exclusion.symbol}|${exclusion.side ?? 'NONE'}`
+      const oppKey = opportunityKey(exclusion, attempt.rangeEndAt)
       const existing = distinctByOpportunity.get(oppKey)
-      if (
-        existing === undefined ||
-        CATEGORY_DEDUPE_PRIORITY[exclusion.category] > CATEGORY_DEDUPE_PRIORITY[existing.category]
-      ) {
-        distinctByOpportunity.set(oppKey, exclusion)
+      if (existing === undefined || exclusionDedupePriority(exclusion) > exclusionDedupePriority(existing.exclusion)) {
+        distinctByOpportunity.set(oppKey, { exclusion, rangeEndAt: attempt.rangeEndAt })
       }
     }
   }
@@ -503,7 +573,15 @@ export const auditScheduledSessionExclusions = (input: {
   const displacementByStageMap = new Map<string, number>()
   const displacedAlternatives: CandidateSelectionExclusion[] = []
   let distinctDisplacedAlternatives = 0
-  for (const exclusion of distinctByOpportunity.values()) {
+  for (const [oppKey, { exclusion, rangeEndAt }] of distinctByOpportunity.entries()) {
+    const baseKey = opportunityBaseKey(exclusion, rangeEndAt)
+    if (
+      selectedExactKeys.has(oppKey) ||
+      selectedNullSideBaseKeys.has(baseKey) ||
+      (exclusion.side === null && selectedAnyBaseKeys.has(baseKey))
+    ) {
+      continue
+    }
     distinctOpportunityCounts[exclusion.category] += 1
     if (exclusion.category === 'RANK_DISPLACED') {
       distinctDisplacedAlternatives += 1
@@ -523,7 +601,9 @@ export const auditScheduledSessionExclusions = (input: {
   const rawExclusionSum = ALL_CATEGORIES.reduce((sum, category) => sum + rawAttemptCounts[category], 0)
   const planCheckSum = rawRequestedCount + [...rawExcludedByReason.values()].reduce((sum, count) => sum + count, 0)
   const reconciled =
-    totalRawCandidateChecks === rawExclusionSum + totalSelectedRawChecks && totalRawCandidateChecks === planCheckSum
+    selectedOpportunitiesMatchCount &&
+    totalRawCandidateChecks === rawExclusionSum + totalSelectedRawChecks &&
+    totalRawCandidateChecks === planCheckSum
 
   const prioritizedCauses = ALL_CATEGORIES.map((category) => ({
     category,
@@ -590,6 +670,29 @@ export interface SavedJevBatchAuditInput {
   readonly verifiedInputsAvailable: boolean
 }
 
+const classifyResolvedReceiptOutcome = (
+  receipt: JevEvaluationReceipt | null | undefined,
+): { readonly notDispatched: boolean; readonly inferenceFailed: boolean } => {
+  if (receipt == null) return { notDispatched: false, inferenceFailed: false }
+  if (receipt.outcome.status === JevOutcome.Failed) {
+    return receipt.outcome.failure === JevFailure.NotDispatched
+      ? { notDispatched: true, inferenceFailed: false }
+      : { notDispatched: false, inferenceFailed: true }
+  }
+  const { completion } = receipt.outcome
+  if (completion.jev.status === 'NOT_DISPATCHED') {
+    return { notDispatched: true, inferenceFailed: false }
+  }
+  if (completion.jev.status === 'FAILED') {
+    return { notDispatched: false, inferenceFailed: true }
+  }
+  const dispositionStatus = completion.handoff.disposition.status
+  if (dispositionStatus === 'VISUAL_FAILED' || dispositionStatus === 'PREPARATION_FAILED') {
+    return { notDispatched: false, inferenceFailed: true }
+  }
+  return { notDispatched: false, inferenceFailed: false }
+}
+
 /**
  * Audits a saved `JevBatchPlan` (and optional `JevBatchResult` / decision outcome) directly for
  * reporting and replay without writing extra per-tick records or re-ranking from present-day inputs.
@@ -636,19 +739,22 @@ export const auditSavedJevBatchAttempt = (input: SavedJevBatchAuditInput): Candi
   const results: readonly CandidateAuditResultCandidate[] | undefined =
     input.result == null
       ? undefined
-      : input.result.candidates.map((candidate) =>
-          candidate.status === JevCandidateResultStatus.Resolved
-            ? {
-                status: candidate.status,
-                symbol: candidate.symbol,
-                abandoned: candidate.resolution?.status === JevResolutionStatus.Abandoned,
-                inferenceFailed: candidate.receipt?.outcome.status === JevOutcome.Failed,
-              }
-            : {
-                status: candidate.status,
-                symbol: candidate.symbol,
-              },
-        )
+      : input.result.candidates.map((candidate) => {
+          if (candidate.status !== JevCandidateResultStatus.Resolved) {
+            return {
+              status: candidate.status,
+              symbol: candidate.symbol,
+            }
+          }
+          const receiptOutcome = classifyResolvedReceiptOutcome(candidate.receipt)
+          return {
+            status: candidate.status,
+            symbol: candidate.symbol,
+            abandoned: candidate.resolution?.status === JevResolutionStatus.Abandoned,
+            notDispatched: receiptOutcome.notDispatched,
+            inferenceFailed: receiptOutcome.inferenceFailed,
+          }
+        })
 
   return auditCandidateSelectionAttempt({
     cycleId: input.plan.cycleId,

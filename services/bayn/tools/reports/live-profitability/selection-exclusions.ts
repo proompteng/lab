@@ -50,6 +50,7 @@ export {
   CandidateSelectionExclusionSchema,
   RawBatchPlanCountsSchema,
   SavedJevBatchRecordSchema,
+  SelectedCandidateOpportunitySchema,
   SessionSelectionExclusionsReportSchema,
   type AuditedJevBatchAttempt,
   type BatchAuditIntegrity,
@@ -57,6 +58,7 @@ export {
   type BatchReplayStatus,
   type CandidateSelectionEvidence,
   type SavedJevBatchRecord,
+  type SelectedCandidateOpportunity,
   type SelectionUnavailableReason,
   type SessionSelectionExclusionsReport,
 } from '@/tools/reports/live-profitability/selection-exclusions-schema'

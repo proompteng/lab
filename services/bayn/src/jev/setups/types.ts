@@ -290,9 +290,18 @@ export type CandidateExclusionCategory =
   | 'OCCUPIED_SYMBOL'
   | 'RANK_DISPLACED'
   | 'FUNDING_REJECTION'
+  | 'JEV_INFERENCE_FAILURE'
   | 'JEV_REJECTION'
   | 'EXPIRY'
   | 'UNKNOWN'
+
+export interface SelectedCandidateOpportunity {
+  readonly symbol: string
+  readonly side: SetupSide | null
+  readonly setupFamily: SetupFamilyId | null
+  readonly originatingMinute: number | null
+  readonly signalMinute: number | null
+}
 
 export interface CandidateSelectionExclusion {
   readonly symbol: string

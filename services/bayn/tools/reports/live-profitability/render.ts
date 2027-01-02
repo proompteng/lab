@@ -98,6 +98,7 @@ const renderSelectionExclusions = (summary: SessionSelectionExclusionsReport): r
     'WEAK_ECONOMICS',
     'EXECUTION_CONSTRAINT',
     'OCCUPIED_SYMBOL',
+    'JEV_INFERENCE_FAILURE',
     'JEV_REJECTION',
     'FUNDING_REJECTION',
     'EXPIRY',
