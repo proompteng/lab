@@ -448,7 +448,7 @@ const productionFaults = [
   {
     name: 'unsuppressed-close-window-expiry',
     file: 'src/execution/controller.ts',
-    before: "    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
+    before: "    (observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
     after: '    (false ||\n',
     test: 'position exit liveness throttles unavailable close data and suppresses expired close-window wakes',
   },

@@ -219,7 +219,9 @@ export const runRecoveryRuntimeScenario = (ctx: RuntimeScenarioContext) =>
         expect(Cause.pretty(advance.cause)).toContain('simulated worker loss before controller completion projection')
         crashedCommand = command
       } else {
-        recoveryAdvances.push(advance.value.observation)
+        recoveryAdvances.push(
+          'observationSummary' in advance.value ? advance.value.observationSummary : advance.value.observation,
+        )
         sequence += 1
       }
     }
@@ -255,7 +257,10 @@ export const runRecoveryRuntimeScenario = (ctx: RuntimeScenarioContext) =>
       WHERE event_type = 'SUBMIT_STARTED' ORDER BY intent_id`,
     ).toEqual(originalMutations)
     expect((yield* broker.snapshot).orders.map(({ order }) => order.clientOrderId)).toEqual(originalOrderIds)
-    expect(committed.observation?.executionIssuedAt).toBe(replayCommand.issuedAt)
+    const persistedStatus = yield* controllerStatuses.read(controllerKey)
+    if (persistedStatus === null || !executionControllerStatusHasCompletion(persistedStatus))
+      throw new Error('Missing persisted controller completion status')
+    expect(persistedStatus.lastPass?.executionIssuedAt).toBe(replayCommand.issuedAt)
     expect(committed.outcome.receiptHash).not.toBe(abandoned.lastReceiptHash)
     const committedObservations = yield* readCompletionObservations
     expect(committedObservations).toHaveLength(1)
@@ -269,7 +274,7 @@ export const runRecoveryRuntimeScenario = (ctx: RuntimeScenarioContext) =>
         last_sequence: crashedCommand.sequence,
         last_outcome: committed.outcome._tag,
         last_receipt_hash: committed.outcome.receiptHash,
-        last_pass: committed.observation,
+        last_pass: persistedStatus.lastPass,
       }),
     )
     expect(yield* controllerStatuses.project(abandoned).pipe(Effect.flip)).toMatchObject({ failure: 'conflict' })

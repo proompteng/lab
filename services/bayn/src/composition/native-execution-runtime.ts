@@ -44,6 +44,7 @@ import {
 import { advanceExecutionOnce, TransientExecutionFailure, type AdvanceExecutionCommand } from '../execution/advance'
 import {
   decodeExecutionAdvanceStepResult,
+  summarizeExecutionAdvanceObservation,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerState,
 } from '../execution/controller'
@@ -442,7 +443,9 @@ const replayProjectedAdvance = (
   return Result.mapError(
     decodeExecutionAdvanceStepResult({
       completedAt: status.completedAt,
-      ...(status.lastPass === undefined ? {} : { observation: status.lastPass }),
+      ...(status.lastPass === undefined
+        ? {}
+        : { observationSummary: summarizeExecutionAdvanceObservation(status.lastPass) }),
       outcome: {
         _tag: status.lastOutcome,
         receiptHash: status.lastReceiptHash,
@@ -507,7 +510,7 @@ const advanceAndProject = (
       'step',
       ({ completedAt, outcome }): ExecutionAdvanceStepResult => ({
         completedAt,
-        observation: outcome.observation,
+        observationSummary: summarizeExecutionAdvanceObservation(outcome.observation),
         outcome: {
           _tag: controllerOutcome(outcome._tag),
           receiptHash: outcome.receiptHash,

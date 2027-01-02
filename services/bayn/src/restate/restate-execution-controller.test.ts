@@ -9,6 +9,7 @@ import {
 import { Result, Schema } from 'effect'
 
 import {
+  executionAdvanceObservationSummarySchemaVersion,
   executionControllerMaximumRecoveryWindow,
   executionControllerSuccessorSchedule,
   executionDeploymentProgress,
@@ -5382,5 +5383,171 @@ describe('native Restate execution controller', () => {
       expect(privateKeys.has('recoveryWaiting')).toBe(false)
       expect((state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
     }
+  })
+
+  test('tick journals compact observationSummary and replays in-flight legacy full observations during rolling deploys', async () => {
+    const completedAt = '2026-08-13T18:00:01.000Z'
+    const nextWakeAt = '2026-08-13T18:00:31.000Z'
+    const cycleId = '2'.repeat(64)
+    const journaled: unknown[] = []
+    const deliveries: Delivery[] = []
+    let state: ExecutionControllerState = controllerStateFixture({
+      lastBrokerSnapshotHash: '9'.repeat(64),
+    })
+
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt,
+        observation: {
+          result: 'SUCCESS',
+          observedAt: completedAt,
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'POST_MUTATION_RECONCILIATION',
+          protectionReleaseCycleId: cycleId,
+          positionMarks: [
+            {
+              entryId: '1'.repeat(64),
+              symbol: 'NVDA',
+              side: 'BUY',
+              observedAt: completedAt,
+              eventAt: completedAt,
+              ingestedAt: completedAt,
+              priceMicros: '100000000',
+              oppositePriceMicros: '100010000',
+              displayedShares: 100,
+            },
+          ],
+        },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt,
+        },
+      }),
+    })
+    const ctx = mutableControllerContext(
+      () => state,
+      (next) => {
+        state = next
+      },
+      {
+        run: async (_name, action) => {
+          const value = await action()
+          journaled.push(value)
+          return value
+        },
+        genericSend: (delivery) => {
+          deliveries.push(delivery)
+          return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_slim${deliveries.length}`)) }
+        },
+        request: () => invocationRequest('inv_slim_tick'),
+      },
+    )
+
+    await object.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence,
+    })
+
+    expect(journaled).toEqual([
+      {
+        completedAt,
+        observationSummary: {
+          schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'POST_MUTATION_RECONCILIATION',
+          protectionReleaseCycleId: cycleId,
+          hasHeldPositionEvidence: false,
+          hasPositionMarks: true,
+        },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt,
+        },
+      },
+    ])
+    expect(Buffer.byteLength(JSON.stringify(journaled[0]), 'utf8')).toBeLessThan(1024)
+    expect(
+      Buffer.byteLength(JSON.stringify((journaled[0] as { observationSummary: unknown }).observationSummary), 'utf8'),
+    ).toBeLessThan(400)
+    expect(deliveries).toContainEqual(
+      expect.objectContaining({
+        method: 'refresh',
+        parameter: {
+          sourceRevision,
+          cycleId,
+          supersededSnapshotHash: '9'.repeat(64),
+        },
+      }),
+    )
+
+    // Simulate rolling-deploy replay: ctx.run returns an already-journaled legacy full observation without calling runtime.advance.
+    let legacyState: ExecutionControllerState = controllerStateFixture({
+      lastBrokerSnapshotHash: '8'.repeat(64),
+      lastProtectionRelease: {
+        proofId: '3'.repeat(64),
+        cycleId,
+        checkedAt: completedAt,
+        sequence: 4,
+      },
+    })
+    const legacyDeliveries: Delivery[] = []
+    const replayController = controllerFixture(config, {
+      advance: async () => {
+        throw new Error('replay must consume journaled step result without re-running advance')
+      },
+    })
+    const replayCtx = mutableControllerContext(
+      () => legacyState,
+      (next) => {
+        legacyState = next
+      },
+      {
+        run: async () => ({
+          completedAt,
+          observation: {
+            result: 'SUCCESS',
+            observedAt: completedAt,
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'e'.repeat(64),
+            nextDelayMs: 5_000,
+            nextWakeAt,
+          },
+        }),
+        genericSend: (delivery) => {
+          legacyDeliveries.push(delivery)
+          return {
+            invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_legacy${legacyDeliveries.length}`)),
+          }
+        },
+        request: () => invocationRequest('inv_legacy_replay'),
+      },
+    )
+
+    await replayController.tick(replayCtx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: legacyState.epoch,
+      sequence: legacyState.nextSequence,
+    })
+
+    expect(legacyState.nextSequence).toBe(5)
+    expect(legacyState.lastProtectionRelease).toEqual({
+      proofId: '3'.repeat(64),
+      cycleId,
+      checkedAt: completedAt,
+      sequence: 4,
+    })
   })
 })

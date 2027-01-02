@@ -1091,6 +1091,11 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
                 ${foldedRef.manifest.observedAt}::timestamptz,
                 decision_input.document #> '{strategyDecision,evidence,observation,manifest}'
               FROM decision_input
+              WHERE NOT EXISTS (
+                SELECT 1
+                FROM streaming_snapshot_references AS existing
+                WHERE existing.snapshot_id = ${foldedRef.manifest.snapshotId}
+              )
               ON CONFLICT (snapshot_id) DO NOTHING
               RETURNING snapshot_id
             ), snapshot_ref_check AS MATERIALIZED (
@@ -1125,6 +1130,11 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
                 ${foldedPricingRef.manifest.observedAt}::timestamptz,
                 pricing_ref_candidate.manifest
               FROM pricing_ref_candidate
+              WHERE NOT EXISTS (
+                SELECT 1
+                FROM streaming_snapshot_references AS existing
+                WHERE existing.snapshot_id = ${foldedPricingRef.manifest.snapshotId}
+              )
               ON CONFLICT (snapshot_id) DO NOTHING
               RETURNING snapshot_id
             ), pricing_ref_check AS MATERIALIZED (

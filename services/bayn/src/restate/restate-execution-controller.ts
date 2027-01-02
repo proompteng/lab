@@ -28,10 +28,12 @@ import {
   decideExecutionDeploymentActivation,
   decideExecutionControllerDeactivation,
   decideExecutionControllerTick,
+  executionAdvanceStepObservationSummary,
   executionControllerMaximumDeliveryAttempt,
   executionControllerMaximumRecoveryWindow,
   nextExecutionControllerRecoveryWindow,
   executionDeploymentProgress,
+  slimExecutionAdvanceStepResult,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionDeploymentActivation,
@@ -1245,7 +1247,12 @@ export const makeBaynExecutionController = (
       ),
 
       tick: restate.handlers.object.exclusive(
-        { ingressPrivate: true, retryPolicy: executionControllerTickRetryPolicy },
+        {
+          ingressPrivate: true,
+          idempotencyRetention: { days: 1 },
+          journalRetention: 0,
+          retryPolicy: executionControllerTickRetryPolicy,
+        },
         async (ctx: restate.ObjectContext<ControllerObjectState>, candidate: unknown): Promise<void> => {
           const tick = decodeOrTerminal(
             decodeExecutionControllerTick(candidate),
@@ -1335,7 +1342,7 @@ export const makeBaynExecutionController = (
                     release !== undefined && tick.sequence >= release.sequence
                       ? { proofId: release.proofId, cycleId: release.cycleId, checkedAt: release.checkedAt }
                       : undefined
-                  return await runtime.advance(
+                  const rawStep = await runtime.advance(
                     {
                       ...decision.command,
                       issuedAt,
@@ -1343,6 +1350,8 @@ export const makeBaynExecutionController = (
                     },
                     ctx.request().attemptCompletedSignal,
                   )
+                  const decodedStep = decodeExecutionAdvanceStepResult(rawStep)
+                  return Result.isSuccess(decodedStep) ? slimExecutionAdvanceStepResult(decodedStep.success) : rawStep
                 } catch (cause) {
                   throw executionAdvanceRunFailure(cause, issuedAt, attemptStartedAtMs)
                 }
@@ -1558,10 +1567,11 @@ export const makeBaynExecutionController = (
           if (tick.retryWindowHash !== undefined || state.pendingRetry?.retryWindowHash !== undefined) {
             await clearRecoveryWaiting(ctx)
           }
+          const observationSummary = executionAdvanceStepObservationSummary(result)
           const retainProtectionRelease =
-            result.observation?.result === 'SUCCESS' &&
-            result.observation.recoveryAction === 'WAITING' &&
-            result.observation.waitReason === 'CLOSE_QUOTE_PENDING'
+            observationSummary?.result === 'SUCCESS' &&
+            observationSummary.recoveryAction === 'WAITING' &&
+            observationSummary.waitReason === 'CLOSE_QUOTE_PENDING'
           const nextState =
             !retainProtectionRelease && completed.lastProtectionRelease !== undefined
               ? (() => {
@@ -1572,9 +1582,9 @@ export const makeBaynExecutionController = (
           ctx.set(stateKey, nextState)
 
           if (
-            result.observation?.result === 'SUCCESS' &&
-            (result.observation.waitReason === 'POST_MUTATION_RECONCILIATION' ||
-              result.observation.waitReason === 'PROTECTION_EXIT_COMMITTED')
+            observationSummary?.result === 'SUCCESS' &&
+            (observationSummary.waitReason === 'POST_MUTATION_RECONCILIATION' ||
+              observationSummary.waitReason === 'PROTECTION_EXIT_COMMITTED')
           )
             ctx.genericSend({
               service: executionServiceName('observations', config.servicePrefix),
@@ -1582,10 +1592,10 @@ export const makeBaynExecutionController = (
               key: ctx.key,
               parameter: {
                 sourceRevision: config.sourceRevision,
-                ...(result.observation.protectionReleaseCycleId === undefined
+                ...(observationSummary.protectionReleaseCycleId === undefined
                   ? {}
-                  : { cycleId: result.observation.protectionReleaseCycleId }),
-                ...(result.observation.waitReason === 'PROTECTION_EXIT_COMMITTED'
+                  : { cycleId: observationSummary.protectionReleaseCycleId }),
+                ...(observationSummary.waitReason === 'PROTECTION_EXIT_COMMITTED'
                   ? { forceRefresh: true as const }
                   : completed.lastBrokerSnapshotHash === undefined
                     ? {}
@@ -1597,12 +1607,12 @@ export const makeBaynExecutionController = (
 
           const rejectedObservation =
             (result.outcome._tag === ExecutionControllerOutcome.Blocked &&
-              result.observation?.result === 'FAILURE' &&
-              result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT') ||
-            (result.observation?.result === 'SUCCESS' &&
-              (result.observation.waitReason === 'PROTECTION_PUBLICATION_PENDING' ||
-                result.observation.waitReason === 'PROTECTION_CANCEL_PENDING' ||
-                (result.observation.waitReason === 'BROKER_OBSERVATION_PENDING' &&
+              observationSummary?.result === 'FAILURE' &&
+              observationSummary.brokerObservationFailure === 'NO_ADMISSIBLE_CUT') ||
+            (observationSummary?.result === 'SUCCESS' &&
+              (observationSummary.waitReason === 'PROTECTION_PUBLICATION_PENDING' ||
+                observationSummary.waitReason === 'PROTECTION_CANCEL_PENDING' ||
+                (observationSummary.waitReason === 'BROKER_OBSERVATION_PENDING' &&
                   result.outcome._tag === ExecutionControllerOutcome.Waiting &&
                   result.outcome.nextDelayMs <= mutationConsistencyDelayMs)))
           if (rejectedObservation && completed.lastBrokerSnapshotHash !== undefined)
