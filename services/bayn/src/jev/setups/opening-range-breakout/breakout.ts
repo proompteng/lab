@@ -417,12 +417,9 @@ const extractOpeningRangeChartWindow = (
 
   let cumulativePv = 0
   let cumulativeVolume = 0
-  let cumulativeTypical = 0
-  let validBarCount = 0
   const chartBars: VisualBar[] = []
   const alignedVwap: number[] = []
-  let hasPositiveVolumeAtAnyVisibleBar = false
-  let allVisibleVwapPositive = true
+  let allVisibleBarsHaveVwap = true
 
   for (let i = 0; i < ordered.length; i += 1) {
     const [minuteStartMs, bar] = ordered[i]!
@@ -444,14 +441,11 @@ const extractOpeningRangeChartWindow = (
     ) {
       continue
     }
-    validBarCount += 1
     const typical = (bar.high + bar.low + bar.close) / 3
-    cumulativeTypical += typical
     if (bar.volume > 0) {
       cumulativePv += typical * bar.volume
       cumulativeVolume += bar.volume
     }
-    const vwapPoint = cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / validBarCount
 
     const minuteBeforeWindowEnd = Math.round(diffMs / MINUTE_MS)
     if (
@@ -469,11 +463,15 @@ const extractOpeningRangeChartWindow = (
       close: bar.close,
       volume: bar.volume,
     })
-    if (cumulativeVolume > 0) hasPositiveVolumeAtAnyVisibleBar = true
-    if (Number.isFinite(vwapPoint) && vwapPoint > 0) {
-      alignedVwap.push(round6(vwapPoint))
+    if (cumulativeVolume > 0) {
+      const vwapPoint = cumulativePv / cumulativeVolume
+      if (Number.isFinite(vwapPoint) && vwapPoint > 0) {
+        alignedVwap.push(round6(vwapPoint))
+      } else {
+        allVisibleBarsHaveVwap = false
+      }
     } else {
-      allVisibleVwapPositive = false
+      allVisibleBarsHaveVwap = false
     }
   }
 
@@ -482,12 +480,7 @@ const extractOpeningRangeChartWindow = (
       ? round6(cumulativePv / cumulativeVolume)
       : null
   const visibleSessionVwap =
-    chartBars.length > 0 &&
-    hasPositiveVolumeAtAnyVisibleBar &&
-    allVisibleVwapPositive &&
-    alignedVwap.length === chartBars.length
-      ? alignedVwap
-      : undefined
+    chartBars.length > 0 && allVisibleBarsHaveVwap && alignedVwap.length === chartBars.length ? alignedVwap : undefined
   return { chartBars, visibleSessionVwap, sessionVwap }
 }
 

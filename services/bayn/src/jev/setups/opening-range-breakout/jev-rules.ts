@@ -504,6 +504,10 @@ const renderOrbChartFromWindow = (input: {
 }): RenderedOrbChartAsset | null => {
   const { bars } = input
   if (bars === undefined || bars.length === 0) return null
+  if (input.vwapSeries === undefined || input.vwapSeries.length !== bars.length) return null
+  for (const vwapPoint of input.vwapSeries) {
+    if (!Number.isFinite(vwapPoint) || vwapPoint <= 0) return null
+  }
   if (!Number.isFinite(input.referencePrice) || input.referencePrice <= 0) return null
   if (!Number.isFinite(input.stopPrice) || input.stopPrice <= 0) return null
   if (!Number.isFinite(input.stopBps) || input.stopBps <= 0) return null
@@ -529,9 +533,7 @@ const renderOrbChartFromWindow = (input: {
   const windowMinutes = Math.min(120, Math.max(bars[0]!.minuteBeforeWindowEnd, bars.length))
   const rendered = renderXenonCandidateChart(bars, {
     referencePrice: input.referencePrice,
-    ...(input.vwapSeries !== undefined && input.vwapSeries.length === bars.length
-      ? { vwapSeries: input.vwapSeries }
-      : {}),
+    vwapSeries: input.vwapSeries,
     direction: input.direction,
     stopPrice: input.stopPrice,
     stopBps: clampedStopBps,

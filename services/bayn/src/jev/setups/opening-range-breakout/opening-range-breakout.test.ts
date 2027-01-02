@@ -1798,7 +1798,8 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       expect(lookaheadFacts.rvolEvidence).toEqual(longFacts.rvolEvidence)
     }
 
-    // 9. Regression: zero-volume baseline (rvolTier === 'UNAVAILABLE') emits volume_bucket: 'UNAVAILABLE'.
+    // 9. Regression: zero-volume baseline (rvolTier === 'UNAVAILABLE') emits volume_bucket: 'UNAVAILABLE',
+    //    and leading zero-volume bars omit visibleSessionVwap and chart/legend instead of synthesizing typical-price VWAP.
     const zeroVolBars = longBars.map((bar, idx) => (idx < 15 ? { ...bar, volume: 0 } : bar))
     const zeroVolRes = evaluateOpeningRangeBreakout(
       openingRangeBreakoutSetup.ref,
@@ -1814,11 +1815,17 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       const zeroVolFacts = zeroVolRes.proposals[0]!.facts
       expect(zeroVolFacts.rvolEvidence?.rvolTier).toBe('UNAVAILABLE')
       expect(zeroVolFacts.rvolEvidence?.relativeVolumeRatio).toBeNull()
+      expect(zeroVolFacts.visibleSessionVwap).toBeUndefined()
+      expect(zeroVolFacts.vwapEvidence?.sessionVwap).not.toBeNull()
       const zeroVolBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(zeroVolFacts))
       expect(zeroVolBuilt.state['rvol']).toEqual({
         tier: 'UNAVAILABLE',
         volume_bucket: 'UNAVAILABLE',
       })
+      expect(zeroVolBuilt.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in zeroVolBuilt.state).toBe(false)
+      expect(zeroVolBuilt.request.assets).toBeUndefined()
+      expect(zeroVolBuilt.body).not.toContain('intraday session VWAP curve')
     }
 
     // 10. Regression: malformed OHLC bar (high < close) and non-minute-aligned bar are excluded
@@ -2165,5 +2172,171 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
         false,
       )
     }
+  })
+
+  test('omits chart and VWAP legend when session VWAP is unavailable on leading or all zero-volume bars, but keeps valid late-session curves', () => {
+    const readyAt = minuteIso(regularSession.openAt, 17, 1_000)
+    const insideAt = minuteIso(regularSession.openAt, 21, 1_000)
+    const longBars = buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: [101.25, 101.4] })
+    const longRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: longBars,
+        latestQuotes: { AAPL: freshQuote('AAPL', readyAt, 101.39, 101.41) },
+      }),
+    )
+    expect(longRes.kind).toBe('PROPOSAL')
+    if (longRes.kind !== 'PROPOSAL') return
+    const longFacts = longRes.proposals[0]!.facts
+
+    const reentryBars = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: [101.25, 101.4, 101.6, 101.7, 101.5, 100.4],
+    })
+
+    const assertNoChartOrVwapLegend = (
+      built: { readonly state: Readonly<Record<string, unknown>>; readonly request: JevRequest; readonly body: string },
+      isManage: boolean,
+    ) => {
+      expect(built.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in built.state).toBe(false)
+      expect(built.request.assets).toBeUndefined()
+      expect(built.body).not.toContain('intraday session VWAP curve')
+      if (isManage) {
+        expect(Result.isSuccess(validateSetupExitAdviceRequest(built.request, 'AAPL'))).toBe(true)
+      }
+      const issues: SingleStageJaggednessLintIssue[] = []
+      checkSingleStageStateValue(built.state, '$.state', issues, new Set())
+      expect(issues).toEqual([])
+    }
+
+    // 1. Leading zero-volume bars in the visible window on MANAGE omit visibleSessionVwap & chart, yet still interpret EXIT/HOLD.
+    const leadingZeroManageBars = reentryBars.map((bar, idx) => (idx < 5 ? { ...bar, volume: 0 } : bar))
+    const leadingZeroManage = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: leadingZeroManageBars,
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(leadingZeroManage.kind).toBe('CHECKPOINT')
+    if (leadingZeroManage.kind !== 'CHECKPOINT') return
+    expect(leadingZeroManage.facts.visibleSessionVwap).toBeUndefined()
+    const leadingZeroManageBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(leadingZeroManage.facts))
+    assertNoChartOrVwapLegend(leadingZeroManageBuilt, true)
+    expect(
+      openingRangeBreakoutSetup.exit.interpret(
+        dispatchVerified(leadingZeroManageBuilt, makeExitResponse(true)),
+        leadingZeroManage.facts,
+      ).decision,
+    ).toBe('EXIT')
+    expect(
+      openingRangeBreakoutSetup.exit.interpret(
+        dispatchVerified(leadingZeroManageBuilt, makeExitResponse(false)),
+        leadingZeroManage.facts,
+      ).decision,
+    ).toBe('HOLD')
+
+    // 2. All zero-volume bars in session (ENTRY and MANAGE) set vwap side UNAVAILABLE and omit chart/legend.
+    const allZeroEntryRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: longBars.map((bar) => ({ ...bar, volume: 0 })),
+        latestQuotes: { AAPL: freshQuote('AAPL', readyAt, 101.39, 101.41) },
+      }),
+    )
+    expect(allZeroEntryRes.kind).toBe('PROPOSAL')
+    if (allZeroEntryRes.kind !== 'PROPOSAL') return
+    const allZeroEntryFacts = allZeroEntryRes.proposals[0]!.facts
+    expect(allZeroEntryFacts.vwapEvidence?.side).toBe('UNAVAILABLE')
+    expect(allZeroEntryFacts.visibleSessionVwap).toBeUndefined()
+    assertNoChartOrVwapLegend(Result.getOrThrow(openingRangeBreakoutSetup.entry.present(allZeroEntryFacts)), false)
+
+    const allZeroManage = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: reentryBars.map((bar) => ({ ...bar, volume: 0 })),
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(allZeroManage.kind).toBe('CHECKPOINT')
+    if (allZeroManage.kind !== 'CHECKPOINT') return
+    expect(allZeroManage.facts.vwapEvidence?.side).toBe('UNAVAILABLE')
+    expect(allZeroManage.facts.visibleSessionVwap).toBeUndefined()
+    assertNoChartOrVwapLegend(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(allZeroManage.facts)), true)
+
+    // 3. Omitted visibleSessionVwap with non-empty chartBars (ENTRY and MANAGE) omits chart/legend instead of synthesizing VWAP.
+    const { visibleSessionVwap: _omitEntryVwap, ...entryWithoutVwap } = longFacts
+    expect(entryWithoutVwap.chartBars?.length).toBeGreaterThan(0)
+    assertNoChartOrVwapLegend(Result.getOrThrow(openingRangeBreakoutSetup.entry.present(entryWithoutVwap)), false)
+
+    const validManage = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: reentryBars,
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(validManage.kind).toBe('CHECKPOINT')
+    if (validManage.kind !== 'CHECKPOINT') return
+    const { visibleSessionVwap: _omitManageVwap, ...manageWithoutVwap } = validManage.facts
+    expect(manageWithoutVwap.chartBars?.length).toBeGreaterThan(0)
+    assertNoChartOrVwapLegend(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(manageWithoutVwap)), true)
+
+    // 4. Late-session (>120m) window where zero-volume bars precede the visible 120-bar window preserves true cumulative VWAP and renders chart.
+    const lateSessionCloses = [...Array.from({ length: 133 }, () => 100.5), 101.25, 101.4]
+    const lateAt = minuteIso(regularSession.openAt, 150, 1_000)
+    const lateBars = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: lateSessionCloses,
+    }).map((bar, idx) => (idx < 5 ? { ...bar, volume: 0 } : bar))
+    const lateRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: lateAt,
+        bars: lateBars,
+        latestQuotes: { AAPL: freshQuote('AAPL', lateAt, 101.39, 101.41) },
+      }),
+    )
+    expect(lateRes.kind).toBe('PROPOSAL')
+    if (lateRes.kind !== 'PROPOSAL') return
+    const lateFacts = lateRes.proposals[0]!.facts
+    expect(lateFacts.chartBars).toHaveLength(120)
+    expect(lateFacts.visibleSessionVwap).toHaveLength(120)
+    const lateBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(lateFacts))
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(lateBuilt.state['chart'] as string)).toBe(true)
+    const lateLegend = lateBuilt.state['legend'] as Record<string, string>
+    expect(lateLegend['amber_solid_line']).toContain('intraday session VWAP curve')
   })
 })
