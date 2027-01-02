@@ -69,18 +69,20 @@ import {
   verifiedJevExitTargetHash,
   verifyJevExitTargetOnce,
   verifyOwnedJevExitTarget,
+  type DecisionValidationPolicyOptions,
   type DeltaRiskEvaluation,
   type ExecutionMarketDataBinding,
   type ObserveShadowDecisionDocument,
   type ExecutionDecisionDocument,
 } from './shadow-decision-contract'
+import { incumbentXenonPolicyDescriptor } from './jev/setups/incumbent-policy'
 import type { JevExitTarget } from './jev/exit'
-import type { AnySetupDefinition, CompiledServingPolicy } from './jev/setups/types'
 import { hasOnlyInternalNonEnumerableDataSymbols } from './internal-brand'
 import type { Order } from './execution/contracts'
 import {
   RuntimeStrategyDecisionSchema,
   isFlatExecutionTarget,
+  makeRuntimeStrategyDecisionSchema,
   runtimeDecisionMatchesStrategy,
   type RuntimeStrategyDecision,
 } from './strategy/runtime-decision'
@@ -414,15 +416,13 @@ const decodeObserveShadowDecisionInputFast = (
   })
 }
 
-export interface ShadowDecisionValidationOptions {
-  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
-}
+export type ShadowDecisionValidationOptions = DecisionValidationPolicyOptions
 
 const compiledDecisionOf = (
   input: unknown,
   options?: ShadowDecisionValidationOptions,
 ): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> => {
-  if (verifiedJevEntryTargetHash(input) !== undefined) return Result.succeed(input as JevEntryTarget)
+  if (verifiedJevEntryTargetHash(input, options) !== undefined) return Result.succeed(input as JevEntryTarget)
   if (verifiedJevExitTargetHash(input, options) !== undefined) return Result.succeed(input as JevExitTarget)
   if (isPlainDataRecord(input) && input['schemaVersion'] === 'bayn.jev-exit-target.v5') {
     const owned = verifyOwnedJevExitTarget(input, options)
@@ -431,7 +431,12 @@ const compiledDecisionOf = (
       error('contract', 'compiled strategy decision is invalid', cause),
     )
   }
-  return Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
+  const decodeDecision =
+    options?.servingPolicy !== undefined &&
+    options.servingPolicy.policyVersionHash !== incumbentXenonPolicyDescriptor.policyVersionHash
+      ? Schema.decodeUnknownResult(makeRuntimeStrategyDecisionSchema(options), strictParseOptions)
+      : decodeRuntimeStrategyDecisionResult
+  return Result.mapError(decodeDecision(input), (cause) =>
     error('contract', 'compiled strategy decision is invalid', cause),
   )
 }
@@ -954,7 +959,8 @@ const decodeShadowDecisionContext = (
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),
   }
   const knownStrategyDecisionHash =
-    verifiedJevEntryTargetHash(input.compiledDecision) ?? verifiedJevExitTargetHash(input.compiledDecision)
+    verifiedJevEntryTargetHash(input.compiledDecision, options) ??
+    verifiedJevExitTargetHash(input.compiledDecision, options)
   const strategyDecisionHash =
     knownStrategyDecisionHash !== undefined
       ? Result.succeed(knownStrategyDecisionHash)

@@ -474,6 +474,7 @@ const sealJevBatchResult = (
       material.candidates.length !== plan.candidates.length
     )
       return yield* invalid('Jev batch result must cover its entire plan after observation')
+    const verifiedCandidates: (typeof ResultMaterialSchema.Type)['candidates'][number][] = []
     for (const [index, candidate] of material.candidates.entries()) {
       const planned = plan.candidates[index]
       if (planned === undefined || planned.symbol !== candidate.symbol)
@@ -481,6 +482,7 @@ const sealJevBatchResult = (
       if (planned.status === JevCandidatePlanStatus.Excluded) {
         if (candidate.status !== JevCandidateResultStatus.Excluded)
           return yield* invalid('An excluded Jev candidate cannot acquire an inference')
+        verifiedCandidates.push(candidate)
         continue
       }
       if (candidate.status === JevCandidateResultStatus.Excluded || candidate.requestId !== planned.request.requestId)
@@ -488,6 +490,7 @@ const sealJevBatchResult = (
       if (candidate.status === JevCandidateResultStatus.Unattempted) {
         if (material.completedAt < plan.expiresAt)
           return yield* invalid('An unattempted Jev request cannot finalize before the batch deadline')
+        verifiedCandidates.push(candidate)
         continue
       }
       const prepared = requests?.[index]
@@ -503,8 +506,10 @@ const sealJevBatchResult = (
         (resolution.status === JevResolutionStatus.Abandoned && resolution.abandonedAt > material.completedAt)
       )
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
+      verifiedCandidates.push({ ...candidate, receipt, resolution })
     }
-    const result = { ...material, resultHash: yield* hash(material) }
+    const verifiedMaterial: typeof ResultMaterialSchema.Type = { ...material, candidates: verifiedCandidates }
+    const result = { ...verifiedMaterial, resultHash: yield* hash(verifiedMaterial) }
     const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
     const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
     if (planRecord !== undefined && planRecord.policyVersionHash === expectedPolicyHash) {
@@ -577,9 +582,7 @@ export const makeJevBatchResult = (
   const planRecord = isFrozenEvidence(plan) ? preparedPlanByPlanSlot.get(plan) : undefined
   const expectedPolicyHash = batchPolicyVersionHash(servingPolicy)
   const preparedPlan =
-    planRecord !== undefined &&
-    planRecord.prepared.plan === plan &&
-    planRecord.policyVersionHash === expectedPolicyHash
+    planRecord !== undefined && planRecord.prepared.plan === plan && planRecord.policyVersionHash === expectedPolicyHash
       ? planRecord.prepared
       : undefined
   if (preparedPlan !== undefined && allResolvedCandidatesVerified(input, servingPolicy)) {

@@ -18,6 +18,7 @@ import {
   JevExitReason,
   JevExitTargetSchema,
   jevMaximumHoldDueAt,
+  jevPlanMaximumHoldDueAt,
   jevProfitTargetLimitCeilings,
   jevProfitTargetLimitFloors,
   type JevExitTarget,
@@ -202,10 +203,11 @@ export const managedExitHoldDueAt = (
       if (earliestFillAt === undefined || fill.occurredAt < earliestFillAt) earliestFillAt = fill.occurredAt
     }
     if (earliestFillAt === undefined) return undefined
-    const dueAt = jevMaximumHoldDueAt(
-      earliestFillAt,
-      portfolio.exitPolicy.plans[symbol]?.levels.maximumHoldingMinutes ?? portfolio.exitPolicy.maximumHoldingMinutes,
-    )
+    const plan = portfolio.exitPolicy.plans[symbol]
+    const dueAt =
+      plan !== undefined
+        ? jevPlanMaximumHoldDueAt(earliestFillAt, plan)
+        : jevMaximumHoldDueAt(earliestFillAt, portfolio.exitPolicy.maximumHoldingMinutes)
     if (latestDueAt === undefined || dueAt > latestDueAt) latestDueAt = dueAt
   }
   return latestDueAt

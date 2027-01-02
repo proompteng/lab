@@ -63,12 +63,42 @@ export const decodeSetupCandidateNumericalContext = (
     ),
   )
 
+const decodeSetupProposalBinding = Schema.decodeUnknownResult(JevSetupProposalBindingSchema, strictParseOptions)
+
+const setupCandidateMatchesBinding = (
+  candidate: SetupCandidateNumericalContext,
+  binding: JevSetupProposalBinding,
+): boolean =>
+  binding.setupId === candidate.setupId &&
+  binding.setupFamily === candidate.setupFamily &&
+  binding.setupVersion === candidate.setupVersion &&
+  binding.setupVersionHash === candidate.setupVersionHash &&
+  binding.compiledServingPolicyHash === candidate.policyVersionHash &&
+  binding.proposalHash === candidate.proposalHash &&
+  binding.symbol === candidate.symbol &&
+  binding.side === candidate.side &&
+  binding.groupTag === candidate.tag
+
 export const extractSetupBindingFromNumericalState = (
   numericalState: Readonly<Record<string, unknown>>,
 ): JevSetupProposalBinding | undefined => {
-  const rawCandidate = numericalState['xenonCandidate'] ?? numericalState['setupCandidate']
-  if (typeof rawCandidate === 'object' && rawCandidate !== null && 'setupBinding' in rawCandidate) {
-    return (rawCandidate as { readonly setupBinding?: JevSetupProposalBinding }).setupBinding
+  const rawXenonCandidate = numericalState['xenonCandidate']
+  const rawSetupCandidate = numericalState['setupCandidate']
+  if (rawXenonCandidate !== undefined && rawSetupCandidate !== undefined) {
+    return undefined
+  }
+  if (rawSetupCandidate !== undefined) {
+    const decoded = decodeSetupCandidateNumericalContext(rawSetupCandidate)
+    if (Result.isFailure(decoded) || decoded.success.setupBinding === undefined) {
+      return undefined
+    }
+    return setupCandidateMatchesBinding(decoded.success, decoded.success.setupBinding)
+      ? decoded.success.setupBinding
+      : undefined
+  }
+  if (typeof rawXenonCandidate === 'object' && rawXenonCandidate !== null && 'setupBinding' in rawXenonCandidate) {
+    const decoded = decodeSetupProposalBinding(rawXenonCandidate['setupBinding'])
+    return Result.isSuccess(decoded) ? decoded.success : undefined
   }
   return undefined
 }
@@ -133,17 +163,7 @@ export const validateInstalledSetupCandidateEntryInput = (
           new JevContractError({ message: 'Setup-policy-bound installed setup candidate is missing setupBinding' }),
         )
       }
-      if (
-        binding.setupId !== candidate.setupId ||
-        binding.setupFamily !== candidate.setupFamily ||
-        binding.setupVersion !== candidate.setupVersion ||
-        binding.setupVersionHash !== candidate.setupVersionHash ||
-        binding.compiledServingPolicyHash !== candidate.policyVersionHash ||
-        binding.proposalHash !== candidate.proposalHash ||
-        binding.symbol !== candidate.symbol ||
-        binding.side !== candidate.side ||
-        binding.groupTag !== candidate.tag
-      ) {
+      if (!setupCandidateMatchesBinding(candidate, binding)) {
         return yield* Result.fail(
           new JevContractError({ message: 'Installed setup candidate setupBinding does not match candidate metadata' }),
         )

@@ -146,10 +146,17 @@ export class JevBatchExpired extends Data.TaggedError('JevBatchExpired')<{
   readonly checkedAt: string
 }> {}
 
+export interface JevBatchStorePolicyOptions {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
+
 export class JevBatchStore extends Context.Service<
   JevBatchStore,
   {
-    readonly read: (batchId: string) => Effect.Effect<JevBatchEvidence | null, OperationalError>
+    readonly read: (
+      batchId: string,
+      options?: JevBatchStorePolicyOptions,
+    ) => Effect.Effect<JevBatchEvidence | null, OperationalError>
     readonly pending: (
       cycleId: string,
       authorityGenerationHash?: string,
@@ -158,11 +165,15 @@ export class JevBatchStore extends Context.Service<
       batch: PreparedJevBatch,
       options?: JevBatchAdmissionOptions,
     ) => Effect.Effect<JevBatchAdmission, OperationalError | JevBatchExpired>
-    readonly finish: (batchId: string) => Effect.Effect<JevBatchEvidence, OperationalError>
+    readonly finish: (
+      batchId: string,
+      options?: JevBatchStorePolicyOptions,
+    ) => Effect.Effect<JevBatchEvidence, OperationalError>
     readonly complete: (
       plan: JevBatchPlan,
       observation: unknown,
       result: JevBatchResult,
+      options?: JevBatchStorePolicyOptions,
     ) => Effect.Effect<JevBatchEvidence, OperationalError>
   }
 >()('@proompteng/bayn/JevBatchStore') {}
@@ -194,21 +205,23 @@ export const evaluateAdmittedJevBatch = (
         break
     }
     const { plan, requiresFinishRecovery } = disposition
-    if (requiresFinishRecovery) return yield* store.finish(plan.batchId)
+    const dispatches = [...disposition.dispatches]
+    const effectivePolicy = options.servingPolicy ?? dispatches[0]?.servingPolicy
+    const policyOptions: JevBatchStorePolicyOptions | undefined =
+      effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+    if (requiresFinishRecovery) return yield* store.finish(plan.batchId, policyOptions)
     // The chart cannot reconstruct cross-symbol or full-session facts. Bind every dispatch
     // to the original verified cohort before releasing any provider request.
     // The local control journal reconstructs a new, independently sealed copy.
     const local = isPreparedJevBatch(source)
     const claimed = local ? undefined : readClaimedJevSource(source)
     if (
-      !isVerifiedJevBatchPlan(plan) ||
+      !isVerifiedJevBatchPlan(plan, effectivePolicy) ||
       (local
         ? source.plan.batchId !== plan.batchId
         : claimed?.plan !== plan || claimed.pins?.observationBindingsVerified !== true)
     )
       return yield* new JevEvidenceError({ message: 'Jev batch differs from its admitted observation' })
-    const dispatches = [...disposition.dispatches]
-    const effectivePolicy = options.servingPolicy ?? dispatches[0]?.servingPolicy
     const expected = new Set(
       plan.candidates.flatMap((entry) => (entry.status === JevCandidatePlanStatus.Requested ? [entry.request] : [])),
     )
@@ -227,7 +240,7 @@ export const evaluateAdmittedJevBatch = (
     const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
-    if (completions === null) return yield* store.finish(plan.batchId)
+    if (completions === null) return yield* store.finish(plan.batchId, policyOptions)
     const byRequest = new Map(completions.map((completion) => [completion.handoff.requestId, completion]))
     const dispatchByRequest = new Map(dispatches.map((item) => [item.request.requestId, item]))
     const records: JevEvaluationRecord[] = []
@@ -286,7 +299,7 @@ export const evaluateAdmittedJevBatch = (
         ),
       )
       const verifiedResult = claimed !== undefined ? attachVerifiedJevCompletion(plan, result) : result
-      const completed = yield* store.complete(plan, observation, verifiedResult)
+      const completed = yield* store.complete(plan, observation, verifiedResult, policyOptions)
       return completed
     }).pipe(
       Effect.onExit((exit) =>

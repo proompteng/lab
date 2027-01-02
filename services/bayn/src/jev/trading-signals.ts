@@ -50,7 +50,7 @@ import type {
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import { incumbentXenonServingPolicy } from './setups/incumbent'
 import { boundAdmittedSetupGroups, lookupSetupByTag, resolveSetupGroupConflicts } from './setups/registry'
-import { compileSetupSchedule } from './setups/schedule'
+import { compileSetupSchedule, originatingMinuteForSetup } from './setups/schedule'
 import type {
   AnySetupDefinition,
   CompiledServingPolicy,
@@ -2585,7 +2585,12 @@ const batchFromObservation = (
               setup: workflowSetup,
               leg: leg as DispatchedSetupProposalLeg,
             })
-            workflowOriginatingMinutesBySymbol.set(leg.symbol, dueMatch?.originatingMinute ?? signalMinute)
+            workflowOriginatingMinutesBySymbol.set(
+              leg.symbol,
+              originatingMinuteForSetup(workflowSetup, signalMinute, totalMinutes, protocol) ??
+                dueMatch?.originatingMinute ??
+                signalMinute,
+            )
           }
         } else {
           for (const leg of group.legs) admittedIncumbentSymbols.add(leg.symbol)
@@ -3128,7 +3133,7 @@ export const reproduceJevTradingSignalBatchEvidence = (
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
-    const plan = isVerifiedJevBatchPlan(input)
+    const plan = isVerifiedJevBatchPlan(input, options?.servingPolicy)
       ? input
       : yield* Result.gen(function* () {
           const decoded = yield* decodeBatchPlan(input)

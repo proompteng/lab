@@ -162,6 +162,22 @@ export const jevProtectiveStopCrossed = (
 export const jevMaximumHoldDueAt = (firstFillAt: string, maximumHoldingMinutes: number): string =>
   new Date(Date.parse(firstFillAt) + maximumHoldingMinutes * 60_000).toISOString()
 
+export const jevPlanMaximumHoldDueAt = (firstFillAt: string, plan: FundedEntryExitPlan): string => {
+  const rawDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
+  const source = plan.levels.source
+  if ('setup' in source && source.setup === 'SETUP_POLICY') {
+    const rawFlattenAt = source.state?.['sessionFlattenAt']
+    if (typeof rawFlattenAt === 'string') {
+      const flattenMs = parseUtcMillis(rawFlattenAt)
+      const rawDueMs = parseUtcMillis(rawDueAt)
+      if (flattenMs !== undefined && rawDueMs !== undefined && flattenMs < rawDueMs) {
+        return rawFlattenAt
+      }
+    }
+  }
+  return rawDueAt
+}
+
 const xenonRebalanceMinutes = 30
 
 export const xenonOpeningStartAt = (plan: FundedEntryExitPlan, observedAt: string) => {
@@ -384,7 +400,7 @@ export const jevMaximumHoldSchedule = (
   plan: FundedEntryExitPlan,
   protocol: { readonly schemaVersion?: string },
 ): { readonly maximumHoldDueAt: string; readonly maximumHoldExitAt?: string } => {
-  const maximumHoldDueAt = jevMaximumHoldDueAt(firstFillAt, plan.levels.maximumHoldingMinutes)
+  const maximumHoldDueAt = jevPlanMaximumHoldDueAt(firstFillAt, plan)
   if (
     protocol.schemaVersion === undefined ||
     !hasVerifiedStopProtocol({ schemaVersion: protocol.schemaVersion }) ||
@@ -936,7 +952,7 @@ export const jevProfitTargetLimitFloors = (
     if (firstFill === undefined || reference === undefined)
       return yield* invalid('A profit limit requires its first fill and current close reference')
     if (
-      observedAt >= jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes) ||
+      observedAt >= jevPlanMaximumHoldDueAt(firstFill.occurredAt, plan) ||
       jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels, portfolio)
     )
       return {}
@@ -954,7 +970,7 @@ export const jevProfitTargetHoldingDeadlineAt = (
   const firstFill =
     portfolio.entryFills.find((fill) => fill.symbol === plan.success.levels.symbol) ?? portfolio.entryFills[0]
   if (firstFill === undefined) return invalid('A profit limit requires the entry-bound first fill')
-  return Result.succeed(jevMaximumHoldDueAt(firstFill.occurredAt, plan.success.levels.maximumHoldingMinutes))
+  return Result.succeed(jevPlanMaximumHoldDueAt(firstFill.occurredAt, plan.success))
 }
 
 export const jevProfitTargetLimitCeilings = (
@@ -974,7 +990,7 @@ export const jevProfitTargetLimitCeilings = (
     if (firstFill === undefined || reference === undefined)
       return yield* invalid('A profit cover requires its first fill and current ask reference')
     if (
-      observedAt >= jevMaximumHoldDueAt(firstFill.occurredAt, plan.levels.maximumHoldingMinutes) ||
+      observedAt >= jevPlanMaximumHoldDueAt(firstFill.occurredAt, plan) ||
       jevProtectiveStopCrossed(BigInt(reference.referencePriceMicros), plan.levels, portfolio)
     )
       return {}

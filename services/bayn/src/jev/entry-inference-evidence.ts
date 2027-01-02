@@ -25,6 +25,7 @@ import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import { ChartAssessmentsSchema, type ChartAssessmentsMaterial } from './chart-assessments'
 import {
+  authenticateJevResponse,
   decodeJevResponse,
   isPreparedJevRequestObject,
   isVerifiedJevResponse,
@@ -851,12 +852,23 @@ export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
       inference.requestHash !== prepared.requestHash ||
       inference.startedAt < handoff.recordedAt ||
       inference.completedAt < inference.startedAt ||
-      inference.completedAt > completion.completedAt ||
-      (!alreadyVerified && (yield* canonicalHashV1Result(inference.response)) !== inference.responseHash) ||
-      (!alreadyVerified && Result.isFailure(decodeJevResponse(prepared.request, inference.response)))
+      inference.completedAt > completion.completedAt
     )
       return yield* invalid('Dependent Jev inference differs from the committed request or response')
-    return verified
+    if (alreadyVerified) return verified
+    if ((yield* canonicalHashV1Result(inference.response)) !== inference.responseHash)
+      return yield* invalid('Dependent Jev inference differs from the committed request or response')
+    const decodedResponse = yield* decodeJevResponse(prepared.request, inference.response)
+    if ((yield* canonicalHashV1Result(decodedResponse)) !== inference.responseHash)
+      return yield* invalid('Dependent Jev inference differs from the committed request or response')
+    const authenticatedResponse = authenticateJevResponse(prepared.requestHash, inference.responseHash, decodedResponse)
+    return {
+      ...verified,
+      jev: {
+        ...outcome,
+        inference: { ...inference, response: authenticatedResponse },
+      },
+    }
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference completion does not reproduce', cause }),

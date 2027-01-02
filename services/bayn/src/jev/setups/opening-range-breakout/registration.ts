@@ -461,6 +461,12 @@ export const createOpeningRangeBreakoutSetup = (
               notionalMicros: proposal.notionalMicros.toString(),
               bracketMicros,
             })
+            const observedMs = Date.parse(context.observedAt)
+            const maxHoldExitMs = Date.parse(proposal.facts.maximumHoldExitAt)
+            const effectiveHoldingMinutes =
+              Number.isFinite(observedMs) && Number.isFinite(maxHoldExitMs) && maxHoldExitMs > observedMs
+                ? Math.max(1, Math.min(params.maximumHoldingMinutes, Math.floor((maxHoldExitMs - observedMs) / 60_000)))
+                : params.maximumHoldingMinutes
             return [
               {
                 setupRef: proposal.setupRef,
@@ -470,10 +476,13 @@ export const createOpeningRangeBreakoutSetup = (
                 tag: proposal.tag,
                 proposalHash,
                 notionalMicros: proposal.notionalMicros.toString(),
-                maximumHoldingMinutes: params.maximumHoldingMinutes,
+                maximumHoldingMinutes: effectiveHoldingMinutes,
                 bracketMicros,
                 entryFacts: serializeEntryFacts(proposal.facts),
-                positionSourceMeta: { frozenRange: proposal.facts.frozenRange },
+                positionSourceMeta: {
+                  frozenRange: proposal.facts.frozenRange,
+                  sessionFlattenAt: proposal.facts.sessionFlattenAt,
+                },
               },
             ]
           }),

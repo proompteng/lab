@@ -7,6 +7,7 @@ import { makeNativeChartEvidence } from './chart-evidence'
 import { JevContractError } from './contract'
 import { decodeChartStageResponse, validChartStageUsage } from './chart-stage-contract'
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import * as chartStages from './staged-chart-questions'
 import { hasFeasibleEntrySource } from './entry-inference'
 import type { EntryInferenceMaterial } from './entry-inference-input'
@@ -38,8 +39,12 @@ const invalid = (message: string) => Result.fail(new JevContractError({ message 
 
 // Decode the whole journal, including every row, before deriving expense cuts.
 // A missing claim or terminal is uncertainty, never evidence of non-dispatch.
-export const decodeStagedCheckpoint = (requestInput: unknown, input: unknown) =>
-  decodeJevEvaluationRequest(requestInput).pipe(
+export const decodeStagedCheckpoint = (
+  requestInput: unknown,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
+  decodeJevEvaluationRequest(requestInput, servingPolicy).pipe(
     Result.flatMap((request) => decodeStagedCheckpointForRequest(request, input, chartStages)),
   )
 

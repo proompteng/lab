@@ -1550,7 +1550,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
         ? {}
         : { sessionClosedRoundTrips: history.sessionClosedRoundTrips }),
     }
-    ownedEntryTargetFlag.mark(target)
+    ownedEntryTargetSlot.attach(target, { policyVersionHash: entryTargetPolicyVersionHash(options) })
     return freezeEvidence(target)
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev entry target could not be derived', cause })))
 
@@ -1595,50 +1595,73 @@ const TargetBase = Schema.Struct({
 })
 const decodeTargetBase = Schema.decodeUnknownResult(TargetBase, strictParseOptions)
 
-// Retain only successful full-content fingerprints, never caller-owned evidence.
+export interface EntryTargetValidationPolicyOptions {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
+
+const entryTargetPolicyVersionHash = (options?: EntryTargetValidationPolicyOptions): string =>
+  (options?.servingPolicy ?? incumbentXenonServingPolicy).policyVersionHash
+
+// Retain only successful full-content fingerprints scoped by serving policy, never caller-owned evidence.
 // Interleaved active/recovery targets must not evict one another on every check.
 const verifiedEntryTargetHashes = new Set<string>()
-const ownedEntryTargetFlag = createInternalFlag('bayn.jev.ownedEntryTarget')
-const verifiedFrozenEntryTargetHashSlot = createInternalSlot<string>('bayn.jev.verifiedFrozenEntryTargetHash')
+const ownedEntryTargetSlot = createInternalSlot<{ readonly policyVersionHash: string }>('bayn.jev.ownedEntryTarget')
+const verifiedFrozenEntryTargetHashSlot = createInternalSlot<{
+  readonly hash: string
+  readonly policyVersionHash: string
+}>('bayn.jev.verifiedFrozenEntryTargetHash')
 
-const recordVerifiedEntryTargetHash = (fingerprint: string): void => {
-  verifiedEntryTargetHashes.delete(fingerprint)
-  verifiedEntryTargetHashes.add(fingerprint)
+const recordVerifiedEntryTargetHash = (fingerprint: string, policyVersionHash: string): void => {
+  const key = `${policyVersionHash}:${fingerprint}`
+  verifiedEntryTargetHashes.delete(key)
+  verifiedEntryTargetHashes.add(key)
   if (verifiedEntryTargetHashes.size > 64) {
     const oldest = verifiedEntryTargetHashes.values().next().value
     if (oldest !== undefined) verifiedEntryTargetHashes.delete(oldest)
   }
 }
 
-export const isOwnedJevEntryTarget = (value: unknown): value is JevEntryTarget =>
-  isFrozenEvidence(value) && ownedEntryTargetFlag.has(value)
+export const isOwnedJevEntryTarget = (
+  value: unknown,
+  options?: EntryTargetValidationPolicyOptions,
+): value is JevEntryTarget =>
+  isFrozenEvidence(value) &&
+  ownedEntryTargetSlot.get(value)?.policyVersionHash === entryTargetPolicyVersionHash(options)
 
-export const verifiedJevEntryTargetHash = (value: unknown): string | undefined => {
+export const verifiedJevEntryTargetHash = (
+  value: unknown,
+  options?: EntryTargetValidationPolicyOptions,
+): string | undefined => {
   if (!isFrozenEvidence(value)) return undefined
+  const expectedPolicyHash = entryTargetPolicyVersionHash(options)
   const slotted = verifiedFrozenEntryTargetHashSlot.get(value)
   if (slotted !== undefined) {
-    return slotted
+    return slotted.policyVersionHash === expectedPolicyHash ? slotted.hash : undefined
   }
-  if (!isOwnedJevEntryTarget(value)) return undefined
+  if (!isOwnedJevEntryTarget(value, options)) return undefined
   const hashed = warmFrozenCanonicalHashV1Result(value)
   if (Result.isFailure(hashed)) return undefined
-  recordVerifiedEntryTargetHash(hashed.success)
+  recordVerifiedEntryTargetHash(hashed.success, expectedPolicyHash)
   return hashed.success
 }
 
 // Only called by the private decision-construction worker transport after the parent
 // proved `isOwnedJevEntryTarget` on its immutable `decideJevEntry` output.
-export const retainOwnedWorkerEntryTarget = (input: unknown): JevEntryTarget | undefined => {
+export const retainOwnedWorkerEntryTarget = (
+  input: unknown,
+  options?: EntryTargetValidationPolicyOptions,
+): JevEntryTarget | undefined => {
   const decoded = decodeTargetBase(input)
   if (Result.isFailure(decoded)) return undefined
   const target = decoded.success
   freezeEvidence(target.evidence)
   const fingerprint = canonicalHashV1Result(target)
   if (Result.isFailure(fingerprint)) return undefined
-  verifiedFrozenEntryTargetHashSlot.attach(target, fingerprint.success)
+  const policyVersionHash = entryTargetPolicyVersionHash(options)
+  verifiedFrozenEntryTargetHashSlot.attach(target, { hash: fingerprint.success, policyVersionHash })
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
-  recordVerifiedEntryTargetHash(fingerprint.success)
+  recordVerifiedEntryTargetHash(fingerprint.success, policyVersionHash)
   return target
 }
 
@@ -1648,17 +1671,19 @@ export const retainCompactOwnedWorkerEntryTarget = (
   input: unknown,
   canonicalUtf8Bytes: Uint8Array,
   expectedHash: string,
+  options?: EntryTargetValidationPolicyOptions,
 ): JevEntryTarget | undefined => {
   if (!(canonicalUtf8Bytes instanceof Uint8Array) || typeof expectedHash !== 'string') return undefined
   if (sha256(canonicalUtf8Bytes) !== expectedHash) return undefined
   const decoded = decodeTargetBase(input)
   if (Result.isFailure(decoded)) return undefined
   const target = decoded.success
-  verifiedFrozenEntryTargetHashSlot.attach(target, expectedHash)
+  const policyVersionHash = entryTargetPolicyVersionHash(options)
+  verifiedFrozenEntryTargetHashSlot.attach(target, { hash: expectedHash, policyVersionHash })
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
   if (!attachVerifiedFrozenCanonicalBytes(target, canonicalUtf8Bytes, expectedHash)) return undefined
-  recordVerifiedEntryTargetHash(expectedHash)
+  recordVerifiedEntryTargetHash(expectedHash, policyVersionHash)
   return target
 }
 
@@ -1684,56 +1709,62 @@ export const withVerifiedJevTargetCapture = <A>(
   }
 }
 
-export const JevEntryTargetSchema = TargetBase.check(
-  Schema.makeFilter((target) => {
-    const capture = activeJevTargetCapture
-    // Audit replay always reproduces the evidence. Defer its full target hash until that evidence is immutable.
-    const admissionHash = capture === undefined ? canonicalHashV1Result(target) : undefined
-    if (
-      admissionHash !== undefined &&
-      Result.isSuccess(admissionHash) &&
-      verifiedEntryTargetHashes.delete(admissionHash.success)
-    ) {
-      verifiedEntryTargetHashes.add(admissionHash.success)
-      return []
-    }
-    const { evidence, ...material } = target
-    // The schema decoded these orders. Reuse their canonical bytes for the observation, target and planner checks.
-    if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
-    const replayFlags =
-      target.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(target.featureFlags)
-    const replayOptions: JevEntryDecisionOptions = {
-      ...(replayFlags === undefined ? {} : { featureFlags: replayFlags }),
-      ...(target.sessionClosedRoundTrips === undefined
-        ? {}
-        : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
-    }
-    const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
-    const reproduced = verifiedSource.pipe(
-      Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),
-      Result.flatMap(({ evidence: _, ...derived }) => canonicalHashV1Result(derived)),
-    )
-    const supplied = canonicalHashV1Result(material)
-    if (
-      Result.isSuccess(verifiedSource) &&
-      Result.isSuccess(reproduced) &&
-      Result.isSuccess(supplied) &&
-      reproduced.success === supplied.success
-    ) {
-      const fingerprint = admissionHash ?? canonicalHashV1Result(target)
-      if (Result.isSuccess(fingerprint)) {
-        recordVerifiedEntryTargetHash(fingerprint.success)
-        if (capture !== undefined) {
-          capture.target = target
-          capture.targetHash = fingerprint.success
-          capture.source = verifiedSource.success
-        }
+export const makeJevEntryTargetSchema = (options?: EntryTargetValidationPolicyOptions) => {
+  const policyVersionHash = entryTargetPolicyVersionHash(options)
+  return TargetBase.check(
+    Schema.makeFilter((target) => {
+      const capture = activeJevTargetCapture
+      // Audit replay always reproduces the evidence. Defer its full target hash until that evidence is immutable.
+      const admissionHash = capture === undefined ? canonicalHashV1Result(target) : undefined
+      const cacheKey =
+        admissionHash !== undefined && Result.isSuccess(admissionHash)
+          ? `${policyVersionHash}:${admissionHash.success}`
+          : undefined
+      if (cacheKey !== undefined && verifiedEntryTargetHashes.delete(cacheKey)) {
+        verifiedEntryTargetHashes.add(cacheKey)
+        return []
       }
-      return []
-    }
-    return [{ path: ['evidence'], issue: 'complete recorded candidate evidence must reproduce the exact Jev target' }]
-  }),
-)
+      const { evidence, ...material } = target
+      // The schema decoded these orders. Reuse their canonical bytes for the observation, target and planner checks.
+      if (capture !== undefined) freezeEvidence(evidence.observation.portfolio.brokerState.orders)
+      const replayFlags =
+        target.featureFlags === undefined ? undefined : recordedEntryFeatureFlagsToSnapshot(target.featureFlags)
+      const replayOptions: JevEntryDecisionOptions = {
+        ...(replayFlags === undefined ? {} : { featureFlags: replayFlags }),
+        ...(target.sessionClosedRoundTrips === undefined
+          ? {}
+          : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
+        ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
+      }
+      const verifiedSource = reproduceDecodedDecisionEvidence(evidence, JevBatchPlanVersion.V8, replayOptions)
+      const reproduced = verifiedSource.pipe(
+        Result.flatMap((source) => deriveEntryTargetFromSource(source, replayOptions)),
+        Result.flatMap(({ evidence: _, ...derived }) => canonicalHashV1Result(derived)),
+      )
+      const supplied = canonicalHashV1Result(material)
+      if (
+        Result.isSuccess(verifiedSource) &&
+        Result.isSuccess(reproduced) &&
+        Result.isSuccess(supplied) &&
+        reproduced.success === supplied.success
+      ) {
+        const fingerprint = admissionHash ?? canonicalHashV1Result(target)
+        if (Result.isSuccess(fingerprint)) {
+          recordVerifiedEntryTargetHash(fingerprint.success, policyVersionHash)
+          if (capture !== undefined) {
+            capture.target = target
+            capture.targetHash = fingerprint.success
+            capture.source = verifiedSource.success
+          }
+        }
+        return []
+      }
+      return [{ path: ['evidence'], issue: 'complete recorded candidate evidence must reproduce the exact Jev target' }]
+    }),
+  )
+}
+
+export const JevEntryTargetSchema = makeJevEntryTargetSchema()
 export type JevEntryTarget = typeof JevEntryTargetSchema.Type
 
 export const jevPlanningTargetWeights = (
