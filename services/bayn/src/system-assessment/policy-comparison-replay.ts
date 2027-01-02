@@ -1,7 +1,15 @@
 import { Result, Schema } from 'effect'
 
 import { compareCodePoint } from '../compare'
-import { OrderSide, OrderStatus, OrderType, TimeInForce, type Order, type Position } from '../execution/contracts'
+import {
+  AccountStatus,
+  OrderSide,
+  OrderStatus,
+  OrderType,
+  TimeInForce,
+  type Order,
+  type Position,
+} from '../execution/contracts'
 import { legacyOrderV2SchemaVersion } from '../execution/legacy-wire'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import {
@@ -39,8 +47,10 @@ import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from 
 import type { ObservedP2SelectionExclusion } from '../strategy/xenon-intraday-core/observed-ranking'
 import { xenonFlattenMinute, xenonP2ExitMinute } from '../strategy/xenon-intraday-core/policy'
 import type { XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
+import type { IntradayQuote } from '../market-data/intraday/model'
 import { decodeIntradayQuoteRows, type IntradayQuoteRow } from '../market-data/intraday/rows'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { compareIntradayInstants, intradayInstantNanos } from '../market-data/intraday/time'
+import { normalizeQuote } from '../market-data/intraday/verification'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { OperatingCostEvidenceSchema } from '../operating-costs'
 import { quantityScale } from '../quantity'
@@ -265,6 +275,29 @@ const compareQuoteRows = (a: IntradayQuoteRow, b: IntradayQuoteRow): number =>
   Number(a.source_partition) - Number(b.source_partition) ||
   compareQuoteOffsets(a.source_offset, b.source_offset)
 
+const quoteIdentityKey = (quote: IntradayQuote): string =>
+  `${quote.symbol}|${intradayInstantNanos(quote.eventAt)}|${quote.sourceTopic}|${quote.sourcePartition}|${BigInt(quote.sourceOffset)}`
+
+const quotesHaveIdenticalPayload = (a: IntradayQuote, b: IntradayQuote): boolean =>
+  a.provider === b.provider &&
+  a.universeId === b.universeId &&
+  a.universeSymbolHash === b.universeSymbolHash &&
+  a.feed === b.feed &&
+  a.marketSession === b.marketSession &&
+  a.delayClass === b.delayClass &&
+  a.symbol === b.symbol &&
+  a.eventAt === b.eventAt &&
+  a.ingestedAt === b.ingestedAt &&
+  a.sourceTopic === b.sourceTopic &&
+  a.sourcePartition === b.sourcePartition &&
+  compareQuoteOffsets(a.sourceOffset, b.sourceOffset) === 0 &&
+  a.schemaVersion === b.schemaVersion &&
+  a.nativePayload === b.nativePayload &&
+  a.bidPrice === b.bidPrice &&
+  a.bidSize === b.bidSize &&
+  a.askPrice === b.askPrice &&
+  a.askSize === b.askSize
+
 const findFreshCausalQuote = (
   quotes: readonly IntradayQuoteRow[] | undefined,
   at: string,
@@ -297,9 +330,22 @@ const sumOpenMarketValueMicros = (openTrades: readonly OpenReplayTrade[]): bigin
 const sumShortCollateralReserveMicros = (openTrades: readonly OpenReplayTrade[]): bigint => {
   let reserve = 0n
   for (const trade of openTrades) {
-    if (trade.side === 'SHORT') reserve += 2n * trade.entryNotionalMicros
+    if (trade.side === 'SHORT') {
+      const absMarkValue = -openTradeMarketValueMicros(trade)
+      reserve += trade.entryNotionalMicros + (absMarkValue * 3n + 1n) / 2n
+    }
   }
   return reserve
+}
+
+const computeIsolatedBuyingPowerMicros = (
+  effectiveCashMicros: bigint,
+  openTrades: readonly OpenReplayTrade[],
+  isolatedEquityMicros: bigint,
+): bigint => {
+  if (isolatedEquityMicros <= 0n) return 0n
+  const available = effectiveCashMicros - sumShortCollateralReserveMicros(openTrades)
+  return available > 0n ? available : 0n
 }
 
 const responseLookupKey = (
@@ -395,8 +441,6 @@ const buildIsolatedEntryPortfolio = (input: {
   readonly sessionStoppedSides: readonly SessionStoppedSide[]
 }): IsolatedEntryPortfolioResult => {
   const { basePortfolio, accountId, openTrades, effectiveCashMicros } = input
-  const baseEquity = BigInt(basePortfolio.brokerState.account.equityMicros)
-  const baseBuyingPower = BigInt(basePortfolio.brokerState.account.buyingPowerMicros)
 
   const {
     reconciliation: baseReconciliation,
@@ -448,13 +492,8 @@ const buildIsolatedEntryPortfolio = (input: {
     }))
 
   const openMarketValue = rebuiltPositions.reduce((sum, pos) => sum + BigInt(pos.marketValueMicros), 0n)
-  const grossOpenNotional = rebuiltPositions.reduce((sum, pos) => {
-    const mv = BigInt(pos.marketValueMicros)
-    return sum + (mv < 0n ? -mv : mv)
-  }, 0n)
   const isolatedEquity = effectiveCashMicros + openMarketValue
-  const baseTotalBp = baseEquity > 0n ? (isolatedEquity * baseBuyingPower) / baseEquity : isolatedEquity
-  const effectiveBuyingPower = baseTotalBp > grossOpenNotional ? baseTotalBp - grossOpenNotional : 0n
+  const effectiveBuyingPower = computeIsolatedBuyingPowerMicros(effectiveCashMicros, openTrades, isolatedEquity)
   const nextCumulativePeak =
     isolatedEquity > input.cumulativePeakEquityMicros ? isolatedEquity : input.cumulativePeakEquityMicros
   const { nextSessionHighWater, nextSessionMaxDrawdownBpsFloor, nextSessionDrawdownPriorDenial } =
@@ -473,6 +512,7 @@ const buildIsolatedEntryPortfolio = (input: {
     account: {
       ...brokerStateWithoutRec.account,
       accountId,
+      status: AccountStatus.Active,
       cashMicros: effectiveCashMicros.toString(),
       equityMicros: isolatedEquity.toString(),
       buyingPowerMicros: effectiveBuyingPower.toString(),
@@ -1240,11 +1280,17 @@ export const runPolicyComparisonReplay = (
                 )
               }
             }
-            const shortReserve = sumShortCollateralReserveMicros(openTrades)
-            const freeCapital = effectiveCashMicros() - shortReserve
-            if (freeCapital < entryPriceMicros) return recordNoTrade()
+            const cashNow = effectiveCashMicros()
+            const freeCapital = computeIsolatedBuyingPowerMicros(
+              cashNow,
+              openTrades,
+              cashNow + sumOpenMarketValueMicros(openTrades),
+            )
+            const perShareBuyingPower = entry.side === 'SHORT' ? (entryPriceMicros * 3n + 1n) / 2n : entryPriceMicros
+            if (freeCapital < perShareBuyingPower) return recordNoTrade()
             const plannedShares = entry.plannedNotionalMicros / entryPriceMicros
-            const cashShares = freeCapital / entryPriceMicros
+            const cashShares =
+              entry.side === 'SHORT' ? (freeCapital * 2n) / (3n * entryPriceMicros) : freeCapital / entryPriceMicros
             let shares = plannedShares < cashShares ? plannedShares : cashShares
             if (entry.fundedMaxShares !== undefined && entry.fundedMaxShares < shares) {
               shares = entry.fundedMaxShares
@@ -1306,7 +1352,9 @@ export const runPolicyComparisonReplay = (
               }
               const ledgerAfterEntry = ledgerAttempt.success
               const entryFeeDelta = BigInt(ledgerAfterEntry.executionFeesMicros) - BigInt(ledger.executionFeesMicros)
-              if (entryNotional + entryFeeDelta > freeCapital) {
+              const requiredBuyingPower =
+                (entry.side === 'SHORT' ? (entryNotional * 3n + 1n) / 2n : entryNotional) + entryFeeDelta
+              if (requiredBuyingPower > freeCapital) {
                 if (attempt === 0) {
                   shares -= 1n
                   continue
@@ -1656,10 +1704,18 @@ export const runPolicyComparisonReplay = (
             sessionOpeningHasUnpriced,
           )
 
+          const chronologicalCheckpoints = [...sessionInput.checkpoints].toSorted(
+            (a, b) =>
+              compareCodePoint(a.observation.observedAt, b.observation.observedAt) ||
+              compareCodePoint(a.opportunityKey, b.opportunityKey),
+          )
           const seenCheckpointKeys = new Set<string>()
           const sessionQuotesBySymbol = new Map<string, IntradayQuoteRow[]>()
-          const seenQuoteKeys = new Set<string>()
-          for (const checkpoint of sessionInput.checkpoints) {
+          const seenQuotesByIdentity = new Map<
+            string,
+            { readonly normalized: IntradayQuote; readonly checkpointKey: string }
+          >()
+          for (const checkpoint of chronologicalCheckpoints) {
             if (seenCheckpointKeys.has(checkpoint.opportunityKey)) {
               return yield* fail(
                 `Duplicate checkpoint opportunityKey ${checkpoint.opportunityKey} on ${sessionDate} in arm ${armReg.armId}`,
@@ -1691,9 +1747,26 @@ export const runPolicyComparisonReplay = (
               ),
             )
             for (const q of decodedQuotes) {
-              const dedupeKey = `${q.symbol}|${q.event_at}|${q.ingested_at}|${q.source_topic}|${q.source_partition}|${q.source_offset}`
-              if (seenQuoteKeys.has(dedupeKey)) continue
-              seenQuoteKeys.add(dedupeKey)
+              const normalized = yield* normalizeQuote(q).pipe(
+                Result.mapError(
+                  (cause) =>
+                    new SystemAssessmentError({
+                      message: `Failed to normalize quote row for ${q.symbol} at ${q.event_at} in arm ${armReg.armId}`,
+                      cause,
+                    }),
+                ),
+              )
+              const idKey = quoteIdentityKey(normalized)
+              const existing = seenQuotesByIdentity.get(idKey)
+              if (existing !== undefined) {
+                if (!quotesHaveIdenticalPayload(existing.normalized, normalized)) {
+                  return yield* fail(
+                    `Conflicting quote payload for ${normalized.symbol} at ${normalized.eventAt} (${normalized.sourceTopic}:${normalized.sourcePartition}:${normalized.sourceOffset}) on ${sessionDate} in arm ${armReg.armId} between checkpoints ${existing.checkpointKey} and ${checkpoint.opportunityKey}`,
+                  )
+                }
+                continue
+              }
+              seenQuotesByIdentity.set(idKey, { normalized, checkpointKey: checkpoint.opportunityKey })
               const bucket = sessionQuotesBySymbol.get(q.symbol)
               if (bucket === undefined) sessionQuotesBySymbol.set(q.symbol, [q])
               else bucket.push(q)
@@ -1899,12 +1972,6 @@ export const runPolicyComparisonReplay = (
                 }
               }
             })
-
-          const chronologicalCheckpoints = [...sessionInput.checkpoints].toSorted(
-            (a, b) =>
-              compareCodePoint(a.observation.observedAt, b.observation.observedAt) ||
-              compareCodePoint(a.opportunityKey, b.opportunityKey),
-          )
 
           for (const checkpoint of chronologicalCheckpoints) {
             const decisionCutoffAt = checkpoint.observation.observedAt

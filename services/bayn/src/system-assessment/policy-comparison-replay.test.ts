@@ -7,6 +7,7 @@ import { Result, Schema } from 'effect'
 
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
+import { AccountStatus } from '../execution/contracts'
 import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
@@ -5019,5 +5020,230 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(sWithdrawn.complete).toBe(false)
     expect(sWithdrawn.incompleteReasons.some((r) => r.code === 'MISSING_MARK' || r.code === 'ABSENT_PRICE')).toBe(true)
     expect(sWithdrawn.concentration.distinctTradedSymbols).toBe(4)
+  })
+
+  test('PRRT_kwDOLkRLus7LSxzC: derives isolated buying power and status from arm state, not source account', () => {
+    const base = buildReplayFixture()
+    const baseInput = singleWindowInput(base)
+    const baseline = Result.getOrThrow(runPolicyComparisonReplay(baseInput, base.registrationHash, base.artifacts))
+    expect(baseline.arms.control.sessions[0]!.executionCount).toBeGreaterThan(0)
+    expect(baseline.arms.treatment.sessions[0]!.executionCount).toBeGreaterThan(0)
+
+    const resignSourceAccount = (
+      input: PolicyComparisonReplayInput,
+      patch: { readonly buyingPowerMicros: string; readonly status?: AccountStatus },
+    ): PolicyComparisonReplayInput => ({
+      ...input,
+      sessions: input.sessions.map((session, sIdx) =>
+        sIdx !== 0
+          ? session
+          : {
+              ...session,
+              checkpoints: session.checkpoints.map((cp) => {
+                if (cp.observation.portfolio.purpose !== JevPurpose.Entry) return cp
+                const { reconciliation, ...brokerStateWithoutRec } = cp.observation.portfolio.brokerState
+                const nextBrokerStateBase = {
+                  ...brokerStateWithoutRec,
+                  account: {
+                    ...brokerStateWithoutRec.account,
+                    buyingPowerMicros: patch.buyingPowerMicros,
+                    ...(patch.status === undefined ? {} : { status: patch.status }),
+                  },
+                }
+                const nextHash = Result.getOrThrow(reconciledStateHash(nextBrokerStateBase))
+                return {
+                  ...cp,
+                  observation: {
+                    ...cp.observation,
+                    portfolio: {
+                      ...cp.observation.portfolio,
+                      brokerState: {
+                        ...nextBrokerStateBase,
+                        reconciliation: {
+                          ...reconciliation,
+                          expectedHash: nextHash,
+                          observedHash: nextHash,
+                        },
+                      },
+                    },
+                  },
+                }
+              }),
+            },
+      ),
+    })
+
+    const zeroBpRestricted = resignSourceAccount(baseInput, {
+      buyingPowerMicros: '0',
+      status: AccountStatus.Restricted,
+    })
+    const zeroReport = Result.getOrThrow(
+      runPolicyComparisonReplay(zeroBpRestricted, base.registrationHash, base.artifacts),
+    )
+    expect(zeroReport.reportHash).toBe(baseline.reportHash)
+    expect(zeroReport.arms.control.sessions[0]!.executionCount).toBe(baseline.arms.control.sessions[0]!.executionCount)
+    expect(zeroReport.arms.control.totalNetProfitMicros).toBe(baseline.arms.control.totalNetProfitMicros)
+    expect(zeroReport.arms.treatment.sessions[0]!.executionCount).toBe(
+      baseline.arms.treatment.sessions[0]!.executionCount,
+    )
+    expect(zeroReport.arms.treatment.totalNetProfitMicros).toBe(baseline.arms.treatment.totalNetProfitMicros)
+
+    const inflatedBp = resignSourceAccount(baseInput, {
+      buyingPowerMicros: '1000000000000',
+    })
+    const inflatedReport = Result.getOrThrow(
+      runPolicyComparisonReplay(inflatedBp, base.registrationHash, base.artifacts),
+    )
+    expect(inflatedReport.reportHash).toBe(baseline.reportHash)
+
+    // Lowering the arm's own opening cash strictly caps execution buying power even when source BP is $200k.
+    const smallCashMicros = '10000000000'
+    const smallCashReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        { ...baseInput, openingCashMicros: smallCashMicros },
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    for (const [arm, baseArm] of [
+      [smallCashReport.arms.control, baseline.arms.control],
+      [smallCashReport.arms.treatment, baseline.arms.treatment],
+    ] as const) {
+      const smallSession = arm.sessions[0]!
+      const baseSession = baseArm.sessions[0]!
+      const smallTurnover = BigInt(smallSession.turnoverNotionalMicros!)
+      const baseTurnover = BigInt(baseSession.turnoverNotionalMicros!)
+      expect(smallSession.executionCount).toBeGreaterThan(0)
+      // 1x cash-funded $10k opening cash bounds both entry and exit legs even when source BP is $200k.
+      expect(smallTurnover).toBeLessThanOrEqual(21_000_000_000n)
+      expect(smallTurnover).toBeLessThan(baseTurnover / 2n)
+    }
+  })
+
+  const buildSharedQuoteFixture = () => {
+    const base = buildReplayFixture()
+    const decodeObs = (obs: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(obs.observation.payload)))
+    const exitPricesS1: Record<string, string> = Object.fromEntries(
+      candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, sym === 'AMD' ? '103000000' : '101500000']),
+    )
+    const retForS1w1 = (symbol: string) => {
+      if (symbol === 'NVDA') return 90
+      if (symbol === 'AMD') return 65
+      if (symbol === 'MSFT') return 80
+      if (symbol === 'QQQ') return 45
+      return 40
+    }
+    const makeSharedQuoteObs = (
+      observedAtOffsetMs: number,
+      retFor: (symbol: string) => number,
+      shared: {
+        readonly bidPrice: number
+        readonly askPrice: number
+        readonly bidSize: number
+        readonly askSize: number
+        readonly ingestedOffsetMs?: number
+      },
+    ) =>
+      makeRollingObservation({
+        sessionDate: '2026-12-29',
+        minute: 180,
+        observedAtOffsetMs,
+        protocol: candidateJevProtocolV60Document,
+        retFor,
+        quoteOverride: (quotes, openMs) => {
+          const eventMs = openMs + 181 * 60_000
+          const eventAt = new Date(eventMs).toISOString()
+          const ingestedAt = new Date(eventMs + (shared.ingestedOffsetMs ?? 0)).toISOString()
+          return quotes.map((quote) =>
+            quote.symbol !== 'NVDA'
+              ? quote
+              : {
+                  ...quote,
+                  eventAt,
+                  ingestedAt,
+                  sourceOffset: '999999',
+                  bidPrice: shared.bidPrice,
+                  askPrice: shared.askPrice,
+                  bidSize: shared.bidSize,
+                  askSize: shared.askSize,
+                },
+          )
+        },
+      })
+    const baseShared = { bidPrice: 100.89, askPrice: 100.91, bidSize: 5_000, askSize: 5_000 }
+    const cp0 = {
+      opportunityKey: 'opp-180',
+      observation: decodeObs(makeSharedQuoteObs(1_000, retForS1w1, baseShared)),
+      exitPricesMicros: exitPricesS1,
+      exitAt: '2026-12-29T17:55:00.000Z',
+    }
+    const makeCp1 = (obs: ReturnType<typeof makeRollingObservation>) => ({
+      opportunityKey: 'opp-180b',
+      observation: decodeObs(obs),
+      exitPricesMicros: {},
+      exitAt: '2026-12-29T18:30:00.000Z',
+    })
+    const makeInput = (
+      checkpoints: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][],
+    ): PolicyComparisonReplayInput => ({
+      ...base.replayInput,
+      sessions: [
+        { ...base.replayInput.sessions[0]!, checkpoints },
+        { ...base.replayInput.sessions[1]!, checkpoints: [] },
+      ],
+      retainedResponses: base.replayInput.retainedResponses.filter(
+        (entry) => entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180',
+      ),
+    })
+    return { base, baseShared, cp0, makeSharedQuoteObs, makeCp1, makeInput }
+  }
+
+  let cachedSharedQuoteFixture: ReturnType<typeof buildSharedQuoteFixture> | undefined
+  const getSharedQuoteFixture = () => {
+    cachedSharedQuoteFixture ??= buildSharedQuoteFixture()
+    return cachedSharedQuoteFixture
+  }
+
+  test('PRRT_kwDOLkRLus7LSxzF: accepts identical repeated quote payloads with order-invariant reportHash', () => {
+    const f = getSharedQuoteFixture()
+    const cp1Identical = f.makeCp1(f.makeSharedQuoteObs(2_000, () => 0, f.baseShared))
+    const okForward = Result.getOrThrow(
+      runPolicyComparisonReplay(f.makeInput([f.cp0, cp1Identical]), f.base.registrationHash, f.base.artifacts),
+    )
+    const okReverse = Result.getOrThrow(
+      runPolicyComparisonReplay(f.makeInput([cp1Identical, f.cp0]), f.base.registrationHash, f.base.artifacts),
+    )
+    expect(okReverse.reportHash).toBe(okForward.reportHash)
+  })
+
+  test('PRRT_kwDOLkRLus7LSxzF: rejects conflicting price, size, or ingestedAt identically across checkpoint orderings', () => {
+    const f = getSharedQuoteFixture()
+    const conflictVariants = [
+      { ...f.baseShared, bidPrice: 99.5, askPrice: 99.52 },
+      { ...f.baseShared, bidSize: 2_000, askSize: 5_000 },
+      { ...f.baseShared, ingestedOffsetMs: 500 },
+    ]
+    for (const variant of conflictVariants) {
+      const cp1Conflict = f.makeCp1(f.makeSharedQuoteObs(2_000, () => 0, variant))
+      const failForward = runPolicyComparisonReplay(
+        f.makeInput([f.cp0, cp1Conflict]),
+        f.base.registrationHash,
+        f.base.artifacts,
+      )
+      const failReverse = runPolicyComparisonReplay(
+        f.makeInput([cp1Conflict, f.cp0]),
+        f.base.registrationHash,
+        f.base.artifacts,
+      )
+      expect(Result.isFailure(failForward)).toBe(true)
+      expect(Result.isFailure(failReverse)).toBe(true)
+      if (Result.isFailure(failForward) && Result.isFailure(failReverse)) {
+        const fwdMsg = 'message' in failForward.failure ? failForward.failure.message : ''
+        const revMsg = 'message' in failReverse.failure ? failReverse.failure.message : ''
+        expect(fwdMsg).toContain('Conflicting quote payload')
+        expect(fwdMsg).toBe(revMsg)
+      }
+    }
   })
 })
