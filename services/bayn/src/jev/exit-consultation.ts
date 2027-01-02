@@ -32,15 +32,14 @@ import {
 } from './exit'
 import { jevProfitTargetCrossed } from './profit-target'
 import {
-  computeExitSpreadBps,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceOptionalCutoffMs,
   computeJevExitAdviceSnapshotId,
+  isExitAdviceSpreadWithinCap,
   isIncumbentExitAdviceFacts,
   isJevExitAdviceCooldownElapsed,
   JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
   JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
-  JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
   JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS,
   JEV_EXIT_ADVICE_MIN_POST_FILL_BARS,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
@@ -413,7 +412,7 @@ const validateRecoverableExitAdvice = (input: {
     return { status: 'DISCARD' }
   }
   if (
-    computeExitSpreadBps(input.quote.bidPrice, input.quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS ||
+    !isExitAdviceSpreadWithinCap(input.quote) ||
     !input.managementRule.stillApplies(facts, input.quote) ||
     jevProtectiveStopCrossed(input.executablePriceMicros, input.entryLevels, input.portfolio)
   ) {
@@ -562,7 +561,7 @@ const validateRecoverableSetupExitAdvice = (input: {
     return { status: 'DISCARD' }
   }
   if (
-    computeExitSpreadBps(input.quote.bidPrice, input.quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS ||
+    !isExitAdviceSpreadWithinCap(input.quote) ||
     jevProtectiveStopCrossed(input.executablePriceMicros, input.entryLevels, input.portfolio)
   ) {
     return { status: 'DISCARD' }
@@ -696,7 +695,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       verifiedPositionQuote({ ...hold.evidence, symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) }, source),
     )
     const executablePriceMicros = short ? ask : bid
-    if (computeExitSpreadBps(quote.bidPrice, quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return
+    if (!isExitAdviceSpreadWithinCap(quote)) return
 
     let mark: ReturnType<typeof prepareJevExitAdviceQuote> extends Result.Result<infer A, infer _E>
       ? A | undefined

@@ -73,6 +73,8 @@ import { JevResolutionStatus, makeJevResolution, type JevResolution } from './re
 
 import {
   buildJevExitAdviceQuestions,
+  computeExitSpreadBps,
+  isExitAdviceSpreadWithinCap,
   JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
   JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN,
   JEV_EXIT_ADVICE_CHART_ASSET_PREFIX,
@@ -94,6 +96,8 @@ import {
 } from './exit-advice-policy'
 export {
   buildJevExitAdviceQuestions,
+  computeExitSpreadBps,
+  isExitAdviceSpreadWithinCap,
   JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
   JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN,
   JEV_EXIT_ADVICE_CHART_ASSET_PREFIX,
@@ -513,12 +517,6 @@ export const recheckJevExitAdviceActionableZone = (
       : windowBars.barConfirmedGivebackBps !== null &&
         windowBars.barConfirmedGivebackBps >= jevExitAdvicePolicy.protectWinnerMinGivebackBps
   return thinOrWide && !confirmedByBars ? 'NEUTRAL' : zone
-}
-
-export const computeExitSpreadBps = (bid: number, ask: number): number => {
-  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) return Number.POSITIVE_INFINITY
-  const mid = 0.5 * (bid + ask)
-  return mid > 0 ? ((ask - bid) / mid) * 10_000 : Number.POSITIVE_INFINITY
 }
 
 const computeDirectionalReturnBps = (entryPrice: number, exitPrice: number, side: 'LONG' | 'SHORT'): number => {

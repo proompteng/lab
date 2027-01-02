@@ -39,6 +39,7 @@ import {
   JevExitReason,
   jevMaximumHoldSchedule,
   jevPlanMaximumHoldDueAt,
+  jevProtectiveStopCrossed,
   JevExitTargetSchema,
   makeJevExitTargetSchema,
 } from '../exit'
@@ -56,8 +57,12 @@ import {
 import { compileSetupSchedule, openingDirectionalSetup, openingPairSetup, rollingSetup } from './index'
 import { originatingMinuteForSetup } from './schedule'
 import {
+  computeExitSpreadBps,
+  isExitAdviceSpreadWithinCap,
+  JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
   JevExitAdviceStore,
   type JevExitAdvicePositionHistory,
+  type JevExitAdviceRecordedExit,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from '../exit-advice'
 import {
@@ -627,6 +632,16 @@ const makeOrbManagementMarketData = (options: {
   readonly postFillClose: number
   readonly lateRevisionBar?: { readonly minute: number; readonly high: number; readonly low: number }
   readonly quotePrice: number
+  readonly quoteForPurpose?: (purpose: IntradaySnapshotPurpose | undefined) => {
+    readonly bidPrice: number
+    readonly askPrice: number
+    readonly bidSize?: number
+    readonly askSize?: number
+  }
+  readonly onSnapshot?: (
+    purpose: IntradaySnapshotPurpose | undefined,
+    snapshot: ReturnType<typeof streamingFixtureFromRaw>['snapshot'],
+  ) => void
   readonly onLoad?: () => void
 }): IntradayMarketDataService => ({
   check: Effect.void,
@@ -673,16 +688,19 @@ const makeOrbManagementMarketData = (options: {
         const close = options.postFillClose
         return { ...bar, open: close, high: close + 0.05, low: close - 0.05, close, volume: 15_000 }
       })
+      const quoteOverride = options.quoteForPurpose?.(query.purpose)
       const quotes = raw.quotes.map((q) => ({
         ...q,
-        bidPrice: options.quotePrice - 0.01,
-        askPrice: options.quotePrice + 0.01,
-        bidSize: 500,
-        askSize: 500,
+        bidPrice: quoteOverride?.bidPrice ?? options.quotePrice - 0.01,
+        askPrice: quoteOverride?.askPrice ?? options.quotePrice + 0.01,
+        bidSize: quoteOverride?.bidSize ?? 500,
+        askSize: quoteOverride?.askSize ?? 500,
         eventAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 200),
         ingestedAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 100),
       }))
-      return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+      const snapshot = streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+      options.onSnapshot?.(query.purpose, snapshot)
+      return snapshot
     }),
 })
 
@@ -2886,6 +2904,281 @@ describe('installed strategy setup dispatch via the shared incumbent public work
       expect(
         boundedBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).length,
       ).toBeLessThanOrEqual(1)
+    }
+  })
+
+  test('enforces shared JEV_EXIT_ADVICE_MAX_SPREAD_BPS on refreshed workflow setup exit quotes, recovery, and cold readback while preserving mandatory exits', async () => {
+    // 1. Exact binary 35 bps threshold and invalid-quote checks on the shared predicate.
+    expect(computeExitSpreadBps(124.78125, 125.21875)).toBe(JEV_EXIT_ADVICE_MAX_SPREAD_BPS)
+    expect(isExitAdviceSpreadWithinCap({ bidPrice: 124.78125, askPrice: 125.21875 })).toBe(true)
+    expect(computeExitSpreadBps(124.781, 125.219)).toBeGreaterThan(JEV_EXIT_ADVICE_MAX_SPREAD_BPS)
+    expect(isExitAdviceSpreadWithinCap({ bidPrice: 124.781, askPrice: 125.219 })).toBe(false)
+    expect(isExitAdviceSpreadWithinCap({ bidPrice: 100.1, askPrice: 100.0 })).toBe(false)
+    expect(isExitAdviceSpreadWithinCap({ bidPrice: 0, askPrice: 100.0 })).toBe(false)
+    expect(isExitAdviceSpreadWithinCap({ bidPrice: Number.NaN, askPrice: 100.0 })).toBe(false)
+
+    const atCapQuote = { bidPrice: 99.825, askPrice: 100.175 }
+    const justOverCapQuote = { bidPrice: 99.82495, askPrice: 100.17505 }
+    expect(computeExitSpreadBps(atCapQuote.bidPrice, atCapQuote.askPrice)).toBeLessThanOrEqual(
+      JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
+    )
+    expect(isExitAdviceSpreadWithinCap(atCapQuote)).toBe(true)
+    expect(computeExitSpreadBps(justOverCapQuote.bidPrice, justOverCapQuote.askPrice)).toBeGreaterThan(
+      JEV_EXIT_ADVICE_MAX_SPREAD_BPS,
+    )
+    expect(isExitAdviceSpreadWithinCap(justOverCapQuote)).toBe(false)
+
+    const protocol = Result.getOrThrow(decodeJevProtocol(activeJevProtocolDocument))
+    for (const direction of ['LONG', 'SHORT'] as const) {
+      const orbSetup = createOpeningRangeBreakoutSetup({
+        candidateSymbols: ['AAPL', 'MSFT'],
+        protectiveStopBps: 120,
+        profitTargetBps: 240,
+      })
+      const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+      const breakingSymbol = 'AAPL'
+      const ready = buildOrbBatchWithCustomObservedAt({
+        protocolDocument: activeJevProtocolDocument,
+        minute: 16,
+        direction,
+        breakingSymbol,
+        observedOffsetMs: 1_000,
+        servingPolicy,
+      })
+      const batch = Result.getOrThrow(ready.batchResult)
+      const approvedRun = await dispatchAndEvaluateEntry({ batch, servingPolicy, entryMode: 'APPROVE' })
+      const approvedEvidence = Result.getOrThrow(
+        prepareJevDecisionEvidence(batch, approvedRun.evaluated.result!, batch.plan.observedAt),
+      )
+      const entryTarget = Result.getOrThrow(decideJevEntry(approvedEvidence, { servingPolicy }))
+      const exitPlan = entryTarget.exitPolicy.plans[breakingSymbol]!
+
+      const fillAt = xenonTestSession.at(17, 2_000)
+      const fillPrice = direction === 'LONG' ? 100.9 : 99.1
+      const checkpoint1At = xenonTestSession.at(19, 1_000)
+      const insidePrice = 100.0
+      const holdInside = buildManagedHoldFromEntryTarget({
+        protocolDocument: activeJevProtocolDocument,
+        protocol,
+        symbol: breakingSymbol,
+        exitPolicy: entryTarget.exitPolicy,
+        exitPlan,
+        fillAt,
+        observedAt: checkpoint1At,
+        fillPrice,
+        bidPrice: insidePrice - 0.01,
+        askPrice: insidePrice + 0.01,
+      })
+      const insideHold = Result.getOrThrow(holdInside.holdResult) as JevPositionHold
+
+      // Prove both threshold quotes stay strictly inside stop bounds (so rejection is purely from spread cap).
+      const decodedHoldPortfolio = Result.getOrThrow(decodeJevPortfolio(holdInside.portfolio))
+      if (decodedHoldPortfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+      for (const q of [atCapQuote, justOverCapQuote]) {
+        const execMicros = Result.getOrThrow(
+          priceNumberToMicros(
+            direction === 'SHORT' ? q.askPrice : q.bidPrice,
+            direction === 'SHORT' ? 'ask' : 'bid',
+            direction === 'SHORT' ? 'UP' : 'DOWN',
+          ),
+        )
+        expect(jevProtectiveStopCrossed(execMicros, exitPlan.levels, decodedHoldPortfolio)).toBe(false)
+      }
+
+      const makePendingExitFromStore = (recorded: JevExitAdviceStoreRecordOutcomeInput): JevExitAdviceRecordedExit => ({
+        request: recorded.request,
+        receipt: recorded.receipt,
+        entryDecisionHash: recorded.entryDecisionHash,
+        checkpointMinuteEndAt: recorded.checkpointMinuteEndAt,
+        contextSnapshotId: recorded.contextSnapshotId ?? null,
+        facts: recorded.facts!,
+        factsHash: recorded.factsHash,
+        policyHash: recorded.policyHash,
+        subreason: 'FAILED_THESIS',
+        actionStatus: 'PENDING',
+      })
+
+      const runConsultWithRefreshedQuote = async (
+        refreshedQuote: { readonly bidPrice: number; readonly askPrice: number },
+        pendingExit?: JevExitAdviceRecordedExit,
+      ) => {
+        const baseStore = makeInMemoryAdviceStore()
+        const store: JevExitAdviceStore['Service'] =
+          pendingExit === undefined
+            ? baseStore.store
+            : {
+                ...baseStore.store,
+                readPositionHistory: () =>
+                  Effect.succeed({
+                    evaluationCount: 1,
+                    latestCheckpointMinuteEndAt: pendingExit.checkpointMinuteEndAt,
+                    pendingExit,
+                  }),
+              }
+        const http = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+        const layer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(http.layer)),
+          Layer.succeed(JevExitAdviceStore, store),
+        )
+        let refreshedSnapshot: ReturnType<typeof streamingFixtureFromRaw>['snapshot'] | undefined
+        const marketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+          quoteForPurpose: (purpose) =>
+            purpose === IntradaySnapshotPurpose.Liquidation
+              ? refreshedQuote
+              : { bidPrice: insidePrice - 0.01, askPrice: insidePrice + 0.01 },
+          onSnapshot: (purpose, snapshot) => {
+            if (purpose === IntradaySnapshotPurpose.Liquidation) refreshedSnapshot = snapshot
+          },
+        })
+        const target = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            const prepared = yield* prepareJevPositionExitConsultation({
+              hold: insideHold,
+              cycle: holdInside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData,
+              loadContextSnapshot: makeJevExitContextLoader(marketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+            expect(prepared).toBeDefined()
+            expect(prepared!.mode).toBe(pendingExit === undefined ? 'CONSULT' : 'RECOVER')
+            return yield* executeJevPositionExitConsultation(prepared!)
+          }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
+        )
+        return { target, recorded: baseStore.recorded, refreshedSnapshot: refreshedSnapshot! }
+      }
+
+      // 2. CONSULT with refreshed quote AT 35.00 bps succeeds and reproduces cold.
+      const atCapConsult = await runConsultWithRefreshedQuote(atCapQuote)
+      expect(atCapConsult.target).toBeDefined()
+      expect(atCapConsult.target!.reason).toBe(JevExitReason.JevExitAdvice)
+      const atCapColdJson = JSON.parse(JSON.stringify(atCapConsult.target!))
+      expect(Result.isSuccess(decideJevExit(atCapConsult.target!.evidence, { servingPolicy }))).toBe(true)
+      expect(
+        Result.isSuccess(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(atCapColdJson)),
+      ).toBe(true)
+      expect(Result.isSuccess(verifyJevExitTargetOnce(atCapColdJson, { servingPolicy }))).toBe(true)
+      const atCapOwned = {
+        ...atCapConsult.target!,
+        evidence: {
+          ...atCapConsult.target!.evidence,
+          portfolio: Result.getOrThrow(decodeJevPortfolio(atCapConsult.target!.evidence.portfolio)),
+        },
+      }
+      expect(verifyOwnedJevExitTarget(atCapOwned, { servingPolicy })).toBeDefined()
+
+      // 3. CONSULT with refreshed quote JUST OVER 35 bps fails closed, while persisting the paid EXIT record.
+      const overCapConsult = await runConsultWithRefreshedQuote(justOverCapQuote)
+      expect(overCapConsult.target).toBeUndefined()
+      expect(overCapConsult.recorded).toHaveLength(1)
+      expect(overCapConsult.recorded[0]!.action).toBe('EXIT')
+
+      // Cold readback against the exact refreshed >35 bps liquidation snapshot MUST fail closed.
+      const overCapRows = Result.getOrThrow(persistIntradayRecordRows(overCapConsult.refreshedSnapshot))
+      const overCapEvidence = {
+        ...atCapConsult.target!.evidence,
+        trigger: {
+          ...atCapConsult.target!.evidence.trigger,
+          manifest: overCapConsult.refreshedSnapshot.manifest,
+          rows: overCapRows,
+        },
+      }
+      const forgedOverCapTargetJson = JSON.parse(JSON.stringify({ ...atCapConsult.target!, evidence: overCapEvidence }))
+      expect(Result.isFailure(decideJevExit(overCapEvidence, { servingPolicy }))).toBe(true)
+      expect(
+        Result.isFailure(
+          Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(forgedOverCapTargetJson),
+        ),
+      ).toBe(true)
+      expect(Result.isFailure(verifyJevExitTargetOnce(forgedOverCapTargetJson, { servingPolicy }))).toBe(true)
+      expect(
+        verifyOwnedJevExitTarget(
+          {
+            ...atCapConsult.target!,
+            evidence: { ...overCapEvidence, portfolio: atCapOwned.evidence.portfolio },
+          },
+          { servingPolicy },
+        ),
+      ).toBeUndefined()
+
+      // 4. RECOVER path with tight initial quote: just-over refreshed quote fails closed; at-threshold succeeds.
+      const pendingExit = makePendingExitFromStore(overCapConsult.recorded[0]!)
+      const overCapRecover = await runConsultWithRefreshedQuote(justOverCapQuote, pendingExit)
+      expect(overCapRecover.target).toBeUndefined()
+      const atCapRecover = await runConsultWithRefreshedQuote(atCapQuote, pendingExit)
+      expect(atCapRecover.target).toBeDefined()
+      expect(Result.isSuccess(decideJevExit(atCapRecover.target!.evidence, { servingPolicy }))).toBe(true)
+
+      // 5. Mandatory ProtectiveStop and MaximumHold remain unblocked under a wide (>35 bps) spread.
+      const stopTriggerPrice =
+        direction === 'LONG'
+          ? Number(exitPlan.levels.stopPriceMicros) / 1_000_000 - 0.1
+          : Number(exitPlan.levels.stopPriceMicros) / 1_000_000 + 0.1
+      const wideBid = stopTriggerPrice - 0.5
+      const wideAsk = stopTriggerPrice + 0.5
+      expect(computeExitSpreadBps(wideBid, wideAsk)).toBeGreaterThan(JEV_EXIT_ADVICE_MAX_SPREAD_BPS)
+      const wideStopHold = buildManagedHoldFromEntryTarget({
+        protocolDocument: activeJevProtocolDocument,
+        protocol,
+        symbol: breakingSymbol,
+        exitPolicy: entryTarget.exitPolicy,
+        exitPlan,
+        fillAt,
+        observedAt: checkpoint1At,
+        fillPrice,
+        bidPrice: wideBid,
+        askPrice: wideAsk,
+      })
+      const wideStopExit = Result.getOrThrow(
+        decideJevExit({
+          cycleId: wideStopHold.cycle.identity.cycleId,
+          sessionDate: wideStopHold.cycle.identity.executionSessionDate,
+          protocol,
+          portfolio: wideStopHold.portfolio,
+          observedAt: checkpoint1At,
+          symbol: breakingSymbol,
+          trigger: {
+            reason: JevExitReason.ProtectiveStop,
+            manifest: wideStopHold.snapshot.manifest,
+            rows: wideStopHold.rows,
+          },
+        }),
+      )
+      expect(wideStopExit.reason).toBe(JevExitReason.ProtectiveStop)
+
+      const maxHoldDueAt = jevPlanMaximumHoldDueAt(fillAt, exitPlan)
+      const wideMaxHold = buildManagedHoldFromEntryTarget({
+        protocolDocument: activeJevProtocolDocument,
+        protocol,
+        symbol: breakingSymbol,
+        exitPolicy: entryTarget.exitPolicy,
+        exitPlan,
+        fillAt,
+        observedAt: maxHoldDueAt,
+        fillPrice,
+        bidPrice: wideBid,
+        askPrice: wideAsk,
+      })
+      const wideMaxHoldExit = Result.getOrThrow(
+        decideJevExit({
+          cycleId: wideMaxHold.cycle.identity.cycleId,
+          sessionDate: wideMaxHold.cycle.identity.executionSessionDate,
+          protocol,
+          portfolio: wideMaxHold.portfolio,
+          observedAt: maxHoldDueAt,
+          symbol: breakingSymbol,
+          trigger: { reason: JevExitReason.MaximumHold },
+        }),
+      )
+      expect(wideMaxHoldExit.reason).toBe(JevExitReason.MaximumHold)
     }
   })
 })

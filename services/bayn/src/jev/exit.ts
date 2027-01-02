@@ -49,6 +49,7 @@ import { computeSnapshotBreadth } from './v55-gates'
 import { incumbentXenonServingPolicy, resolveExitControlsForExitPlanSource } from './setups/incumbent'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import {
+  isExitAdviceSpreadWithinCap,
   JevExitAdviceEvidenceSchema,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
   SetupExitAdviceEvidenceSchema,
@@ -753,6 +754,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           !validXenonPlanHoldForSession(protocol, entryPlan, calendar, evidence.sessionDate) ||
           mandatoryAt - Date.parse(advice.factsObservedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
           now >= mandatoryAt ||
+          !isExitAdviceSpreadWithinCap(quote) ||
           (!isSetupAdvice && !exitControls.management.stillApplies(advice.facts, quote)) ||
           jevProtectiveStopCrossed(price, entryPlan.levels, portfolio) ||
           (yield* jevProfitTargetCrossed(portfolio, price, position.symbol))
