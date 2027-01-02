@@ -1,5 +1,6 @@
 import { committedTripleRisk } from './xenon-capital'
 import {
+  v59XenonTradeAnchoredEntryPolicy,
   v60EntryDriftPolicy,
   executionRiskParityMode,
   intradayRegimePolicyForProtocol,
@@ -7,12 +8,14 @@ import {
   shortLiquidityGatePolicyForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
 } from './v47-equity-policy'
+import { entryDriftLimitsForV62Symbol } from './v62-risk-policy'
 import {
   hasCompositeEntryProtocol,
   isJevProtocolV52OrNewer,
   isJevProtocolV56OrNewer,
   isJevProtocolV58,
   isJevProtocolV60OrNewer,
+  isJevProtocolV62OrNewer,
   isXenonProtocol,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -1560,7 +1563,9 @@ const compileJevEntryCore = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const policy = tradeAnchoredEntryPolicyForProtocol(protocol)
+        const policy = isJevProtocolV62OrNewer(protocol)
+          ? v59XenonTradeAnchoredEntryPolicy
+          : tradeAnchoredEntryPolicyForProtocol(protocol)
         const useV2 = isTradeAnchoredEntryPolicyV2(policy)
         const trailing5sTradeBucket = useV2
           ? yield* trailing5sTradeBucketForSymbol(pricingSnapshot, symbol, {
@@ -1811,9 +1816,15 @@ const compileJevEntryCore = (
       }
     }
 
+    const isV62Protocol = isJevProtocolV62OrNewer(protocol)
     const isV60DriftGuarded =
-      !isIntradayAlpha && isPaperXenonV60OrNewerProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)
-    const v60TradePolicy = isV60DriftGuarded ? tradeAnchoredEntryPolicyForProtocol(protocol) : undefined
+      !isIntradayAlpha &&
+      (isV62Protocol || (isPaperXenonV60OrNewerProtocol(protocol) && isXenonPaperParityV2Protocol(protocol)))
+    const v60TradePolicy = isV60DriftGuarded
+      ? isV62Protocol
+        ? v59XenonTradeAnchoredEntryPolicy
+        : tradeAnchoredEntryPolicyForProtocol(protocol)
+      : undefined
     const observationTradeMicrosBySymbol = new Map<string, bigint | undefined>()
 
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}
@@ -1926,8 +1937,9 @@ const compileJevEntryCore = (
       if (
         ineligibleReason === null &&
         (isJevProtocolV58(protocol) ||
-          (usesXenonExecutionParityV2(protocol) && tradeAnchoredDecisions[symbol] === undefined))
+          ((usesXenonExecutionParityV2(protocol) || isV62Protocol) && tradeAnchoredDecisions[symbol] === undefined))
       ) {
+        const symbolDriftLimits = isV62Protocol ? entryDriftLimitsForV62Symbol(symbol) : v60EntryDriftPolicy
         let deferToV60EvidenceDrift = false
         if (isV60DriftGuarded && v60TradePolicy !== undefined) {
           const obsTradeMicros = yield* latestFreshTradeMicros(
@@ -1944,7 +1956,7 @@ const compileJevEntryCore = (
             originalQuote.askSize <= 0 ||
             origBid <= 0n ||
             origAsk < origBid ||
-            (origAsk - origBid) * 20_000n > BigInt(v60EntryDriftPolicy.maximumTightQuoteSpreadBps) * (origBid + origAsk)
+            (origAsk - origBid) * 20_000n > BigInt(symbolDriftLimits.maximumTightQuoteSpreadBps) * (origBid + origAsk)
           // Wide single-venue IEX observation stubs with a fresh trade are checked below against the
           // fresh-trade anchor instead of the raw stub touch.
           deferToV60EvidenceDrift = originalQuoteWideForV60Drift && obsTradeMicros !== undefined
@@ -1955,8 +1967,10 @@ const compileJevEntryCore = (
             : yield* priceNumberToMicros(originalQuote.askPrice, 'ask', 'UP')
           const current = BigInt((short ? quotePrices.bidPriceMicros : quotePrices.askPriceMicros)[symbol]!)
           const adverse = short ? original - current : current - original
-          if (adverse * 10_000n > original * BigInt(protocol.maximumEntryQuoteDriftBps))
-            ineligibleReason = 'Xenon entry quote drift'
+          const maxRawDriftBps = isV62Protocol
+            ? symbolDriftLimits.maximumChaseDriftBps
+            : protocol.maximumEntryQuoteDriftBps
+          if (adverse * 10_000n > original * BigInt(maxRawDriftBps)) ineligibleReason = 'Xenon entry quote drift'
         }
       }
       if (ineligibleReason !== null)
@@ -1972,7 +1986,6 @@ const compileJevEntryCore = (
       }
     }
     if (isV60DriftGuarded && v60TradePolicy !== undefined) {
-      const driftPolicy = v60EntryDriftPolicy
       const startMs = Date.parse(decisionSnapshot.manifest.rangeStartAt)
       const endMs = Date.parse(decisionSnapshot.manifest.rangeEndAt)
       const session = isContinuousMarket(decisionSnapshot.manifest.calendar)
@@ -1989,6 +2002,7 @@ const compileJevEntryCore = (
       const isGraceMinute = Number.isInteger(minute) && originatingMinute !== null && minute > originatingMinute
       const expectedOriginatingBarMs = originatingMinute === null ? endMs - 60_000 : openMs + originatingMinute * 60_000
       for (const symbol of symbols) {
+        const driftPolicy = isV62Protocol ? entryDriftLimitsForV62Symbol(symbol) : v60EntryDriftPolicy
         const plan = decision.exitPolicy.plans[symbol]
         const originalQuote = decisionSnapshot.latestQuotes[symbol]
         const quote = pricingSnapshot.latestQuotes[symbol]

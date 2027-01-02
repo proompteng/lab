@@ -21,8 +21,9 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
-import { isJevProtocolV60OrNewer } from '../../jev/protocol-features'
+import { isJevProtocolV60OrNewer, isJevProtocolV62OrNewer } from '../../jev/protocol-features'
 import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
+import { computeV62AdaptiveEntryCollarBps } from '../../jev/v62-risk-policy'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
 import { quantityScale } from '../../quantity'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
@@ -270,6 +271,83 @@ export function buildStrategyCycleDecision<R>(
   })
 }
 
+const maxSelectedSpreadBps = (
+  symbols: readonly string[],
+  bidPriceMicros: Readonly<Record<string, string>> | undefined,
+  askPriceMicros: Readonly<Record<string, string>> | undefined,
+): number | undefined => {
+  if (bidPriceMicros === undefined || askPriceMicros === undefined) return undefined
+  let maxSpreadBps: number | undefined
+  for (const symbol of symbols) {
+    const bidStr = bidPriceMicros[symbol]
+    const askStr = askPriceMicros[symbol]
+    if (bidStr === undefined || askStr === undefined) continue
+    const bid = BigInt(bidStr)
+    const ask = BigInt(askStr)
+    if (bid <= 0n || ask < bid) continue
+    const twiceMid = bid + ask
+    const spreadBps = Number((2n * (ask - bid) * 10_000n + twiceMid - 1n) / twiceMid)
+    maxSpreadBps = maxSpreadBps === undefined ? spreadBps : Math.max(maxSpreadBps, spreadBps)
+  }
+  return maxSpreadBps
+}
+
+export const resolveExecutionEntryLimitSlippageBps = (input: {
+  readonly documentMode: Authority
+  readonly maxAdverseSlippageBps: number
+  readonly entryDecision: CompiledObserveStrategyDecision['decision']
+  readonly tradeAnchoredDecisions?: CompiledObserveStrategyDecision['tradeAnchoredDecisions']
+  readonly bidPriceMicros?: Readonly<Record<string, string>>
+  readonly askPriceMicros?: Readonly<Record<string, string>>
+}): number => {
+  if (input.documentMode !== Authority.Execution) return 0
+  const { entryDecision } = input
+  if (isIntradayAlphaTarget(entryDecision)) {
+    return Math.min(input.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
+  }
+  const allTradeAnchored =
+    isProtectedEntryTarget(entryDecision) &&
+    entryDecision.selectedSymbols.length > 0 &&
+    entryDecision.selectedSymbols.every((symbol) => input.tradeAnchoredDecisions?.[symbol] !== undefined)
+  if (allTradeAnchored) return 0
+  const isV62XenonEntry =
+    isProtectedEntryTarget(entryDecision) && isJevProtocolV62OrNewer(entryDecision.evidence.observation.protocol)
+  if (isV62XenonEntry) {
+    const protocol = entryDecision.evidence.observation.protocol
+    const protocolSlippageCapBps =
+      entryDecision.selectedSymbols.length === 0
+        ? protocol.maximumEntryLimitSlippageBps
+        : Math.min(
+            ...entryDecision.selectedSymbols.map(
+              (symbol) => jevEntryPriceAllowances(protocol, symbol).limitSlippageBps,
+            ),
+          )
+    const displayedSpreadBps = maxSelectedSpreadBps(
+      entryDecision.selectedSymbols,
+      input.bidPriceMicros,
+      input.askPriceMicros,
+    )
+    return computeV62AdaptiveEntryCollarBps({
+      allTradeAnchored: false,
+      maximumEntryLimitSlippageBps: protocolSlippageCapBps,
+      maxAdverseSlippageBps: input.maxAdverseSlippageBps,
+      ...(displayedSpreadBps === undefined ? {} : { displayedSpreadBps }),
+    })
+  }
+  const isV60XenonEntry =
+    isProtectedEntryTarget(entryDecision) && isPaperXenonV60OrNewerProtocol(entryDecision.evidence.observation.protocol)
+  if (isV60XenonEntry) return 0
+  if (isProtectedEntryTarget(entryDecision)) {
+    return Math.min(
+      input.maxAdverseSlippageBps,
+      ...entryDecision.selectedSymbols.map(
+        (symbol) => jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
+      ),
+    )
+  }
+  return input.maxAdverseSlippageBps
+}
+
 export function buildCompiledCycleDecision<R>(
   input: ObserveDecisionInput<R>,
   requirements: PlanningRequirements,
@@ -304,36 +382,23 @@ export function buildCompiledCycleDecision<R>(
         ? xenonPaperEntryLimits(
             BigInt(facts.reconciliation.brokerState.account.equityMicros),
             committedTripleRisk(entryDecision),
+            entryDecision.evidence.observation.protocol,
           )
         : undefined
     const entryLimit = (
       key: 'maxOrderNotionalMicros' | 'maxSymbolExposureMicros' | 'maxGrossExposureMicros' | 'maxNetExposureMicros',
     ) =>
       entryLimits === undefined ? BigInt(input.policy[key]) : cappedMicros(BigInt(input.policy[key]), entryLimits[key])
-    const isV60XenonEntry =
-      isProtectedEntryTarget(entryDecision) &&
-      !isIntradayAlphaTarget(entryDecision) &&
-      isPaperXenonV60OrNewerProtocol(entryDecision.evidence.observation.protocol)
-    const allTradeAnchored =
-      isProtectedEntryTarget(entryDecision) &&
-      entryDecision.selectedSymbols.length > 0 &&
-      entryDecision.selectedSymbols.every((symbol) => compiled.tradeAnchoredDecisions?.[symbol] !== undefined)
-    const entryLimitSlippageBps =
-      requirements.documentMode === Authority.Execution
-        ? isIntradayAlphaTarget(entryDecision)
-          ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
-          : allTradeAnchored || isV60XenonEntry
-            ? 0
-            : isProtectedEntryTarget(entryDecision)
-              ? Math.min(
-                  input.policy.maxAdverseSlippageBps,
-                  ...entryDecision.selectedSymbols.map(
-                    (symbol) =>
-                      jevEntryPriceAllowances(entryDecision.evidence.observation.protocol, symbol).limitSlippageBps,
-                  ),
-                )
-              : input.policy.maxAdverseSlippageBps
-        : 0
+    const entryLimitSlippageBps = resolveExecutionEntryLimitSlippageBps({
+      documentMode: requirements.documentMode,
+      maxAdverseSlippageBps: input.policy.maxAdverseSlippageBps,
+      entryDecision,
+      ...(compiled.tradeAnchoredDecisions === undefined
+        ? {}
+        : { tradeAnchoredDecisions: compiled.tradeAnchoredDecisions }),
+      ...(compiled.bidPriceMicros === undefined ? {} : { bidPriceMicros: compiled.bidPriceMicros }),
+      ...(compiled.askPriceMicros === undefined ? {} : { askPriceMicros: compiled.askPriceMicros }),
+    })
     let allocationCapitalMicros: bigint | undefined
     let exposureEnvelope: ExecutionMandateExposureEnvelope | undefined
     if (requirements.authorityRequirement === Authority.Execution) {
@@ -618,7 +683,8 @@ export function buildCompiledCycleDecision<R>(
     if (
       requirements.authorityRequirement === Authority.Execution &&
       entryDecision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-      isJevProtocolV60OrNewer(entryDecision.evidence.observation.protocol) &&
+      (isJevProtocolV60OrNewer(entryDecision.evidence.observation.protocol) ||
+        isJevProtocolV62OrNewer(entryDecision.evidence.observation.protocol)) &&
       entryDecision.selectedSymbols.length === 1 &&
       riskInputs.length === 1 &&
       targetPlan.intentTargets.length === 1

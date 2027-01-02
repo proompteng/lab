@@ -4,8 +4,9 @@ import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer, isJevProtocolV62OrNewer } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
+import { evaluateV62OpeningEquityDailyLossState, v62PortfolioRiskPolicyForRiskScale } from '../../jev/v62-risk-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { quantityScale } from '../../quantity'
 import { divideUp } from '../../risk/account-protection'
@@ -91,7 +92,8 @@ export const validateExecutionCapitalLimits = <E>(
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
 
   const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60OrNewer(protocol)
+  const isJevV62 = authority.strategy.name === 'jev' && isJevProtocolV62OrNewer(protocol)
+  const isJevV60 = authority.strategy.name === 'jev' && (isJevProtocolV60OrNewer(protocol) || isJevV62)
   const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
   const isV8PaperEntry =
     !context.closeOnly &&
@@ -102,7 +104,30 @@ export const validateExecutionCapitalLimits = <E>(
   let sessionState: SessionDrawdownEvaluation | undefined
   // A verified entry balance can recover before the next valuation. Record
   // a halt before pricing or any other order check can mask the breach.
-  if (isV8PaperEntry) {
+  if (isV8PaperEntry && isJevV62) {
+    const recorded = context.sessionDrawdown
+    if (context.dayStartEquityMicros === null || recorded === undefined) {
+      return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+    }
+    const v62PaperLimits = xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive, protocol)
+    const v62DailyLossLimitMicros = cappedMicros(BigInt(limits.maxDailyLossMicros), v62PaperLimits.maxDailyLossMicros)
+    const openingDailyLoss = evaluateV62OpeningEquityDailyLossState({
+      openingEquityMicros: context.dayStartEquityMicros,
+      currentEquityMicros: snapshot.account.equityMicros,
+      maxDailyLossMicros: v62DailyLossLimitMicros,
+      priorDenial: recorded.priorDenial,
+      symbol: intent.symbol,
+    })
+    if (Result.isFailure(openingDailyLoss)) return Result.fail(openingDailyLoss.failure)
+    if (openingDailyLoss.success.halted) {
+      const policy = v62PortfolioRiskPolicyForRiskScale(tripleRiskActive)
+      return Result.fail({
+        _tag: 'SessionDrawdownHalted',
+        limitBps: policy.hardHaltDrawdownBps,
+        observedBpsFloor: openingDailyLoss.success.observedLossBpsFloor,
+      })
+    }
+  } else if (isV8PaperEntry) {
     const recorded = context.sessionDrawdown
     if (recorded === undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
     const policy = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
@@ -256,7 +281,7 @@ export const validateExecutionCapitalLimits = <E>(
 
   const enforceV60Fence = !context.closeOnly && !exposureReducingClose && (isJevV60 || isV8RiskPolicy)
   const paperLimits = enforceV60Fence
-    ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive)
+    ? xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive, protocol)
     : undefined
   const effectiveLimit = (mandate: string, paperCap: bigint | undefined) =>
     paperCap === undefined ? BigInt(mandate) : cappedMicros(BigInt(mandate), paperCap)
@@ -413,7 +438,11 @@ export const validateExecutionCapitalLimits = <E>(
     })
   }
 
-  const dailyLoss = BigInt(snapshot.account.lastEquityMicros) - BigInt(snapshot.account.equityMicros)
+  const dailyBaselineMicros =
+    isJevV62 && context.dayStartEquityMicros !== null
+      ? BigInt(context.dayStartEquityMicros)
+      : BigInt(snapshot.account.lastEquityMicros)
+  const dailyLoss = dailyBaselineMicros - BigInt(snapshot.account.equityMicros)
   const observedLoss = dailyLoss > 0n ? dailyLoss : 0n
   const enforcedDailyLossLimit = exposureReducingClose
     ? context.hardCloseLimits?.maxDailyLossMicros
@@ -436,14 +465,20 @@ export const validateExecutionCapitalLimits = <E>(
   }
   // Recheck the final order and current broker marks without changing sealed Jev decisions.
   if (!context.closeOnly && authority.strategy.name === 'jev' && isBracketProtection(intent.protection)) {
-    if (isJevProtocolV52OrNewer(protocol)) {
+    if (isJevProtocolV52OrNewer(protocol) || isJevV62) {
       if (context.dayStartEquityMicros === null)
         return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
       const equityMicros = BigInt(snapshot.account.equityMicros)
       const lastEquityMicros = BigInt(snapshot.account.lastEquityMicros)
       const dayStartEquityMicros = BigInt(context.dayStartEquityMicros)
-      const dailyAnchorEquityMicros = dayStartEquityMicros > lastEquityMicros ? dayStartEquityMicros : lastEquityMicros
-      const { maxAggregateOpenRiskBps } = portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
+      const dailyAnchorEquityMicros = isJevV62
+        ? dayStartEquityMicros
+        : dayStartEquityMicros > lastEquityMicros
+          ? dayStartEquityMicros
+          : lastEquityMicros
+      const { maxAggregateOpenRiskBps } = isJevV62
+        ? v62PortfolioRiskPolicyForRiskScale(tripleRiskActive)
+        : portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
       return validateBracketRisk(
         { ...snapshot, account: { ...snapshot.account, buyingPowerMicros } },
         intent,
@@ -462,6 +497,7 @@ export const validateExecutionCapitalLimits = <E>(
               maxOrderRiskMicros: paperLimits.maxOrderRiskMicros,
               openingFundingMicros: existingOpeningFunding,
               referencePriceMicros: bid,
+              protocol,
               ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
             }
           : undefined,

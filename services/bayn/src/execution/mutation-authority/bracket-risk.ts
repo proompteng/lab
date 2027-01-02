@@ -5,8 +5,11 @@ import {
   alpacaOrderTypeToContract,
   alpacaProtectionActivity,
 } from '../../broker/alpaca/wire-adapters'
-import { heldStopRisk } from '../../jev/held-stop-risk'
-import { candidateJevProtocolV60Document } from '../../jev/protocol'
+import { heldStopRiskBreakdown, type HeldStopRiskBreakdown } from '../../jev/held-stop-risk'
+import { activeJevProtocolDocument, jevDocumentsByVersion, type JevProtocolMaterial } from '../../jev/protocol'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from '../../jev/protocol-features'
+import { isRegisteredJevProtocolVersion } from '../../jev/protocol-registry'
+import { netOpposingStopRiskMicros } from '../../jev/v62-risk-policy'
 import { conservativeXenonEntryEconomics } from '../../jev/xenon-economics'
 import { quantityScale } from '../../quantity'
 import { divideUp, type SessionDrawdown } from '../../risk/account-protection'
@@ -17,6 +20,19 @@ import type { ExecutionCapitalLimitFailure, ExecutionCapitalSnapshot } from './t
 type Entry = Pick<Intent, 'quantityAtoms' | 'limitPriceMicros' | 'symbol'>
 type Bracket = Extract<NativeProtection, { readonly _tag: 'Bracket' | 'EquityShortBracket' }>
 type Unverified = Extract<ExecutionCapitalLimitFailure, { readonly _tag: 'EntryProtectionUnverified' }>
+
+const resolveBracketFeeProtocol = (
+  protocol?: ProtocolVersionInput,
+): { readonly material: JevProtocolMaterial; readonly schemaVersion: string } => {
+  if (protocol === undefined) {
+    return { material: activeJevProtocolDocument, schemaVersion: activeJevProtocolDocument.schemaVersion }
+  }
+  const schemaVersion = typeof protocol === 'string' ? protocol : protocol.schemaVersion
+  if (isRegisteredJevProtocolVersion(schemaVersion)) {
+    return { material: jevDocumentsByVersion[schemaVersion], schemaVersion }
+  }
+  return { material: activeJevProtocolDocument, schemaVersion }
+}
 
 export const bracketEntryRisk = (intent: Entry, protection: Bracket): Result.Result<bigint, Unverified> => {
   const sign = protection._tag === 'Bracket' ? 1n : -1n
@@ -37,13 +53,14 @@ export const bracketEntryRisk = (intent: Entry, protection: Bracket): Result.Res
   return Result.succeed(divideUp(quantity * distance, quantityScale))
 }
 
-// Use the sealed V60 fee schedule at the current observation, including when the 3x flag is off.
+// Use the active protocol's sealed fee schedule at the current observation, including when the 3x flag is off.
 // Earlier protocols retain their price-only stop-limit budget.
 export const priceBracketEntry = (
   intent: Entry,
   protection: Bracket,
   v60FeeAt: string | undefined,
   referencePriceMicros?: bigint,
+  protocol?: ProtocolVersionInput,
 ): Result.Result<{ readonly lossMicros: bigint; readonly requiredBuyingPowerMicros?: bigint }, Unverified> => {
   const risk = bracketEntryRisk(intent, protection)
   if (Result.isFailure(risk)) return Result.fail(risk.failure)
@@ -58,8 +75,9 @@ export const priceBracketEntry = (
     !(short ? profit < entry && entry < trigger : trigger < entry && entry < profit)
   )
     return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
+  const feeProtocol = resolveBracketFeeProtocol(protocol)
   const priced = conservativeXenonEntryEconomics({
-    protocol: candidateJevProtocolV60Document,
+    protocol: feeProtocol.material,
     symbol: intent.symbol,
     side: short ? 'SHORT' : 'LONG',
     feeAt: v60FeeAt,
@@ -100,6 +118,8 @@ export interface EntryRiskBudgetEvaluation {
   readonly bindingAggregateBudget: AggregateRiskBudgetKey
   readonly bindingAggregateLimitMicros: bigint
   readonly heldRiskMicros: bigint
+  readonly heldLongRiskMicros?: bigint
+  readonly heldShortRiskMicros?: bigint
   readonly remainingAggregateRiskMicros: bigint
   readonly maxOrderRiskMicros?: bigint
   readonly effectiveSingleOrderBudgetMicros: bigint
@@ -176,12 +196,14 @@ export const evaluateSessionDrawdownState = (input: {
   })
 }
 
-export const heldBracketRisk = (
+export const heldBracketRiskBreakdown = (
   positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
   openOrders: readonly Order[],
   v60FeeAt?: string,
-) =>
-  heldStopRisk(
+  protocol?: ProtocolVersionInput,
+): Result.Result<HeldStopRiskBreakdown, Unverified> => {
+  const feeProtocol = resolveBracketFeeProtocol(protocol)
+  return heldStopRiskBreakdown(
     positions,
     openOrders.map((order) => ({
       ...order,
@@ -190,8 +212,18 @@ export const heldBracketRisk = (
       group: ocoOrderGroupKey(order),
       activity: alpacaProtectionActivity(order.status),
     })),
-    v60FeeAt === undefined ? undefined : { protocol: candidateJevProtocolV60Document, feeAt: v60FeeAt },
+    v60FeeAt === undefined
+      ? undefined
+      : { protocol: feeProtocol.material, protocolSchemaVersion: feeProtocol.schemaVersion, feeAt: v60FeeAt },
   )
+}
+
+export const heldBracketRisk = (
+  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
+  openOrders: readonly Order[],
+  v60FeeAt?: string,
+  protocol?: ProtocolVersionInput,
+) => Result.map(heldBracketRiskBreakdown(positions, openOrders, v60FeeAt, protocol), (risk) => risk.effectiveRiskMicros)
 
 export const jevBracketRiskBudgets = (input: {
   readonly equityMicros: bigint
@@ -231,25 +263,34 @@ export const evaluateEntryRiskBudget = (input: {
   readonly positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[]
   readonly openOrders: readonly Order[]
   readonly v60FeeAt?: string
+  readonly protocol?: ProtocolVersionInput
   readonly budgets: BracketRiskBudgets
   readonly sessionDrawdown?: SessionDrawdownEvaluation
   readonly maxOrderRiskMicros?: bigint
 }): Result.Result<EntryRiskBudgetEvaluation, Unverified> => {
-  const held = heldBracketRisk(input.positions, input.openOrders, input.v60FeeAt)
+  const isV62 = input.protocol !== undefined && isJevProtocolV62OrNewer(input.protocol)
+  const held = heldBracketRiskBreakdown(input.positions, input.openOrders, input.v60FeeAt, input.protocol)
   if (Result.isFailure(held)) return Result.fail(held.failure)
   const aggregateBudgets: BracketRiskBudgets =
     input.sessionDrawdown !== undefined && input.budgets.session === undefined
       ? { ...input.budgets, session: input.sessionDrawdown.remainingHeadroomMicros }
       : input.budgets
   const binding = bindingAggregateRiskBudget(aggregateBudgets)
-  const remainingAggregateRiskMicros = binding.limitMicros - held.success
+  const heldRiskMicros = held.success.effectiveRiskMicros
+  const remainingAggregateRiskMicros = binding.limitMicros - heldRiskMicros
   const clampedRemaining = remainingAggregateRiskMicros > 0n ? remainingAggregateRiskMicros : 0n
   const orderBinds = input.maxOrderRiskMicros !== undefined && input.maxOrderRiskMicros < clampedRemaining
   return Result.succeed({
     aggregateBudgets,
     bindingAggregateBudget: binding.key,
     bindingAggregateLimitMicros: binding.limitMicros,
-    heldRiskMicros: held.success,
+    heldRiskMicros,
+    ...(isV62
+      ? {
+          heldLongRiskMicros: held.success.longRiskMicros,
+          heldShortRiskMicros: held.success.shortRiskMicros,
+        }
+      : {}),
     remainingAggregateRiskMicros,
     ...(input.maxOrderRiskMicros === undefined ? {} : { maxOrderRiskMicros: input.maxOrderRiskMicros }),
     effectiveSingleOrderBudgetMicros: orderBinds ? input.maxOrderRiskMicros : clampedRemaining,
@@ -268,10 +309,13 @@ export const validateBracketRisk = (
     readonly openingFundingMicros: bigint
     readonly referencePriceMicros: bigint | undefined
     readonly sessionDrawdown?: SessionDrawdownEvaluation
+    readonly protocol?: ProtocolVersionInput
   },
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
   const feeAt = v60 === undefined ? undefined : snapshot.account.observedAt
-  const entry = priceBracketEntry(intent, protection, feeAt, v60?.referencePriceMicros)
+  const protocol = v60?.protocol
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  const entry = priceBracketEntry(intent, protection, feeAt, v60?.referencePriceMicros, protocol)
   if (Result.isFailure(entry)) return Result.fail(entry.failure)
   const { lossMicros, requiredBuyingPowerMicros } = entry.success
   if (v60 !== undefined && requiredBuyingPowerMicros !== undefined) {
@@ -287,13 +331,20 @@ export const validateBracketRisk = (
     positions: snapshot.positions,
     openOrders: snapshot.openOrders,
     ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
+    ...(protocol === undefined ? {} : { protocol }),
     budgets,
     ...(v60?.sessionDrawdown === undefined ? {} : { sessionDrawdown: v60.sessionDrawdown }),
     ...(v60 === undefined ? {} : { maxOrderRiskMicros: v60.maxOrderRiskMicros }),
   })
   if (Result.isFailure(evaluation)) return Result.fail(evaluation.failure)
   const budgetEval = evaluation.success
-  const projected = lossMicros + budgetEval.heldRiskMicros
+  const projected = isV62
+    ? netOpposingStopRiskMicros({
+        longRiskMicros: (budgetEval.heldLongRiskMicros ?? 0n) + (protection._tag === 'Bracket' ? lossMicros : 0n),
+        shortRiskMicros:
+          (budgetEval.heldShortRiskMicros ?? 0n) + (protection._tag === 'EquityShortBracket' ? lossMicros : 0n),
+      }).nettedRiskMicros
+    : lossMicros + budgetEval.heldRiskMicros
   if (projected > budgetEval.bindingAggregateLimitMicros)
     return Result.fail({
       _tag: 'ProjectedEntryRiskExceeded',

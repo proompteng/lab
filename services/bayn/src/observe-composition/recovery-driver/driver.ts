@@ -66,6 +66,7 @@ import {
   restrictMutationLoopFailure,
   shouldRestrictMutationLoopFailure,
 } from '../mutation-interpreter'
+import { makePartialFillObservationTracker, PartialFillObservationAnchors } from '../mutation-intent-interpreter'
 import {
   computeExecutionAdvanceDeadline,
   earliestProtectionWakeAt,
@@ -140,6 +141,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
     const concurrentEntryDeferral = yield* Ref.make<ConcurrentEntryDeferral | undefined>(undefined)
     const consumedAbstentions = makeConsumedJevAbstentionTracker()
     const shortEligibilityMetadataCache = makeShortEligibilityMetadataCache()
+    const partialFillObservationAnchors = makePartialFillObservationTracker()
     const clearEntrySchedulingCaches = Ref.set(concurrentEntryDeferral, undefined).pipe(
       Effect.tap(() => Effect.sync(() => consumedAbstentions.clear())),
     )
@@ -466,6 +468,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
       }).pipe(
         Effect.provideService(ConsumedJevAbstentions, consumedAbstentions),
         Effect.provideService(ShortEligibilityMetadataCache, shortEligibilityMetadataCache),
+        Effect.provideService(PartialFillObservationAnchors, partialFillObservationAnchors),
         Effect.matchEffect({
           onFailure: (failure) => observeCycleFailure(failure, activeBoundCloseAt),
           onSuccess: ({ result, timedWaits, backoffDueAtMs }) =>
