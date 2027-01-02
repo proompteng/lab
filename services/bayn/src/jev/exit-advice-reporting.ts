@@ -10,6 +10,7 @@ import {
   UnsignedMicrosSchema,
   UtcInstantSchema,
 } from '../schemas'
+import { parseUtcMillis } from '../time'
 import { decodeJevResponse, JevContractError, JevFailure, JevResponseSchema, type JevRequest } from './contract'
 import type { JevExitAdviceEvaluationReceipt } from './exit-advice'
 
@@ -19,6 +20,7 @@ export const JevExitConsultationOutcomeSchema = Schema.Literals([
   'FAILED_HTTP',
   'INVALID_ANSWER',
   'EXPIRED',
+  'PENDING',
   'SKIPPED',
 ])
 export type JevExitConsultationOutcome = typeof JevExitConsultationOutcomeSchema.Type
@@ -57,6 +59,7 @@ export const JevConsultationSummarySchema = Schema.Struct({
   failedHttp: NonNegativeIntegerSchema,
   invalidAnswer: NonNegativeIntegerSchema,
   expired: NonNegativeIntegerSchema,
+  pending: NonNegativeIntegerSchema,
   skipped: NonNegativeIntegerSchema,
   actionTaken: NonNegativeIntegerSchema,
   metered: NonNegativeIntegerSchema,
@@ -135,6 +138,14 @@ const verifyRejectedUsage = (
 const sortRecord = (counts: ReadonlyMap<string, number>): Record<string, number> =>
   Object.fromEntries([...counts.entries()].toSorted(([left], [right]) => compareCodePoint(left, right)))
 
+const parseCutoffMillis = (value: Date | string): number | undefined => {
+  if (value instanceof Date) {
+    const millis = value.getTime()
+    return Number.isFinite(millis) ? millis : undefined
+  }
+  return parseUtcMillis(value)
+}
+
 /** Derive truthful MANAGE consultation outcome strictly from joined request, receipt, and evaluation. */
 export const deriveJevExitConsultationOutcome = (input: {
   readonly request: {
@@ -151,6 +162,7 @@ export const deriveJevExitConsultationOutcome = (input: {
     readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
   } | null
   readonly actionTaken?: boolean
+  readonly asOf?: Date | string
 }): Result.Result<JevConsultationOutcomeRecord, JevContractError> => {
   const { request, receipt, evaluation } = input
   if (receipt !== null && receipt.requestId !== request.requestId) {
@@ -162,16 +174,40 @@ export const deriveJevExitConsultationOutcome = (input: {
     )
   }
 
-  const checkpointMinuteEndAt = input.checkpointMinuteEndAt ?? null
-  const safeAction = evaluation?.action ?? null
-  const subreason = evaluation?.subreason ?? null
+  const expiresAtMs = parseUtcMillis(request.expiresAt)
+  if (expiresAtMs === undefined) {
+    return Result.fail(new JevContractError({ message: 'Exit consultation request expiresAt is invalid' }))
+  }
+  let asOfMs: number | undefined
+  if (input.asOf !== undefined) {
+    asOfMs = parseCutoffMillis(input.asOf)
+    if (asOfMs === undefined) {
+      return Result.fail(new JevContractError({ message: 'Exit consultation asOf cutoff is invalid' }))
+    }
+  }
+  let receiptCompletedAtMs: number | undefined
+  if (receipt !== null) {
+    receiptCompletedAtMs = parseUtcMillis(receipt.completedAt)
+    if (receiptCompletedAtMs === undefined) {
+      return Result.fail(new JevContractError({ message: 'Exit consultation receipt completedAt is invalid' }))
+    }
+  }
 
-  if (receipt === null) {
+  const afterCutoff = receipt !== null && asOfMs !== undefined && receiptCompletedAtMs! >= asOfMs
+  const effectiveReceipt = afterCutoff ? null : receipt
+  const effectiveEvaluation = afterCutoff ? null : evaluation
+
+  const checkpointMinuteEndAt = input.checkpointMinuteEndAt ?? null
+  const safeAction = effectiveEvaluation?.action ?? null
+  const subreason = effectiveEvaluation?.subreason ?? null
+
+  if (effectiveReceipt === null) {
+    const outcome: JevExitConsultationOutcome = asOfMs !== undefined && asOfMs < expiresAtMs ? 'PENDING' : 'EXPIRED'
     return Result.succeed({
       requestId: request.requestId,
       symbol: request.symbol,
       checkpointMinuteEndAt,
-      outcome: 'EXPIRED',
+      outcome,
       safeAction,
       subreason,
       actionTaken: false,
@@ -183,9 +219,9 @@ export const deriveJevExitConsultationOutcome = (input: {
     })
   }
 
-  if (receipt.outcome.status === 'RECEIVED') {
-    const decoded = decodeJevResponse(request.request, receipt.outcome.inference.response)
-    const usage = receipt.outcome.inference.response.usage
+  if (effectiveReceipt.outcome.status === 'RECEIVED') {
+    const decoded = decodeJevResponse(request.request, effectiveReceipt.outcome.inference.response)
+    const usage = effectiveReceipt.outcome.inference.response.usage
     const base = {
       requestId: request.requestId,
       symbol: request.symbol,
@@ -198,21 +234,21 @@ export const deriveJevExitConsultationOutcome = (input: {
       inputTokens: String(usage.input_tokens),
       outputTokens: String(usage.output_tokens),
     }
-    if (Result.isFailure(decoded) || evaluation === null) {
+    if (Result.isFailure(decoded) || effectiveEvaluation === null) {
       return Result.succeed({
         ...base,
         outcome: 'INVALID_ANSWER',
         actionTaken: false,
       })
     }
-    if (receipt.completedAt >= request.expiresAt) {
+    if (receiptCompletedAtMs! >= expiresAtMs) {
       return Result.succeed({
         ...base,
         outcome: 'EXPIRED',
         actionTaken: false,
       })
     }
-    if (evaluation.action === 'EXIT') {
+    if (effectiveEvaluation.action === 'EXIT') {
       return Result.succeed({
         ...base,
         outcome: 'VALID_EXIT',
@@ -226,7 +262,7 @@ export const deriveJevExitConsultationOutcome = (input: {
     })
   }
 
-  const { failure, httpStatus, responseHash, rejectedResponse } = receipt.outcome
+  const { failure, httpStatus, responseHash, rejectedResponse } = effectiveReceipt.outcome
   let usageStatus: JevConsultationUsageStatus = 'UNKNOWN_USAGE'
   let inputTokens: string | null = null
   let outputTokens: string | null = null
@@ -257,8 +293,7 @@ export const deriveJevExitConsultationOutcome = (input: {
     derivedHttpStatus = httpStatus ?? 200
   } else if (
     failure === JevFailure.Timeout ||
-    ((failure === JevFailure.NotDispatched || failure === JevFailure.Request) &&
-      receipt.completedAt >= request.expiresAt)
+    ((failure === JevFailure.NotDispatched || failure === JevFailure.Request) && receiptCompletedAtMs! >= expiresAtMs)
   ) {
     outcome = 'EXPIRED'
   } else {
@@ -288,6 +323,7 @@ export const emptyJevConsultationSummary = (): JevConsultationSummary => ({
   failedHttp: 0,
   invalidAnswer: 0,
   expired: 0,
+  pending: 0,
   skipped: 0,
   actionTaken: 0,
   metered: 0,
@@ -304,6 +340,7 @@ export const summarizeJevConsultations = (records: readonly JevConsultationOutco
   let failedHttp = 0
   let invalidAnswer = 0
   let expired = 0
+  let pending = 0
   let skipped = 0
   let actionTaken = 0
   let metered = 0
@@ -329,6 +366,9 @@ export const summarizeJevConsultations = (records: readonly JevConsultationOutco
         break
       case 'EXPIRED':
         expired += 1
+        break
+      case 'PENDING':
+        pending += 1
         break
       case 'SKIPPED':
         skipped += 1
@@ -357,6 +397,7 @@ export const summarizeJevConsultations = (records: readonly JevConsultationOutco
     failedHttp,
     invalidAnswer,
     expired,
+    pending,
     skipped,
     actionTaken,
     metered,
@@ -375,6 +416,7 @@ export const mergeJevConsultationSummaries = (summaries: readonly JevConsultatio
   let failedHttp = 0
   let invalidAnswer = 0
   let expired = 0
+  let pending = 0
   let skipped = 0
   let actionTaken = 0
   let metered = 0
@@ -391,6 +433,7 @@ export const mergeJevConsultationSummaries = (summaries: readonly JevConsultatio
     failedHttp += s.failedHttp
     invalidAnswer += s.invalidAnswer
     expired += s.expired
+    pending += s.pending
     skipped += s.skipped
     actionTaken += s.actionTaken
     metered += s.metered
@@ -410,6 +453,7 @@ export const mergeJevConsultationSummaries = (summaries: readonly JevConsultatio
     failedHttp,
     invalidAnswer,
     expired,
+    pending,
     skipped,
     actionTaken,
     metered,

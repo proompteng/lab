@@ -33,6 +33,7 @@ import {
 import {
   deriveJevExitConsultationOutcome,
   deriveJevHttpStatusRow,
+  mergeJevConsultationSummaries,
   mergeJevHttpStatusByPurposeSummaries,
   summarizeJevConsultations,
   summarizeJevHttpStatusByPurpose,
@@ -449,6 +450,141 @@ describe('Jev MANAGE consultation outcome derivation', () => {
     ).toBe(true)
   })
 
+  test('classifies claimed requests awaiting receipt as PENDING before expiresAt and EXPIRED at/after expiresAt', () => {
+    const req = makeEvalRequest('9')
+    const expiresMs = Date.parse(req.expiresAt)
+    const beforeExpires = new Date(expiresMs - 1).toISOString()
+    const atExpires = req.expiresAt
+    const afterExpires = new Date(expiresMs + 1).toISOString()
+
+    // Without receipt: before expiresAt (string & Date) -> PENDING; at/after expiresAt -> EXPIRED.
+    for (const cutoff of [beforeExpires, new Date(expiresMs - 1)]) {
+      const pending = Result.getOrThrow(
+        deriveJevExitConsultationOutcome({ request: req, receipt: null, evaluation: null, asOf: cutoff }),
+      )
+      expect(pending.outcome).toBe('PENDING')
+      expect(pending.safeAction).toBeNull()
+      expect(pending.actionTaken).toBe(false)
+      expect(pending.httpStatus).toBeNull()
+      expect(pending.usageStatus).toBe('UNKNOWN_USAGE')
+      expect(pending.inputTokens).toBeNull()
+      expect(pending.outputTokens).toBeNull()
+    }
+    for (const cutoff of [atExpires, new Date(expiresMs), afterExpires, new Date(expiresMs + 1)]) {
+      const expired = Result.getOrThrow(
+        deriveJevExitConsultationOutcome({ request: req, receipt: null, evaluation: null, asOf: cutoff }),
+      )
+      expect(expired.outcome).toBe('EXPIRED')
+      expect(expired.usageStatus).toBe('UNKNOWN_USAGE')
+    }
+
+    // Invalid asOf cutoff fails closed.
+    expect(
+      Result.isFailure(
+        deriveJevExitConsultationOutcome({ request: req, receipt: null, evaluation: null, asOf: 'not-a-timestamp' }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        deriveJevExitConsultationOutcome({ request: req, receipt: null, evaluation: null, asOf: new Date(NaN) }),
+      ),
+    ).toBe(true)
+
+    // Received later (completedAt < expiresAt): PENDING before/at completedAt, VALID_HOLD after completedAt.
+    const completedAt = new Date(Date.parse(req.observedAt) + 500).toISOString()
+    const completedMs = Date.parse(completedAt)
+    const receivedLater = makeReceivedReceipt(req, 'HOLD', completedAt, 320, 24)
+    const evalHold = { requestId: req.requestId, action: 'HOLD' as const, subreason: null }
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: receivedLater,
+          evaluation: evalHold,
+          asOf: new Date(completedMs - 1).toISOString(),
+        }),
+      ),
+    ).toMatchObject({ outcome: 'PENDING', safeAction: null, httpStatus: null, usageStatus: 'UNKNOWN_USAGE' })
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: receivedLater,
+          evaluation: evalHold,
+          asOf: completedAt,
+        }),
+      ),
+    ).toMatchObject({ outcome: 'PENDING', safeAction: null, httpStatus: null, usageStatus: 'UNKNOWN_USAGE' })
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: receivedLater,
+          evaluation: evalHold,
+          asOf: new Date(completedMs + 1).toISOString(),
+        }),
+      ),
+    ).toMatchObject({
+      outcome: 'VALID_HOLD',
+      safeAction: 'HOLD',
+      httpStatus: 200,
+      usageStatus: 'RECEIVED_USAGE',
+      inputTokens: '320',
+      outputTokens: '24',
+    })
+
+    // Received at/after expiresAt: PENDING before expiresAt, EXPIRED/UNKNOWN_USAGE at expiresAt, EXPIRED/RECEIVED_USAGE after completedAt.
+    const lateAt = new Date(expiresMs + 250).toISOString()
+    const lateReceipt = makeReceivedReceipt(req, 'EXIT', lateAt, 350, 25)
+    const evalExit = { requestId: req.requestId, action: 'EXIT' as const, subreason: 'FAILED_THESIS' as const }
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: lateReceipt,
+          evaluation: evalExit,
+          actionTaken: true,
+          asOf: beforeExpires,
+        }),
+      ),
+    ).toMatchObject({ outcome: 'PENDING', actionTaken: false, usageStatus: 'UNKNOWN_USAGE' })
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: lateReceipt,
+          evaluation: evalExit,
+          actionTaken: true,
+          asOf: atExpires,
+        }),
+      ),
+    ).toMatchObject({ outcome: 'EXPIRED', actionTaken: false, usageStatus: 'UNKNOWN_USAGE' })
+    expect(
+      Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt: lateReceipt,
+          evaluation: evalExit,
+          actionTaken: true,
+          asOf: new Date(Date.parse(lateAt) + 1).toISOString(),
+        }),
+      ),
+    ).toMatchObject({ outcome: 'EXPIRED', actionTaken: false, usageStatus: 'RECEIVED_USAGE', httpStatus: 200 })
+
+    // Summary, merge, and markdown rendering carry pending counts faithfully.
+    const pendingRecord = Result.getOrThrow(
+      deriveJevExitConsultationOutcome({ request: req, receipt: null, evaluation: null, asOf: beforeExpires }),
+    )
+    const summary = summarizeJevConsultations([pendingRecord])
+    expect(summary).toMatchObject({ total: 1, pending: 1, expired: 0, unknownUsage: 1 })
+    expect(mergeJevConsultationSummaries([summary, summary])).toMatchObject({
+      total: 2,
+      pending: 2,
+      expired: 0,
+      unknownUsage: 2,
+    })
+  })
+
   test('Dec 31 regression: 4 HTTP 400 receipts joined with HOLD evaluations never count as valid HOLD', () => {
     const records = ['1', '2', '3', '4'].map((suffix) => {
       const req = makeEvalRequest(suffix)
@@ -481,6 +617,7 @@ describe('Jev MANAGE consultation outcome derivation', () => {
       failedHttp: 4,
       invalidAnswer: 0,
       expired: 0,
+      pending: 0,
       skipped: 0,
       actionTaken: 0,
       metered: 0,
@@ -867,6 +1004,7 @@ describe('Jev HTTP status by purpose and scorecard reporting', () => {
       failedHttp: 4,
       invalidAnswer: 0,
       expired: 0,
+      pending: 0,
       skipped: 0,
       actionTaken: 0,
       metered: 0,
@@ -1026,6 +1164,7 @@ describe('Jev HTTP status by purpose and scorecard reporting', () => {
     expect(decoded.jevHttpStatusByPurpose).toEqual(jevHttpStatusByPurpose)
     const markdown = renderScorecardMarkdown(card)
     expect(markdown).toContain('valid HOLD 0, valid EXIT 0, failed HTTP 4')
+    expect(markdown).toContain('expired 0, pending 0, skipped 0')
     expect(markdown).toContain('HTTP: 400=4')
     expect(markdown).toContain('ENTRY (n=1, ok=1, failed=0, notDispatched=0, unknownUsage=0: 200=1)')
     expect(markdown).toContain('MANAGE (n=4, ok=0, failed=4, notDispatched=0, unknownUsage=4: 400=4)')
@@ -1154,6 +1293,7 @@ describe('Jev HTTP status by purpose and scorecard reporting', () => {
         failedHttp: 1,
         invalidAnswer: 0,
         expired: 0,
+        pending: 0,
         skipped: 0,
         actionTaken: 0,
         metered: 0,

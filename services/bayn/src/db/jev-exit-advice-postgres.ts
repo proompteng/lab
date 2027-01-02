@@ -397,8 +397,12 @@ export const readJevConsultationMetrics = (
       FROM jev_exit_advice_claims claim
       JOIN autonomous_cycles c ON c.cycle_id = claim.cycle_id
       JOIN jev_evaluation_requests req ON req.request_id = claim.request_id
-      LEFT JOIN jev_evaluation_receipts rec ON rec.request_id = claim.request_id
-      LEFT JOIN jev_exit_advice_evaluations ev ON ev.request_id = claim.request_id
+      LEFT JOIN jev_evaluation_receipts rec
+        ON rec.request_id = claim.request_id
+        AND (rec.payload->>'completedAt')::timestamptz < ${endAt}
+      LEFT JOIN jev_exit_advice_evaluations ev
+        ON ev.request_id = claim.request_id
+        AND ev.evaluated_at < ${endAt}
       WHERE c.account_id = ${accountId}
         AND c.execution_session_date = ${sessionDate}::date
         AND (req.payload->>'observedAt')::timestamptz < ${endAt}
@@ -414,6 +418,7 @@ export const readJevConsultationMetrics = (
         evaluation:
           row.action === null ? null : { requestId: row.requestId, action: row.action, subreason: row.subreason },
         actionTaken: row.actionTaken,
+        asOf: endAt,
       })
       if (Result.isFailure(derived)) return yield* persistError(derived.failure)
       records.push(derived.success)
@@ -425,7 +430,9 @@ export const readJevConsultationMetrics = (
         rec.payload AS receipt
       FROM jev_evaluation_requests req
       JOIN autonomous_cycles c ON c.cycle_id = req.cycle_id
-      LEFT JOIN jev_evaluation_receipts rec ON rec.request_id = req.request_id
+      LEFT JOIN jev_evaluation_receipts rec
+        ON rec.request_id = req.request_id
+        AND (rec.payload->>'completedAt')::timestamptz < ${endAt}
       WHERE c.account_id = ${accountId}
         AND c.execution_session_date = ${sessionDate}::date
         AND (req.payload->>'observedAt')::timestamptz < ${endAt}

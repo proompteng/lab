@@ -69,7 +69,7 @@ const formatStatusCounts = (counts: Readonly<Record<string, number>>) => {
 export const renderJevConsultationsLine = (summary: JevConsultationReport) =>
   isJevConsultationUnavailable(summary)
     ? '- **Jev MANAGE consultations:** unavailable (restricted database role lacks SELECT on Jev evaluation/exit-advice tables).'
-    : `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
+    : `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, pending ${summary.pending}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
 
 export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurposeReport) =>
   isJevConsultationUnavailable(summary)

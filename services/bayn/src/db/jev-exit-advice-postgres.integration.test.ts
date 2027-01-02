@@ -918,6 +918,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           failedHttp: 1,
           invalidAnswer: 0,
           expired: 0,
+          pending: 0,
           skipped: 0,
           actionTaken: 1,
           metered: 2,
@@ -1044,6 +1045,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             failedHttp: 1,
             invalidAnswer: 0,
             expired: 0,
+            pending: 0,
             skipped: 0,
             actionTaken: 0,
             metered: 0,
@@ -1188,6 +1190,153 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             'public.jev_exit_advice_evaluations',
           ],
         })
+      }),
+    )
+  })
+
+  test('readJevConsultationMetrics reports in-flight claimed MANAGE requests as PENDING before expiresAt and handles later receipt cutoffs', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* makeJevExitAdviceStore
+        yield* resetAndMigratePostgresSchema
+
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slot = buildRequestForSlot(native, cycleId, slotMinute, '2026-09-04T14:47:10.000Z')
+        const expiresMs = Date.parse(slot.evalRequest.expiresAt)
+        const beforeExpires = new Date(expiresMs - 1).toISOString()
+        const atExpires = slot.evalRequest.expiresAt
+        const afterExpires = new Date(expiresMs + 1).toISOString()
+
+        expect(
+          yield* store.claimRequest({
+            request: slot.evalRequest,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('CLAIMED')
+
+        // Before receipt exists: PENDING strictly before expiresAt, EXPIRED at and after expiresAt.
+        const pendingBeforeExpiry = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', beforeExpires)
+        expect(pendingBeforeExpiry).toMatchObject({
+          status: 'AVAILABLE',
+          jevConsultations: {
+            total: 1,
+            validHold: 0,
+            validExit: 0,
+            failedHttp: 0,
+            invalidAnswer: 0,
+            expired: 0,
+            pending: 1,
+            skipped: 0,
+            unknownUsage: 1,
+            httpStatuses: {},
+          },
+          jevHttpStatusByPurpose: {
+            MANAGE: { total: 1, received: 0, failed: 0, notDispatched: 0, unknownUsage: 1, byStatus: { NONE: 1 } },
+          },
+        })
+
+        for (const cutoff of [atExpires, afterExpires]) {
+          const expired = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', cutoff)
+          expect(expired).toMatchObject({
+            status: 'AVAILABLE',
+            jevConsultations: {
+              total: 1,
+              validHold: 0,
+              expired: 1,
+              pending: 0,
+              unknownUsage: 1,
+              httpStatuses: {},
+            },
+          })
+        }
+
+        // Persist a valid receipt received before expiresAt.
+        const completedAt = '2026-09-04T14:47:10.200Z'
+        const completedMs = Date.parse(completedAt)
+        const decodedHold = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+        const holdRespHash = Result.getOrThrow(canonicalHashV1Result(decodedHold))
+        const receipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt,
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: slot.evalRequest.requestHash,
+                responseHash: holdRespHash,
+                startedAt: '2026-09-04T14:47:10.050Z',
+                completedAt,
+                response: authenticateJevResponse(slot.evalRequest.requestHash, holdRespHash, decodedHold),
+              },
+            },
+          }),
+        )
+        yield* store.recordOutcome({
+          request: slot.evalRequest,
+          receipt,
+          resolution: Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt)),
+          entryDecisionHash: slot.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          factsHash: slot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'HOLD',
+          subreason: null,
+        })
+
+        // Earlier audit cuts (before/at completedAt) still observe PENDING and do not leak the later receipt.
+        for (const earlyCutoff of [new Date(completedMs - 1).toISOString(), completedAt]) {
+          const stillPending = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', earlyCutoff)
+          expect(stillPending).toMatchObject({
+            status: 'AVAILABLE',
+            jevConsultations: {
+              total: 1,
+              validHold: 0,
+              expired: 0,
+              pending: 1,
+              metered: 0,
+              unknownUsage: 1,
+              httpStatuses: {},
+            },
+            jevHttpStatusByPurpose: {
+              MANAGE: { total: 1, received: 0, failed: 0, unknownUsage: 1, byStatus: { NONE: 1 } },
+            },
+          })
+        }
+
+        // Once the cutoff advances past completedAt (both before expiresAt and at session end), VALID_HOLD is reported.
+        for (const lateCutoff of [new Date(completedMs + 1).toISOString(), '2026-09-04T22:00:00.000Z']) {
+          const settled = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', lateCutoff)
+          expect(settled).toMatchObject({
+            status: 'AVAILABLE',
+            jevConsultations: {
+              total: 1,
+              validHold: 1,
+              expired: 0,
+              pending: 0,
+              metered: 1,
+              unknownUsage: 0,
+              inputTokens: '420',
+              outputTokens: '32',
+              httpStatuses: { '200': 1 },
+            },
+            jevHttpStatusByPurpose: {
+              MANAGE: {
+                total: 1,
+                received: 1,
+                failed: 0,
+                metered: 1,
+                unknownUsage: 0,
+                inputTokens: '420',
+                outputTokens: '32',
+                byStatus: { '200': 1 },
+              },
+            },
+          })
+        }
       }),
     )
   })
