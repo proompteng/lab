@@ -7,14 +7,17 @@ import type { IntradayBar, IntradayTrade } from '../market-data/intraday/model'
 import { incorporateMarketRecord, type StreamingProjection } from '../market-data/streaming/projection'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { regularEquitySessions } from '../market-hours'
+import { retainedIntradayExecutionModel } from '../strategy/intraday-market'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import {
   computeObservedP2NetSignal,
   computeObservedP2RegulatoryFeeBps,
   evaluateObservedP2LegEconomics,
   observedP2ContinuationRejection,
+  selectObservedP2Candidates,
   type ObservedP2FeeContext,
 } from '../strategy/xenon-intraday-core/observed-ranking'
+import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   planXenonProtectiveBracket,
   usdToMicros,
@@ -47,7 +50,8 @@ import {
   lintSingleStageQuestions,
   type SingleStageJaggednessLintIssue,
 } from './single-stage-kernel'
-import { v60PortfolioRiskPolicy } from './v47-equity-policy'
+import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { v52CandidateSymbols, v60PortfolioRiskPolicy } from './v47-equity-policy'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { evaluateV59XenonJevFilter, warmV62MinuteOneFeaturesFromPriorSession } from './v59-xenon-filter'
 import { V59_XENON_QUESTION_NAMES } from './v59-xenon-prompt'
@@ -88,7 +92,12 @@ import {
   V62_PEER_CONTEXT_CONFIG,
 } from './xenon-peer-context'
 import { makeScaleFixture, OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
-import { evaluateV62OpeningQuoteCorroboration, evaluateXenonPlanWithFullBasket } from './xenon-signals'
+import {
+  evaluateObservedP2SubmitEconomics,
+  evaluateV62OpeningQuoteCorroboration,
+  evaluateXenonPlanWithFullBasket,
+  observedRollingContinuationRejection,
+} from './xenon-signals'
 import { WebullTapeContextSchema } from './xenon-webull-tape'
 
 const PINNED_V61_SERVING_POLICY_HASH = '36c77ef11436cbefdbcbfd7cda1bca1490c07a914e1e4ecae4c1b39a04bc0095'
@@ -262,7 +271,7 @@ const makePulseBarsForPeerIndex = (
   })!
 }
 
-describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE policy, webullTape inspect, and 2027 TAF', () => {
+describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE policy, webullTape inspect, and dated regulatory fee schedule', () => {
   test('1. live v61 protocol identity, serving policy hash, and exit-advice policy hash remain 100% byte-identical', () => {
     expect(isJevProtocolV62OrNewer(candidateJevProtocolV61Document)).toBe(false)
     expect(isJevProtocolV62OrNewer(dormantV62Protocol)).toBe(true)
@@ -529,6 +538,30 @@ describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE po
       excluded: false,
     })
     expect(sparseCohrCorr.corroborated).toBe(false)
+
+    // Froussard L732 regression: low-dollar-volume bar must NOT fabricate policy.minTobUsd ($10k) liquidity.
+    const lowDvolCorr = evaluateV62OpeningQuoteCorroboration({
+      symbol: 'NVDA',
+      feed: 'iex',
+      observedAt,
+      sessionOpenAt: session.openAt,
+      sessionCloseAt: session.closeAt,
+      bar: { ...bar1, open: 10, high: 10.05, low: 9.95, close: 10, volume: 10_000 },
+      quote: { ...wideThinQuote, bidPrice: 9.994, askPrice: 10.006, bidSize: 40, askSize: 40 },
+      observedQuote: {
+        bidPrice: 9.994,
+        askPrice: 10.006,
+        midPrice: 10,
+        spreadBps: 12,
+        bidNotionalUsd: 399.76,
+        askNotionalUsd: 400.24,
+      },
+      trades: [{ ...freshTrade, price: 10 }],
+      excluded: false,
+    })
+    expect(lowDvolCorr.corroborated).toBe(true)
+    expect(lowDvolCorr.effectiveLongTobUsd).toBe(5_000)
+    expect(lowDvolCorr.effectiveShortTobUsd).toBe(5_000)
 
     // 3c. Causal Webull Nasdaq Basic MQTT corroboration AND end-to-end 09:31 ET opening evaluation: v61 rejects, v62 admits!
     const { query } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, candidateJevProtocolV61Document)
@@ -1345,7 +1378,7 @@ describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE po
     ).toBe(false)
   })
 
-  test('8. xenon-economics.ts hard-rejects non-positive P2 edge + applies 30m overextension penalty, and observed-ranking.ts deducts exact 2027 FINRA TAF/SEC/CAT fees', () => {
+  test('8. xenon-economics.ts hard-rejects non-positive P2 edge + applies 30m overextension penalty, and observed-ranking.ts deducts estimated date-effective FINRA TAF/SEC/CAT schedule', () => {
     // 8a. Non-positive cost-adjusted edge: v61 falls back to 1_000n floor; v62 hard-rejects (0n, no floor)!
     // Round-trip spread cost is 2 * spreadBpsMicros: 12 - (2 * 5 + 3) = -1 bp.
     const nonPositiveInput = {
@@ -1392,7 +1425,11 @@ describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE po
     expect(overextendedV62.costAdjustedEdgeBpsMicros).toBe(16n * V60_P2_BPS_MICROS)
     expect(overextendedV62.weightMicros).toBeLessThan(normalMoveV62.weightMicros)
 
-    // 8c. Exact date-effective 2027 FINRA TAF ($0.000195/sh, capped at $9.79/order) + SEC (0.206 bp) + CAT (2 * $0.000003/sh).
+    // 8c. Estimated date-effective regulatory schedule (distinct from actual broker-billed charges):
+    // Per SEC Release 34-106409 (SR-FINRA-2026-021, 91 FR 60435), Q4 2026 TAF is waived ($0) for 2026-10-01..2026-12-31 NY date.
+    // Per SEC Release 34-106410 (SR-FINRA-2026-020, 91 FR 60427), the SR-FINRA-2024-019 (89 FR 93714) $0.000232/sh / $11.61-cap
+    // step-up is deferred by two years to 2029-01-01, so 2027-2028 equity TAF remains $0.000195/sh (capped at $9.79/order)
+    // plus SEC (0.206 bp sell) and CAT (2 * $0.000003/sh).
     const feeModel = dormantV62Protocol.executionModel
     const date2027 = '2027-01-05T16:30:00.000Z'
     const dateQ4_2026 = '2026-12-30T16:30:00.000Z'
@@ -1483,6 +1520,362 @@ describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE po
         feeContext: feeCtx2027,
       }),
     ).toContain('10bp net rolling signal')
+  })
+
+  test('8b. regulatory fee schedule regressions: Q4 2026 waiver transitions, per-order cap, fail-closed missing/unsupported dates, and end-to-end v62 caller wiring', () => {
+    const feeModel = dormantV62Protocol.executionModel
+    const expectedActiveAt20 = 0.206 + (0.000195 / 20) * 10_000 + (0.000006 / 20) * 10_000 // 0.3065 bp
+    const expectedWaivedAt20 = 0.206 + (0.000006 / 20) * 10_000 // 0.209 bp
+
+    // Exact America/New_York date transitions across SR-FINRA-2026-021 (Q4 2026 waiver)
+    // and SR-FINRA-2026-020 (2027-2028 flat at 195 micros / $9.79 cap; 2029-01-01 fails closed).
+    for (const at of [
+      '2026-09-30',
+      '2026-10-01T03:59:59.000Z',
+      '2027-01-01T05:00:00.000Z',
+      '2027-01-04',
+      '2028-12-31',
+    ]) {
+      expect(computeObservedP2RegulatoryFeeBps({ priceUsd: 20, feeModel, feeAt: at })).toBeCloseTo(
+        expectedActiveAt20,
+        6,
+      )
+    }
+    for (const at of ['2026-10-01T04:00:00.000Z', '2026-10-01', '2026-12-31', '2027-01-01T04:59:59.000Z']) {
+      expect(computeObservedP2RegulatoryFeeBps({ priceUsd: 20, feeModel, feeAt: at })).toBeCloseTo(
+        expectedWaivedAt20,
+        6,
+      )
+    }
+
+    // Per-order $9.79 cap: $10 stock at $100k (10,000 sh -> $1.95 uncapped) vs $1M (100,000 sh -> $9.79 capped).
+    expect(
+      computeObservedP2RegulatoryFeeBps({
+        priceUsd: 10,
+        feeModel,
+        feeAt: '2027-01-04',
+        referenceNotionalUsd: 100_000,
+      }),
+    ).toBeCloseTo(0.206 + 0.195 + 0.006, 6)
+    expect(
+      computeObservedP2RegulatoryFeeBps({
+        priceUsd: 10,
+        feeModel,
+        feeAt: '2027-01-04',
+        referenceNotionalUsd: 1_000_000,
+      }),
+    ).toBeCloseTo(0.206 + 0.0979 + 0.006, 6)
+    // Invalid referenceNotionalUsd and malformed cap string fail closed (no silent cap skip).
+    for (const badRef of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        computeObservedP2RegulatoryFeeBps({
+          priceUsd: 10,
+          feeModel,
+          feeAt: '2027-01-04',
+          referenceNotionalUsd: badRef,
+        }),
+      ).toBeNaN()
+    }
+    expect(
+      computeObservedP2RegulatoryFeeBps({
+        priceUsd: 10,
+        feeModel: { fees: { ...feeModel.fees, tafMaximumPerOrderMicros: 'abc' } },
+        feeAt: '2027-01-04',
+        referenceNotionalUsd: 1_000_000,
+      }),
+    ).toBeNaN()
+
+    // Missing, malformed, or unsupported dates fail closed across ALL helpers (even on retained fixed schedule).
+    expect(
+      computeObservedP2RegulatoryFeeBps({ priceUsd: 20, feeModel: retainedIntradayExecutionModel, feeAt: '' }),
+    ).toBeNaN()
+    expect(
+      computeObservedP2RegulatoryFeeBps({ priceUsd: 20, feeModel: retainedIntradayExecutionModel, feeAt: '   ' }),
+    ).toBeNaN()
+    const badDates = ['', '   ', 'not-a-date', '2026-06-30', '2029-01-01', '2030-01-05T16:30:00.000Z']
+    const quoteAt5 = {
+      bidPrice: 4.9995,
+      askPrice: 5.0005,
+      midPrice: 5.0,
+      spreadBps: 2.0,
+      bidNotionalUsd: 50_000,
+      askNotionalUsd: 50_000,
+    }
+    const windowStats = {
+      retRecentBps: 5,
+      windowVwap: 4.99,
+      windowDollarVolumeUsd: 2_000_000,
+      pathEfficiency: 0.7,
+    }
+    const startClose5 = 5.0 / (1 + 20 / 10_000)
+    const testSyms = v52CandidateSymbols.slice(0, 6).map((symbol) => ({
+      symbol,
+      cluster: portfolioRiskClusterForSymbol(symbol) ?? ('OTHER' as const),
+      baseHalfSpreadBps: 1,
+      tobUsd: 50_000,
+      candidateSymbol: true,
+    }))
+    for (const badDate of badDates) {
+      expect(computeObservedP2RegulatoryFeeBps({ priceUsd: 20, feeModel, feeAt: badDate })).toBeNaN()
+      const badCtx: ObservedP2FeeContext = { feeModel, feeAt: badDate }
+      const sel = selectObservedP2Candidates({
+        policy: { ...defaultXenonIntradayCorePolicy, candidateSymbols: testSyms.map((s) => s.symbol) },
+        symbols: testSyms,
+        cm: testSyms.map(() => 5.0),
+        c150: testSyms.map(() => startClose5),
+        valM: testSyms.map(() => true),
+        val150: testSyms.map(() => true),
+        atr: testSyms.map(() => 120),
+        dvol: testSyms.map(() => 5_000_000),
+        observed: {
+          quotes: testSyms.map(() => quoteAt5),
+          windowStats: testSyms.map(() => windowStats),
+          feeContext: badCtx,
+        },
+        pinnedSymbols: new Set([testSyms[0]!.symbol]),
+      })
+      expect(sel.side).toBeNull()
+      expect(sel.coreLegs).toEqual([])
+      expect(sel.etfLegs).toEqual([])
+      expect(
+        observedP2ContinuationRejection({
+          symbol: 'LOWPX',
+          side: 'LONG',
+          startClose: startClose5,
+          endClose: 5.0,
+          quote: quoteAt5,
+          windowStats,
+          atrBps: 120,
+          feeContext: badCtx,
+        }),
+      ).toContain('verified regulatory fee schedule')
+      const legRes = evaluateObservedP2LegEconomics({
+        symbol: 'LOWPX',
+        side: 'LONG',
+        startClose: startClose5,
+        endClose: 5.0,
+        quote: quoteAt5,
+        atrBps: 120,
+        feeContext: badCtx,
+      })
+      expect(legRes.admitted).toBe(false)
+      if (!legRes.admitted) {
+        expect(legRes.kind).toBe('INVALID_FEE_SCHEDULE')
+      }
+    }
+
+    // End-to-end caller wiring through evaluateXenonPlanWithFullBasket -> XenonIntradayCorePlanner.onBar -> selectObservedP2Candidates:
+    // Marginal $5 setup with 14.4 bp gross return and 2 bp spread (4 bp round-trip spread => 10.4 bp before regulatory fees):
+    // - v61 on 2027-01-05 (regulatoryFeeBps = 0): 10.4 >= 10 -> ADMITTED
+    // - v62 on 2026-12-30 (Q4 2026 TAF waiver: SEC 0.206 + CAT 0.012 = 0.218 bp): 10.4 - 0.218 = 10.182 >= 10 -> ADMITTED
+    // - v62 on 2027-01-05 (resumed TAF 0.39 + SEC 0.206 + CAT 0.012 = 0.608 bp): 10.4 - 0.608 = 9.792 < 10 -> REJECTED!
+    const marginalStart5 = Number((5.0 / (1 + 14.4 / 10_000)).toFixed(6))
+    const marginalScale = makeScaleFixture({
+      minute: 180,
+      shortAllowed: false,
+      quotePriceUsd: 5.0,
+      initialHalfSpreadUsd: 0.0005,
+      closeAtMinute: (_symbol, barMinute) => (barMinute <= 150 ? marginalStart5 : 5.0),
+    })
+    const { snapshot: baseSnap, portfolio: basePort, xenonHistory: baseHist } = marginalScale.owned.verified
+    if (baseHist === undefined) throw new Error('expected xenonHistory')
+    const baseCalendar = streamingFixtureRequest().calendar
+    const baseSessionDate = baseSnap.manifest.sessionDate
+    const baseOpenMs = Date.parse(regularEquitySessions(baseCalendar).find((s) => s.date === baseSessionDate)!.openAt)
+    const shiftIso = (iso: string, deltaMs: number) => new Date(Date.parse(iso) + deltaMs).toISOString()
+    const shiftFixtureToDate = (targetDate: `${number}-${number}-${number}`) => {
+      const targetOpenAt = `${targetDate}T14:30:00.000Z`
+      const deltaMs = Date.parse(targetOpenAt) - baseOpenMs
+      const shiftedCalendar = {
+        ...baseCalendar,
+        sessions: baseCalendar.sessions.map((s) =>
+          s.date === baseSessionDate
+            ? { date: targetDate, openAt: shiftIso(s.openAt, deltaMs), closeAt: shiftIso(s.closeAt, deltaMs) }
+            : s,
+        ),
+        providerSessions: baseCalendar.providerSessions.map((s) =>
+          s.date === baseSessionDate
+            ? {
+                ...s,
+                date: targetDate,
+                sessionOpenAt: shiftIso(s.sessionOpenAt, deltaMs),
+                sessionCloseAt: shiftIso(s.sessionCloseAt, deltaMs),
+                regularOpenAt: shiftIso(s.regularOpenAt, deltaMs),
+                regularCloseAt: shiftIso(s.regularCloseAt, deltaMs),
+              }
+            : s,
+        ),
+      }
+      const shiftedQuotes = Object.fromEntries(
+        Object.entries(baseSnap.latestQuotes).map(([sym, q]) => [
+          sym,
+          {
+            ...q,
+            bidPrice: 4.9995,
+            askPrice: 5.0005,
+            bidSize: 10_000,
+            askSize: 10_000,
+            eventAt: shiftIso(q.eventAt, deltaMs),
+            ...(q.ingestedAt === undefined ? {} : { ingestedAt: shiftIso(q.ingestedAt, deltaMs) }),
+          },
+        ]),
+      )
+      return {
+        snapshot: {
+          ...baseSnap,
+          manifest: {
+            ...baseSnap.manifest,
+            calendar: shiftedCalendar,
+            sessionDate: targetDate,
+            rangeStartAt: shiftIso(baseSnap.manifest.rangeStartAt, deltaMs),
+            rangeEndAt: shiftIso(baseSnap.manifest.rangeEndAt, deltaMs),
+            observedAt: shiftIso(baseSnap.manifest.observedAt, deltaMs),
+          },
+          bars: baseSnap.bars.map((b) => ({
+            ...b,
+            open: b.close,
+            high: b.close + 0.005,
+            low: b.close - 0.005,
+            vwap: b.close,
+            eventAt: shiftIso(b.eventAt, deltaMs),
+            ...(b.ingestedAt === undefined ? {} : { ingestedAt: shiftIso(b.ingestedAt, deltaMs) }),
+          })),
+          quotes: baseSnap.quotes.map((q) => ({
+            ...q,
+            bidPrice: 4.9995,
+            askPrice: 5.0005,
+            bidSize: 10_000,
+            askSize: 10_000,
+            eventAt: shiftIso(q.eventAt, deltaMs),
+            ...(q.ingestedAt === undefined ? {} : { ingestedAt: shiftIso(q.ingestedAt, deltaMs) }),
+          })),
+          latestQuotes: shiftedQuotes,
+        },
+        portfolio: {
+          ...basePort,
+          brokerState: {
+            ...basePort.brokerState,
+            account: {
+              ...basePort.brokerState.account,
+              observedAt: shiftIso(basePort.brokerState.account.observedAt, deltaMs),
+            },
+            positionsObservedAt: shiftIso(basePort.brokerState.positionsObservedAt, deltaMs),
+            ordersObservedAt: shiftIso(basePort.brokerState.ordersObservedAt, deltaMs),
+          },
+        },
+        xenonHistory: baseHist,
+        openMs: Date.parse(targetOpenAt),
+      }
+    }
+
+    const fix2026Waiver = shiftFixtureToDate('2026-12-30')
+    const fix2027Resumed = shiftFixtureToDate('2027-01-05')
+
+    const v61Plan2027 = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        {
+          protocol: v61Protocol,
+          snapshot: fix2027Resumed.snapshot,
+          portfolio: fix2027Resumed.portfolio,
+          xenonHistory: fix2027Resumed.xenonHistory,
+        },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    const v62PlanWaived = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        {
+          protocol: dormantV62ProtocolMaterial,
+          snapshot: fix2026Waiver.snapshot,
+          portfolio: fix2026Waiver.portfolio,
+          xenonHistory: fix2026Waiver.xenonHistory,
+        },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    const v62PlanResumed = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(
+        {
+          protocol: dormantV62ProtocolMaterial,
+          snapshot: fix2027Resumed.snapshot,
+          portfolio: fix2027Resumed.portfolio,
+          xenonHistory: fix2027Resumed.xenonHistory,
+        },
+        { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+      ),
+    )
+    expect(v61Plan2027.orders.some((o) => o.action === 'ENTER')).toBe(true)
+    expect(v62PlanWaived.orders.some((o) => o.action === 'ENTER')).toBe(true)
+    expect(v62PlanResumed.orders.some((o) => o.action === 'ENTER')).toBe(false)
+
+    // Unsupported date (2029-01-04) and missing executionModel fail closed across all 3 callers (no silent zero).
+    const fix2029Unsupported = shiftFixtureToDate('2029-01-04')
+    const v62NoModel = Object.freeze({
+      ...dormantV62Protocol,
+      executionModel: undefined,
+    }) as unknown as JevProtocolMaterial
+    expect(
+      Result.isFailure(
+        evaluateXenonPlanWithFullBasket(
+          {
+            protocol: dormantV62ProtocolMaterial,
+            snapshot: fix2029Unsupported.snapshot,
+            portfolio: fix2029Unsupported.portfolio,
+            xenonHistory: fix2029Unsupported.xenonHistory,
+          },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateXenonPlanWithFullBasket(
+          {
+            protocol: v62NoModel,
+            snapshot: fix2027Resumed.snapshot,
+            portfolio: fix2027Resumed.portfolio,
+            xenonHistory: fix2027Resumed.xenonHistory,
+          },
+          { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS },
+        ),
+      ),
+    ).toBe(true)
+
+    for (const [proto, fix] of [
+      [dormantV62ProtocolMaterial, fix2029Unsupported],
+      [v62NoModel, fix2027Resumed],
+    ] as const) {
+      expect(
+        observedRollingContinuationRejection({
+          symbol: 'NVDA',
+          side: 'LONG',
+          protocol: proto,
+          manifest: fix.snapshot.manifest,
+          bars: fix.snapshot.bars,
+          latestQuotes: fix.snapshot.latestQuotes,
+          xenonHistory: fix.xenonHistory,
+          open: fix.openMs,
+          minute: 180,
+          originatingMinute: 180,
+        }),
+      ).toContain('verified regulatory fee schedule')
+
+      const submitRes = evaluateObservedP2SubmitEconomics({
+        symbol: 'NVDA',
+        side: 'LONG',
+        protocol: proto,
+        decisionManifest: fix.snapshot.manifest,
+        decisionBars: fix.snapshot.bars,
+        pricingManifest: fix.snapshot.manifest,
+        pricingQuote: fix.snapshot.latestQuotes['NVDA'],
+        xenonHistory: fix.xenonHistory,
+      })
+      expect(submitRes.admitted).toBe(false)
+      if (!submitRes.admitted) {
+        expect(submitRes.category).toBe('contract')
+        expect(submitRes.kind).toBe('INVALID_FEE_SCHEDULE')
+      }
+    }
   })
 
   test('9. xenon-orders.ts originates ATR14-scaled 8-35 bp adaptiveStopCollar for v62 while keeping stopPriceMicros invariant and v61 byte-identical', () => {

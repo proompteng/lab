@@ -18,8 +18,9 @@ import {
   type CycleDecisionDocument,
   type ExecutionDecisionDocument,
 } from '../../shadow-decision-contract'
+import { TargetPlanStatus } from '../../target-planner/index'
 import { withObservedStage } from '../../telemetry'
-import { CycleState, type AutonomousCycle } from '../model'
+import { CycleState, type AutonomousCycle, type CycleCompletionState } from '../model'
 import { attachCycleDecisionStoreEvidence } from './decision-contract'
 import {
   DecisionEvidenceMismatch,
@@ -32,6 +33,7 @@ import {
 import {
   decodeDecisionEvidenceMatch,
   decodeDecisionEvidenceMismatch,
+  decodeStoredCompletionDecisionVerificationRows,
   decodeStoredCycles,
   decodeStoredDecisionDocumentRows,
 } from './rows'
@@ -77,6 +79,16 @@ const decodeCombinedDecisionInsertRows = Schema.decodeUnknownEffect(
   strictParseOptions,
 )
 
+export interface CompletionDecisionVerificationRow {
+  readonly decision_hash: string | null
+  readonly has_metadata: boolean
+  readonly meta_schema_version: string | null
+  readonly meta_mode: string | null
+  readonly meta_target_plan_status: string | null
+  readonly meta_has_risk_block: boolean | null
+  readonly execution_completion_evidence_matches: boolean | null
+}
+
 export interface CycleQueries {
   readonly persistDecisionWithEvidence: PersistDecisionWithEvidenceFn
   readonly retainDecisionInput: (
@@ -95,6 +107,12 @@ export interface CycleQueries {
     cycleId: string,
     options?: ReadDecisionDocumentOptions,
   ) => Effect.Effect<readonly CycleDecisionDocument[], CycleStoreInternalError>
+  readonly selectCompletionDecisionVerification: (
+    cycleId: string,
+    decisionHash: string,
+    state: CycleCompletionState,
+    observedAt: string,
+  ) => Effect.Effect<readonly CompletionDecisionVerificationRow[], CycleStoreInternalError>
   readonly selectOldestUnfinishedCycle: (
     scope: CycleRecoveryScope,
   ) => Effect.Effect<readonly AutonomousCycle[], CycleStoreInternalError>
@@ -1217,6 +1235,43 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     )
   }
 
+  const selectCompletionDecisionVerification: CycleQueries['selectCompletionDecisionVerification'] = (
+    cycleId,
+    decisionHash,
+    state,
+    observedAt,
+  ) =>
+    sql<Record<string, unknown>>`
+      SELECT
+        decision.decision_hash,
+        (meta.cycle_id IS NOT NULL) AS has_metadata,
+        meta.schema_version AS meta_schema_version,
+        meta.mode AS meta_mode,
+        meta.target_plan_status AS meta_target_plan_status,
+        meta.has_risk_block AS meta_has_risk_block,
+        CASE
+          WHEN meta.cycle_id IS NOT NULL
+            AND decision.decision_hash = ${decisionHash}
+            AND meta.schema_version = 'bayn.paper-cycle-decision.v2'
+            AND meta.mode = ${legacyExecutionAuthorityToken}
+            AND meta.target_plan_status = ${TargetPlanStatus.Planned}
+            AND NOT meta.has_risk_block
+            AND ${state === CycleState.Completed}::boolean
+          THEN paper_cycle_completion_evidence_matches(
+            decision.cycle_id,
+            decision.decision_hash,
+            ${observedAt}::timestamptz
+          )
+          ELSE NULL::boolean
+        END AS execution_completion_evidence_matches
+      FROM autonomous_cycle_shadow_decisions AS decision
+      LEFT JOIN execution_shadow_decision_metadata AS meta
+        ON to_regclass('pg_temp.autonomous_cycle_shadow_decisions') IS NULL
+       AND meta.cycle_id = decision.cycle_id
+       AND meta.decision_hash = decision.decision_hash
+      WHERE decision.cycle_id = ${cycleId}
+    `.pipe(Effect.flatMap(decodeStoredCompletionDecisionVerificationRows))
+
   const executionCompletionEvidenceMatches: CycleQueries['executionCompletionEvidenceMatches'] = (
     document,
     observedAt,
@@ -1248,6 +1303,7 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     selectCycle,
     selectCycleByAuthoritySlot,
     selectDecisionDocuments,
+    selectCompletionDecisionVerification,
     selectOldestUnfinishedCycle,
     selectUnfinishedCycles,
     decisionEvidenceMismatch,

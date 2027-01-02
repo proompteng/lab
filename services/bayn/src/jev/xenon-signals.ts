@@ -11,6 +11,7 @@ import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
+import { equityFeeScheduleAt } from '../strategy/execution-model/fees'
 import { priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   computeObservedAtr10Bps,
@@ -729,7 +730,7 @@ export const evaluateV62OpeningQuoteCorroboration = (input: {
     return uncorroborated(observedQuote.spreadBps * 0.5)
   }
 
-  const barDollarVolumeProxy = Math.max(bar.close * bar.volume * 0.05, policy.minTobUsd)
+  const barDollarVolumeProxy = bar.close * bar.volume * 0.05
   const effectiveHalfSpreadBps =
     webullHalfSpreadBps !== undefined
       ? Math.min(observedQuote.spreadBps * 0.5, Math.max(webullHalfSpreadBps, 0.2))
@@ -937,6 +938,9 @@ export const rollingCloseRejection = (
   return undefined
 }
 
+const observedP2ReferenceNotionalUsd = (symbol: string): number =>
+  portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX' ? policy.etfCapUsd : policy.p2EquityCapUsd
+
 export const observedRollingContinuationRejection = (input: {
   readonly symbol: string
   readonly side: XenonOrderSide
@@ -1022,10 +1026,18 @@ export const observedRollingContinuationRejection = (input: {
     }
     if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
   }
-  const v62FeeContext: ObservedP2FeeContext | undefined =
-    protocol !== undefined && isJevProtocolV62OrNewer(protocol) && protocol.executionModel !== undefined
-      ? { feeModel: protocol.executionModel, feeAt: manifest.rangeEndAt }
-      : undefined
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  let v62FeeContext: ObservedP2FeeContext | undefined
+  if (isV62) {
+    if (protocol.executionModel === undefined) {
+      return `Xenon target ${symbol} lacks a verified regulatory fee schedule during grace`
+    }
+    v62FeeContext = {
+      feeModel: protocol.executionModel,
+      feeAt: manifest.rangeEndAt,
+      referenceNotionalUsd: observedP2ReferenceNotionalUsd(symbol),
+    }
+  }
   return observedP2ContinuationRejection({
     symbol,
     side,
@@ -1158,10 +1170,7 @@ export const evaluateXenonPlanWithFullBasket = (
   }
   const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
   const isV60OrNewer = isPaperXenonV60OrNewerProtocol(protocol) || isV62
-  const v62FeeContext: ObservedP2FeeContext | undefined =
-    isV62 && protocol.executionModel !== undefined
-      ? { feeModel: protocol.executionModel, feeAt: manifest.rangeEndAt }
-      : undefined
+  let v62FeeContext: ObservedP2FeeContext | undefined
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, {
     riskMultiplier,
@@ -1218,6 +1227,18 @@ export const evaluateXenonPlanWithFullBasket = (
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled = isV60OrNewer && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
+  if (isV62 && observedP2Active) {
+    if (protocol.executionModel === undefined) {
+      return invalid('Xenon v62 observed P2 ranking requires a verified execution fee model')
+    }
+    const feeScheduleResult = equityFeeScheduleAt(protocol.executionModel, manifest.rangeEndAt)
+    if (Result.isFailure(feeScheduleResult)) {
+      return invalid(
+        `Xenon v62 observed P2 ranking lacks a verified regulatory fee schedule for ${manifest.rangeEndAt}`,
+      )
+    }
+    v62FeeContext = { feeModel: protocol.executionModel, feeAt: manifest.rangeEndAt }
+  }
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
   const rangeEndNanos = observedRankingEnabled ? parseUtcNanos(manifest.rangeEndAt) : null
@@ -1550,7 +1571,14 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
-              ...(v62FeeContext === undefined ? {} : { feeContext: v62FeeContext }),
+              ...(v62FeeContext === undefined
+                ? {}
+                : {
+                    feeContext: {
+                      ...v62FeeContext,
+                      referenceNotionalUsd: observedP2ReferenceNotionalUsd(order.symbol),
+                    },
+                  }),
               remainingHoldMinutes: effectiveXenonHoldMinutes({
                 tag: order.tag,
                 effectiveMinute: minute,
@@ -2088,10 +2116,23 @@ export const evaluateObservedP2SubmitEconomics = (input: {
     effectiveMaxQuoteAgeMs,
     false,
   )
-  const submitV62FeeContext: ObservedP2FeeContext | undefined =
-    protocol !== undefined && isJevProtocolV62OrNewer(protocol) && protocol.executionModel !== undefined
-      ? { feeModel: protocol.executionModel, feeAt: pricingManifest.observedAt }
-      : undefined
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  let submitV62FeeContext: ObservedP2FeeContext | undefined
+  if (isV62) {
+    if (protocol.executionModel === undefined) {
+      return {
+        admitted: false,
+        category: 'contract',
+        kind: 'INVALID_FEE_SCHEDULE',
+        message: `Xenon target ${symbol} lacks a verified execution fee model`,
+      }
+    }
+    submitV62FeeContext = {
+      feeModel: protocol.executionModel,
+      feeAt: pricingManifest.observedAt,
+      referenceNotionalUsd: observedP2ReferenceNotionalUsd(symbol),
+    }
+  }
   const evaluation = evaluateObservedP2LegEconomics({
     symbol,
     side,
@@ -2110,7 +2151,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
   if (!evaluation.admitted) {
     return {
       admitted: false,
-      category: 'ineligible',
+      category: evaluation.kind === 'INVALID_FEE_SCHEDULE' ? 'contract' : 'ineligible',
       kind: evaluation.kind,
       message: evaluation.reason,
     }

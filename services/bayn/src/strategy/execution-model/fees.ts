@@ -54,7 +54,11 @@ export const equityFeeScheduleAt = (
       tafMaximumPerOrderMicros: '7270000',
       catPerShareMicros: '0',
     })
-  // Alpaca's October 12 disclosure and SEC release 34-106409. Later schedules require new evidence.
+  // Estimated regulatory pass-through schedule (distinct from actual broker-billed charges):
+  // Alpaca's Oct 12 disclosure, SEC Release 34-106409 (SR-FINRA-2026-021, 91 FR 60435: Q4 2026 TAF waiver),
+  // and SEC Release 34-106410 (SR-FINRA-2026-020, 91 FR 60427: two-year deferral of SR-FINRA-2024-019 /
+  // 89 FR 93714's $0.000232/sh, $11.61-cap TAF step-up from 2027-01-01 to 2029-01-01).
+  // Later schedules (>= 2029-01-01) fail closed until verified evidence is added.
   if (date < '2026-07-01' || date >= '2029-01-01') return fail({ _tag: 'UnsupportedEquityFeeDate', at })
   return date >= '2026-10-01' && date < '2027-01-01'
     ? Result.succeed({ ...model.fees, tafSellPerShareMicros: '0' })

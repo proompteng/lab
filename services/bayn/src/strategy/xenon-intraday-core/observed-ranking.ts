@@ -12,9 +12,13 @@ export interface ObservedP2FeeContext {
 }
 
 /**
- * Computes round-trip equity regulatory fees (commission + SEC Section 31 sell + date-effective
- * FINRA TAF sell with per-order cap + round-trip CAT) in basis points using Bayn's single
- * source of truth (`equityFeeScheduleAt`). Returns `NaN` (fail-closed) if `feeAt` is unverified.
+ * Computes estimated date-effective round-trip equity regulatory fees (commission + SEC Section 31 sell +
+ * FINRA TAF sell with per-order cap + round-trip CAT) in basis points using Bayn's single source of truth
+ * (`equityFeeScheduleAt`). This is a causal regulatory schedule estimate distinct from actual broker-billed
+ * charges. Per SEC Releases 34-106409 (SR-FINRA-2026-021, 91 FR 60435: Q4 2026 TAF waiver) and 34-106410
+ * (SR-FINRA-2026-020, 91 FR 60427: two-year deferral of SR-FINRA-2024-019 / 89 FR 93714's $0.000232/sh,
+ * $11.61-cap step-up to 2029-01-01), 2027–2028 equity TAF remains $0.000195/sh ($9.79 cap).
+ * Returns `NaN` (fail-closed) if `feeAt` is missing/invalid/unsupported or any schedule input is malformed.
  */
 export const computeObservedP2RegulatoryFeeBps = (input: {
   readonly priceUsd: number
@@ -23,21 +27,35 @@ export const computeObservedP2RegulatoryFeeBps = (input: {
   readonly referenceNotionalUsd?: number
 }): number => {
   if (!Number.isFinite(input.priceUsd) || input.priceUsd <= 0) return Number.NaN
+  if (typeof input.feeAt !== 'string' || input.feeAt.trim().length === 0) return Number.NaN
+  if (
+    input.referenceNotionalUsd !== undefined &&
+    (!Number.isFinite(input.referenceNotionalUsd) || input.referenceNotionalUsd <= 0)
+  ) {
+    return Number.NaN
+  }
   const scheduleResult = equityFeeScheduleAt(input.feeModel, input.feeAt)
   if (Result.isFailure(scheduleResult)) return Number.NaN
   const fees = scheduleResult.success
+  if (!Number.isFinite(fees.commissionBps) || fees.commissionBps < 0) return Number.NaN
   const commissionBps = 2 * fees.commissionBps
   const secBps = fees.secSellBps
+  if (!Number.isFinite(secBps) || secBps < 0) return Number.NaN
   const tafPerShareUsd = Number(fees.tafSellPerShareMicros) / 1_000_000
   const tafCapUsd = Number(fees.tafMaximumPerOrderMicros) / 1_000_000
   const catPerShareUsd = Number(fees.catPerShareMicros) / 1_000_000
-  let tafBps = (tafPerShareUsd / input.priceUsd) * 10_000
   if (
-    input.referenceNotionalUsd !== undefined &&
-    Number.isFinite(input.referenceNotionalUsd) &&
-    input.referenceNotionalUsd > 0 &&
-    tafCapUsd > 0
+    !Number.isFinite(tafPerShareUsd) ||
+    tafPerShareUsd < 0 ||
+    !Number.isFinite(tafCapUsd) ||
+    tafCapUsd <= 0 ||
+    !Number.isFinite(catPerShareUsd) ||
+    catPerShareUsd < 0
   ) {
+    return Number.NaN
+  }
+  let tafBps = (tafPerShareUsd / input.priceUsd) * 10_000
+  if (input.referenceNotionalUsd !== undefined) {
     const shares = input.referenceNotionalUsd / input.priceUsd
     const uncappedTafUsd = shares * tafPerShareUsd
     if (uncappedTafUsd > tafCapUsd) {
@@ -303,6 +321,12 @@ export const observedP2CostAdjustedScore = (candidate: XenonObservedRankedCandid
   if (candidate.pinned) return Number.POSITIVE_INFINITY
   const horizonScale = candidate.horizonScale ?? 1
   if (!Number.isFinite(horizonScale) || horizonScale <= 0) return 0
+  if (
+    candidate.regulatoryFeeBps !== undefined &&
+    (!Number.isFinite(candidate.regulatoryFeeBps) || candidate.regulatoryFeeBps < 0)
+  ) {
+    return 0
+  }
   const roundTripCostBps = 2 * candidate.spreadBps + (candidate.regulatoryFeeBps ?? 0)
   const grossRet30Bps = candidate.netRet30Bps + roundTripCostBps
   const horizonGrossRet30Bps = grossRet30Bps * horizonScale
@@ -438,6 +462,9 @@ export const observedP2ContinuationRejection = (input: {
   const horizonScale = observedP2HorizonScale(remainingHoldMinutes, baseHoldMinutes)
   const regulatoryFeeBps =
     feeContext === undefined ? 0 : computeObservedP2RegulatoryFeeBps({ priceUsd: endClose, ...feeContext })
+  if (!Number.isFinite(regulatoryFeeBps)) {
+    return `Xenon target ${symbol} lacks a verified regulatory fee schedule during grace`
+  }
   const { horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } = computeObservedP2NetSignal(
     sideSign,
     retBps,
@@ -630,6 +657,19 @@ export const selectObservedP2Candidates = (input: {
     (observed.technicalCompleteness !== undefined && observed.technicalCompleteness.length !== nSym)
   ) {
     return emptySelection(null, null)
+  }
+  if (observed.feeContext !== undefined) {
+    const checkFeeBps = computeObservedP2RegulatoryFeeBps({
+      priceUsd: 100,
+      feeModel: observed.feeContext.feeModel,
+      feeAt: observed.feeContext.feeAt,
+      ...(observed.feeContext.referenceNotionalUsd === undefined
+        ? {}
+        : { referenceNotionalUsd: observed.feeContext.referenceNotionalUsd }),
+    })
+    if (!Number.isFinite(checkFeeBps)) {
+      return emptySelection(null, null)
+    }
   }
 
   const config = OBSERVED_P2_RANKING_CONFIG
@@ -1008,8 +1048,10 @@ export const computeObservedP2NetSignal = (
   horizonScale = 1,
   regulatoryFeeBps = 0,
 ) => {
+  const validRegulatoryFeeBps =
+    Number.isFinite(regulatoryFeeBps) && regulatoryFeeBps >= 0 ? regulatoryFeeBps : Number.NaN
   const alignedGrossRet30Bps = sideSign * retBps
-  const roundTripCostBps = 2 * spreadBps + regulatoryFeeBps
+  const roundTripCostBps = 2 * spreadBps + validRegulatoryFeeBps
   const netRet30Bps = alignedGrossRet30Bps - roundTripCostBps
   const volBps = Math.max(atrBps, 50)
   const volNormNetSignal = netRet30Bps / volBps
@@ -1023,7 +1065,7 @@ export const computeObservedP2NetSignal = (
     horizonScaledGrossRet30Bps,
     horizonScaledNetRet30Bps,
     horizonScaledVolNormNetSignal,
-    regulatoryFeeBps,
+    regulatoryFeeBps: validRegulatoryFeeBps,
   }
 }
 
@@ -1035,6 +1077,7 @@ export type ObservedP2LegEconomicsRejectionKind =
   | 'QUOTE_TO_BAR_DRIFT'
   | 'ADVERSE_QUOTE_DRIFT'
   | 'MISSING_VOLATILITY'
+  | 'INVALID_FEE_SCHEDULE'
   | 'NET_RETURN_BELOW_MIN'
   | 'VOL_NORM_NET_BELOW_MIN'
 
@@ -1137,6 +1180,13 @@ export const evaluateObservedP2LegEconomics = (input: {
   const horizonScale = observedP2HorizonScale(remainingHoldMinutes, baseHoldMinutes)
   const regulatoryFeeBps =
     feeContext === undefined ? 0 : computeObservedP2RegulatoryFeeBps({ priceUsd: endClose, ...feeContext })
+  if (!Number.isFinite(regulatoryFeeBps)) {
+    return {
+      admitted: false,
+      kind: 'INVALID_FEE_SCHEDULE',
+      reason: `Xenon target ${symbol} lacks a verified regulatory fee schedule`,
+    }
+  }
   const { netRet30Bps, volNormNetSignal, horizonScaledNetRet30Bps, horizonScaledVolNormNetSignal } =
     computeObservedP2NetSignal(sideSign, retBps, quote.spreadBps, atrBps, horizonScale, regulatoryFeeBps)
   if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) {

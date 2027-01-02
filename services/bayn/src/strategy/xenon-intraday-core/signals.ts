@@ -1849,6 +1849,7 @@ export class XenonIntradayCorePlanner {
             quotes: obsQuotes,
             windowStats: obsStats,
             ...(obsTech === undefined ? {} : { technicalCompleteness: obsTech }),
+            ...(input.observedRanking.feeContext === undefined ? {} : { feeContext: input.observedRanking.feeContext }),
           },
           remainingHoldMinutes,
           ...(input.eligibleObservedP2Order === undefined && input.preferIndependent !== undefined

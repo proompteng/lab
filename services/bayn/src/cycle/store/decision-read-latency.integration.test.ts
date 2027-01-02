@@ -18,6 +18,7 @@ import { makeCycleQueries } from './queries'
 import { makeCycleReadPrograms } from './read-program'
 import { makeCycleLifecyclePrograms } from './lifecycle-program'
 import { makeCycleMutationPrimitives } from './mutations'
+import { withWriterFenceCycleStore } from './postgres'
 import { validateBlockedDecision, validateCompletionDocument, decideBlock, decideCompletion } from './decisions'
 import { PostgresClientLive } from '../../db/postgres-client'
 import { postgresMigrations } from '../../db/postgres-migrations'
@@ -480,13 +481,16 @@ describePostgres('PostgreSQL decision-read latency and integrity guarantees', ()
         const mutations = makeCycleMutationPrimitives(observed.sql, queries)
         const lifecycle = makeCycleLifecyclePrograms(observed.sql, queries, mutations)
 
-        // finish() fails closed when completion evidence is unmet, calling paper_cycle_completion_evidence_matches ONCE.
+        // finish() fails closed when completion evidence is unmet, calling paper_cycle_completion_evidence_matches ONCE
+        // and verifying via execution_shadow_decision_metadata without expanding cycle_decision_document().
         const finishRes = yield* lifecycle.finish(cycleId, CycleState.Completed, doc.createdAt).pipe(Effect.result)
         expect(Result.isFailure(finishRes)).toBe(true)
         const finishCompCalls = observed.statements.filter((q) => q.includes('paper_cycle_completion_evidence_matches'))
         expect(finishCompCalls).toHaveLength(1)
         const finishSupCalls = observed.statements.filter((q) => q.includes('paper_cycle_generation_is_superseded'))
         expect(finishSupCalls).toHaveLength(0)
+        expect(observed.statements.filter((q) => q.includes('cycle_decision_document'))).toHaveLength(0)
+        expect(observed.statements.filter((q) => q.includes('execution_shadow_decision_metadata'))).toHaveLength(1)
 
         // block(ProvenanceMismatch) never calls completion evidence and calls supersession once, rejecting non-superseded block.
         observed.statements.length = 0
@@ -710,6 +714,137 @@ describePostgres('PostgreSQL decision-read latency and integrity guarantees', ()
           expect(observed.rowsSeen[i]?.[0]?.['document']).toBeNull()
           expect(observed.rowsSeen[i]?.[0]?.['matches_retained_document']).toBe(true)
         }
+      }),
+    )
+  }, 30_000)
+
+  test('finish() falls back to full document decode when pg_temp shadows decisions or metadata is missing, and uses UPDATE RETURNING without re-read', async () => {
+    const { doc, fixture } = v60
+    const cycleId = doc.bindings.cycleId
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const baseSql = yield* PgClient.PgClient
+        yield* seedBoundCycle(baseSql, fixture.draft, doc)
+
+        // 1. pg_temp shadow corruption with matching decision_hash bypasses metadata and fails closed in finish().
+        yield* baseSql.withTransaction(
+          Effect.gen(function* () {
+            yield* baseSql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
+              cycle_id text PRIMARY KEY, decision_hash text, document jsonb NOT NULL
+            ) ON COMMIT DROP`
+            yield* baseSql`INSERT INTO autonomous_cycle_shadow_decisions
+              SELECT cycle_id, decision_hash, document FROM public.autonomous_cycle_shadow_decisions
+              WHERE cycle_id = ${cycleId}`
+            yield* baseSql`UPDATE autonomous_cycle_shadow_decisions
+              SET document = jsonb_set(document, '{bindings,accountId}', '"corrupt-same-hash"'::jsonb)
+              WHERE cycle_id = ${cycleId}`
+            const observed = captureSql(baseSql)
+            const queries = makeCycleQueries(observed.sql)
+            const lifecycle = makeCycleLifecyclePrograms(
+              observed.sql,
+              queries,
+              makeCycleMutationPrimitives(observed.sql, queries),
+            )
+            const res = yield* lifecycle.finish(cycleId, CycleState.Completed, doc.createdAt).pipe(Effect.result)
+            expect(Result.isFailure(res)).toBe(true)
+            expect(observed.statements.some((q) => q.includes('WITH decision_read'))).toBe(true)
+          }),
+        )
+
+        // 2. Missing execution_shadow_decision_metadata row falls back to full document decode and still evaluates completion evidence once.
+        yield* baseSql`ALTER TABLE execution_shadow_decision_metadata DISABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        yield* baseSql`DELETE FROM execution_shadow_decision_metadata WHERE cycle_id = ${cycleId}`
+        yield* baseSql`ALTER TABLE execution_shadow_decision_metadata ENABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        const observedMissing = captureSql(baseSql)
+        const queriesMissing = makeCycleQueries(observedMissing.sql)
+        const lifecycleMissing = makeCycleLifecyclePrograms(
+          observedMissing.sql,
+          queriesMissing,
+          makeCycleMutationPrimitives(observedMissing.sql, queriesMissing),
+        )
+        const resMissing = yield* lifecycleMissing
+          .finish(cycleId, CycleState.Completed, doc.createdAt)
+          .pipe(Effect.result)
+        expect(Result.isFailure(resMissing)).toBe(true)
+        const metaCheckIdx = observedMissing.statements.findIndex((q) =>
+          q.includes('execution_shadow_decision_metadata'),
+        )
+        expect(metaCheckIdx).toBeGreaterThanOrEqual(0)
+        expect(observedMissing.rowsSeen[metaCheckIdx]?.[0]?.['has_metadata']).toBe(false)
+        expect(observedMissing.rowsSeen[metaCheckIdx]?.[0]?.['execution_completion_evidence_matches']).toBeNull()
+        expect(observedMissing.statements.some((q) => q.includes('WITH decision_read'))).toBe(true)
+        expect(
+          observedMissing.statements.filter((q) =>
+            q.trimStart().startsWith('SELECT paper_cycle_completion_evidence_matches'),
+          ),
+        ).toHaveLength(1)
+
+        // 3. Re-seed metadata for a valid NO_TRADE transition via WriterFencedCycleStore:
+        //    verifies WriterFence acquisition, no cycle_decision_document expansion, single UPDATE ... RETURNING (no post-UPDATE FOR UPDATE re-read), and idempotent replay.
+        const docJson = JSON.stringify(doc)
+        yield* baseSql`SELECT insert_execution_shadow_decision_metadata(${cycleId}, ${doc.contentHash}, ${doc.schemaVersion}, ${doc.createdAt}::timestamptz, ${docJson}::jsonb)`
+        const noTradeDoc = {
+          ...doc,
+          targetPlan: { ...doc.targetPlan, status: 'NO_TRADE' },
+        }
+        yield* baseSql`ALTER TABLE execution_shadow_decision_metadata DISABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        yield* baseSql`UPDATE execution_shadow_decision_metadata SET target_plan_status = 'NO_TRADE' WHERE cycle_id = ${cycleId}`
+        yield* baseSql`ALTER TABLE execution_shadow_decision_metadata ENABLE TRIGGER execution_shadow_decision_metadata_append_only`
+        yield* baseSql`ALTER TABLE autonomous_cycle_shadow_decisions DISABLE TRIGGER ALL`
+        yield* baseSql`UPDATE autonomous_cycle_shadow_decisions SET document = ${JSON.stringify(noTradeDoc)}::jsonb WHERE cycle_id = ${cycleId}`
+        yield* baseSql`ALTER TABLE autonomous_cycle_shadow_decisions ENABLE TRIGGER ALL`
+
+        const observedFinish = captureSql(baseSql)
+        const queriesFinish = makeCycleQueries(observedFinish.sql)
+        const lifecycleFinish = makeCycleLifecyclePrograms(
+          observedFinish.sql,
+          queriesFinish,
+          makeCycleMutationPrimitives(observedFinish.sql, queriesFinish),
+        )
+        let fenceCalls = 0
+        const fenced = withWriterFenceCycleStore(
+          {
+            ...lifecycleFinish,
+            read: () => Effect.die('unused'),
+            readAuthoritySlot: () => Effect.die('unused'),
+            readDecisionDocument: () => Effect.die('unused'),
+            readOldestUnfinished: () => Effect.die('unused'),
+            bindDecision: () => Effect.die('unused'),
+          },
+          {
+            check: Effect.void,
+            transaction: (eff) =>
+              Effect.sync(() => {
+                fenceCalls += 1
+              }).pipe(Effect.andThen(eff)),
+          },
+          { commit: () => Effect.die('unused'), commitBatch: () => Effect.die('unused') },
+        )
+        const finished = yield* fenced.finish(cycleId, CycleState.NoTrade, doc.createdAt)
+        expect(fenceCalls).toBe(1)
+        expect(finished.changed).toBe(true)
+        expect(finished.cycle.state).toBe(CycleState.NoTrade)
+        expect(observedFinish.statements.filter((q) => q.includes('cycle_decision_document'))).toHaveLength(0)
+        const noTradeMetaIdx = observedFinish.statements.findIndex((q) =>
+          q.includes('execution_shadow_decision_metadata'),
+        )
+        expect(noTradeMetaIdx).toBeGreaterThanOrEqual(0)
+        expect(observedFinish.rowsSeen[noTradeMetaIdx]?.[0]?.['has_metadata']).toBe(true)
+        expect(observedFinish.rowsSeen[noTradeMetaIdx]?.[0]?.['execution_completion_evidence_matches']).toBeNull()
+        expect(
+          observedFinish.statements.filter((q) =>
+            q.trimStart().startsWith('SELECT paper_cycle_completion_evidence_matches'),
+          ),
+        ).toHaveLength(0)
+        expect(observedFinish.statements.filter((q) => q.includes('FOR UPDATE'))).toHaveLength(1)
+        expect(
+          observedFinish.statements.some((q) => q.includes('UPDATE autonomous_cycles') && q.includes('decision_hash')),
+        ).toBe(true)
+
+        const replayed = yield* fenced.finish(cycleId, CycleState.NoTrade, doc.createdAt)
+        expect(fenceCalls).toBe(2)
+        expect(replayed.changed).toBe(false)
+        expect(replayed.cycle.state).toBe(CycleState.NoTrade)
       }),
     )
   }, 30_000)
