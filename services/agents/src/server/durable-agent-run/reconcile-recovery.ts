@@ -1,6 +1,16 @@
 import { z } from 'zod'
 
-import { extractJobFailureDetail } from '../agents-controller/job-status'
+import {
+  extractJobFailureDetail,
+  hasJobCondition,
+  isJobComplete,
+  isJobFailed,
+  isJobTerminallyFailedWithPods,
+  isPodProvenStopped,
+  listPodsForJob,
+  podBelongsToJob,
+  podContainerStatuses,
+} from '../agents-controller/job-status'
 import {
   extractProviderCapacityFailureFromJobLogs,
   isNonRetryableProviderFailure,
@@ -174,65 +184,16 @@ export const extractNeedsReconciliationReason = (run: Record<string, unknown>): 
   return 'NoCommittedCheckpoint'
 }
 
-export const hasJobCondition = (job: Record<string, unknown>, conditionType: string): boolean => {
-  const conditions = readNested(job, ['status', 'conditions'])
-  if (!Array.isArray(conditions)) return false
-  return conditions.some((entry) => {
-    const record = asRecord(entry)
-    return asString(record?.type) === conditionType && asString(record?.status) === 'True'
-  })
-}
+export { hasJobCondition }
 
-export const isDurableJobComplete = (job: Record<string, unknown>): boolean =>
-  Number(readNested(job, ['status', 'succeeded']) ?? 0) > 0 || hasJobCondition(job, 'Complete')
+export const isDurableJobComplete = isJobComplete
 
-export const isDurableJobFailed = (job: Record<string, unknown>): boolean => hasJobCondition(job, 'Failed')
+export const isDurableJobFailed = isJobFailed
 
 const INFRA_LOSS_POD_REASONS = new Set(['Evicted', 'NodeLost', 'Shutdown', 'Preempting', 'UnexpectedAdmissionError'])
 const INFRA_LOSS_TERMINATED_REASONS = new Set(['Evicted', 'NodeLost', 'ContainerStatusUnknown'])
 
-const podContainerStatuses = (pod: Record<string, unknown>): Record<string, unknown>[] => {
-  const containers = readNested(pod, ['status', 'containerStatuses'])
-  const initContainers = readNested(pod, ['status', 'initContainerStatuses'])
-  return [...(Array.isArray(containers) ? containers : []), ...(Array.isArray(initContainers) ? initContainers : [])]
-    .map(asRecord)
-    .filter((entry): entry is Record<string, unknown> => entry !== null)
-}
-
 const podNameOf = (pod: Record<string, unknown>): string => asString(readNested(pod, ['metadata', 'name'])) ?? 'unknown'
-
-const podBelongsToJob = (pod: Record<string, unknown>, jobName: string, jobUid: string | null): boolean => {
-  const owners = readNested(pod, ['metadata', 'ownerReferences'])
-  if (Array.isArray(owners)) {
-    const jobOwners = owners.map(asRecord).filter((owner) => owner?.kind === 'Job')
-    if (jobOwners.length > 0 && jobUid) {
-      return jobOwners.some((owner) => owner?.uid === jobUid)
-    }
-  }
-  const labels = asRecord(readNested(pod, ['metadata', 'labels']))
-  return labels?.['job-name'] === jobName || labels?.['batch.kubernetes.io/job-name'] === jobName
-}
-
-const listPodsForJob = async (
-  kube: Pick<KubernetesClient, 'list'>,
-  namespace: string,
-  jobName: string,
-  jobUid: string | null,
-): Promise<Record<string, unknown>[]> => {
-  const byKey = new Map<string, Record<string, unknown>>()
-  for (const selector of [`job-name=${jobName}`, `batch.kubernetes.io/job-name=${jobName}`]) {
-    const listed = await kube.list('pods', namespace, selector)
-    const items = Array.isArray(listed.items) ? listed.items : []
-    for (const raw of items) {
-      const pod = asRecord(raw)
-      if (!pod || !podBelongsToJob(pod, jobName, jobUid)) continue
-      const key = asString(readNested(pod, ['metadata', 'uid'])) ?? podNameOf(pod)
-      byKey.set(key, pod)
-    }
-    if (byKey.size > 0) break
-  }
-  return Array.from(byKey.values())
-}
 
 const detectPodOomFailure = (pods: readonly Record<string, unknown>[]) => {
   for (const pod of pods) {
@@ -391,7 +352,7 @@ export const classifyDurableAttemptFailure = async (
   const pods = kube.list && jobName ? await listPodsForJob({ list: kube.list }, namespace, jobName, jobUid) : []
   const podNames = pods.map(podNameOf)
 
-  if (readNested(job, ['metadata', 'deletionTimestamp']) && !isDurableJobFailed(job)) {
+  if (readNested(job, ['metadata', 'deletionTimestamp']) && !isJobTerminallyFailedWithPods(job, pods)) {
     return {
       kind: 'infrastructure_loss',
       reason: 'JobDeleted',
@@ -551,11 +512,21 @@ export const verifyAttemptStopProof = async (
   }
 
   const podsByKey = new Map<string, Record<string, unknown>>()
-  const selectors = [`job-name=${jobName}`, `agents.proompteng.ai/run-uid=${runUid}`]
+  const selectors = [
+    `job-name=${jobName}`,
+    `batch.kubernetes.io/job-name=${jobName}`,
+    `agents.proompteng.ai/run-uid=${runUid}`,
+  ]
   for (const selector of selectors) {
     const listed = await kube.list('pods', namespace, selector)
-    const items = Array.isArray(listed.items) ? listed.items : []
-    for (const raw of items) {
+    if (!Array.isArray(listed.items) || readNested(listed, ['metadata', 'continue'])) {
+      return {
+        status: 'unproven',
+        reason: 'StopProofUnavailable',
+        message: 'Incomplete pod listing for previous attempt',
+      }
+    }
+    for (const raw of listed.items) {
       const pod = asRecord(raw)
       if (!pod || !podAppliesToStopProof(pod, runUid, jobName, jobUid, attemptGeneration)) continue
       const key = asString(readNested(pod, ['metadata', 'uid'])) ?? podNameOf(pod)
@@ -570,19 +541,10 @@ export const verifyAttemptStopProof = async (
     podNames.push(name)
     const phase = asString(readNested(pod, ['status', 'phase']))
     const podReason = asString(readNested(pod, ['status', 'reason']))
-    const deleting = Boolean(readNested(pod, ['metadata', 'deletionTimestamp']))
     const statuses = podContainerStatuses(pod)
-    const hasRunningContainer = statuses.some((entry) => Boolean(asRecord(readNested(entry, ['state', 'running']))))
     const hasUnknownContainer = statuses.some(
       (entry) => asString(readNested(entry, ['state', 'terminated', 'reason'])) === 'ContainerStatusUnknown',
     )
-    const podConditions = readNested(pod, ['status', 'conditions'])
-    const sandboxStillReady =
-      Array.isArray(podConditions) &&
-      podConditions.some((raw) => {
-        const condition = asRecord(raw)
-        return asString(condition?.type) === 'PodReadyToStartContainers' && asString(condition?.status) === 'True'
-      })
     const isTerminalPhase = phase === 'Failed' || phase === 'Succeeded'
 
     if (phase === 'Unknown' || hasUnknownContainer || (podReason === 'NodeLost' && !isTerminalPhase)) {
@@ -593,7 +555,7 @@ export const verifyAttemptStopProof = async (
       }
     }
 
-    if (hasRunningContainer || !isTerminalPhase || (deleting && sandboxStillReady)) {
+    if (!isPodProvenStopped(pod)) {
       activePods.push(name)
     }
   }
@@ -616,7 +578,8 @@ export const verifyAttemptStopProof = async (
     if (jobDeleting) {
       return { status: 'pending', reason: 'JobStillDeleting', activePods: [] }
     }
-    if (!isDurableJobFailed(job) && !isDurableJobComplete(job)) {
+    const jobPods = Array.from(podsByKey.values()).filter((pod) => podBelongsToJob(pod, jobName, jobUid))
+    if (!isDurableJobComplete(job) && !isJobTerminallyFailedWithPods(job, jobPods)) {
       return { status: 'pending', reason: 'JobNotTerminal', activePods: [] }
     }
   }

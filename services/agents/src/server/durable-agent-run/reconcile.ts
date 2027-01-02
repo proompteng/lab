@@ -4,6 +4,7 @@ import { reconcileSwarmDurableActivation } from '../../swarm/durable'
 import { SWARM_LABEL } from '../../swarm/schema'
 import { deriveStandardConditionUpdates, normalizeConditions, upsertCondition } from '../agents-controller/conditions'
 import { hashAgentRunImmutableSpec } from '../agents-controller/immutable-spec'
+import { hasJobCondition, isJobTerminallyFailed } from '../agents-controller/job-status'
 import { getJobAcceptanceSpecHash, isJobOwnedByAgentRun, makeName } from '../agents-controller/job-runtime'
 import { parseRunnerTerminalStatus, runnerStatusForAgentRunStatus } from '../agents-controller/runner-status'
 import {
@@ -51,7 +52,6 @@ import {
   DURABLE_NEEDS_RECONCILIATION_PHASE,
   extractNeedsReconciliationReason,
   isDurableJobComplete,
-  isDurableJobFailed,
   parseDurablePendingRecovery,
   validateResumableCheckpoint,
   verifyAttemptStopProof,
@@ -964,7 +964,7 @@ export const reconcileExecution = async (
 
   const dispatched = readNested(meta, ['annotations', DISPATCHED_BY])
   if (dispatched === invocationId) {
-    if (meta.deletionTimestamp || isDurableJobFailed(job)) {
+    if (meta.deletionTimestamp || (await isJobTerminallyFailed(kube, namespace, job))) {
       return reconcileRecovery({
         kube,
         run,
@@ -985,6 +985,7 @@ export const reconcileExecution = async (
       })
     }
     if (isDurableJobComplete(job)) return 5000
+    if (hasJobCondition(job, 'FailureTarget')) return 2000
     return 30000
   }
 

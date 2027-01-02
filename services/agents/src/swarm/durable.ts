@@ -9,6 +9,7 @@ import {
   verifiedRunnerArtifactReceiptSchema,
 } from '../runner-artifacts'
 import { hashAgentRunImmutableSpec } from '../server/agents-controller/immutable-spec'
+import { isJobTerminallyFailed } from '../server/agents-controller/job-status'
 import { parseRunnerTerminalStatus, runnerStatusOutputArtifacts } from '../server/agents-controller/runner-status'
 import { sha256Hex, stableJsonStringifyForHash } from '../server/agents-controller/template-hash'
 import {
@@ -26,7 +27,6 @@ import {
   DURABLE_NEEDS_RECONCILIATION_PHASE,
   extractNeedsReconciliationReason,
   isDurableJobComplete,
-  isDurableJobFailed,
 } from '../server/durable-agent-run/reconcile-recovery'
 import type { DurableNeedsReconciliationReason } from '../server/durable-agent-run/workflow'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
@@ -649,7 +649,7 @@ const hasExactAgentRunJobOwnership = (
  * allocating a second checkout), logical operation ID, canonical input digest, and CAS dispatch marker.
  */
 export const reconcileSwarmDurableActivation = async (input: {
-  kube: Pick<KubernetesClient, 'get' | 'patch'>
+  kube: Pick<KubernetesClient, 'get' | 'patch'> & Partial<Pick<KubernetesClient, 'list'>>
   namespaces: readonly string[]
   identity: { namespace: string; name: string; uid: string }
   invocationId: string
@@ -799,7 +799,7 @@ export const reconcileSwarmDurableActivation = async (input: {
 
   const dispatched = readNested(jobMeta, ['annotations', DISPATCHED_BY])
   if (dispatched === invocationId) {
-    if (jobMeta.deletionTimestamp || isDurableJobFailed(job) || isDurableJobComplete(job)) {
+    if (jobMeta.deletionTimestamp || (await isJobTerminallyFailed(kube, namespace, job)) || isDurableJobComplete(job)) {
       return 5000
     }
     return 30000
