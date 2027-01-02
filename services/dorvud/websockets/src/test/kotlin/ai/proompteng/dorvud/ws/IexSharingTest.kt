@@ -251,6 +251,17 @@ class IexSharingTest {
   }
 
   @Test
+  fun barsOnlyPlanWithoutRelayDoesNotRequestQuotesOrTrades() {
+    val barsOnlyPlan = mapOf("bars" to bars)
+    val sharing = IexSharing(barsOnlyPlan, bars, includeRelay = false)
+    val primary = AlpacaSubscription(bars1m = bars)
+    assertEquals(primary, sharing.forPrimary(primary))
+    assertNull(sharing.afterPrimaryAck())
+    assertNull(sharing.nextSupplementalRequest())
+    assertNull(sharing.nextRetryDelayMs())
+  }
+
+  @Test
   fun supplementalQuotesRespectThirtyUniqueSymbolBudget() {
     val extraUniverse = bars + listOf("EXTRA1", "EXTRA2", "EXTRA3", "EXTRA4", "EXTRA5")
     val sharing = IexSharing(plan, extraUniverse)

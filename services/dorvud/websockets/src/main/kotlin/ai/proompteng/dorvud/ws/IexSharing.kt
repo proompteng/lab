@@ -391,6 +391,7 @@ internal class IexSharing(
   }
 
   private fun remainingSymbolsFor(channel: String): List<String> {
+    if (!includeRelay && channel !in plan) return emptyList()
     val remaining = universe - acknowledgedFor(channel)
     if (remaining.isEmpty()) return emptyList()
     return when (channel) {

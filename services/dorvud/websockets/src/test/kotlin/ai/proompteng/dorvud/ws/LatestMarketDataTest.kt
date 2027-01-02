@@ -549,15 +549,14 @@ class LatestMarketDataTest {
   @Test
   fun `latest requests and historical pages share pacing and provider backoff`() =
     runBlocking {
+      var now = 10_000L
       val requests = mutableListOf<Long>()
       val client =
         HttpClient(
           MockEngine {
-            requests += System.currentTimeMillis()
-            if (requests.size == 1) delay(200)
-            if (requests.size ==
-              2
-            ) {
+            requests += now
+            if (requests.size == 1) now += 200L
+            if (requests.size == 2) {
               respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "3"))
             } else {
               respond("{}")
@@ -565,7 +564,13 @@ class LatestMarketDataTest {
           },
         )
       try {
-        val rest = AlpacaRestClient(config, client)
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms -> now += ms },
+          )
         rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") { parameter("feed", "iex") }
         assertFailsWith<io.ktor.client.plugins.ClientRequestException> { rest.get("https://data.alpaca.markets/v2/stocks/bars") {} }
         rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
