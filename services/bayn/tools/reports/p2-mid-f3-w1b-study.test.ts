@@ -816,6 +816,198 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     expect(partialRetireF3b.deltaVsBaseline.netAfterAll2027CostsMicros).toBeNull()
   })
 
+  test('preserves owner entry clock for post-10:05 F1 and post-12:30 Mid-morning P2 MANAGE calls even without originatingMinute', () => {
+    const baseAudit = buildLiveAuditFixture({ standaloneExit: true })
+    const session = baseAudit.sessions[0]!
+    // Strip originatingMinute from the F1 entry and add a Mid-morning P2 entry (10:30 ET) without originatingMinute
+    // whose open position extends past 12:30 ET until 13:15 ET.
+    const f1EntryWithoutMinute = {
+      id: session.entries[0]!.id,
+      sleeve: session.entries[0]!.sleeve,
+      symbol: session.entries[0]!.symbol,
+      side: session.entries[0]!.side,
+      quantityAtoms: session.entries[0]!.quantityAtoms,
+      signalMicros: session.entries[0]!.signalMicros,
+      referenceMicros: session.entries[0]!.referenceMicros,
+      holdMinutes: session.entries[0]!.holdMinutes,
+      xenonTag: 'F1_DIR_SEMI' as const,
+      barCloseAt: '2027-01-05T14:34:00.000Z', // 09:34 ET (< 10:05)
+      decidedAt: '2027-01-05T14:34:02.000Z',
+    }
+    const midMorningP2Entry = {
+      id: 'entry-p2-mid',
+      sleeve: 'JEV_V60' as const,
+      symbol: 'QQQ',
+      side: OrderSide.Buy,
+      quantityAtoms: sharesAtoms(100),
+      signalMicros: '500000000',
+      referenceMicros: '500000000',
+      holdMinutes: 149,
+      xenonTag: 'P2_MID_ETF' as const,
+      // No originatingMinute; opened at 10:30 ET (15:30Z), held until 13:15 ET (18:15Z)
+      barCloseAt: '2027-01-05T15:30:00.000Z',
+      decidedAt: '2027-01-05T15:30:02.000Z',
+    }
+
+    const auditNoMinutes: LiveProfitabilityAuditInput = {
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
+      sessions: [
+        {
+          ...session,
+          entries: [f1EntryWithoutMinute, midMorningP2Entry],
+          orders: [
+            session.orders[0]!,
+            session.orders[1]!,
+            {
+              id: 'ord-p2-entry',
+              entryId: 'entry-p2-mid',
+              parentId: null,
+              symbol: 'QQQ',
+              side: OrderSide.Buy,
+              type: OrderType.Limit,
+              status: OrderStatus.Filled,
+              quantityAtoms: sharesAtoms(100),
+              limitMicros: '500050000',
+              stopMicros: null,
+              exitReferenceMicros: null,
+              openedAt: '2027-01-05T15:30:02.000Z',
+              terminalAt: '2027-01-05T15:30:03.000Z',
+              protective: false,
+            },
+            {
+              id: 'ord-p2-exit',
+              entryId: null,
+              parentId: null,
+              symbol: 'QQQ',
+              side: OrderSide.Sell,
+              type: OrderType.Market,
+              status: OrderStatus.Filled,
+              quantityAtoms: sharesAtoms(100),
+              limitMicros: null,
+              stopMicros: null,
+              exitReferenceMicros: '501000000',
+              openedAt: '2027-01-05T18:15:00.000Z',
+              terminalAt: '2027-01-05T18:15:01.000Z',
+              protective: false,
+            },
+          ],
+          fills: [
+            session.fills[0]!,
+            session.fills[1]!,
+            {
+              id: 'fill-p2-buy',
+              orderId: 'ord-p2-entry',
+              symbol: 'QQQ',
+              side: OrderSide.Buy,
+              at: '2027-01-05T15:30:03.000Z',
+              quantityAtoms: sharesAtoms(100),
+              priceAtoms: priceAtoms(500),
+              feeMicros: '0',
+              realizedMicros: '0',
+            },
+            {
+              id: 'fill-p2-sell',
+              orderId: 'ord-p2-exit',
+              symbol: 'QQQ',
+              side: OrderSide.Sell,
+              at: '2027-01-05T18:15:01.000Z', // 13:15 ET (>= 12:30)
+              quantityAtoms: sharesAtoms(100),
+              priceAtoms: priceAtoms(501),
+              feeMicros: '0',
+              realizedMicros: '100000000',
+            },
+          ],
+        },
+      ],
+    }
+
+    const calls = new Map<string, readonly StudyInferenceCall[]>([
+      [
+        '2027-01-05',
+        [
+          {
+            // Post-10:05 (10:45 ET) MANAGE call on NVDA F1 entry WITHOUT originatingMinute -> must stay in OPENING_PRE_1005!
+            requestId: 'manage-f1-no-minute',
+            symbol: 'NVDA',
+            at: '2027-01-05T15:45:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'MANAGE',
+            inputTokens: '1000000', // $0.042 = 42,000 micros
+            outputTokens: '0',
+          },
+          {
+            // Post-12:30 (13:00 ET) MANAGE call on QQQ Mid-morning P2 entry WITHOUT originatingMinute -> must stay in MID_MORNING_P2!
+            requestId: 'manage-p2-mid-after-1230',
+            symbol: 'QQQ',
+            at: '2027-01-05T18:00:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'MANAGE',
+            inputTokens: '2000000', // $0.084 = 84,000 micros
+            outputTokens: '0',
+          },
+        ],
+      ],
+    ])
+
+    const report = Result.getOrThrow(buildSleeveAttributionReport(studyInputFromAuditInput(auditNoMinutes, calls)))
+    expect(report.unattributedInferenceCalls).toBe(0)
+    expect(report.sleeves.find((row) => row.sleeve === 'OPENING_PRE_1005')?.inference2027.costMicros).toBe('42000')
+    expect(report.openingSubfamilies.find((row) => row.family === 'F1')?.inference2027.costMicros).toBe('42000')
+    expect(report.sleeves.find((row) => row.sleeve === 'MID_MORNING_P2')?.inference2027.costMicros).toBe('84000')
+    expect(report.sleeves.find((row) => row.sleeve === 'AFTERNOON_P2')?.inference2027.calls).toBe(0)
+    expect(report.sleeves.find((row) => row.sleeve === 'UNATTRIBUTED')?.inference2027.calls).toBe(0)
+  })
+
+  test('withholds complete inference economics and all-cost net when sessions have pending unquoted inference requests', () => {
+    const auditEvidence = buildLiveAuditFixture({ standaloneExit: true })
+    const calls = new Map<string, readonly StudyInferenceCall[]>([
+      [
+        '2027-01-05',
+        [
+          {
+            requestId: 'r-f1-entry',
+            requestHash: 'req-hash-f1',
+            symbol: 'NVDA',
+            cycleId: 'cycle-f1',
+            at: '2027-01-05T14:34:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'ENTRY',
+            inputTokens: '1000000',
+            outputTokens: '0',
+          },
+        ],
+      ],
+    ])
+    const pendingUnquoted = new Map<string, number>([['2027-01-05', 3]])
+
+    const report = Result.getOrThrow(
+      buildSleeveAttributionReport(studyInputFromAuditInput(auditEvidence, calls, pendingUnquoted)),
+    )
+
+    expect(report.inferenceCoverage).toBe('UNAVAILABLE')
+    expect(report.unquotedInferenceRequests).toBe(3)
+    expect(report.totals.inference2027.coverageStatus).toBe('UNAVAILABLE')
+    expect(report.totals.inference2027.unavailableReason).toBe('PENDING_UNQUOTED_REQUESTS')
+    expect(report.totals.inference2027.unquotedRequests).toBe(3)
+    expect(report.totals.inference2027.complete).toBe(false)
+    expect(report.totals.inference2027.costMicros).toBeNull()
+    expect(report.totals.netAfter2027TradingFeesMicros).not.toBeNull()
+    expect(report.totals.netAfterAll2027CostsMicros).toBeNull()
+
+    for (const row of report.sleeves) {
+      expect(row.inference2027.coverageStatus).toBe('UNAVAILABLE')
+      expect(row.inference2027.unavailableReason).toBe('PENDING_UNQUOTED_REQUESTS')
+      expect(row.netAfterAll2027CostsMicros).toBeNull()
+    }
+    for (const row of report.counterfactuals) {
+      expect(row.inference2027.coverageStatus).toBe('UNAVAILABLE')
+      expect(row.netAfterAll2027CostsMicros).toBeNull()
+      expect(row.deltaVsBaseline.jevInferenceCostMicros).toBeNull()
+      expect(row.deltaVsBaseline.netAfterAll2027CostsMicros).toBeNull()
+    }
+    expect(renderSleeveStudyMarkdown(report)).toContain('unquoted requests: 3')
+  })
+
   test('applies FINRA $9.79 per-order TAF cap across split partial fills of one sell order', () => {
     const input: SleeveStudyInput = {
       schemaVersion: STUDY_INPUT_SCHEMA_VERSION,

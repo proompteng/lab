@@ -107,6 +107,7 @@ export type StudyEntry = typeof StudyEntrySchema.Type
 export const StudyInferenceCallSchema = Schema.Struct({
   requestId: StrictNonEmptyStringSchema,
   at: UtcSourceTimestampSchema,
+  entryClockAt: Schema.optionalKey(UtcSourceTimestampSchema),
   symbol: Schema.optionalKey(SymbolSchema),
   cycleId: Schema.optionalKey(StrictNonEmptyStringSchema),
   requestHash: Schema.optionalKey(StrictNonEmptyStringSchema),
@@ -123,6 +124,7 @@ export const StudySessionSchema = Schema.Struct({
   date: IsoDateSchema,
   sessionOpenAt: Schema.optionalKey(UtcInstantSchema),
   inferenceCoverage: Schema.optionalKey(Schema.Literals(['COMPLETE_EXPORT', 'UNAVAILABLE'])),
+  unquotedInferenceRequests: Schema.optionalKey(NonNegativeIntSchema),
   missingFillEvents: Schema.optionalKey(NonNegativeIntSchema),
   entries: Schema.Array(StudyEntrySchema),
   unattributedFills: Schema.optionalKey(Schema.Array(StudyFillSchema)),
@@ -208,19 +210,26 @@ export const classifyEntrySleeve = (input: {
 export const classifyInferenceCallSleeve = (input: {
   readonly xenonTag: XenonEntryTag | undefined
   readonly at: string
+  readonly entryClockAt?: string
   readonly sessionOpenAt?: string
   readonly originatingMinute?: number
 }): { readonly sleeve: StudySleeveId; readonly family: StudyFamilyId; readonly nyMinuteOfDay: number | null } => {
+  const clockAt = input.entryClockAt ?? input.at
   if (input.xenonTag === undefined) {
     return {
       sleeve: 'UNATTRIBUTED',
       family: 'UNATTRIBUTED',
       nyMinuteOfDay: newYorkMinuteOfDay(
-        resolveEffectiveTimestamp(input.at, input.sessionOpenAt, input.originatingMinute),
+        resolveEffectiveTimestamp(clockAt, input.sessionOpenAt, input.originatingMinute),
       ),
     }
   }
-  return classifyEntrySleeve(input)
+  return classifyEntrySleeve({
+    xenonTag: input.xenonTag,
+    at: clockAt,
+    ...(input.sessionOpenAt === undefined ? {} : { sessionOpenAt: input.sessionOpenAt }),
+    ...(input.originatingMinute === undefined ? {} : { originatingMinute: input.originatingMinute }),
+  })
 }
 
 const resolveJev2027Rate = () => {
@@ -291,6 +300,8 @@ export interface CostedEconomics {
   }
   readonly inference2027: {
     readonly coverageStatus: InferenceCoverageStatus
+    readonly unavailableReason: 'MISSING_INFERENCE_EXPORT' | 'PENDING_UNQUOTED_REQUESTS' | null
+    readonly unquotedRequests: number
     readonly calls: number
     readonly pricedCalls: number
     readonly unpricedCalls: number
@@ -354,6 +365,7 @@ export interface SleeveStudyReport {
     readonly sessions: readonly string[]
   }
   readonly inferenceCoverage: 'COMPLETE_EXPORT' | 'UNAVAILABLE'
+  readonly unquotedInferenceRequests: number
   readonly unattributedInferenceCalls: number
   readonly missingFillEvents: number
   readonly totals: CostedEconomics
@@ -400,6 +412,7 @@ const evaluateCostedBucket = (input: {
   readonly fills: readonly TaggedFill[]
   readonly calls: readonly TaggedInferenceCall[]
   readonly missingFillEvents: number
+  readonly unquotedInferenceRequests: number
   readonly inferenceEvidenceUnavailable: boolean
   readonly inferenceAttributionIncomplete: boolean
 }): Result.Result<CostedEconomics, SleeveStudyError> =>
@@ -501,8 +514,13 @@ const evaluateCostedBucket = (input: {
     }
 
     let coverageStatus: InferenceCoverageStatus
-    if (input.inferenceEvidenceUnavailable) {
+    let unavailableReason: CostedEconomics['inference2027']['unavailableReason'] = null
+    if (input.unquotedInferenceRequests > 0) {
       coverageStatus = 'UNAVAILABLE'
+      unavailableReason = 'PENDING_UNQUOTED_REQUESTS'
+    } else if (input.inferenceEvidenceUnavailable) {
+      coverageStatus = 'UNAVAILABLE'
+      unavailableReason = 'MISSING_INFERENCE_EXPORT'
     } else if (input.inferenceAttributionIncomplete) {
       coverageStatus = 'UNATTRIBUTED_FAMILY'
     } else if (unpricedCalls > 0) {
@@ -543,6 +561,8 @@ const evaluateCostedBucket = (input: {
       },
       inference2027: {
         coverageStatus,
+        unavailableReason,
+        unquotedRequests: input.unquotedInferenceRequests,
         calls: input.calls.length,
         pricedCalls,
         unpricedCalls,
@@ -715,9 +735,11 @@ const recoverInferenceCallAttribution = (
     const byHash = evalByRequestHash.get(hashKey)
     if (byHash !== undefined) {
       const minute = originatingMinuteFor(byHash.symbol, byHash.xenonTag, byHash.barCloseAt)
+      const clockAt = byHash.barCloseAt ?? byHash.decidedAt
       return {
         ...call,
         xenonTag: byHash.xenonTag,
+        entryClockAt: clockAt,
         ...(minute === undefined ? {} : { originatingMinute: minute }),
       }
     }
@@ -738,12 +760,13 @@ const recoverInferenceCallAttribution = (
         return {
           ...call,
           xenonTag,
+          ...(barCloseAt === undefined ? {} : { entryClockAt: barCloseAt }),
           ...(minute === undefined ? {} : { originatingMinute: minute }),
         }
       }
     }
 
-    // 3. Open flat-to-flat position owner binding for MANAGE calls
+    // 3. Open flat-to-flat position owner binding for MANAGE calls (preserving owner's entry clock!)
     if (call.purpose === 'MANAGE' && call.symbol !== undefined) {
       const intervals = openIntervalsBySymbol.get(call.symbol) ?? []
       const active = intervals.filter(
@@ -752,12 +775,15 @@ const recoverInferenceCallAttribution = (
           (interval.endAt === null || compareIntradayInstants(call.at, interval.endAt) <= 0),
       )
       if (active.length === 1) {
-        const owner = active[0]?.entry
+        const interval = active[0]
+        const owner = interval?.entry
         const ownerTag = owner?.xenonTag
-        if (owner !== undefined && ownerTag !== undefined) {
+        if (interval !== undefined && owner !== undefined && ownerTag !== undefined) {
+          const ownerEntryClockAt = owner.barCloseAt ?? owner.decidedAt ?? interval.startAt
           return {
             ...call,
             xenonTag: ownerTag,
+            entryClockAt: ownerEntryClockAt,
             ...(owner.originatingMinute === undefined ? {} : { originatingMinute: owner.originatingMinute }),
           }
         }
@@ -777,6 +803,7 @@ const recoverInferenceCallAttribution = (
 export const studyInputFromAuditInput = (
   audit: LiveProfitabilityAuditInput,
   inferenceBySession?: ReadonlyMap<string, readonly StudyInferenceCall[]>,
+  unquotedRequestsBySession?: ReadonlyMap<string, number>,
 ): SleeveStudyInput => ({
   schemaVersion: STUDY_INPUT_SCHEMA_VERSION,
   sessions: [...audit.sessions]
@@ -826,6 +853,7 @@ export const studyInputFromAuditInput = (
       })
 
       const hasInferenceMap = inferenceBySession !== undefined
+      const unquotedCount = unquotedRequestsBySession?.get(session.date) ?? 0
       const rawCalls = inferenceBySession?.get(session.date) ?? []
       const attributedCalls = hasInferenceMap
         ? recoverInferenceCallAttribution(session, openIntervalsBySymbol, rawCalls)
@@ -834,7 +862,9 @@ export const studyInputFromAuditInput = (
       return {
         date: session.date,
         ...(session.calendar === null ? {} : { sessionOpenAt: session.calendar.openAt }),
-        inferenceCoverage: hasInferenceMap ? ('COMPLETE_EXPORT' as const) : ('UNAVAILABLE' as const),
+        inferenceCoverage:
+          hasInferenceMap && unquotedCount === 0 ? ('COMPLETE_EXPORT' as const) : ('UNAVAILABLE' as const),
+        ...(unquotedCount === 0 ? {} : { unquotedInferenceRequests: unquotedCount }),
         missingFillEvents: session.missingFillEvents,
         entries,
         ...(unattributedFills.length === 0 ? {} : { unattributedFills }),
@@ -886,7 +916,13 @@ export const buildSleeveAttributionReport = (
       seenDates.add(session.date)
     }
 
-    const inferenceEvidenceUnavailable = sortedSessions.some((session) => session.inferenceCoverage === 'UNAVAILABLE')
+    const totalUnquotedInferenceRequests = sortedSessions.reduce(
+      (sum, session) => sum + (session.unquotedInferenceRequests ?? 0),
+      0,
+    )
+    const inferenceEvidenceUnavailable =
+      totalUnquotedInferenceRequests > 0 ||
+      sortedSessions.some((session) => session.inferenceCoverage === 'UNAVAILABLE')
     const totalMissingFillEvents = sortedSessions.reduce((sum, session) => sum + (session.missingFillEvents ?? 0), 0)
     const allEntries: TaggedEntry[] = []
     const allFills: TaggedFill[] = []
@@ -912,6 +948,7 @@ export const buildSleeveAttributionReport = (
         const { sleeve, family } = classifyInferenceCallSleeve({
           xenonTag: call.xenonTag,
           at: call.at,
+          ...(call.entryClockAt === undefined ? {} : { entryClockAt: call.entryClockAt }),
           ...(session.sessionOpenAt === undefined ? {} : { sessionOpenAt: session.sessionOpenAt }),
           ...(call.originatingMinute === undefined ? {} : { originatingMinute: call.originatingMinute }),
         })
@@ -930,6 +967,7 @@ export const buildSleeveAttributionReport = (
       fills: allFills,
       calls: allCalls,
       missingFillEvents: totalMissingFillEvents,
+      unquotedInferenceRequests: totalUnquotedInferenceRequests,
       inferenceEvidenceUnavailable,
       inferenceAttributionIncomplete: false,
     })
@@ -947,6 +985,7 @@ export const buildSleeveAttributionReport = (
         fills: sFills,
         calls: sCalls,
         missingFillEvents: totalMissingFillEvents,
+        unquotedInferenceRequests: totalUnquotedInferenceRequests,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: sleeve !== 'UNATTRIBUTED' && hasUnattributedInference,
       })
@@ -975,6 +1014,7 @@ export const buildSleeveAttributionReport = (
         fills: fFills,
         calls: fCalls,
         missingFillEvents: totalMissingFillEvents,
+        unquotedInferenceRequests: totalUnquotedInferenceRequests,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: hasUnattributedInference,
       })
@@ -1071,6 +1111,7 @@ export const buildSleeveAttributionReport = (
         fills: keptFills,
         calls: keptCalls,
         missingFillEvents: totalMissingFillEvents,
+        unquotedInferenceRequests: totalUnquotedInferenceRequests,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: spec.retiresAnySleeve && hasUnattributedInference,
       })
@@ -1126,6 +1167,7 @@ export const buildSleeveAttributionReport = (
         sessions: sessionDates,
       },
       inferenceCoverage: inferenceEvidenceUnavailable ? ('UNAVAILABLE' as const) : ('COMPLETE_EXPORT' as const),
+      unquotedInferenceRequests: totalUnquotedInferenceRequests,
       unattributedInferenceCalls,
       missingFillEvents: totalMissingFillEvents,
       totals,
@@ -1160,7 +1202,7 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '',
     `- **Date range**: ${report.dateRange.from ?? 'none'} to ${report.dateRange.to ?? 'none'} (${report.dateRange.sessionCount} sessions)`,
     `- **Missing fill events**: ${report.missingFillEvents}${report.missingFillEvents > 0 ? ' (gross & net totals withheld fail-closed)' : ''}`,
-    `- **Inference coverage**: \`${report.inferenceCoverage}\` (unattributed calls: ${report.unattributedInferenceCalls})`,
+    `- **Inference coverage**: \`${report.inferenceCoverage}\` (unquoted requests: ${report.unquotedInferenceRequests}, unattributed calls: ${report.unattributedInferenceCalls})`,
     `- **2027 equity fee basis (${report.feeBasis.effectiveDate})**: FINRA TAF \`$${(Number(report.feeBasis.tafSellPerShareMicros) / 1_000_000).toFixed(6)}/sh\` sell (cap \`${dollars(report.feeBasis.tafMaximumPerOrderMicros)}/order\`), SEC \`${report.feeBasis.secSellBps} bps\` sell, CAT \`$${(Number(report.feeBasis.catPerShareMicros) / 1_000_000).toFixed(6)}/sh\``,
     `- **2027 Jev inference basis**: \`${report.feeBasis.jevModel}\` at \`$${(Number(report.feeBasis.jevInputMicrosPerMillionTokens) / 1_000_000).toFixed(3)}/M\` input tokens`,
     `- **Report hash**: \`${report.reportHash}\``,
@@ -1643,6 +1685,63 @@ export const readSessionJevInferenceCalls = (
     return bySession
   })
 
+const UnquotedInferenceCountRowSchema = Schema.Struct({
+  sessionDate: IsoDateSchema,
+  unquotedRequestCount: NonNegativeIntSchema,
+})
+
+/**
+ * Counts dispatched Jev requests still awaiting quote projection for the selected account/sessions
+ * via `inference_expense_source_pending` + `inference_expense_source_needs_quotes(...)` (matching
+ * `src/inference-expense-postgres.ts`) as well as any `jev_evaluation_requests` with zero quote rows.
+ */
+export const readSessionUnquotedInferenceCounts = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  dates: readonly string[],
+): Effect.Effect<ReadonlyMap<string, number>, SleeveStudyError> =>
+  Effect.gen(function* () {
+    if (dates.length === 0) return new Map<string, number>()
+    const rows = yield* sql`
+      WITH unquoted AS (
+        SELECT
+          pending.execution_session_date::text AS session_date,
+          pending.request_id
+        FROM inference_expense_source_pending AS pending
+        WHERE pending.account_id = ${accountId}
+          AND pending.execution_session_date = ANY(${[...dates]}::date[])
+          AND inference_expense_source_needs_quotes(pending.request_id)
+        UNION
+        SELECT
+          cycle.execution_session_date::text AS session_date,
+          request.request_id
+        FROM jev_evaluation_requests AS request
+        JOIN autonomous_cycles AS cycle ON cycle.cycle_id = request.cycle_id
+        WHERE cycle.account_id = ${accountId}
+          AND cycle.execution_session_date = ANY(${[...dates]}::date[])
+          AND NOT EXISTS (
+            SELECT 1
+            FROM inference_expense_quotes AS quote
+            WHERE quote.request_id = request.request_id
+          )
+      )
+      SELECT session_date AS "sessionDate", count(*)::int AS "unquotedRequestCount"
+      FROM unquoted
+      GROUP BY session_date
+      ORDER BY session_date ASC
+    `.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(UnquotedInferenceCountRowSchema), strictParseOptions)),
+      Effect.mapError(
+        (cause) =>
+          new SleeveStudyError({
+            message: 'Failed checking unquoted inference sources for sleeve study',
+            detail: cause._tag,
+          }),
+      ),
+    )
+    return new Map(rows.map((row) => [row.sessionDate, row.unquotedRequestCount]))
+  })
+
 const loadStudyFromPostgres = (
   dates: readonly string[],
   environment: BrokerEnvironment,
@@ -1663,7 +1762,8 @@ const loadStudyFromPostgres = (
       ),
     )
     const inferenceBySession = yield* readSessionJevInferenceCalls(sql, accountId, dates)
-    return studyInputFromAuditInput(rawAudit, inferenceBySession)
+    const unquotedBySession = yield* readSessionUnquotedInferenceCounts(sql, accountId, dates)
+    return studyInputFromAuditInput(rawAudit, inferenceBySession, unquotedBySession)
   }).pipe(
     // @effect-diagnostics-next-line strictEffectProvide:off -- the CLI owns its short-lived read-only pool
     Effect.provide(studyPostgresLayer),
