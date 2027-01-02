@@ -37,6 +37,7 @@ const renderBaynBuildScript = (
     strategyParameterHash: string
     strategyProtocolHash: string
     executionRiskPolicyHash: string
+    setupBuilderIdentityHash: string
   },
 ): string => {
   const bundled = research
@@ -70,6 +71,7 @@ const renderBaynBuildScript = (
     .replaceAll('${lib.escapeShellArg strategyParameterHash}', `'${paths.strategyParameterHash}'`)
     .replaceAll('${lib.escapeShellArg strategyProtocolHash}', `'${paths.strategyProtocolHash}'`)
     .replaceAll('${lib.escapeShellArg executionRiskPolicyHash}', `'${paths.executionRiskPolicyHash}'`)
+    .replaceAll('${lib.escapeShellArg setupBuilderIdentityHash}', `'${paths.setupBuilderIdentityHash}'`)
     .replaceAll("''${", '${')
 
   // Reject any leftover unexpanded Nix interpolation markers.
@@ -113,6 +115,7 @@ const makeFixture = (research: boolean) => {
     strategyParameterHash: 'c'.repeat(64),
     strategyProtocolHash: 'd'.repeat(64),
     executionRiskPolicyHash: 'e'.repeat(64),
+    setupBuilderIdentityHash: 'f'.repeat(64),
   }
 
   writeFileSync(
@@ -136,7 +139,7 @@ if [[ "$*" == *" build "* ]]; then
   [[ "\${BAYN_FAIL_STEP:-}" != bun-build ]] || { echo "synthetic bun-build failure" >&2; exit 14; }
   mkdir -p services/bayn/dist
   for name in index restate-execution-server restate-execution-activate market-projection-worker decision-construction-worker forward-performance-command forward-performance-verification-worker control-opening-command valkey-command restate-research-server restate-daily-sleeves-server research-command system-assessment-command jev-evaluation-command bayn-daily-scorecard verify-build-contract; do
-    printf '// %s %s %s %s %s %s\\n' '${revision}' '${constants.strategyName}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' '${constants.strategyProtocolHash}' '${constants.executionRiskPolicyHash}' > "services/bayn/dist/\${name}.js"
+    printf '// %s %s %s %s %s %s %s\\n' '${revision}' '${constants.strategyName}' '${constants.strategyBehaviorHash}' '${constants.strategyParameterHash}' '${constants.strategyProtocolHash}' '${constants.executionRiskPolicyHash}' '${constants.setupBuilderIdentityHash}' > "services/bayn/dist/\${name}.js"
   done
   exit 0
 fi
@@ -269,6 +272,16 @@ test('bayn.nix and bayn-runtime-root.nix forbid retaining frozenControl.dependen
   expect(runtimeRootNix).toContain(
     'lib.optionalAttrs (disallowedReferences != [ ]) {\n  inherit disallowedReferences;\n}',
   )
+})
+
+test('bayn.nix reads setup builder identities from the single JSON commitment without hardcoded hashes', () => {
+  expect(baynNix).toContain('builtins.fromJSON')
+  expect(baynNix).toContain('builtins.readFile (repoRoot + "/services/bayn/src/jev/setups/builder-revisions.json")')
+  expect(
+    /^\s*setupBuilder(?:IdentityHash|RevisionOpeningDirectional|RevisionOpeningPair|RevisionRolling)\s*=\s*"[a-f0-9]{64}"\s*;/m.test(
+      baynNix,
+    ),
+  ).toBe(false)
 })
 
 test('bayn-runtime-root.nix filters non-shipped research and colab paths while keeping jaggedness.json and its ancestors', () => {

@@ -316,6 +316,10 @@ export const evaluateOpeningPairPrecommit = (input: {
   }
 }
 
+/**
+ * Retained v61 policy-contract markers pinned by applied migration 0300 and active v61 PAPER authority.
+ * These are NOT builder source identities; see `./builder-identity.ts` for source-derived builder revisions.
+ */
 export const incumbentMetadataHashes = Object.freeze({
   openingDirectionalBehaviorHash: sha256('bayn.setup.xenon-opening-directional.behavior.v1'),
   openingPairBehaviorHash: sha256('bayn.setup.xenon-opening-pair.behavior.v1'),

@@ -16,6 +16,7 @@ import {
   verifyJevSetupProposalBinding,
 } from './setup-binding'
 import { decodeSetupCandidateNumericalContext, extractSetupBindingFromNumericalState } from './setup-candidate'
+import { lookupVerifiedSetupBuilderRevisionForSetup } from './setups/builder-identity'
 import { lookupSetupById } from './setups/registry'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
@@ -320,6 +321,14 @@ const sealJevBatchPlan = (
       ) {
         return yield* invalid('Jev batch installed setup candidate differs from the active serving policy')
       }
+      yield* lookupVerifiedSetupBuilderRevisionForSetup(setup).pipe(
+        Result.mapError(
+          () =>
+            new JevEvidenceError({
+              message: `Jev batch candidate setup ${sc.setupId} builder revision verification failed`,
+            }),
+        ),
+      )
     }
     const requestedSetupBound = candidates.some(
       (candidate) =>
@@ -730,6 +739,7 @@ const hashJevBatchQuestionSet = (
             symbol: candidate.symbol,
             setupId: setupBinding.setupId,
             setupVersion: setupBinding.setupVersion,
+            builderRevision: setupBinding.builderRevision,
             proposalHash: setupBinding.proposalHash,
             companionSetHash: setupBinding.companionSetHash,
             questionSetHash: setupBinding.questionSetHash,
@@ -763,11 +773,20 @@ const hashJevBatchQuestionSet = (
                 () => new JevEvidenceError({ message: `Unknown setup ${sc.setupId} in active serving policy` }),
               ),
             )
+            const builderRevision = yield* lookupVerifiedSetupBuilderRevisionForSetup(setup).pipe(
+              Result.mapError(
+                () =>
+                  new JevEvidenceError({
+                    message: `Setup builder revision verification failed for ${sc.setupId}`,
+                  }),
+              ),
+            )
             candidateBindings.push({
               symbol: candidate.symbol,
               kind: 'SETUP_POLICY' as const,
               setupId: sc.setupId,
               setupVersionHash: sc.setupVersionHash,
+              builderRevision,
               tag: sc.tag,
               proposalHash: sc.proposalHash,
               questionSetId: setup.entry.questions.questionSetId,
