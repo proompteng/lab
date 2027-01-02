@@ -40,17 +40,20 @@ import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.RecordMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.TimeoutException
+import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.zip.CRC32
 import kotlin.concurrent.withLock
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -286,13 +289,14 @@ class BackfillRealTimeIsolationTest {
       val barPagesServed = AtomicInteger(0)
       val now = Instant.now()
       val baseMinute = now.truncatedTo(ChronoUnit.MINUTES).minus(Duration.ofMinutes(51))
-      val tradeCountTotal = 3_000
-      val tradePageSize = 1_000
+      val tradesPerSymbol = 50
+      val tradeCountTotal = symbols22.size * tradesPerSymbol
       val barsPerSymbol = 50
       val expectedBarsTotal = symbols22.size * barsPerSymbol
       val liveQuotesSent = AtomicInteger(0)
       val recoveryDone = CompletableDeferred<Unit>()
       val wsStopped = CompletableDeferred<Unit>()
+      val requestedTradeSymbols = ConcurrentLinkedQueue<String>()
 
       val server =
         embeddedServer(CIO, port = 0) {
@@ -303,15 +307,23 @@ class BackfillRealTimeIsolationTest {
               maxConcurrentBackfills.accumulateAndGet(concurrent, ::maxOf)
               try {
                 val page = tradePagesServed.incrementAndGet()
-                val startIdx = (page - 1) * tradePageSize
-                val endIdx = minOf(startIdx + tradePageSize, tradeCountTotal)
-                val rows =
-                  (startIdx until endIdx).joinToString(",") { idx ->
-                    val ts = now.minusSeconds((idx + 10).toLong()).toString()
-                    """{"t":"$ts","p":140.5,"s":10,"i":${10_000 + idx},"x":"V"}"""
+                val requested =
+                  call.request.queryParameters["symbols"]
+                    .orEmpty()
+                    .split(",")
+                    .filter { it.isNotEmpty() }
+                requestedTradeSymbols += requested
+                val bySymbol =
+                  requested.joinToString(",") { sym ->
+                    val symbolOffset = (symbols22.indexOf(sym).coerceAtLeast(0)) * 1_000
+                    val rows =
+                      (0 until tradesPerSymbol).joinToString(",") { idx ->
+                        val ts = now.minusSeconds((idx + 10).toLong()).toString()
+                        """{"t":"$ts","p":140.5,"s":10,"i":${10_000 + symbolOffset + idx},"x":"V"}"""
+                      }
+                    """"$sym":[$rows]"""
                   }
-                val next = if (endIdx < tradeCountTotal) "\"page-${page + 1}\"" else "null"
-                call.respondText("""{"trades":{"NVDA":[$rows]},"next_page_token":$next}""")
+                call.respondText("""{"trades":{$bySymbol},"next_page_token":null}""")
               } finally {
                 activeBackfills.decrementAndGet()
               }
@@ -470,6 +482,8 @@ class BackfillRealTimeIsolationTest {
             .filter { (rec, _) -> rec.topic() == config.topics.trades }
             .map { (rec, _) -> Json.decodeFromString<Envelope<AlpacaTrade>>(rec.value()) }
         assertEquals(tradeCountTotal, backfillTrades.size)
+        assertEquals(symbols22.toSet(), backfillTrades.map { it.symbol }.toSet())
+        assertEquals(symbols22.toSet(), requestedTradeSymbols.toSet())
         assertTrue(backfillTrades.all { it.source == "rest" })
         val tradeTimes = backfillTrades.map { it.eventTs }
         assertEquals(tradeTimes.sorted(), tradeTimes, "backfill trades must arrive in chronological order")
@@ -834,6 +848,418 @@ class BackfillRealTimeIsolationTest {
       } finally {
         releaseBackfill.complete(Unit)
         client.close()
+      }
+    }
+
+  @Test
+  fun `AlpacaRestClient unstarves BarRecovery under continuous 1 Hz latest_rest polling within rate ceiling`() =
+    runBlocking {
+      val dispatched = ConcurrentLinkedQueue<Pair<String, Long>>()
+      val startNanos = System.nanoTime()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+            val lane = if (request.url.encodedPath.endsWith("/bars")) "backfill" else "realtime"
+            dispatched += lane to elapsedMs
+            respond("""{"ok":true}""")
+          },
+        )
+      val config =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "NVDA",
+          ),
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config = config,
+            client = client,
+            globalPacingMs = 60L,
+            realtimePacingMs = 100L,
+            backfillPacingMs = 100L,
+          )
+        val stopRealtime = CompletableDeferred<Unit>()
+        val realtimeQuotes =
+          launch {
+            while (!stopRealtime.isCompleted) {
+              rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest", priority = RestRequestPriority.REALTIME) {}
+              delay(100)
+            }
+          }
+        val realtimeTrades =
+          launch {
+            delay(50)
+            while (!stopRealtime.isCompleted) {
+              rest.get("https://data.alpaca.markets/v2/stocks/trades/latest", priority = RestRequestPriority.REALTIME) {}
+              delay(100)
+            }
+          }
+        delay(80)
+        val backfillStart = System.nanoTime()
+        repeat(4) {
+          rest.get("https://data.alpaca.markets/v2/stocks/bars", priority = RestRequestPriority.BACKFILL) {}
+        }
+        val backfillElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - backfillStart)
+        stopRealtime.complete(Unit)
+        withTimeout(5_000) {
+          realtimeQuotes.join()
+          realtimeTrades.join()
+        }
+        val events = dispatched.toList()
+        val backfillEvents = events.filter { it.first == "backfill" }
+        assertEquals(4, backfillEvents.size)
+        assertTrue(
+          backfillElapsedMs < 2_000L,
+          "expected 4 backfill requests to complete promptly under 1 Hz realtime load, took ${backfillElapsedMs}ms",
+        )
+        assertTrue(events.any { it.first == "realtime" })
+        // Verify consecutive dispatches respect the global rate ceiling.
+        for (i in 1 until events.size) {
+          val spacingMs = events[i].second - events[i - 1].second
+          assertTrue(spacingMs >= 45L, "global spacing violation at idx=$i: ${spacingMs}ms")
+        }
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `supplemental WS initializes without relay, isolates stale COHR from readiness, and issues bounded RTH resubscribe`() =
+    runBlocking {
+      val clockMs = AtomicLong(Instant.parse("2026-12-30T15:00:00Z").toEpochMilli())
+      val wsSubscriptions = ConcurrentLinkedQueue<JsonObject>()
+      val resubscribeSeen = CompletableDeferred<JsonObject>()
+      val restQuotePolls = AtomicInteger(0)
+      val server =
+        embeddedServer(CIO, port = 0) {
+          install(WebSockets)
+          routing {
+            get("/v2/stocks/quotes/latest") {
+              restQuotePolls.incrementAndGet()
+              val ts = Instant.ofEpochMilli(clockMs.get()).toString()
+              call.respondText(
+                """{"quotes":{"COHR":{"t":"$ts","bp":95.1,"bs":100,"ap":95.2,"as":100,"bx":"V","ax":"V","c":["R"],"z":"C"}}}""",
+              )
+            }
+            get("/v2/stocks/trades/latest") {
+              val ts = Instant.ofEpochMilli(clockMs.get()).toString()
+              call.respondText("""{"trades":{"COHR":{"t":"$ts","p":95.15,"s":50,"i":99,"x":"V"}}}""")
+            }
+            webSocket("/v2/iex") {
+              incoming.receive()
+              send(Frame.Text("""[{"T":"success","msg":"authenticated"}]"""))
+              val admittedQuotes = mutableSetOf<String>()
+              val admittedTrades = mutableSetOf<String>()
+              val admittedBars = mutableSetOf<String>()
+              var primarySent = false
+              for (frame in incoming) {
+                val req = Json.parseToJsonElement((frame as Frame.Text).readText()).jsonObject
+                if (req["action"] != JsonPrimitive("subscribe")) continue
+                wsSubscriptions += req
+                req["quotes"]?.let { arr ->
+                  (arr as JsonArray).forEach { admittedQuotes += (it as JsonPrimitive).content }
+                }
+                req["trades"]?.let { arr ->
+                  (arr as JsonArray).forEach { admittedTrades += (it as JsonPrimitive).content }
+                }
+                req["bars"]?.let { arr ->
+                  (arr as JsonArray).forEach { admittedBars += (it as JsonPrimitive).content }
+                }
+                val ack =
+                  JsonObject(
+                    mapOf(
+                      "T" to JsonPrimitive("subscription"),
+                      "quotes" to JsonArray(admittedQuotes.sorted().map(::JsonPrimitive)),
+                      "trades" to JsonArray(admittedTrades.sorted().map(::JsonPrimitive)),
+                      "bars" to JsonArray(admittedBars.sorted().map(::JsonPrimitive)),
+                    ),
+                  )
+                send(Frame.Text(JsonArray(listOf(ack)).toString()))
+                if (!primarySent) {
+                  primarySent = true
+                  val ts = Instant.ofEpochMilli(clockMs.get()).toString()
+                  send(
+                    Frame.Text(
+                      """[
+                        {"T":"q","S":"NVDA","t":"$ts","bp":140.0,"bs":100,"ap":140.05,"as":100},
+                        {"T":"t","S":"NVDA","t":"$ts","p":140.02,"s":10,"i":1},
+                        {"T":"b","S":"NVDA","t":"2026-12-30T14:59:00Z","o":140.0,"h":140.1,"l":139.9,"c":140.05,"v":100}
+                      ]""",
+                    ),
+                  )
+                } else if (wsSubscriptions.size >= 4) {
+                  resubscribeSeen.complete(req)
+                }
+              }
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+      val config =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_STREAM_URL" to "ws://127.0.0.1:$port",
+            "ALPACA_BASE_URL" to "http://127.0.0.1:$port",
+            "SYMBOLS" to "COHR,NVDA",
+            "SYMBOLS_ALLOWLIST" to "COHR,NVDA",
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "ALPACA_MARKET_DATA_BARS_SYMBOLS" to "COHR,NVDA",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "NVDA",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "NVDA",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "COHR",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "COHR",
+            "ALPACA_LATEST_POLL_INTERVAL_MS" to "1000",
+            "ARANZAL_IEX_RELAY" to "false",
+            "MARKET_DATA_CHANNEL_FRESHNESS_WARMUP_MS" to "0",
+            "MARKET_DATA_CHANNEL_FRESHNESS_MAX_MS" to "180000",
+            "HEALTH_NOT_READY_KILL_AFTER_MS" to "120000",
+            "RECONNECT_BASE_MS" to "20",
+            "RECONNECT_MAX_MS" to "40",
+          ),
+        )
+      val producer = BoundedBufferKafkaProducer("dorvud-ws", 256_000L, 0L)
+      val app =
+        ForwarderApp(
+          config = config,
+          producerFactory = { producer.mock },
+          nowMs = { clockMs.get() },
+          supplementalWsStaleAfterMs = 200L,
+          supplementalWsResubscribeCooldownBaseMs = 200L,
+        )
+      val job = app.start()
+      try {
+        // Wait for primary subscribe + supplemental COHR quotes + supplemental COHR trades (3 subscribes).
+        withTimeout(10_000) {
+          while (wsSubscriptions.size < 3 || !app.isReady()) {
+            delay(25)
+          }
+        }
+        assertTrue(app.isReady())
+        assertTrue(app.isAlive())
+
+        // Advance clock by 15s during RTH without any COHR WS events: primary readiness stays green,
+        // LatestMarketData falls back to REST /latest, and bounded supplemental WS resubscribe fires.
+        clockMs.addAndGet(15_000L)
+        val resubscribe = withTimeout(10_000) { resubscribeSeen.await() }
+        assertTrue(resubscribe.containsKey("quotes") || resubscribe.containsKey("trades"))
+        assertTrue(app.isReady(), "stale supplemental WS symbol must never fail primary pod readiness")
+        assertTrue(app.isAlive(), "stale supplemental WS symbol must never trigger liveness kill")
+        withTimeout(5_000) {
+          while (restQuotePolls.get() < 1) delay(25)
+        }
+        assertTrue(
+          producer.deliveredRecords.any { (rec, _) ->
+            rec.topic() == config.topics.quotes && rec.key() == "COHR" && rec.value().contains("\"source\":\"$LATEST_REST_SOURCE\"")
+          },
+          "expected LatestMarketData REST fallback for stale supplemental COHR quote",
+        )
+      } finally {
+        app.stop()
+        withTimeout(5_000) { job.join() }
+        producer.mock.close()
+        server.stop(0, 1000)
+      }
+    }
+
+  @Test
+  fun `sharded static IEX supplemental subscriptions stay within shard ownership without cross-shard duplicates`() =
+    runBlocking {
+      val allSymbols = listOf("AAPL", "AMD", "COHR", "CRDO", "GOOGL", "INTC", "META", "NVDA")
+
+      fun shardBucket(symbol: String): Int {
+        val crc = CRC32()
+        crc.update(symbol.toByteArray(StandardCharsets.UTF_8))
+        return (crc.value % 2L).toInt()
+      }
+
+      val shard0Owned = allSymbols.filter { shardBucket(it) == 0 }.toSet()
+      val shard1Owned = allSymbols.filter { shardBucket(it) == 1 }.toSet()
+      assertTrue(shard0Owned.isNotEmpty(), "expected shard 0 to own at least one symbol")
+      assertTrue(shard1Owned.isNotEmpty(), "expected shard 1 to own at least one symbol")
+      assertTrue((shard0Owned intersect shard1Owned).isEmpty(), "shard ownership sets must be disjoint")
+      assertEquals(allSymbols.toSet(), shard0Owned + shard1Owned)
+
+      val ownedByShard = mapOf(0 to shard0Owned, 1 to shard1Owned)
+      val requestedByShard =
+        mapOf(
+          0 to ConcurrentHashMap<String, MutableSet<String>>(),
+          1 to ConcurrentHashMap<String, MutableSet<String>>(),
+        )
+      val ts = Instant.parse("2026-12-30T15:00:00Z").toString()
+
+      val server =
+        embeddedServer(CIO, port = 0) {
+          install(WebSockets)
+          routing {
+            webSocket("/v2/iex") {
+              incoming.receive()
+              send(Frame.Text("""[{"T":"success","msg":"authenticated"}]"""))
+              val admitted =
+                mutableMapOf(
+                  "bars" to mutableSetOf<String>(),
+                  "quotes" to mutableSetOf<String>(),
+                  "trades" to mutableSetOf<String>(),
+                )
+              var shardId: Int? = null
+              var testFrameSent = false
+              for (frame in incoming) {
+                val req = Json.parseToJsonElement((frame as Frame.Text).readText()).jsonObject
+                if (req["action"] != JsonPrimitive("subscribe")) continue
+                val bars = (req["bars"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                val quotes = (req["quotes"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                val trades = (req["trades"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                if (shardId == null && bars.isNotEmpty()) {
+                  shardId =
+                    when {
+                      bars.all { it in shard0Owned } -> 0
+                      bars.all { it in shard1Owned } -> 1
+                      else -> error("primary bars subscribe crossed shard boundary: $bars")
+                    }
+                }
+                shardId?.let { id ->
+                  val recorded = requestedByShard.getValue(id)
+                  recorded.computeIfAbsent("bars") { ConcurrentHashMap.newKeySet() }.addAll(bars)
+                  recorded.computeIfAbsent("quotes") { ConcurrentHashMap.newKeySet() }.addAll(quotes)
+                  recorded.computeIfAbsent("trades") { ConcurrentHashMap.newKeySet() }.addAll(trades)
+                }
+                admitted.getValue("bars").addAll(bars)
+                admitted.getValue("quotes").addAll(quotes)
+                admitted.getValue("trades").addAll(trades)
+                val ack =
+                  JsonObject(
+                    mapOf(
+                      "T" to JsonPrimitive("subscription"),
+                      "bars" to JsonArray(admitted.getValue("bars").sorted().map(::JsonPrimitive)),
+                      "quotes" to JsonArray(admitted.getValue("quotes").sorted().map(::JsonPrimitive)),
+                      "trades" to JsonArray(admitted.getValue("trades").sorted().map(::JsonPrimitive)),
+                    ),
+                  )
+                send(Frame.Text(JsonArray(listOf(ack)).toString()))
+                val id = shardId
+                if (id != null && !testFrameSent) {
+                  val expectedOwned = ownedByShard.getValue(id)
+                  if (admitted.getValue("quotes").containsAll(expectedOwned) &&
+                    admitted.getValue("trades").containsAll(expectedOwned)
+                  ) {
+                    testFrameSent = true
+                    // Put non-owned symbols first and owned symbols last so observing owned deliveries proves
+                    // every cross-shard event in the same frame was already filtered out.
+                    val nonOwned = allSymbols.filterNot { it in expectedOwned }
+                    val orderedSymbols = nonOwned + expectedOwned.sorted()
+                    val events =
+                      orderedSymbols.flatMap { sym ->
+                        listOf(
+                          """{"T":"q","S":"$sym","t":"$ts","bp":100.0,"bs":100,"ap":100.1,"as":100}""",
+                          """{"T":"t","S":"$sym","t":"$ts","p":100.05,"s":10,"i":${100 + allSymbols.indexOf(sym)}}""",
+                        )
+                      }
+                    // Keep the receive loop active briefly to record/ACK any unexpected supplemental subscribes first.
+                    launch {
+                      delay(150)
+                      send(Frame.Text("[${events.joinToString(",")}]"))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+
+      fun shardConfig(shardIndex: Int) =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_STREAM_URL" to "ws://127.0.0.1:$port",
+            "ALPACA_BASE_URL" to "http://127.0.0.1:$port",
+            "SYMBOLS" to allSymbols.joinToString(","),
+            "SYMBOLS_ALLOWLIST" to allSymbols.joinToString(","),
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "ARANZAL_IEX_RELAY" to "false",
+            "SHARD_COUNT" to "2",
+            "SHARD_INDEX" to shardIndex.toString(),
+            "RECONNECT_BASE_MS" to "20",
+            "RECONNECT_MAX_MS" to "40",
+          ),
+        )
+
+      val config0 = shardConfig(0)
+      val config1 = shardConfig(1)
+      val producer0 = BoundedBufferKafkaProducer("dorvud-ws-shard-0", 256_000L, 0L)
+      val producer1 = BoundedBufferKafkaProducer("dorvud-ws-shard-1", 256_000L, 0L)
+      val app0 = ForwarderApp(config = config0, producerFactory = { producer0.mock })
+      val app1 = ForwarderApp(config = config1, producerFactory = { producer1.mock })
+      val job0 = app0.start()
+      val job1 = app1.start()
+      try {
+        fun publishedSymbols(
+          producer: BoundedBufferKafkaProducer,
+          topic: String,
+        ): List<String> =
+          producer.deliveredRecords
+            .filter { (rec, _) -> rec.topic() == topic }
+            .map { (rec, _) -> rec.key() }
+
+        withTimeout(10_000) {
+          while (true) {
+            val q0 = publishedSymbols(producer0, config0.topics.quotes).toSet()
+            val t0 = publishedSymbols(producer0, config0.topics.trades).toSet()
+            val q1 = publishedSymbols(producer1, config1.topics.quotes).toSet()
+            val t1 = publishedSymbols(producer1, config1.topics.trades).toSet()
+            if (q0.containsAll(shard0Owned) && t0.containsAll(shard0Owned) &&
+              q1.containsAll(shard1Owned) && t1.containsAll(shard1Owned)
+            ) {
+              break
+            }
+            delay(25)
+          }
+        }
+
+        for (channel in listOf("bars", "quotes", "trades")) {
+          assertEquals(
+            shard0Owned,
+            requestedByShard.getValue(0)[channel]?.toSet().orEmpty(),
+            "shard 0 $channel subscriptions must stay within shard 0 ownership",
+          )
+          assertEquals(
+            shard1Owned,
+            requestedByShard.getValue(1)[channel]?.toSet().orEmpty(),
+            "shard 1 $channel subscriptions must stay within shard 1 ownership",
+          )
+        }
+
+        val shard0PublishedQuotes = publishedSymbols(producer0, config0.topics.quotes)
+        val shard0PublishedTrades = publishedSymbols(producer0, config0.topics.trades)
+        val shard1PublishedQuotes = publishedSymbols(producer1, config1.topics.quotes)
+        val shard1PublishedTrades = publishedSymbols(producer1, config1.topics.trades)
+
+        assertEquals(shard0Owned, shard0PublishedQuotes.toSet())
+        assertEquals(shard0Owned, shard0PublishedTrades.toSet())
+        assertEquals(shard1Owned, shard1PublishedQuotes.toSet())
+        assertEquals(shard1Owned, shard1PublishedTrades.toSet())
+        assertTrue((shard0PublishedQuotes.toSet() intersect shard1PublishedQuotes.toSet()).isEmpty())
+        assertTrue((shard0PublishedTrades.toSet() intersect shard1PublishedTrades.toSet()).isEmpty())
+        assertEquals(allSymbols.size, shard0PublishedQuotes.size + shard1PublishedQuotes.size)
+        assertEquals(allSymbols.size, shard0PublishedTrades.size + shard1PublishedTrades.size)
+      } finally {
+        app0.stop()
+        app1.stop()
+        withTimeout(5_000) {
+          job0.join()
+          job1.join()
+        }
+        producer0.mock.close()
+        producer1.mock.close()
+        server.stop(0, 1000)
       }
     }
 }

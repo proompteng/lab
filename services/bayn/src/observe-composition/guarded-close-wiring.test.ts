@@ -1611,6 +1611,77 @@ describe('V8 shipped closing collars and executable-side size guard moving-tape 
       expect(retryFill.fillPriceMicros).toBe(199_440_000n)
       expect(retryFill.remainingQuantityAtoms).toBe(0n)
     }
+
+    // Naked position (protectionClose !== undefined) facing a >20bp one-sided IEX spread ($199.90 x $204.50, 227bp)
+    // corroborates via EntryPricing fresh trade print ($200.00) instead of stranding in CLOSE_QUOTE_PENDING!
+    const loadedPurposes: string[] = []
+    const wideOneSidedMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          loadedPurposes.push(query.purpose ?? 'signal')
+          const raw = makeJevMarketTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { AAPL: 0.02 },
+            10,
+          )
+          const freshTradeAt = new Date(Date.parse(query.observedAt) - 1_500).toISOString()
+          const quoteTemplate = raw.quotes.find((quote) => quote.symbol === 'AAPL') ?? raw.quotes[0]!
+          const {
+            bidPrice: _bidPrice,
+            askPrice: _askPrice,
+            bidSize: _bidSize,
+            askSize: _askSize,
+            ...identityTemplate
+          } = quoteTemplate
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) =>
+                quote.symbol === 'AAPL'
+                  ? { ...quote, bidPrice: 199.9, askPrice: 204.5, bidSize: 100, askSize: 10 }
+                  : quote,
+              ),
+              trades: [
+                ...raw.trades.filter((trade) => trade.symbol !== 'AAPL'),
+                {
+                  ...identityTemplate,
+                  symbol: 'AAPL',
+                  price: 200.0,
+                  size: 100,
+                  eventAt: freshTradeAt,
+                  ingestedAt: freshTradeAt,
+                  sourceTopic: query.sourceTopics.trades,
+                  sourcePartition: 0,
+                  sourceOffset: '99999',
+                },
+              ],
+            },
+            query,
+          ).snapshot
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const corroboratedClose = await runWithConstruction(
+      atTestTime(Date.parse(releaseAt), () =>
+        prepareProtectionClosingExecutionCycleDecision(
+          {
+            ...aaplFixture,
+            policy,
+            exitTarget: releaseTrigger,
+            input: { ...aaplFixture.input, intradayMarketData: wideOneSidedMarket },
+          },
+          { _tag: 'ProtectionRelease', reconciliation: releaseRecon, protectionClose },
+        ),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(loadedPurposes).toEqual(['LIQUIDATION', 'ENTRY_PRICING'])
+    expect(corroboratedClose.document.targetPlan.status).toBe(TargetPlanStatus.Planned)
+    expect(corroboratedClose.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    expect(
+      Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(corroboratedClose.document)))),
+    ).toBe(true)
   })
 
   test('residual recovery replans cleanly across thin liquidity, zero-size retry, moving adverse tape, and close-window fallback', async () => {

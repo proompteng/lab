@@ -56,6 +56,14 @@ export interface CycleRunContext<R = never> {
   readonly buildDecisionEvidence: (
     document: CycleDecisionDocument,
   ) => Effect.Effect<CycleDecisionBindingEvidence, CycleDecisionBuildError, R>
+  /**
+   * Fail-closed hook authorizing successor admission on the same authority generation only when a bound
+   * BLOCKED_RISK entry cycle ended exclusively via zero-exposure pre-transmit expiry with no broker exposure.
+   */
+  readonly canRearmSameGenerationBlockedCycle?: (
+    cycle: AutonomousCycle,
+    document: CycleDecisionDocument,
+  ) => Effect.Effect<boolean, CycleRunnerError, R>
 }
 
 export type CycleRunResult =

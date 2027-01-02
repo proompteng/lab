@@ -25,6 +25,11 @@ import {
   type ExpiredEntryCancellationAdmission,
   type MutationEvent,
 } from '../execution/mutations/model'
+import { SubmissionDenialReason } from '../execution/submission-denial'
+
+export const isPreTransmitExpiryDenial = (denialReason: SubmissionDenialReason | undefined): boolean =>
+  denialReason === SubmissionDenialReason.ExpiredRiskDecision ||
+  denialReason === SubmissionDenialReason.ExecutionWindowExpired
 
 export const countOpenPositions = (positions: readonly Pick<Position, 'quantityAtoms'>[]): number =>
   positions.filter((position) => BigInt(position.quantityAtoms) !== 0n).length
@@ -424,7 +429,6 @@ export const decideExecutionPhaseCompletion = (
   let latestEvidenceAt = Date.parse(documentCreatedAt)
   for (const intent of intents) {
     if (
-      phase === 'ENTRY' &&
       intent.state === IntentState.Terminal &&
       intent.terminalOutcome === TerminalOutcome.Filled &&
       intent.reconciledTerminalRecoveryConfirmed === true &&
@@ -546,6 +550,7 @@ export type PreparedMutationCycleStep =
       readonly intentId: string
       readonly observedAt: string
       readonly submitExpiresAt: string
+      readonly zeroExposureEntry?: true
     }
   | {
       readonly _tag: 'Block'
@@ -554,6 +559,7 @@ export type PreparedMutationCycleStep =
         | CycleTerminalReason.ProvenanceMismatch
         | CycleTerminalReason.Risk
       readonly observedAt: string
+      readonly preserveAuthority?: true
     }
   | ({ readonly _tag: 'Wait'; readonly observedAt: string } & CycleWaitingDetails)
   | { readonly _tag: 'Complete'; readonly observedAt: string }

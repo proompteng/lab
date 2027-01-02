@@ -198,6 +198,10 @@ export const checkResidualClose = (
       _tag: 'Step',
       step: { _tag: 'Wait', waitReason: 'MUTATION_RECOVERY_BACKOFF' },
     })
+    // A recent mutation whose broker order is already reconciled as terminal bypasses MUTATION_RECOVERY_BACKOFF.
+    expect(
+      yield* check([{ ...brokerClose, status: OrderStatus.Canceled }], 0n, MutationOperation.Cancel, 'recent'),
+    ).toMatchObject(expectExecute('RECOVER_CANCEL'))
     expect(yield* check([brokerClose], 0n)).toMatchObject(expectExecute('CANCEL'))
     if (remaining > 1000000000n) expect(yield* check([part], 1000000000n)).toMatchObject(expectExecute('CANCEL'))
     expect(yield* check([part], 0n)).toMatchObject(wait)

@@ -19,8 +19,9 @@ import {
   type ActiveExecutionStage,
   type ExecutionStageTiming,
 } from '../telemetry'
-import { streamingFixture } from '../testing/streaming-market-fixture'
-import { executionMarketDataBinding, loadIntradaySnapshot } from './intraday-market-data'
+import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
+import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { adverseClosingQuotePrices, executionMarketDataBinding, loadIntradaySnapshot } from './intraday-market-data'
 
 test.each([undefined, IntradaySnapshotPurpose.EntryPricing, IntradaySnapshotPurpose.Liquidation])(
   'loads the %s snapshot lazily with one measured source request',
@@ -225,4 +226,90 @@ test('always records snapshot failures as failed rather than pending', async () 
   const counts = snapshotStageMetricCounts(metrics)
   expect(counts).toHaveLength(1)
   expect(counts[0]).toMatch(/outcome="failed".*} 5$/)
+})
+
+test('adverseClosingQuotePrices corroborates >20bp one-sided IEX spreads with fresh trade print or priorBarCloseMicros while still rejecting stub bids', () => {
+  const base = streamingFixture()
+  const symbol = base.query.universe[0]!
+  const {
+    candidateEvidencePolicy: _dropCandidatePolicy,
+    candidateSymbols: _dropCandidateSymbols,
+    ...baseQuery
+  } = base.query
+  const liquidationQuery = { ...baseQuery, symbols: [symbol], purpose: IntradaySnapshotPurpose.Liquidation }
+  const observedAt = base.query.observedAt
+  const freshTradeAt = new Date(Date.parse(observedAt) - 2_000).toISOString()
+  const rawBase = makeJevMarketTestSnapshot(
+    base.protocol,
+    { ...liquidationQuery, archiveWatermarks: [] },
+    { [symbol]: 0.02 },
+    10,
+  )
+
+  const buildLiquidationSnapshot = (bidPrice: number, askPrice: number) =>
+    streamingFixtureFromRaw(
+      {
+        ...rawBase,
+        quotes: rawBase.quotes.map((quote) => (quote.symbol === symbol ? { ...quote, bidPrice, askPrice } : quote)),
+      },
+      liquidationQuery,
+    ).snapshot
+
+  // Wide 176bp one-sided IEX ask on LONG ($267.25 x $272.00) with no anchor fails closed.
+  const wideLongSnapshot = buildLiquidationSnapshot(267.25, 272.0)
+  expect(
+    Result.isFailure(adverseClosingQuotePrices(wideLongSnapshot, [symbol], { positionSides: { [symbol]: 'LONG' } })),
+  ).toBe(true)
+
+  // With a fresh trade print at $267.30, LONG bid ($267.25, 1.9bp below anchor) is corroborated and executable!
+  const withTrade = adverseClosingQuotePrices(wideLongSnapshot, [symbol], {
+    positionSides: { [symbol]: 'LONG' },
+    trades: {
+      [symbol]: {
+        priceMicros: 267_300_000n,
+        eventAt: freshTradeAt,
+        ingestedAt: freshTradeAt,
+      },
+    },
+  })
+  expect(Result.isSuccess(withTrade)).toBe(true)
+  if (Result.isSuccess(withTrade)) {
+    expect(withTrade.success.bidPriceMicros[symbol]).toBe('267250000')
+    expect(withTrade.success.askPriceMicros[symbol]).toBe('272000000')
+  }
+
+  // With priorBarCloseMicros at $267.30 (urgent bar-anchored fallback when no recent trade print exists), LONG succeeds!
+  const withBar = adverseClosingQuotePrices(wideLongSnapshot, [symbol], {
+    positionSides: { [symbol]: 'LONG' },
+    priorBarCloseMicros: { [symbol]: 267_300_000n },
+  })
+  expect(Result.isSuccess(withBar)).toBe(true)
+
+  // Wide 423bp one-sided IEX bid on SHORT ($96.00 x $100.15) with fresh trade at $100.10 corroborates ask ($100.15, 5bp)!
+  const wideShortSnapshot = buildLiquidationSnapshot(96.0, 100.15)
+  const shortWithTrade = adverseClosingQuotePrices(wideShortSnapshot, [symbol], {
+    positionSides: { [symbol]: 'SHORT' },
+    trades: {
+      [symbol]: {
+        priceMicros: 100_100_000n,
+        eventAt: freshTradeAt,
+        ingestedAt: freshTradeAt,
+      },
+    },
+  })
+  expect(Result.isSuccess(shortWithTrade)).toBe(true)
+
+  // Stub-bid blowup ($254.47 x $267.40 vs $267.30 fresh trade -> 480bp adverse) MUST remain rejected!
+  const stubBidSnapshot = buildLiquidationSnapshot(254.47, 267.4)
+  const stubRejected = adverseClosingQuotePrices(stubBidSnapshot, [symbol], {
+    positionSides: { [symbol]: 'LONG' },
+    trades: {
+      [symbol]: {
+        priceMicros: 267_300_000n,
+        eventAt: freshTradeAt,
+        ingestedAt: freshTradeAt,
+      },
+    },
+  })
+  expect(Result.isFailure(stubRejected)).toBe(true)
 })

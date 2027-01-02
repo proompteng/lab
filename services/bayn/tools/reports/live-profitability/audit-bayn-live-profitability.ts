@@ -178,6 +178,17 @@ export const runAudit = (args: readonly string[]) =>
     const selected = new Set(options.dates)
     const sessions = input.sessions.filter(({ date }) => selected.has(date))
     if (sessions.length === 0) return yield* new AuditUsageError({ message: 'No evidence for the requested dates.' })
+    if (
+      options.source.kind === 'fixture' &&
+      sessions.some(
+        (session) =>
+          session.candidateSelection?.status === 'SAVED_BATCHES' &&
+          session.candidateSelection.batches.some((batch) => batch.observation != null),
+      )
+    ) {
+      const issue = auditRuntimeIssue()
+      if (issue !== null) return yield* new AuditUsageError({ message: issue })
+    }
     const report = analyzeProfitability({
       ...input,
       sessions: sessions.map((session) =>

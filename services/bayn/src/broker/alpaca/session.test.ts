@@ -237,7 +237,7 @@ describe('Alpaca broker session acquisition retry', () => {
         expect(result.success.snapshot.history.fills).toHaveLength(2_002)
         expect(requests).toBe(50)
         expect(Date.parse(result.success.completedAt)).toBeLessThan(30_000)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(30_000)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(16_450)
         yield* budget.beginCapture
         const second = yield* captureBrokerObservation(
           read,
@@ -247,7 +247,7 @@ describe('Alpaca broker session acquisition retry', () => {
         yield* TestClock.adjust(30_000)
         expect((yield* Fiber.join(second)).snapshot.history.fills).toHaveLength(2_002)
         expect(requests).toBe(78)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(46_800)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(38_400)
         const last = fills.at(-1)
         if (last === undefined) throw new Error('Expected a complete fill fixture')
         const nextOrder = filledOrderResponse(
@@ -274,8 +274,9 @@ describe('Alpaca broker session acquisition retry', () => {
         yield* TestClock.adjust(30_000)
         expect((yield* Fiber.join(changed)).snapshot.history.fills).toHaveLength(2_003)
         // The invalidation probe is still charged before the new fill forces a full cold bracket.
+        // With remaining=71 (<= 50% of limit=200) and expired reset, live pacing scales to ceil(60_000 / 71) = 846ms.
         expect(requests).toBe(129)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(90_600)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(103_146)
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })

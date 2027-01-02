@@ -9,7 +9,7 @@ import { simulationFixture } from '../../testing/simulated-streaming-fixture'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotPurpose } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
-import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
+import { createLiveStreamingProjection, emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import { compactStreamingProjection } from './query-cut'
 import { reproduceSimulatedSnapshot, reproduceStrategySnapshot, reproduceStreamingSnapshot } from './replay'
 import { constructSimulatedSnapshot, constructStreamingSnapshot } from './snapshot'
@@ -1630,4 +1630,57 @@ test('the decision worker keeps the selected TA windows and conflicts without co
   const future = { ...fixture.query, observedAt: new Date(observedAtMs + 100).toISOString() }
   expect(selectTaSignals(compact.taSignals, future, ['AAPL', 'AMZN'])).toEqual([])
   expect(projection.taSignals.recentRecordHashes.size).toBe(2)
+})
+
+test('accepts REST-recovered PT1M TA signals end-to-end and ignores non-Bayn symbols without recording rejections', () => {
+  const restPt1m = makeRecord('0', { symbol: 'AAPL', size: 'PT1M', windowEndMs: rangeEndMs, source: 'rest' })
+  const foreignCrypto = makeRecord('1', { symbol: 'BTC/USD', size: 'PT1S', windowEndMs: observedAtMs - 1_000 })
+  const foreignBadRestPt1s = makeRecord('2', {
+    symbol: 'TSLA',
+    size: 'PT1S',
+    windowEndMs: observedAtMs - 1_000,
+    source: 'rest',
+    isFinal: false,
+  })
+  const foreignDotted = makeRecord('3', {
+    symbol: 'BRK.B',
+    size: 'PT1M',
+    windowEndMs: rangeEndMs,
+    source: 'ws',
+  })
+
+  let pure = fixture.cut.projection
+  const live = createLiveStreamingProjection('ta-test', undefined, undefined, taSignalsTopic)
+  let pureFromEmpty = initial()
+  for (const record of [restPt1m, foreignCrypto, foreignBadRestPt1s, foreignDotted]) {
+    pure = incorporateMarketRecord(pure, record, universe, observedAtMs)
+    pureFromEmpty = incorporateMarketRecord(pureFromEmpty, record, universe, observedAtMs)
+    const result = live.incorporate(record, universe, observedAtMs)
+    expect(result.taSignalRejected).toBe(false)
+  }
+
+  expect(pure.taSignals.rejections).toHaveLength(0)
+  expect(pureFromEmpty.taSignals.rejections).toHaveLength(0)
+  expect(live.lastTaSignalRejection()).toBeUndefined()
+  expect(live.snapshot()).toEqual(pureFromEmpty)
+
+  const selected = selectTaSignals(pure.taSignals, fixture.query, ['AAPL'])
+  expect(selected).toHaveLength(1)
+  expect(selected[0]?.value.source).toBe('rest')
+  expect(selected[0]?.windowSize).toBe('PT1M')
+
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(makeCut(fixture.cut, pure), fixture.query))
+  expect(snapshot.manifest.streaming.taSignals?.records).toHaveLength(1)
+  expect(snapshot.manifest.streaming.taSignals?.records[0]?.offset).toBe('0')
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
+
+  // Immutable offset conflict detection still tracks ignored non-Bayn offsets.
+  const conflictingForeign = incorporateMarketRecord(
+    pureFromEmpty,
+    makeRecord('1', { symbol: 'BTC/USD', size: 'PT1S', windowEndMs: observedAtMs - 1_000, ema12: 999 }),
+    universe,
+    observedAtMs + 100,
+  )
+  expect(conflictingForeign.taSignals.rejections.at(-1)?.conflict).toBe(true)
 })

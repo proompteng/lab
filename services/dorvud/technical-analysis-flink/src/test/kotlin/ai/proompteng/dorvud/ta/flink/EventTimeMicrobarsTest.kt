@@ -121,6 +121,39 @@ class EventTimeMicrobarsTest {
     assertFailsWith<IllegalArgumentException> { bucket.add(trade(100, 102.0, 1)) }
   }
 
+  @Test fun `latest REST failover trades preserve event-time ordering and deduplicate against continuous and duplicate samples`() {
+    harness().use { h ->
+      h.open()
+      // Failover-only window: out-of-order rest_latest trades plus a duplicate sample at a different Kafka offset.
+      h.processElement(StreamRecord(trade(700, 104.0, 10, source = "rest_latest")))
+      h.processElement(StreamRecord(trade(200, 101.0, 11, source = "latest_rest")))
+      h.processElement(StreamRecord(trade(200, 101.0, 12, source = "rest_latest")))
+
+      // Mixed failover + continuous window: duplicate rest_latest matching ws is dropped, distinct failover trade survives.
+      h.processElement(StreamRecord(trade(1_100, 105.0, 20, source = "rest_latest")))
+      h.processElement(StreamRecord(trade(1_500, 106.0, 21, source = "ws")))
+      h.processElement(StreamRecord(trade(1_500, 106.0, 22, source = "rest_latest")))
+
+      h.processWatermark(Watermark(start.plusSeconds(2).toEpochMilli()))
+      val bars: List<Envelope<MicroBarPayload>> = h.extractOutputValues()
+      assertEquals(2, bars.size)
+
+      val failoverOnly = bars[0].payload
+      assertEquals(101.0, failoverOnly.o)
+      assertEquals(104.0, failoverOnly.c)
+      assertEquals(2L, failoverOnly.count)
+      assertEquals(2.0, failoverOnly.v)
+      assertEquals(102.5, failoverOnly.vwap)
+
+      val mixed = bars[1].payload
+      assertEquals(105.0, mixed.o)
+      assertEquals(106.0, mixed.c)
+      assertEquals(2L, mixed.count)
+      assertEquals(2.0, mixed.v)
+      assertEquals(105.5, mixed.vwap)
+    }
+  }
+
   @Test fun `pending heap checkpoint isolates continued trade processing before serialization`() {
     val snapshot =
       harness().use { h ->

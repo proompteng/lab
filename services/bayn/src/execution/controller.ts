@@ -3,7 +3,11 @@ import { assign, getNextSnapshot, setup } from 'xstate'
 
 import type { AdvanceExecutionCommand } from './advance'
 import { ExecutionControllerOutcome } from './controller-status'
-import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
+import {
+  RetainedAutonomousCyclePassObservationSchema,
+  type RetainedAutonomousCyclePassObservation,
+} from '../cycle/runner/pass-observation'
+import { CycleWaitReasonSchema } from '../cycle/runner/readiness'
 import { ProtectionReleaseReferenceSchema } from './events'
 import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
@@ -121,17 +125,162 @@ export const ExecutionControllerStateSchema = Schema.Struct({
 })
 export type ExecutionControllerState = typeof ExecutionControllerStateSchema.Type
 
-export const ExecutionAdvanceStepResultSchema = Schema.Struct({
-  completedAt: UtcInstantSchema,
-  observation: Schema.optionalKey(RetainedAutonomousCyclePassObservationSchema),
-  outcome: Schema.Struct({
-    _tag: Schema.Enum(ExecutionControllerOutcome),
-    receiptHash: Sha256Schema,
-    nextDelayMs: DelaySchema,
-    nextWakeAt: Schema.optionalKey(UtcInstantSchema),
-  }),
+export const executionAdvanceObservationSummarySchemaVersion = 'bayn.execution-advance-observation-summary.v1' as const
+
+export const ExecutionAdvanceObservationSummarySchema = Schema.Union([
+  Schema.Struct({
+    schemaVersion: Schema.Literal(executionAdvanceObservationSummarySchemaVersion),
+    result: Schema.Literal('SUCCESS'),
+    outcome: Schema.Literals([
+      'WAITING',
+      'ADMISSION_WAITING',
+      'WINDOW_CLOSED',
+      'ALREADY_ACQUIRED',
+      'ALREADY_TERMINAL',
+      'RECOVERED',
+      'ACQUIRED',
+      'REACQUIRED',
+    ]),
+    recoveryAction: Schema.optionalKey(
+      Schema.Literals(['ACTIVATED', 'BLOCKED', 'BOUND_DECISION', 'COMPLETED', 'NO_TRADE', 'WAITING']),
+    ),
+    waitReason: Schema.optionalKey(CycleWaitReasonSchema),
+    readinessAvailableAt: Schema.optionalKey(UtcInstantSchema),
+    protectionReleaseCycleId: Schema.optionalKey(Sha256Schema),
+    hasHeldPositionEvidence: Schema.Boolean,
+    hasPositionMarks: Schema.Boolean,
+  }).check(
+    Schema.makeFilter(
+      (summary) => {
+        if (summary.recoveryAction !== undefined && summary.outcome !== 'RECOVERED') return false
+        if (
+          summary.protectionReleaseCycleId !== undefined &&
+          (summary.recoveryAction !== 'WAITING' || summary.waitReason !== 'POST_MUTATION_RECONCILIATION')
+        )
+          return false
+        if (summary.waitReason !== undefined && summary.readinessAvailableAt !== undefined) return false
+        if (
+          summary.hasHeldPositionEvidence &&
+          (summary.outcome !== 'RECOVERED' ||
+            summary.recoveryAction !== 'WAITING' ||
+            summary.waitReason !== 'JEV_POSITION_HELD')
+        )
+          return false
+        return true
+      },
+      { expected: 'consistent control-plane fields on a summarized successful pass observation' },
+    ),
+  ),
+  Schema.Struct({
+    schemaVersion: Schema.Literal(executionAdvanceObservationSummarySchemaVersion),
+    result: Schema.Literal('FAILURE'),
+    operation: Schema.Literals([
+      'acquire-cycle',
+      'build-decision',
+      'build-cycle',
+      'configure',
+      'market-calendar',
+      'reconcile',
+      'read-oldest-unfinished',
+      'read-authority-slot',
+      'recover-cycle',
+      'run-cycle-pass',
+      'select-session',
+    ]),
+    failure: Schema.Literals([
+      'calendar-read',
+      'calendar-unavailable',
+      'context',
+      'contract',
+      'database',
+      'invalid-config',
+      'market-data',
+      'operational',
+      'store',
+    ]),
+    brokerObservationFailure: Schema.optionalKey(Schema.Literal('NO_ADMISSIBLE_CUT')),
+  }).check(
+    Schema.makeFilter(
+      (summary) =>
+        summary.brokerObservationFailure === undefined ||
+        (summary.failure === 'market-data' &&
+          (summary.operation === 'reconcile' || summary.operation === 'build-decision')),
+      { expected: 'local broker observation absence on a reconciliation or decision market-data failure' },
+    ),
+  ),
+])
+export type ExecutionAdvanceObservationSummary = typeof ExecutionAdvanceObservationSummarySchema.Type
+
+export const summarizeExecutionAdvanceObservation = (
+  observation: RetainedAutonomousCyclePassObservation,
+): ExecutionAdvanceObservationSummary => {
+  if (observation.result === 'FAILURE') {
+    return {
+      schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+      result: 'FAILURE',
+      operation: observation.operation,
+      failure: observation.failure,
+      ...(observation.brokerObservationFailure === undefined
+        ? {}
+        : { brokerObservationFailure: observation.brokerObservationFailure }),
+    }
+  }
+  const readinessAvailableAt = observation.readiness?.availableAt
+  return {
+    schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+    result: 'SUCCESS',
+    outcome: observation.outcome,
+    ...(observation.recoveryAction === undefined ? {} : { recoveryAction: observation.recoveryAction }),
+    ...(observation.waitReason === undefined ? {} : { waitReason: observation.waitReason }),
+    ...(readinessAvailableAt === undefined ? {} : { readinessAvailableAt }),
+    ...(observation.protectionReleaseCycleId === undefined
+      ? {}
+      : { protectionReleaseCycleId: observation.protectionReleaseCycleId }),
+    hasHeldPositionEvidence: observation.positionHold !== undefined,
+    hasPositionMarks: observation.positionMarks !== undefined,
+  }
+}
+
+const ExecutionAdvanceStepOutcomeSchema = Schema.Struct({
+  _tag: Schema.Enum(ExecutionControllerOutcome),
+  receiptHash: Sha256Schema,
+  nextDelayMs: DelaySchema,
+  nextWakeAt: Schema.optionalKey(UtcInstantSchema),
 })
+
+export const ExecutionAdvanceStepResultSchema = Schema.Union([
+  Schema.Struct({
+    completedAt: UtcInstantSchema,
+    observationSummary: ExecutionAdvanceObservationSummarySchema,
+    observation: Schema.optionalKey(Schema.Never),
+    outcome: ExecutionAdvanceStepOutcomeSchema,
+  }),
+  Schema.Struct({
+    completedAt: UtcInstantSchema,
+    observation: Schema.optionalKey(RetainedAutonomousCyclePassObservationSchema),
+    observationSummary: Schema.optionalKey(Schema.Never),
+    outcome: ExecutionAdvanceStepOutcomeSchema,
+  }),
+])
 export type ExecutionAdvanceStepResult = typeof ExecutionAdvanceStepResultSchema.Type
+
+export const executionAdvanceStepObservationSummary = (
+  result: Pick<ExecutionAdvanceStepResult, 'observation' | 'observationSummary'>,
+): ExecutionAdvanceObservationSummary | undefined => {
+  if (result.observationSummary !== undefined) return result.observationSummary
+  if (result.observation !== undefined) return summarizeExecutionAdvanceObservation(result.observation)
+  return undefined
+}
+
+export const slimExecutionAdvanceStepResult = (step: ExecutionAdvanceStepResult): ExecutionAdvanceStepResult => {
+  if (step.observationSummary !== undefined) return step
+  if (step.observation === undefined) return step
+  return {
+    completedAt: step.completedAt,
+    observationSummary: summarizeExecutionAdvanceObservation(step.observation),
+    outcome: step.outcome,
+  }
+}
 
 export class ExecutionControllerDecisionError extends Data.TaggedError('ExecutionControllerDecisionError')<{
   readonly operation: 'activate' | 'complete' | 'deactivate' | 'tick'
@@ -403,21 +552,24 @@ export const completeExecutionControllerTick = (
 /** Shared by the durable controller and versioned replay; a legacy delay never invents a timer. */
 export const executionControllerSuccessorSchedule = (
   state: Pick<ExecutionControllerState, 'nextDueAt'>,
-  result: Pick<ExecutionAdvanceStepResult, 'completedAt' | 'observation'> & {
+  result: Pick<ExecutionAdvanceStepResult, 'completedAt'> & {
+    readonly observation?: RetainedAutonomousCyclePassObservation
+    readonly observationSummary?: ExecutionAdvanceObservationSummary
     readonly outcome: Pick<ExecutionAdvanceStepResult['outcome'], '_tag' | 'nextWakeAt'>
   },
 ): Result.Result<
   Pick<ExecutionControllerState, 'nextDueAt' | 'marketEligibleAt' | 'marketDataWakeSuppressed'>,
   ExecutionControllerDecisionError
 > => {
+  const observation = executionAdvanceStepObservationSummary(result)
   const reconciliationOrAuthorityRetry =
     result.outcome._tag === ExecutionControllerOutcome.Blocked &&
-    result.observation?.result === 'FAILURE' &&
-    (result.observation.operation === 'reconcile' ||
-      (result.observation.operation === 'read-authority-slot' && result.observation.failure === 'context') ||
-      (result.observation.operation === 'build-decision' &&
-        result.observation.failure === 'market-data' &&
-        result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
+    observation?.result === 'FAILURE' &&
+    (observation.operation === 'reconcile' ||
+      (observation.operation === 'read-authority-slot' && observation.failure === 'context') ||
+      (observation.operation === 'build-decision' &&
+        observation.failure === 'market-data' &&
+        observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
   const nextDueAt = Result.try({
     try: () => {
       if (result.outcome.nextWakeAt === undefined) return undefined
@@ -443,9 +595,8 @@ export const executionControllerSuccessorSchedule = (
     )
   }
   const brokerObservationPending =
-    result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
-  const closeQuotePending =
-    result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'CLOSE_QUOTE_PENDING'
+    observation?.result === 'SUCCESS' && observation.waitReason === 'BROKER_OBSERVATION_PENDING'
+  const closeQuotePending = observation?.result === 'SUCCESS' && observation.waitReason === 'CLOSE_QUOTE_PENDING'
   // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
   // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
   const dueAt =
@@ -457,28 +608,27 @@ export const executionControllerSuccessorSchedule = (
       ? state.nextDueAt
       : decodedNextDueAt.success
   const hasHeldPositionEvidence =
-    result.observation?.result === 'SUCCESS' &&
-    (result.observation.positionMarks !== undefined || result.observation.positionHold !== undefined)
+    observation?.result === 'SUCCESS' && (observation.hasPositionMarks || observation.hasHeldPositionEvidence)
   // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
   // without inventing polling from a legacy delay; broker and control events can still wake promptly.
   const availableAt = reconciliationOrAuthorityRetry
     ? dueAt
-    : result.observation?.result !== 'SUCCESS'
+    : observation?.result !== 'SUCCESS'
       ? undefined
-      : result.observation.outcome === 'WINDOW_CLOSED' ||
-          result.observation.waitReason === 'BROKER_OBSERVATION_PENDING' ||
-          result.observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
-          result.observation.waitReason === 'POST_MUTATION_RECONCILIATION'
+      : observation.outcome === 'WINDOW_CLOSED' ||
+          observation.waitReason === 'BROKER_OBSERVATION_PENDING' ||
+          observation.waitReason === 'CLOSE_MARKET_DATA_UNAVAILABLE' ||
+          observation.waitReason === 'POST_MUTATION_RECONCILIATION'
         ? dueAt
         : hasHeldPositionEvidence
           ? undefined
-          : result.observation.readiness?.availableAt
+          : observation.readinessAvailableAt
   return Result.succeed({
     ...(dueAt === undefined ? {} : { nextDueAt: dueAt }),
     ...(availableAt !== undefined && availableAt > result.completedAt ? { marketEligibleAt: availableAt } : {}),
-    ...(result.observation?.result === 'SUCCESS' &&
-    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||
-      (result.observation.outcome === 'WINDOW_CLOSED' && decodedNextDueAt.success === undefined))
+    ...(observation?.result === 'SUCCESS' &&
+    (observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||
+      (observation.outcome === 'WINDOW_CLOSED' && decodedNextDueAt.success === undefined))
       ? { marketDataWakeSuppressed: true as const }
       : {}),
   })

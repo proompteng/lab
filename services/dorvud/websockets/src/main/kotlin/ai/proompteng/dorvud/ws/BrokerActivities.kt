@@ -10,6 +10,10 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import io.ktor.utils.io.readUTF8Line
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -201,6 +205,28 @@ private data class ActivityStreamResult(
   val publications: List<ActivityPublication>,
 )
 
+private sealed interface PendingActivity {
+  data class Event(
+    val sourceEventId: String,
+    val delivery: BrokerDeliveryIdentity,
+    val signed: SignedBrokerActivity,
+  ) : PendingActivity
+
+  data class Heartbeat(
+    val receivedAt: String,
+  ) : PendingActivity
+}
+
+private fun coalescePendingActivity(
+  existingTail: PendingActivity,
+  incoming: PendingActivity,
+): PendingActivity? =
+  if (existingTail is PendingActivity.Heartbeat && incoming is PendingActivity.Heartbeat) {
+    incoming
+  } else {
+    null
+  }
+
 internal class VerifiedBrokerActivityFeed(
   private val connection: BrokerFeedConnection,
   private val client: HttpClient,
@@ -216,6 +242,7 @@ internal class VerifiedBrokerActivityFeed(
   private val newSessionId: () -> String = { UUID.randomUUID().toString() },
   private val onReady: () -> Unit = {},
   private val lineTimeoutMs: Long = 30_000,
+  private val queueCapacity: Int = DEFAULT_BROKER_QUEUE_CAPACITY,
 ) {
   suspend fun collect() {
     val account = connection.verifyAccount(client)
@@ -359,121 +386,160 @@ internal class VerifiedBrokerActivityFeed(
         val data = ArrayList<String>()
         val publications = ArrayList<ActivityPublication>()
         var characters = 0
-        var sessionReady = false
-        var currentCursor = initialCursor
         var lastStreamCursor = streamFromId
         val channel = stream.bodyAsChannel()
-        while (true) {
-          val read =
-            withTimeoutOrNull(lineTimeoutMs) { Result.success(channel.readUTF8Line()) }
-              ?: reject(BrokerFeedReason.IDLE_TIMEOUT)
-          val line = read.getOrThrow()
-          if (line == null) {
-            if (finiteUntilId == null) reject(BrokerFeedReason.STREAM_ENDED)
-            check(data.isEmpty()) { "broker activity finite range ended inside an incomplete event" }
-            return@execute ActivityStreamResult(currentCursor, session, publications)
-          }
-          when {
-            line.isEmpty() -> {
-              if (data.isNotEmpty()) {
-                val raw = data.joinToString("\n")
-                data.clear()
-                characters = 0
-                val header = activityHeader(raw)
-                check(header.accountId == null || header.accountId == connection.accountId) {
-                  "broker activity belongs to another account"
+        // Decouple SSE frame reads from blocking Restate HTTP POSTs while keeping strict per-account
+        // FIFO ordering and coalescing redundant back-to-back heartbeats without ever skipping one.
+        coroutineScope {
+          val queue =
+            OrderedBrokerQueue<PendingActivity>(
+              capacity = queueCapacity,
+              coalesce = ::coalescePendingActivity,
+            )
+          var currentCursor = initialCursor
+          var sessionReady = false
+          val publisher =
+            launch {
+              while (true) {
+                val next = queue.receiveOrNull() ?: break
+                when (next) {
+                  is PendingActivity.Event -> {
+                    val retained = publish(identityHash, next.delivery, next.signed)
+                    check(checkNotNull(retained.cursor) >= next.sourceEventId) {
+                      "broker activity receipt did not cover its source event"
+                    }
+                    currentCursor = retained.cursor
+                  }
+                  is PendingActivity.Heartbeat -> {
+                    val eventId =
+                      brokerFeedSha256(
+                        "$identityHash\nactivity-heartbeat\n${session.sessionId}\n${currentCursor ?: "empty"}\n${next.receivedAt}",
+                      )
+                    val boundary =
+                      BrokerActivityMessage.Heartbeat(
+                        eventId = eventId,
+                        session = session,
+                        receivedAt = next.receivedAt,
+                        cursor = currentCursor,
+                      )
+                    val retained =
+                      heartbeat(
+                        identityHash,
+                        brokerDeliveryIdentity(
+                          connection.sourceRevision,
+                          session.credentialHash,
+                          session.sessionId,
+                          "heartbeat",
+                          eventId,
+                        ),
+                        signBrokerActivity(boundary, connection.secretKey),
+                      )
+                    check(retained.cursor == currentCursor && retained.caughtUp) {
+                      "broker activity heartbeat did not cover a caught-up durable prefix"
+                    }
+                    if (!sessionReady) {
+                      sessionReady = true
+                      onReady()
+                    }
+                  }
                 }
-                check(header.sourceEventId >= lastStreamCursor) {
-                  "broker activity cursor regressed"
-                }
-                check(finiteUntilId == null || header.sourceEventId <= finiteUntilId) {
-                  "broker activity finite range exceeded its publication boundary"
-                }
-                lastStreamCursor = header.sourceEventId
-                val contentHash = brokerFeedSha256(raw)
+              }
+            }
+          try {
+            while (true) {
+              val read =
+                withTimeoutOrNull(lineTimeoutMs) { Result.success(channel.readUTF8Line()) }
+                  ?: run {
+                    queue.close()
+                    publisher.join()
+                    currentCoroutineContext().ensureActive()
+                    reject(BrokerFeedReason.IDLE_TIMEOUT)
+                  }
+              val line = read.getOrThrow()
+              if (line == null) {
                 if (finiteUntilId != null) {
-                  publications += ActivityPublication(header.sourceEventId, contentHash)
-                  // Bayn independently compares the whole finite range with the journal before admitting coverage.
-                  if (initialCursor != null && header.sourceEventId <= initialCursor) continue
+                  check(data.isEmpty()) { "broker activity finite range ended inside an incomplete event" }
                 }
-                val eventId = brokerFeedSha256("$identityHash\nactivity\n${header.sourceEventId}\n$contentHash")
-                val event =
-                  BrokerActivityMessage.Event(
-                    eventId = eventId,
-                    session = session,
-                    receivedAt = activityTime.format(now()),
-                    sourceEventId = header.sourceEventId,
-                    contentHash = contentHash,
-                    refId = header.refId,
-                    previousRefId = header.previousRefId,
-                    activityType = header.activityType,
-                    activityJson = raw,
-                  )
-                val retained =
-                  publish(
-                    identityHash,
-                    brokerDeliveryIdentity(
-                      connection.sourceRevision,
-                      session.credentialHash,
-                      session.sessionId,
-                      "ingest",
-                      eventId,
-                    ),
-                    signBrokerActivity(event, connection.secretKey),
-                  )
-                check(checkNotNull(retained.cursor) >= header.sourceEventId) {
-                  "broker activity receipt did not cover its source event"
+                queue.close()
+                publisher.join()
+                currentCoroutineContext().ensureActive()
+                if (finiteUntilId == null) reject(BrokerFeedReason.STREAM_ENDED)
+                return@coroutineScope ActivityStreamResult(currentCursor, session, publications)
+              }
+              when {
+                line.isEmpty() -> {
+                  if (data.isNotEmpty()) {
+                    val raw = data.joinToString("\n")
+                    data.clear()
+                    characters = 0
+                    val header = activityHeader(raw)
+                    check(header.accountId == null || header.accountId == connection.accountId) {
+                      "broker activity belongs to another account"
+                    }
+                    check(header.sourceEventId >= lastStreamCursor) {
+                      "broker activity cursor regressed"
+                    }
+                    check(finiteUntilId == null || header.sourceEventId <= finiteUntilId) {
+                      "broker activity finite range exceeded its publication boundary"
+                    }
+                    lastStreamCursor = header.sourceEventId
+                    val contentHash = brokerFeedSha256(raw)
+                    if (finiteUntilId != null) {
+                      publications += ActivityPublication(header.sourceEventId, contentHash)
+                      // Bayn independently compares the whole finite range with the journal before admitting coverage.
+                      if (initialCursor != null && header.sourceEventId <= initialCursor) continue
+                    }
+                    val eventId = brokerFeedSha256("$identityHash\nactivity\n${header.sourceEventId}\n$contentHash")
+                    val event =
+                      BrokerActivityMessage.Event(
+                        eventId = eventId,
+                        session = session,
+                        receivedAt = activityTime.format(now()),
+                        sourceEventId = header.sourceEventId,
+                        contentHash = contentHash,
+                        refId = header.refId,
+                        previousRefId = header.previousRefId,
+                        activityType = header.activityType,
+                        activityJson = raw,
+                      )
+                    queue.enqueue(
+                      PendingActivity.Event(
+                        sourceEventId = header.sourceEventId,
+                        delivery =
+                          brokerDeliveryIdentity(
+                            connection.sourceRevision,
+                            session.credentialHash,
+                            session.sessionId,
+                            "ingest",
+                            eventId,
+                          ),
+                        signed = signBrokerActivity(event, connection.secretKey),
+                      ),
+                    )
+                  }
                 }
-                currentCursor = retained.cursor
+                line == ": heartbeat" || line == ":heartbeat" -> {
+                  if (finiteUntilId == null) {
+                    queue.enqueue(PendingActivity.Heartbeat(activityTime.format(now())))
+                  }
+                }
+                line == ": welcome to the Alpaca events" -> Unit
+                line.startsWith("data:") -> {
+                  val value = line.removePrefix("data:").removePrefix(" ")
+                  characters += value.length
+                  check(characters <= MAXIMUM_ACTIVITY_CHARACTERS) { "broker activity frame exceeds its source limit" }
+                  data += value
+                }
+                line.startsWith(':') -> error("broker activity stream reported lost data or an internal failure")
+                else -> error("broker activity stream sent an unsupported field")
               }
             }
-            line == ": heartbeat" || line == ":heartbeat" -> {
-              if (finiteUntilId == null) {
-                val receivedAt = activityTime.format(now())
-                val eventId =
-                  brokerFeedSha256(
-                    "$identityHash\nactivity-heartbeat\n${session.sessionId}\n${currentCursor ?: "empty"}\n$receivedAt",
-                  )
-                val boundary =
-                  BrokerActivityMessage.Heartbeat(
-                    eventId = eventId,
-                    session = session,
-                    receivedAt = receivedAt,
-                    cursor = currentCursor,
-                  )
-                val retained =
-                  heartbeat(
-                    identityHash,
-                    brokerDeliveryIdentity(
-                      connection.sourceRevision,
-                      session.credentialHash,
-                      session.sessionId,
-                      "heartbeat",
-                      eventId,
-                    ),
-                    signBrokerActivity(boundary, connection.secretKey),
-                  )
-                check(retained.cursor == currentCursor && retained.caughtUp) {
-                  "broker activity heartbeat did not cover a caught-up durable prefix"
-                }
-                if (!sessionReady) {
-                  sessionReady = true
-                  onReady()
-                }
-              }
-            }
-            line == ": welcome to the Alpaca events" -> Unit
-            line.startsWith("data:") -> {
-              val value = line.removePrefix("data:").removePrefix(" ")
-              characters += value.length
-              check(characters <= MAXIMUM_ACTIVITY_CHARACTERS) { "broker activity frame exceeds its source limit" }
-              data += value
-            }
-            line.startsWith(':') -> error("broker activity stream reported lost data or an internal failure")
-            else -> error("broker activity stream sent an unsupported field")
+            @Suppress("UNREACHABLE_CODE")
+            error("broker activity stream loop terminated without a result")
+          } catch (failure: Throwable) {
+            publisher.cancel()
+            throw failure
           }
         }
-        @Suppress("UNREACHABLE_CODE")
-        error("broker activity stream loop terminated without a result")
       }
 }

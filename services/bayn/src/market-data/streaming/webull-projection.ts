@@ -14,7 +14,6 @@ import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
 import { intradayEquityClockSession, intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 import { parseUtcMillis } from '../../time'
 import {
-  classifyWebullRecordChannel,
   decodeWebullCapture,
   WebullCaptureKind,
   type WebullMinuteBar,
@@ -509,6 +508,162 @@ const incorporateMqttTick = (
   return { ...state, webull: { ...state.webull, mqtt } }
 }
 
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/
+
+const isValidWebullSymbol = (value: unknown): value is string =>
+  typeof value === 'string' && value.length <= 64 && value.trim().length > 0 && !/\p{Cc}/u.test(value)
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+
+const readProtoVarint = (
+  bytes: Uint8Array,
+  offset: number,
+): { readonly value: bigint; readonly next: number } | undefined => {
+  let value = 0n
+  let shift = 0n
+  for (let i = 0; i < 10; i++) {
+    const pos = offset + i
+    if (pos >= bytes.byteLength) return undefined
+    const byte = bytes[pos]!
+    if (i === 9 && byte > 1) return undefined
+    value |= BigInt(byte & 0x7f) << shift
+    if ((byte & 0x80) === 0) return { value, next: pos + 1 }
+    shift += 7n
+  }
+  return undefined
+}
+
+const findProtoLengthDelimitedField = (bytes: Uint8Array, targetField: number): Uint8Array | undefined => {
+  let offset = 0
+  let found: Uint8Array | undefined
+  while (offset < bytes.byteLength) {
+    const tagRes = readProtoVarint(bytes, offset)
+    if (tagRes === undefined) return undefined
+    const tag = tagRes.value
+    offset = tagRes.next
+    if (tag === 0n || tag > 0xffffffffn) return undefined
+    const fieldNumber = Number(tag >> 3n)
+    const wireType = Number(tag & 7n)
+    if (fieldNumber <= 0) return undefined
+    if (wireType === 0) {
+      const skipped = readProtoVarint(bytes, offset)
+      if (skipped === undefined) return undefined
+      offset = skipped.next
+    } else if (wireType === 1) {
+      if (offset + 8 > bytes.byteLength) return undefined
+      offset += 8
+    } else if (wireType === 2) {
+      const lenRes = readProtoVarint(bytes, offset)
+      if (lenRes === undefined) return undefined
+      const lenBig = lenRes.value
+      offset = lenRes.next
+      if (lenBig > BigInt(bytes.byteLength - offset)) return undefined
+      const len = Number(lenBig)
+      const slice = bytes.subarray(offset, offset + len)
+      offset += len
+      if (fieldNumber === targetField) {
+        if (found !== undefined) return undefined
+        found = slice
+      }
+    } else if (wireType === 5) {
+      if (offset + 4 > bytes.byteLength) return undefined
+      offset += 4
+    } else {
+      return undefined
+    }
+  }
+  return found
+}
+
+const peekWebullMqttSymbol = (payloadBase64: unknown): string | undefined => {
+  if (typeof payloadBase64 !== 'string' || payloadBase64.length === 0 || payloadBase64.length > 4096) return undefined
+  if (payloadBase64.length % 4 !== 0 || !base64Pattern.test(payloadBase64)) return undefined
+  const bytes = Buffer.from(payloadBase64, 'base64')
+  const basicBytes = findProtoLengthDelimitedField(bytes, 1)
+  if (basicBytes === undefined) return undefined
+  const symbolBytes = findProtoLengthDelimitedField(basicBytes, 1)
+  if (symbolBytes === undefined || symbolBytes.byteLength === 0 || symbolBytes.byteLength > 64) return undefined
+  let symbol: string
+  try {
+    symbol = utf8FatalDecoder.decode(symbolBytes)
+  } catch {
+    return undefined
+  }
+  return isValidWebullSymbol(symbol) ? symbol : undefined
+}
+
+interface WebullPreDecodeRouting {
+  readonly skipNonUniverse: boolean
+  readonly channel: 'bars' | 'mqtt' | 'envelope'
+  readonly symbols?: readonly string[]
+}
+
+/**
+ * Inspect the outer envelope before 3x SHA-256 and full Base64/Schema decode.
+ * Never skips collector gap records or multi-symbol bar batches containing any universe symbol.
+ */
+const inspectWebullRecordForRouting = (
+  recordValue: string,
+  universeSymbols: readonly string[],
+): WebullPreDecodeRouting => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(recordValue)
+  } catch {
+    return { skipNonUniverse: false, channel: 'envelope' }
+  }
+  if (!isPlainRecord(parsed)) return { skipNonUniverse: false, channel: 'envelope' }
+  const source = parsed['source']
+  if (!isPlainRecord(source)) return { skipNonUniverse: false, channel: 'envelope' }
+  const sourceType = source['type']
+  const validOuterIdentity =
+    parsed['version'] === 1 &&
+    parsed['provider'] === 'webull' &&
+    parsed['feed'] === 'nasdaq_basic' &&
+    typeof parsed['captureId'] === 'string' &&
+    typeof parsed['receivedAt'] === 'string' &&
+    typeof parsed['payloadSha256'] === 'string'
+
+  if (sourceType === 'mqtt') {
+    const topic = source['topic']
+    if (topic === 'tick' || topic === 'quote') {
+      const symbol = peekWebullMqttSymbol(parsed['payloadBase64'])
+      if (symbol !== undefined) {
+        const skipNonUniverse =
+          validOuterIdentity && typeof source['sessionId'] === 'string' && !universeSymbols.includes(symbol)
+        return { skipNonUniverse, channel: 'mqtt', symbols: [symbol] }
+      }
+    }
+    return { skipNonUniverse: false, channel: 'mqtt' }
+  }
+
+  if (sourceType === 'http') {
+    const endpoint = source['endpoint']
+    if (endpoint === '/market-data/stocks/bars/list') {
+      const rawSymbols = source['requestedSymbols']
+      if (
+        Array.isArray(rawSymbols) &&
+        rawSymbols.length >= 1 &&
+        rawSymbols.length <= 20 &&
+        rawSymbols.every(isValidWebullSymbol)
+      ) {
+        const unique = new Set(rawSymbols)
+        if (unique.size === rawSymbols.length) {
+          const hasUniverseSymbol = rawSymbols.some((symbol) => universeSymbols.includes(symbol))
+          const skipNonUniverse =
+            validOuterIdentity && typeof parsed['payloadBase64'] === 'string' && !hasUniverseSymbol
+          return { skipNonUniverse, channel: 'bars', symbols: rawSymbols }
+        }
+      }
+    }
+    return { skipNonUniverse: false, channel: 'bars' }
+  }
+
+  return { skipNonUniverse: false, channel: 'envelope' }
+}
+
 /** Webull cannot replace IEX pricing or invalidate the primary projection. */
 export const incorporateWebullRecord = (
   previous: StreamingProjection,
@@ -528,13 +683,15 @@ export const incorporateWebullRecord = (
     return rejectBoth(previous, availableAtMs, 'invalid-webull-transport')
   const key = `${record.topic}:${record.partition}`
   const priorOffset = previous.offsets.get(key)
-  const recordHash = utf8KafkaRecordSha256(record)
   if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
     const priorHash = findPriorRecordHash(previous.webull, record, key)
-    return priorHash !== undefined && priorHash !== recordHash
+    return priorHash !== undefined && priorHash !== utf8KafkaRecordSha256(record)
       ? rejectBoth(previous, availableAtMs, 'conflicting-immutable-webull-record')
       : previous
   }
+  const routing = inspectWebullRecordForRouting(record.value, universe.symbols)
+  if (routing.skipNonUniverse) return previous
+  const recordHash = utf8KafkaRecordSha256(record)
   const priorRecent = previous.webull.recentRecordHashes.get(key) ?? []
   const recentRecordHashes = new Map(previous.webull.recentRecordHashes).set(
     key,
@@ -551,12 +708,13 @@ export const incorporateWebullRecord = (
   }
   const decoded = decodeWebullCapture(record)
   if (Result.isFailure(decoded)) {
-    const channel = classifyWebullRecordChannel(record.value)
-    const details =
-      decoded.failure._tag === 'WebullProducerClockError' ? { producerClock: decoded.failure.producerClock } : {}
-    return channel === 'mqtt'
+    const details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {
+      ...(routing.symbols === undefined ? {} : { symbols: routing.symbols }),
+      ...(decoded.failure._tag === 'WebullProducerClockError' ? { producerClock: decoded.failure.producerClock } : {}),
+    }
+    return routing.channel === 'mqtt'
       ? rejectMqtt(state, availableAtMs, decoded.failure.message, details)
-      : channel === 'bars'
+      : routing.channel === 'bars'
         ? rejectBars(state, availableAtMs, decoded.failure.message, details)
         : rejectBoth(state, availableAtMs, decoded.failure.message, details)
   }
@@ -570,9 +728,12 @@ export const incorporateWebullRecord = (
   if (capture.kind === WebullCaptureKind.Ignored) return state
   const delivery = Schema.decodeUnknownResult(WebullDeliverySchema)({ record, availableAtMs, sequence: state.sequence })
   if (Result.isFailure(delivery)) {
-    return capture.kind === WebullCaptureKind.Bars
-      ? rejectBars(state, availableAtMs, 'invalid-webull-availability')
-      : rejectMqtt(state, availableAtMs, 'invalid-webull-mqtt-availability')
+    if (capture.kind === WebullCaptureKind.Bars) {
+      const symbols = capture.requests.map((entry) => entry.symbol)
+      return rejectBars(state, availableAtMs, 'invalid-webull-availability', symbols.length > 0 ? { symbols } : {})
+    }
+    const symbol = capture.kind === WebullCaptureKind.Quote ? capture.quote.symbol : capture.tick.symbol
+    return rejectMqtt(state, availableAtMs, 'invalid-webull-mqtt-availability', { symbols: [symbol] })
   }
   if (capture.kind === WebullCaptureKind.Quote) {
     return incorporateMqttQuote(state, capture, delivery.success, availableAtMs, universe)
@@ -581,8 +742,10 @@ export const incorporateWebullRecord = (
     return incorporateMqttTick(state, capture, delivery.success, availableAtMs, universe)
   }
   const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
-  if (receivedAtMs === undefined || receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs)
-    return rejectBars(state, availableAtMs, 'invalid-webull-availability')
+  if (receivedAtMs === undefined || receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs) {
+    const symbols = capture.requests.map((entry) => entry.symbol)
+    return rejectBars(state, availableAtMs, 'invalid-webull-availability', symbols.length > 0 ? { symbols } : {})
+  }
   const bars = new Map(state.webull.bars)
   let changed = false
   for (const value of capture.bars) {
@@ -771,13 +934,15 @@ export class MutableWebullProjection {
       return this.rejectBoth(host.getSequence(), availableAtMs, 'invalid-webull-transport', false)
     const key = `${record.topic}:${record.partition}`
     const priorOffset = host.getOffset(key)
-    const recordHash = utf8KafkaRecordSha256(record)
     if (priorOffset !== undefined && BigInt(record.offset) <= BigInt(priorOffset)) {
       const priorHash = this.findPriorHash(record, key)
-      return priorHash !== undefined && priorHash !== recordHash
+      return priorHash !== undefined && priorHash !== utf8KafkaRecordSha256(record)
         ? this.rejectBoth(host.getSequence(), availableAtMs, 'conflicting-immutable-webull-record', false)
         : LIVE_IGNORED_UNCHANGED
     }
+    const routing = inspectWebullRecordForRouting(record.value, universe.symbols)
+    if (routing.skipNonUniverse) return LIVE_IGNORED_UNCHANGED
+    const recordHash = utf8KafkaRecordSha256(record)
     const sequence = host.advanceSequenceAndOffset(key, record.offset, universe)
     this.snapshotCache = undefined
     this.topic = record.topic
@@ -790,12 +955,15 @@ export class MutableWebullProjection {
 
     const decoded = decodeWebullCapture(record)
     if (Result.isFailure(decoded)) {
-      const channel = classifyWebullRecordChannel(record.value)
-      const details =
-        decoded.failure._tag === 'WebullProducerClockError' ? { producerClock: decoded.failure.producerClock } : {}
-      return channel === 'mqtt'
+      const details: Pick<WebullRejection, 'symbols' | 'producerClock'> = {
+        ...(routing.symbols === undefined ? {} : { symbols: routing.symbols }),
+        ...(decoded.failure._tag === 'WebullProducerClockError'
+          ? { producerClock: decoded.failure.producerClock }
+          : {}),
+      }
+      return routing.channel === 'mqtt'
         ? this.rejectMqtt(sequence, availableAtMs, decoded.failure.message, details)
-        : channel === 'bars'
+        : routing.channel === 'bars'
           ? this.rejectBars(sequence, availableAtMs, decoded.failure.message, details)
           : this.rejectBoth(sequence, availableAtMs, decoded.failure.message, true, details)
     }
@@ -809,9 +977,17 @@ export class MutableWebullProjection {
     if (capture.kind === WebullCaptureKind.Ignored) return LIVE_IGNORED_SEQ_CHANGED
     const delivery = decodeWebullDelivery({ record, availableAtMs, sequence })
     if (Result.isFailure(delivery)) {
-      return capture.kind === WebullCaptureKind.Bars
-        ? this.rejectBars(sequence, availableAtMs, 'invalid-webull-availability')
-        : this.rejectMqtt(sequence, availableAtMs, 'invalid-webull-mqtt-availability')
+      if (capture.kind === WebullCaptureKind.Bars) {
+        const symbols = capture.requests.map((entry) => entry.symbol)
+        return this.rejectBars(
+          sequence,
+          availableAtMs,
+          'invalid-webull-availability',
+          symbols.length > 0 ? { symbols } : {},
+        )
+      }
+      const symbol = capture.kind === WebullCaptureKind.Quote ? capture.quote.symbol : capture.tick.symbol
+      return this.rejectMqtt(sequence, availableAtMs, 'invalid-webull-mqtt-availability', { symbols: [symbol] })
     }
     if (capture.kind === WebullCaptureKind.Quote) {
       const { symbol, providerMessageAtMs } = capture.quote
@@ -950,8 +1126,15 @@ export class MutableWebullProjection {
       return LIVE_ACCEPTED_SILENT
     }
     const receivedAtMs = parseUtcMillis(capture.receipt.receivedAt)
-    if (receivedAtMs === undefined || receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs)
-      return this.rejectBars(sequence, availableAtMs, 'invalid-webull-availability')
+    if (receivedAtMs === undefined || receivedAtMs > availableAtMs + marketFeatureClockSkewAllowanceMs) {
+      const symbols = capture.requests.map((entry) => entry.symbol)
+      return this.rejectBars(
+        sequence,
+        availableAtMs,
+        'invalid-webull-availability',
+        symbols.length > 0 ? { symbols } : {},
+      )
+    }
     let changed = false
     for (const value of capture.bars) {
       if (!universe.symbols.includes(value.symbol)) continue

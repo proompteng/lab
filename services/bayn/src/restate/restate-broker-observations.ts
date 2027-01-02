@@ -58,6 +58,7 @@ const RefreshSchema = Schema.Struct({
   cycleId: Schema.optionalKey(Sha256Schema),
   supersededSnapshotHash: Schema.optionalKey(Sha256Schema),
   forceRefresh: Schema.optionalKey(Schema.Boolean),
+  consistencyNotBeforeMs: Schema.optionalKey(BudgetDeadlineSchema),
 })
 const TickSchema = Schema.Struct({
   sourceRevision: GitSourceRevisionSchema,
@@ -72,11 +73,17 @@ const PreviousOwnerSchema = Schema.Struct({
   ...TickSchema.fields,
   lastSnapshotHash: Schema.optionalKey(Sha256Schema),
 })
-const SourceEventReceiptSchema = Schema.Struct({
+const InitialSourceEventReceiptSchema = Schema.Struct({
   eventId: Sha256Schema,
 })
+const DeferredProtectionProjectReceiptSchema = Schema.Struct({
+  eventId: Sha256Schema,
+  protectionWaitAttempt: Schema.Int.check(Schema.isGreaterThan(0)),
+  protectionWaitDeadlineMs: BudgetDeadlineSchema,
+})
+const SourceEventReceiptSchema = Schema.Union([InitialSourceEventReceiptSchema, DeferredProtectionProjectReceiptSchema])
 const ReceiptSchema = Schema.Union([
-  SourceEventReceiptSchema,
+  InitialSourceEventReceiptSchema,
   Schema.Struct({
     eventId: Sha256Schema,
     activityEvidence: Sha256Schema,
@@ -529,6 +536,7 @@ export const makeBaynBrokerObservations = (
     binding: Tick,
     poll: BrokerObservationPoll,
     afterSample: BrokerObservationOwnerSnapshot,
+    retainedSnapshot?: { readonly lastSnapshotHash: string; readonly lastObservedAt?: string },
   ): Promise<State> => {
     const now = await ctx.date.now()
     const captureScheduled = !afterSample.matches('Idle')
@@ -538,7 +546,16 @@ export const makeBaynBrokerObservations = (
       captureScheduled,
       nextCaptureNotBeforeMs: poll.nextPollNotBeforeMs,
       ...(pendingNotificationId === undefined ? {} : { pendingNotificationId }),
-      ...(poll._tag === 'Published' ? { lastSnapshotHash: poll.snapshotHash, lastObservedAt: poll.observedAt } : {}),
+      ...(poll._tag === 'Published'
+        ? { lastSnapshotHash: poll.snapshotHash, lastObservedAt: poll.observedAt }
+        : retainedSnapshot === undefined
+          ? {}
+          : {
+              lastSnapshotHash: retainedSnapshot.lastSnapshotHash,
+              ...(retainedSnapshot.lastObservedAt === undefined
+                ? {}
+                : { lastObservedAt: retainedSnapshot.lastObservedAt }),
+            }),
     }
     ctx.set(key, state)
     if (poll._tag === 'Published' && poll.activityEvidence !== undefined) {
@@ -611,7 +628,7 @@ export const makeBaynBrokerObservations = (
     },
     handlers: {
       notify: restate.handlers.object.shared(
-        { ingressPrivate: false, idempotencyRetention: { days: 7 } },
+        { ingressPrivate: false, idempotencyRetention: { days: 7 }, journalRetention: 0 },
         async (ctx: restate.ObjectSharedContext, candidate: unknown) => {
           verifyKey(ctx)
           const verified = await ctx.run('verify broker notification', async () => {
@@ -648,7 +665,7 @@ export const makeBaynBrokerObservations = (
         },
       ),
       reconcile: restate.handlers.object.exclusive(
-        { ingressPrivate: true, idempotencyRetention: { days: 7 } },
+        { ingressPrivate: true, idempotencyRetention: { days: 7 }, journalRetention: 0 },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
           const receipt = decode(ReceiptSchema, candidate)
@@ -789,6 +806,14 @@ export const makeBaynBrokerObservations = (
             type: 'MUTATION_REFRESH',
           })
           const receivedAt = await ctx.date.now()
+          const remainingConsistencyDelayMs =
+            binding.consistencyNotBeforeMs === undefined
+              ? 0
+              : Math.min(mutationConsistencyDelayMs, Math.max(0, binding.consistencyNotBeforeMs - receivedAt))
+          const nextCaptureNotBeforeMs = Math.max(
+            current.nextCaptureNotBeforeMs,
+            remainingConsistencyDelayMs > 0 ? receivedAt + remainingConsistencyDelayMs : 0,
+          )
           await ctx.run(
             'invalidate broker observation after execution mutation',
             () => runtime.invalidate(request.attemptCompletedSignal),
@@ -799,7 +824,7 @@ export const makeBaynBrokerObservations = (
             epoch: current.epoch,
             sequence: current.sequence + 1,
             captureScheduled: !ownerAfter.matches('Idle'),
-            nextCaptureNotBeforeMs: current.nextCaptureNotBeforeMs,
+            nextCaptureNotBeforeMs,
             ...(ownerAfter.context.pendingNotificationId === undefined
               ? {}
               : { pendingNotificationId: ownerAfter.context.pendingNotificationId }),
@@ -818,7 +843,15 @@ export const makeBaynBrokerObservations = (
           } else {
             ctx.clear(pendingProtectionKey)
           }
-          await schedule(ctx, 'capture', state, Math.max(receivedAt + coalescingDelayMs, state.nextCaptureNotBeforeMs))
+          await schedule(
+            ctx,
+            'capture',
+            state,
+            Math.max(
+              receivedAt + Math.max(coalescingDelayMs, remainingConsistencyDelayMs),
+              state.nextCaptureNotBeforeMs,
+            ),
+          )
         },
       ),
       activate: restate.handlers.object.exclusive(
@@ -899,7 +932,14 @@ export const makeBaynBrokerObservations = (
             type: 'START_CAPTURE',
           })
           const { poll, snapshot: afterSample } = await sample(ctx, ownerStarted, 'refresh')
-          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, poll, afterSample)
+          const retainedSnapshot =
+            current.lastSnapshotHash === undefined
+              ? undefined
+              : {
+                  lastSnapshotHash: current.lastSnapshotHash,
+                  ...(current.lastObservedAt === undefined ? {} : { lastObservedAt: current.lastObservedAt }),
+                }
+          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, poll, afterSample, retainedSnapshot)
         },
       ),
       freshness: restate.handlers.object.exclusive(
@@ -984,43 +1024,68 @@ export const makeBaynBrokerSourceProjector = (
           verifyKey(ctx)
           const receipt = decode(SourceEventReceiptSchema, candidate)
           const signal = ctx.request().attemptCompletedSignal
-          let projection = await ctx.run(
-            'project durable broker source event',
-            () => runtime.project(signal, receipt.eventId),
-            persistenceRunOptions,
-          )
-          if (projection._tag === 'AwaitingProtection') {
-            // Only the ordered projector waits. The financial writer transaction has returned, and the independent
-            // canonical owner can establish the parent/child binding or cover this early nonfinancial event.
-            ctx.genericSend({
-              service: executionServiceName('observations', config.servicePrefix),
-              method: 'reconcile',
-              key: ctx.key,
-              parameter: { eventId: receipt.eventId },
-              inputSerde: brokerObservationJsonSerde,
-              idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
-            })
-            const parsedDeadlineMs = parseUtcMillis(projection.deadlineAt)
-            const waitStartedAtMs = await ctx.date.now()
-            const deadlineMs =
-              parsedDeadlineMs !== undefined
-                ? Math.min(parsedDeadlineMs, waitStartedAtMs + config.operationTimeoutMs)
-                : waitStartedAtMs
-            const maximumAttempts = brokerProtectionWaitMaximumAttempts(config.operationTimeoutMs)
-            let attempt = 0
-            while (projection._tag === 'AwaitingProtection') {
-              const remaining = Math.max(0, deadlineMs - (await ctx.date.now()))
-              if (remaining > 0 && attempt + 1 < maximumAttempts)
-                await ctx.sleep({ milliseconds: Math.min(recoveryDelayMs, remaining) })
-              const allowProtectionWait = attempt + 1 < maximumAttempts && (await ctx.date.now()) < deadlineMs
-              projection = await ctx.run(
-                `resolve broker protection binding ${++attempt}`,
-                () => runtime.project(signal, receipt.eventId, allowProtectionWait),
-                persistenceRunOptions,
-              )
-              if (!allowProtectionWait && projection._tag === 'AwaitingProtection')
-                throw new restate.TerminalError('broker protection binding exceeded its original recovery deadline')
+          const maximumAttempts = brokerProtectionWaitMaximumAttempts(config.operationTimeoutMs)
+          const attempt = 'protectionWaitAttempt' in receipt ? receipt.protectionWaitAttempt : 0
+          let projection: BrokerSourceProjectionAttempt
+          if (attempt === 0) {
+            projection = await ctx.run(
+              'project durable broker source event',
+              () => runtime.project(signal, receipt.eventId),
+              persistenceRunOptions,
+            )
+          } else {
+            const nowMs = await ctx.date.now()
+            const deadlineMs = 'protectionWaitDeadlineMs' in receipt ? receipt.protectionWaitDeadlineMs : nowMs
+            const allowProtectionWait = attempt < maximumAttempts && nowMs < deadlineMs
+            projection = await ctx.run(
+              `resolve broker protection binding ${attempt}`,
+              () => runtime.project(signal, receipt.eventId, allowProtectionWait),
+              persistenceRunOptions,
+            )
+            if (!allowProtectionWait && projection._tag === 'AwaitingProtection') {
+              throw new restate.TerminalError('broker protection binding exceeded its original recovery deadline')
             }
+          }
+          if (projection._tag === 'AwaitingProtection') {
+            // Release the exclusive projector lock instead of sleeping inline so other symbols' trade updates
+            // project immediately while this order waits for parent/child protection binding.
+            if (attempt === 0) {
+              ctx.genericSend({
+                service: executionServiceName('observations', config.servicePrefix),
+                method: 'reconcile',
+                key: ctx.key,
+                parameter: { eventId: receipt.eventId },
+                inputSerde: brokerObservationJsonSerde,
+                idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
+              })
+            }
+            const nowMs = await ctx.date.now()
+            const deadlineMs =
+              'protectionWaitDeadlineMs' in receipt
+                ? receipt.protectionWaitDeadlineMs
+                : (() => {
+                    const parsedDeadlineMs = parseUtcMillis(projection.deadlineAt)
+                    return parsedDeadlineMs !== undefined
+                      ? Math.min(parsedDeadlineMs, nowMs + config.operationTimeoutMs)
+                      : nowMs
+                  })()
+            const nextAttempt = attempt + 1
+            const remaining = Math.max(0, deadlineMs - nowMs)
+            const delayMs = remaining > 0 && nextAttempt < maximumAttempts ? Math.min(recoveryDelayMs, remaining) : 0
+            ctx.genericSend({
+              service: executionServiceName('projector', config.servicePrefix),
+              method: 'project',
+              key: ctx.key,
+              parameter: {
+                eventId: receipt.eventId,
+                protectionWaitAttempt: nextAttempt,
+                protectionWaitDeadlineMs: deadlineMs,
+              },
+              inputSerde: brokerObservationJsonSerde,
+              delay: { milliseconds: delayMs },
+              idempotencyKey: `broker-source-project-protection:${receipt.eventId}:${nextAttempt}`,
+            })
+            return projection
           }
           if (projection._tag === 'CanonicallyCovered') return projection
           const covered = await ctx.run(

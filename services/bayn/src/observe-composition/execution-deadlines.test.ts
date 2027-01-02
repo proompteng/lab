@@ -204,7 +204,7 @@ test('the earlier of a second held exit and a concurrent admission retry wins', 
   }
 })
 
-test('unknown mutation consistency retains a bounded recovery timer', () => {
+test('unknown mutation consistency retains a bounded recovery timer capped at mutation consistency delay', () => {
   const pending = advance({
     outcome: 'RECOVERED',
     action: 'WAITING',
@@ -213,7 +213,25 @@ test('unknown mutation consistency retains a bounded recovery timer', () => {
     waitReason: 'MUTATION_RECOVERY_BACKOFF',
   })
   expect(executionAdvanceDeadline(pending, observedAt, policy)).toEqual({
-    at: at(30_000),
+    at: at(1_000),
+    reason: ExecutionDeadlineReason.UnknownMutation,
+  })
+  // Elapsed recording time shrinks remaining wait without falling back to 30s or spinning below 50ms.
+  expect(executionAdvanceDeadline(pending, at(400), policy)).toEqual({
+    at: at(1_000),
+    reason: ExecutionDeadlineReason.UnknownMutation,
+  })
+  expect(executionAdvanceDeadline(pending, at(980), policy)).toEqual({
+    at: at(1_030),
+    reason: ExecutionDeadlineReason.UnknownMutation,
+  })
+  // Explicit shorter nextDelayMs is preserved while anything above 1s is capped at 1s.
+  expect(executionAdvanceDeadline({ ...pending, nextDelayMs: 250 }, observedAt, policy)).toEqual({
+    at: at(250),
+    reason: ExecutionDeadlineReason.UnknownMutation,
+  })
+  expect(executionAdvanceDeadline({ ...pending, nextDelayMs: 30_000 }, observedAt, policy)).toEqual({
+    at: at(1_000),
     reason: ExecutionDeadlineReason.UnknownMutation,
   })
 })

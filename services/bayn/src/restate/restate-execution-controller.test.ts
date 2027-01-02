@@ -9,6 +9,7 @@ import {
 import { Result, Schema } from 'effect'
 
 import {
+  executionAdvanceObservationSummarySchemaVersion,
   executionControllerMaximumRecoveryWindow,
   executionControllerSuccessorSchedule,
   executionDeploymentProgress,
@@ -1251,7 +1252,7 @@ test.each([
               method: 'freshness',
               key: controllerKey,
               parameter: { sourceRevision, rejectedSnapshotHash: hash },
-              idempotencyKey: `broker-rejected:${sourceRevision}:${hash}`,
+              idempotencyKey: `broker-rejected:${sourceRevision}:${hash}:1:4`,
             }),
           ]
         : [],
@@ -1418,7 +1419,7 @@ test.each([
                 method: 'freshness',
                 key: controllerKey,
                 parameter: { sourceRevision, rejectedSnapshotHash: lastBrokerSnapshotHash },
-                idempotencyKey: `broker-rejected:${sourceRevision}:${lastBrokerSnapshotHash}`,
+                idempotencyKey: `broker-rejected:${sourceRevision}:${lastBrokerSnapshotHash}:1:4`,
               }),
             ]
           : [],
@@ -3353,7 +3354,7 @@ describe('native Restate execution controller', () => {
           method: 'freshness',
           key: controllerKey,
           parameter: { sourceRevision, rejectedSnapshotHash: staleHash },
-          idempotencyKey: `broker-rejected:${sourceRevision}:${staleHash}`,
+          idempotencyKey: `broker-rejected:${sourceRevision}:${staleHash}:7:12:${executionControllerAdvanceMaximumAttempts(false) - 1}`,
         }),
         expect.objectContaining({
           service: 'BaynExecutionController',
@@ -5382,5 +5383,265 @@ describe('native Restate execution controller', () => {
       expect(privateKeys.has('recoveryWaiting')).toBe(false)
       expect((state as unknown as { pendingRetry?: unknown }).pendingRetry).toBeUndefined()
     }
+  })
+
+  test('tick journals compact observationSummary and replays in-flight legacy full observations during rolling deploys', async () => {
+    const completedAt = '2026-08-13T18:00:01.000Z'
+    const nextWakeAt = '2026-08-13T18:00:31.000Z'
+    const cycleId = '2'.repeat(64)
+    const journaled: unknown[] = []
+    const deliveries: Delivery[] = []
+    let state: ExecutionControllerState = controllerStateFixture({
+      lastBrokerSnapshotHash: '9'.repeat(64),
+    })
+
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt,
+        observation: {
+          result: 'SUCCESS',
+          observedAt: completedAt,
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'POST_MUTATION_RECONCILIATION',
+          protectionReleaseCycleId: cycleId,
+          positionMarks: [
+            {
+              entryId: '1'.repeat(64),
+              symbol: 'NVDA',
+              side: 'BUY',
+              observedAt: completedAt,
+              eventAt: completedAt,
+              ingestedAt: completedAt,
+              priceMicros: '100000000',
+              oppositePriceMicros: '100010000',
+              displayedShares: 100,
+            },
+          ],
+        },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt,
+        },
+      }),
+    })
+    const ctx = mutableControllerContext(
+      () => state,
+      (next) => {
+        state = next
+      },
+      {
+        run: async (_name, action) => {
+          const value = await action()
+          journaled.push(value)
+          return value
+        },
+        genericSend: (delivery) => {
+          deliveries.push(delivery)
+          return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_slim${deliveries.length}`)) }
+        },
+        request: () => invocationRequest('inv_slim_tick'),
+      },
+    )
+
+    await object.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: state.epoch,
+      sequence: state.nextSequence,
+    })
+
+    expect(journaled).toEqual([
+      {
+        completedAt,
+        observationSummary: {
+          schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+          result: 'SUCCESS',
+          outcome: 'RECOVERED',
+          recoveryAction: 'WAITING',
+          waitReason: 'POST_MUTATION_RECONCILIATION',
+          protectionReleaseCycleId: cycleId,
+          hasHeldPositionEvidence: false,
+          hasPositionMarks: true,
+        },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Waiting,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt,
+        },
+      },
+    ])
+    expect(Buffer.byteLength(JSON.stringify(journaled[0]), 'utf8')).toBeLessThan(1024)
+    expect(
+      Buffer.byteLength(JSON.stringify((journaled[0] as { observationSummary: unknown }).observationSummary), 'utf8'),
+    ).toBeLessThan(400)
+    expect(deliveries).toContainEqual(
+      expect.objectContaining({
+        method: 'refresh',
+        parameter: {
+          sourceRevision,
+          cycleId,
+          supersededSnapshotHash: '9'.repeat(64),
+          consistencyNotBeforeMs: Date.parse(completedAt) + 1_000,
+        },
+      }),
+    )
+
+    // Simulate rolling-deploy replay: ctx.run returns an already-journaled legacy full observation without calling runtime.advance.
+    let legacyState: ExecutionControllerState = controllerStateFixture({
+      lastBrokerSnapshotHash: '8'.repeat(64),
+      lastProtectionRelease: {
+        proofId: '3'.repeat(64),
+        cycleId,
+        checkedAt: completedAt,
+        sequence: 4,
+      },
+    })
+    const legacyDeliveries: Delivery[] = []
+    const replayController = controllerFixture(config, {
+      advance: async () => {
+        throw new Error('replay must consume journaled step result without re-running advance')
+      },
+    })
+    const replayCtx = mutableControllerContext(
+      () => legacyState,
+      (next) => {
+        legacyState = next
+      },
+      {
+        run: async () => ({
+          completedAt,
+          observation: {
+            result: 'SUCCESS',
+            observedAt: completedAt,
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'CLOSE_QUOTE_PENDING',
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Waiting,
+            receiptHash: 'e'.repeat(64),
+            nextDelayMs: 5_000,
+            nextWakeAt,
+          },
+        }),
+        genericSend: (delivery) => {
+          legacyDeliveries.push(delivery)
+          return {
+            invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_legacy${legacyDeliveries.length}`)),
+          }
+        },
+        request: () => invocationRequest('inv_legacy_replay'),
+      },
+    )
+
+    await replayController.tick(replayCtx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: legacyState.epoch,
+      sequence: legacyState.nextSequence,
+    })
+
+    expect(legacyState.nextSequence).toBe(5)
+    expect(legacyState.lastProtectionRelease).toEqual({
+      proofId: '3'.repeat(64),
+      cycleId,
+      checkedAt: completedAt,
+      sequence: 4,
+    })
+  })
+
+  test('scopes rejected-cut freshness idempotency keys per sequence and retry attempt instead of deduplicating permanently on snapshot hash', async () => {
+    const staleHash = 'a'.repeat(64)
+    const completedAt = '2026-08-13T18:00:01.000Z'
+    const nextWakeAt = '2026-08-13T18:00:02.000Z'
+    let state: ExecutionControllerState = controllerStateFixture({
+      epoch: 3,
+      nextSequence: 10,
+      lastBrokerSnapshotHash: staleHash,
+    })
+    const deliveries: Delivery[] = []
+    const object = controllerFixture(
+      config,
+      {
+        advance: async () => ({
+          completedAt,
+          observation: {
+            result: 'FAILURE',
+            operation: 'reconcile',
+            failure: 'market-data',
+            message: 'no admissible broker observation cut',
+            observedAt: completedAt,
+            brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+          },
+          outcome: {
+            _tag: ExecutionControllerOutcome.Blocked,
+            receiptHash: 'd'.repeat(64),
+            nextDelayMs: 1_000,
+            nextWakeAt,
+          },
+        }),
+      },
+      [],
+      { currentTimeMillisUnsafe: () => Date.parse(completedAt) },
+    )
+    const ctx = mutableControllerContext(
+      () => state,
+      (next) => {
+        state = next
+      },
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: Delivery) => deliveries.push(delivery),
+        request: () => ({ id: 'seq-reject', attemptCompletedSignal: new AbortController().signal }),
+        date: { now: async () => Date.parse(completedAt) },
+      },
+    )
+    await object.tick(ctx, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 3, sequence: 10 })
+    await object.tick(ctx, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 3, sequence: 11 })
+
+    const freshnessKeys = deliveries
+      .filter((delivery) => delivery.method === 'freshness')
+      .map((delivery) => delivery.idempotencyKey)
+    expect(freshnessKeys).toEqual([
+      `broker-rejected:${sourceRevision}:${staleHash}:3:10`,
+      `broker-rejected:${sourceRevision}:${staleHash}:3:11`,
+    ])
+
+    // Repeated pre-activation-reconciliation-failed attempts on the same sequence also get distinct keys.
+    deliveries.length = 0
+    const preActivationFailure = Object.assign(new Error('research capital pre-activation reconciliation failed'), {
+      _tag: 'OperationalError',
+      operation: 'capital-activation',
+    })
+    const failingObject = controllerFixture(
+      config,
+      {
+        advance: async () => {
+          throw preActivationFailure
+        },
+      },
+      [],
+      { currentTimeMillisUnsafe: () => Date.parse(completedAt) },
+    )
+    await failingObject.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 3,
+      sequence: 12,
+      attempt: 0,
+    })
+    await failingObject.tick(ctx, {
+      schemaVersion: 'bayn.execution-controller-tick.v1',
+      epoch: 3,
+      sequence: 12,
+      attempt: 1,
+    })
+    expect(
+      deliveries.filter((delivery) => delivery.method === 'freshness').map((delivery) => delivery.idempotencyKey),
+    ).toEqual([
+      `broker-rejected:${sourceRevision}:${staleHash}:3:12:0`,
+      `broker-rejected:${sourceRevision}:${staleHash}:3:12:1`,
+    ])
   })
 })

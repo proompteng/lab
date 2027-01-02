@@ -34,6 +34,7 @@ import {
   type FilledEntryKind,
 } from '@/tools/reports/live-profitability/fill-economics'
 import { xenonStrategyProtocols } from '@/tools/reports/scorecard/jev-cohort'
+import { summarizeSessionSelectionExclusions } from '@/tools/reports/live-profitability/selection-exclusions'
 
 const promotionBps = 2.5
 const breakevenBps = 11.2
@@ -1243,6 +1244,10 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     }
   }
   const xenonAttribution = isXenonSession ? buildXenonAttribution() : undefined
+  const selectionExclusions =
+    session.candidateSelection === undefined
+      ? undefined
+      : summarizeSessionSelectionExclusions(session, session.candidateSelection)
 
   const evidence = {
     openingEquityMicros: session.openingEquityMicros,
@@ -1316,6 +1321,7 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
     ...(xenonAttribution === undefined ? {} : { xenonAttribution }),
     ...(session.jevConsultations === undefined ? {} : { jevConsultations: session.jevConsultations }),
     ...(session.jevHttpStatusByPurpose === undefined ? {} : { jevHttpStatusByPurpose: session.jevHttpStatusByPurpose }),
+    ...(selectionExclusions === undefined ? {} : { selectionExclusions }),
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,

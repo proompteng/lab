@@ -78,7 +78,15 @@ import {
   v60EquityPolicyHash,
   type JevProtocol,
 } from '../../jev/protocol'
-import { jevPricingQuery, loadNativeEntryObservation } from '../../jev/runtime'
+import {
+  defaultShortEligibilityMetadataCacheTtlMs,
+  isExplicitShortReject,
+  jevPricingQuery,
+  loadNativeEntryObservation,
+  makeShortEligibilityMetadataCache,
+  ShortEligibilityMetadataCache,
+  type ShortEligibilityMetadataCache as ShortEligibilityMetadataCacheService,
+} from '../../jev/runtime'
 import { makeV59Response, v59SessionFixture } from '../../jev/v59-xenon-cutover.test-support'
 import type { V59XenonJevRequest, V59XenonJevResponse } from '../../jev/v59-xenon-jev-questions'
 import { committedTripleRisk } from '../../jev/xenon-capital'
@@ -630,6 +638,7 @@ const runShortPipeline = async (input: {
   readonly onPricingSnapshot?: () => void
   readonly overrideInitialSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
   readonly overrideReloadedSnapshot?: ReturnType<typeof makeShortTransportFixture>['snapshot']
+  readonly shortEligibilityMetadataCache?: ShortEligibilityMetadataCacheService
 }) => {
   const { fixture, policy, brokerState } = input
   const storedBatches = new Map<string, JevBatchEvidence>()
@@ -786,7 +795,12 @@ const runShortPipeline = async (input: {
         throw new Error(`Expected execution decision document, got ${document.schemaVersion}`)
       }
       return { compiled, facts, document }
-    }).pipe(Effect.result, Effect.provide(layers), Effect.provide(TestClock.layer())),
+    }).pipe(
+      Effect.provideService(ShortEligibilityMetadataCache, input.shortEligibilityMetadataCache),
+      Effect.result,
+      Effect.provide(layers),
+      Effect.provide(TestClock.layer()),
+    ),
   )
 }
 
@@ -2403,5 +2417,98 @@ describe('Tuesday 10:16–10:18 ET V60 P2 short eligibility (both flags, real tr
     if (Result.isSuccess(kept.outcome)) {
       verifyColdReplay(kept.outcome.success.document, kept.protocol)
     }
+  })
+
+  test('bounded 10-minute ShortEligibilityMetadataCache skips redundant Wave 2 confirmation, survives unrelated mutations, and invalidates immediately on explicit short-reject', async () => {
+    const fixture = makeShortTransportFixture({
+      minute: 45,
+      ret30Bps: TUESDAY_1016_RET,
+      shortAllowed: true,
+      accountIdOverride: TUESDAY_PAPER_ACCOUNT_ID,
+    })
+    const policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(fixture.accountId, fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    const brokerState: DynamicBrokerState = { shortingEnabled: true, noShorting: false, assetOverrides: {} }
+    const httpAssets: string[] = []
+    const httpMeta: string[] = []
+    const projected = await Effect.runPromise(
+      makeAlpacaProjectedBrokerRead(fixture, brokerState, httpAssets, httpMeta).pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    const metadataCache = makeShortEligibilityMetadataCache()
+    expect(metadataCache.ttlMs).toBe(defaultShortEligibilityMetadataCacheTtlMs)
+    expect(metadataCache.ttlMs).toBe(10 * 60_000)
+
+    const first = await runShortPipeline({
+      fixture,
+      policy,
+      brokerState,
+      brokerReadOverride: projected,
+      flags: BOTH_V60_FLAGS,
+      shortEligibilityMetadataCache: metadataCache,
+    })
+    if (Result.isFailure(first)) throw first.failure
+    const selectedSymbol = first.success.document.targetPlan.intentTargets[0]!.symbol
+    expect(first.success.document.targetPlan.intentTargets[0]!.side).toBe(OrderSide.Sell)
+    // Wave 1 fetched selectedSymbol once; Wave 2 reused the 10-minute metadata cache instead of making a 2nd uncached HTTP read.
+    expect(httpAssets.filter((sym) => sym === selectedSymbol)).toHaveLength(1)
+    verifyColdReplay(first.success.document, fixture.protocol)
+
+    // Unrelated broker mutation (projection.withMutation) does NOT wipe ShortEligibilityMetadataCache.
+    await Effect.runPromise(projected.projection!.withMutation(Effect.void).pipe(Effect.provide(TestClock.layer())))
+    expect(metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 1_000)).toBe(
+      true,
+    )
+    expect(
+      metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 9 * 60_000),
+    ).toBe(true)
+    // Expires cleanly at the 10-minute TTL boundary.
+    expect(
+      metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 10 * 60_000),
+    ).toBe(false)
+
+    // Explicit broker short-reject classification and immediate per-symbol / per-account invalidation.
+    metadataCache.record(
+      fixture.accountId,
+      { [selectedSymbol]: fixture.equityShortEligibility[selectedSymbol]! },
+      fixture.observedAtMs,
+    )
+    expect(isExplicitShortReject(new Error('asset AMZN is not shortable'))).toBe(true)
+    expect(isExplicitShortReject({ denialReason: 'INSTRUMENT_NOT_ELIGIBLE' })).toBe(true)
+    expect(isExplicitShortReject(new Error('ordinary timeout'))).toBe(false)
+
+    metadataCache.invalidateSymbol(fixture.accountId, selectedSymbol)
+    expect(metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 1_000)).toBe(
+      false,
+    )
+
+    // Recording hard_to_borrow or account no_shorting invalidates immediately.
+    metadataCache.record(
+      fixture.accountId,
+      { [selectedSymbol]: fixture.equityShortEligibility[selectedSymbol]! },
+      fixture.observedAtMs,
+    )
+    metadataCache.record(
+      fixture.accountId,
+      { [selectedSymbol]: { ...fixture.equityShortEligibility[selectedSymbol]!, easyToBorrow: false } },
+      fixture.observedAtMs + 500,
+    )
+    expect(metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 600)).toBe(false)
+
+    metadataCache.record(
+      fixture.accountId,
+      { [selectedSymbol]: fixture.equityShortEligibility[selectedSymbol]! },
+      fixture.observedAtMs,
+    )
+    metadataCache.record(
+      fixture.accountId,
+      { [selectedSymbol]: { ...fixture.equityShortEligibility[selectedSymbol]!, noShorting: true } },
+      fixture.observedAtMs + 500,
+    )
+    expect(metadataCache.getMetadataEligible(fixture.accountId, selectedSymbol, fixture.observedAtMs + 600)).toBe(false)
   })
 })

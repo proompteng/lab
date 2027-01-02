@@ -30,6 +30,7 @@ import { deriveHealthTransition } from '../health/decisions'
 import type { ExecutionControllerHealth } from '../execution/controller-health'
 import {
   decodeExecutionControllerTick,
+  executionAdvanceObservationSummarySchemaVersion,
   type ExecutionControllerState,
   type ExecutionControllerTick,
 } from '../execution/controller'
@@ -1528,7 +1529,16 @@ describe('native execution runtime', () => {
     )
 
     expect(result.outcome).toMatchObject({ _tag: 'Waiting', nextDelayMs: 1 })
-    expect(result.observation).toEqual({ ...windowClosedObservation, executionIssuedAt: command.issuedAt })
+    expect(result).toMatchObject({
+      observationSummary: {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'SUCCESS',
+        outcome: 'WINDOW_CLOSED',
+        hasHeldPositionEvidence: false,
+        hasPositionMarks: false,
+      },
+    })
+    expect('observation' in result).toBe(false)
     expect(projected).toMatchObject({
       controllerKey: command.controllerKey,
       planHash: controllerPlanHash,
@@ -1782,9 +1792,16 @@ describe('native execution runtime', () => {
       if (!executionControllerStatusHasCompletion(committed)) {
         throw new Error('ambiguous completion projection lost its completion evidence')
       }
+      expect(committed.lastPass).toEqual({ ...retainedObservation, executionIssuedAt: command.issuedAt })
       expect(replay).toEqual({
         completedAt: committed.completedAt,
-        observation: { ...retainedObservation, executionIssuedAt: command.issuedAt },
+        observationSummary: {
+          schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+          result: 'SUCCESS',
+          outcome: 'WINDOW_CLOSED',
+          hasHeldPositionEvidence: false,
+          hasPositionMarks: false,
+        },
         outcome: {
           _tag: committed.lastOutcome,
           receiptHash: committed.lastReceiptHash,
@@ -1843,7 +1860,13 @@ describe('native execution runtime', () => {
     expect(readCount).toBe(2)
     expect(observed).toEqual({
       completedAt: authoritative.completedAt,
-      observation: { ...windowClosedObservation, executionIssuedAt: command.issuedAt },
+      observationSummary: {
+        schemaVersion: executionAdvanceObservationSummarySchemaVersion,
+        result: 'SUCCESS',
+        outcome: 'WINDOW_CLOSED',
+        hasHeldPositionEvidence: false,
+        hasPositionMarks: false,
+      },
       outcome: {
         _tag: authoritative.lastOutcome,
         receiptHash: authoritative.lastReceiptHash,

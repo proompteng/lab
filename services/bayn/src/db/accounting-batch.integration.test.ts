@@ -101,13 +101,13 @@ const makeJournal = (control: JournalControl): JournalService => ({
   checkRun: () => Effect.void,
 })
 
-const makeRuntime = (url: string, control: JournalControl) => {
+const makeRuntime = (url: string, control: JournalControl, maxConnections = 8) => {
   const config = makeConfig(url)
   return ManagedRuntime.make(
     ExecutionStoreLive(config).pipe(
       Layer.provideMerge(WriterFenceLive),
       Layer.provideMerge(Layer.succeed(Journal, makeJournal(control))),
-      Layer.provideMerge(PostgresClientLive(config)),
+      Layer.provideMerge(PostgresClientLive(config, { maxConnections, applicationName: 'bayn-accounting-batch-test' })),
       Layer.provide(NodeServices.layer),
     ),
   )
@@ -431,7 +431,8 @@ describePostgres('accounting batch store', () => {
 
   test('produces bit-for-bit identical events, transactions, receipts, and reconciliation vs single-fill accounting', async () => {
     const secondDb = await template.clone()
-    const secondRuntime = makeRuntime(secondDb.url, { failAfterPosts: undefined, postCount: 0 })
+    const firstRuntime = makeRuntime(database.url, { failAfterPosts: undefined, postCount: 0 }, 1)
+    const secondRuntime = makeRuntime(secondDb.url, { failAfterPosts: undefined, postCount: 0 }, 1)
     try {
       const openingCash = '1000000000000'
       const feeAt = '2026-12-29T15:00:05.000Z'
@@ -460,7 +461,6 @@ describePostgres('accounting batch store', () => {
             const accounting = yield* FillAccountingStore
             const valuations = yield* ValuationStore
             const reconciliation = yield* ReconciliationStore
-            const fence = yield* WriterFence
 
             yield* authority.readOrInitializeObserveAuthority({
               generationHash: hash('eq-generation'),
@@ -468,25 +468,26 @@ describePostgres('accounting batch store', () => {
             })
             yield* events.ingest(makeAccountEvent('eq-open', openingCash, openingCash, openingAt))
 
-            yield* fence.transaction(
-              Effect.gen(function* () {
-                yield* sql`CREATE TEMP TABLE broker_inventory_debits (
-                  account_id text, symbol text, quantity_atoms numeric, cost_basis_micros numeric,
-                  effective_at timestamptz, posted boolean
-                ) ON COMMIT DROP`
-                yield* sql`INSERT INTO broker_inventory_debits VALUES
-                  (${accountId}, 'SOL/USD', 1000000, 100001, ${feeAt}, true),
-                  (${accountId}, 'SOL/USD', 5000000000, 500000000, '2026-12-29T15:00:05.000001Z', true),
-                  (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false)`
-                const receipts = batched
-                  ? yield* accounting.accountMany(fills)
-                  : yield* Effect.forEach(fills, (fill) => accounting.accountMany([fill])).pipe(
-                      Effect.map((groups) => groups.flat()),
-                    )
-                const digest = yield* readSnapshotDigest(sql)
-                return { receipts, digest }
-              }),
-            )
+            yield* sql`CREATE TEMP TABLE broker_inventory_debits (
+              account_id text, symbol text, quantity_atoms numeric, cost_basis_micros numeric,
+              effective_at timestamptz, posted boolean
+            )`
+            yield* sql`INSERT INTO broker_inventory_debits VALUES
+              (${accountId}, 'SOL/USD', 1000000, 100001, ${feeAt}, true),
+              (${accountId}, 'SOL/USD', 5000000000, 500000000, '2026-12-29T15:00:05.000001Z', true),
+              (${accountId}, 'SOL/USD', 5000000000, 500000000, ${feeAt}, false)`
+            try {
+              const receipts = batched
+                ? yield* accounting.accountMany(fills)
+                : yield* Effect.forEach(fills, (fill) => accounting.accountMany([fill])).pipe(
+                    Effect.map((groups) => groups.flat()),
+                  )
+              const digest = yield* readSnapshotDigest(sql)
+              void receipts
+              void digest
+            } finally {
+              yield* sql`DROP TABLE IF EXISTS pg_temp.broker_inventory_debits`
+            }
 
             // Pin receipt recorded_at to feeAt before reconciliation so accountingHash compares deterministically.
             yield* sql`ALTER TABLE accounting_receipts DISABLE TRIGGER accounting_receipts_append_only`
@@ -535,13 +536,14 @@ describePostgres('accounting batch store', () => {
           }),
         )
 
-      const single = await runScenario(runtime, false)
+      const single = await runScenario(firstRuntime, false)
       const batched = await runScenario(secondRuntime, true)
       expect(batched.digest).toEqual(single.digest)
       expect(batched.accountingHash).toBe(single.accountingHash)
       expect(batched.expectedHash).toBe(single.expectedHash)
       expect(batched.status).toBe(single.status)
     } finally {
+      await firstRuntime.dispose()
       await secondRuntime.dispose()
       await secondDb.dispose()
     }
@@ -698,7 +700,7 @@ describePostgres('accounting batch store', () => {
     )
   })
 
-  test('rolls back all prepared fills inside reconciliation.reconcile when TigerBeetle fails mid-batch', async () => {
+  test('commits prepared fills before unlocked TigerBeetle posting inside reconciliation.reconcile and recovers mid-batch failure', async () => {
     const f1 = makeFillEvent('rb-1', 'AMD', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:03:01.000Z')
     const f2 = makeFillEvent('rb-2', 'NVDA', OrderSide.Buy, '1000000000', '100000000000', '2026-12-29T15:03:02.000Z')
 
@@ -709,52 +711,133 @@ describePostgres('accounting batch store', () => {
         const accounting = yield* FillAccountingStore
         const valuations = yield* ValuationStore
         const reconciliation = yield* ReconciliationStore
+        const fence = yield* WriterFence
 
         yield* events.ingest(makeAccountEvent('rb-open', '1000000000000', '1000000000000', openingAt))
 
-        journalControl.failAfterPosts = 2
-        const failed = yield* reconciliation
-          .reconcile(
-            accountId,
+        // Verify on an independent connection during journal.post that accounting_transactions is
+        // already durably committed and WriterFence is NOT held before TigerBeetle posting runs.
+        let sawCommittedTxBeforePost = false
+        let writerFenceFreeDuringPost = false
+        const witnessJournal: JournalService = {
+          ...makeJournal(journalControl),
+          post: (plan) =>
             Effect.gen(function* () {
-              const acc = makeAccountEvent('rb-cut', '999800000000', '1000000000000', '2026-12-29T15:03:03.000Z')
-              const accReceipt = yield* events.ingest(acc)
-              yield* reconciliation.retainCashReporting({
-                account: acc.account,
-                accountEventId: accReceipt.eventId,
-                cashReportingQuantumMicros: '1',
-              })
-              yield* accounting.accountMany([f1, f2])
-              const posHash = hash('rb-pos')
-              const posSnap = yield* events.ingestPositions(
-                makePositionSnapshot(posHash, '2026-12-29T15:03:03.000Z', []),
+              const committedRows = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const observer = yield* sql.reserve
+                  return yield* observer.executeValues(
+                    `SELECT count(*)::int FROM accounting_transactions WHERE account_id = $1`,
+                    [accountId],
+                  )
+                }),
+              ).pipe(
+                Effect.mapError((cause) =>
+                  operationalError({ component: 'journal', operation: 'post', message: 'observer failed', cause }),
+                ),
               )
-              const valuation = yield* valuations.value({
-                accountEventId: accReceipt.eventId,
-                positionSnapshotId: posSnap.snapshotId,
-              })
-              return {
-                account: acc.account,
-                cashReportingQuantumMicros: '1' as const,
-                positions: [],
-                positionsObservedAt: '2026-12-29T15:03:03.000Z',
-                positionSnapshotId: posSnap.snapshotId,
-                accountEventId: accReceipt.eventId,
-                orders: [],
-                ordersObservedAt: '2026-12-29T15:03:03.000Z',
-                fills: [f1.fill, f2.fill],
-                fees: [],
-                valuation,
-                reconciledAt: '2026-12-29T15:03:03.000Z',
-                ledgerPostingRequired: true,
-              }
+              if (Number(committedRows[0]?.[0]) === 2) sawCommittedTxBeforePost = true
+              yield* fence.check.pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    writerFenceFreeDuringPost = true
+                  }),
+                ),
+                Effect.mapError((cause) =>
+                  operationalError({ component: 'journal', operation: 'post', message: 'fence held', cause }),
+                ),
+              )
+              return yield* makeJournal(journalControl).post(plan)
             }),
+        }
+        const witnessRuntime = ManagedRuntime.make(
+          ExecutionStoreLive(makeConfig(database.url)).pipe(
+            Layer.provideMerge(WriterFenceLive),
+            Layer.provideMerge(Layer.succeed(Journal, witnessJournal)),
+            Layer.provideMerge(PostgresClientLive(makeConfig(database.url))),
+            Layer.provide(NodeServices.layer),
+          ),
+        )
+        try {
+          journalControl.failAfterPosts = 2
+          const failed = yield* Effect.promise(() =>
+            witnessRuntime.runPromise(
+              Effect.gen(function* () {
+                const wEvents = yield* BrokerEventStore
+                const wAccounting = yield* FillAccountingStore
+                const wValuations = yield* ValuationStore
+                const wReconciliation = yield* ReconciliationStore
+                return yield* wReconciliation
+                  .reconcile(
+                    accountId,
+                    Effect.gen(function* () {
+                      const acc = makeAccountEvent(
+                        'rb-cut',
+                        '999800000000',
+                        '1000000000000',
+                        '2026-12-29T15:03:03.000Z',
+                      )
+                      const accReceipt = yield* wEvents.ingest(acc)
+                      yield* wReconciliation.retainCashReporting({
+                        account: acc.account,
+                        accountEventId: accReceipt.eventId,
+                        cashReportingQuantumMicros: '1',
+                      })
+                      yield* wAccounting.accountMany([f1, f2])
+                      const posHash = hash('rb-pos')
+                      const p1 = makePositionEvent(
+                        posHash,
+                        'AMD',
+                        '1000000000',
+                        '100000000',
+                        '100000000',
+                        '2026-12-29T15:03:03.000Z',
+                      )
+                      const p2 = makePositionEvent(
+                        posHash,
+                        'NVDA',
+                        '1000000000',
+                        '100000000',
+                        '100000000',
+                        '2026-12-29T15:03:03.000Z',
+                      )
+                      const posSnap = yield* wEvents.ingestPositions(
+                        makePositionSnapshot(posHash, '2026-12-29T15:03:03.000Z', [p1, p2]),
+                      )
+                      const valuation = yield* wValuations.value({
+                        accountEventId: accReceipt.eventId,
+                        positionSnapshotId: posSnap.snapshotId,
+                      })
+                      return {
+                        account: acc.account,
+                        cashReportingQuantumMicros: '1' as const,
+                        positions: [p1.position, p2.position],
+                        positionsObservedAt: '2026-12-29T15:03:03.000Z',
+                        positionSnapshotId: posSnap.snapshotId,
+                        accountEventId: accReceipt.eventId,
+                        orders: [],
+                        ordersObservedAt: '2026-12-29T15:03:03.000Z',
+                        fills: [f1.fill, f2.fill],
+                        fees: [],
+                        valuation,
+                        reconciledAt: '2026-12-29T15:03:03.000Z',
+                        ledgerPostingRequired: true,
+                      }
+                    }),
+                  )
+                  .pipe(Effect.flip)
+              }),
+            ),
           )
-          .pipe(Effect.flip)
-        expect(failed).toMatchObject({ operation: 'account', failure: 'ledger' })
-        expect(yield* sql`SELECT count(*)::int AS n FROM fills`).toEqual([{ n: 0 }])
-        expect(yield* sql`SELECT count(*)::int AS n FROM accounting_transactions`).toEqual([{ n: 0 }])
-        expect(yield* sql`SELECT count(*)::int AS n FROM accounting_receipts`).toEqual([{ n: 0 }])
+          expect(failed).toMatchObject({ operation: 'reconciliation', failure: 'ledger' })
+          expect(sawCommittedTxBeforePost).toBe(true)
+          expect(writerFenceFreeDuringPost).toBe(true)
+          expect(yield* sql`SELECT count(*)::int AS n FROM fills`).toEqual([{ n: 2 }])
+          expect(yield* sql`SELECT count(*)::int AS n FROM accounting_transactions`).toEqual([{ n: 2 }])
+          expect(yield* sql`SELECT count(*)::int AS n FROM accounting_receipts`).toEqual([{ n: 0 }])
+        } finally {
+          yield* Effect.promise(() => witnessRuntime.dispose())
+        }
 
         journalControl.failAfterPosts = undefined
         const retry = yield* reconciliation.reconcile(

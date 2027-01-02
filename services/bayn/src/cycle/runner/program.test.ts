@@ -7,6 +7,8 @@ import { TestClock } from 'effect/testing'
 
 import { BrokerRead, type BrokerReadShape, type MarketCalendarObservation } from '../../broker/alpaca/model'
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
+import { Authority } from '../../execution/contracts'
+import type { CycleDecisionDocument } from '../../shadow-decision-contract'
 import { makeCycleExecutionPolicy, makeCycleIdentity } from '../construction'
 import { CycleState, CycleTerminalReason, type AutonomousCycle, AutonomousCycleSchema } from '../model'
 import { CycleStore, CycleStoreError, type CycleStoreShape } from '../store/model'
@@ -778,5 +780,60 @@ describe('unbound pre-submission cycle recovery', () => {
     )
     expect(maxInFlight).toBe(2)
     expect(result.outcome).toBe('ACQUIRED')
+  })
+
+  test('same-generation blocked bound cycle rearms with SIGNAL_WINDOW_OBSERVED readiness only when hook proves eligibility', async () => {
+    const decisionHash = '8'.repeat(64)
+    const prior = blockedCycle(1, {
+      terminalReason: CycleTerminalReason.Risk,
+      bindings: { snapshotId: '7'.repeat(64), decisionHash },
+      terminalAt: '2026-09-18T14:05:00.000Z',
+      updatedAt: '2026-09-18T14:05:00.000Z',
+    })
+    const sameGenerationDoc = {
+      mode: Authority.Execution,
+      contentHash: decisionHash,
+      bindings: { authorityGenerationHash: context.authorityGenerationHash },
+    } as unknown as CycleDecisionDocument
+    const dueAt = '2026-09-18T14:07:02.000Z'
+    const readDoc: CycleStoreShape['readDecisionDocument'] = () => Effect.succeed(Option.some(sameGenerationDoc))
+
+    // Without hook (or when hook returns false), same-generation blocked bound cycle fails closed with no readiness.
+    const defaultResult = await fixture(prior, calendar, readDoc).run({
+      ...context,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.some(consumedWindow(dueAt))),
+    })
+    expect(defaultResult).toEqual({ outcome: 'ALREADY_TERMINAL', observedAt: rearmAt, cycle: prior })
+
+    const deniedResult = await fixture(prior, calendar, readDoc).run({
+      ...context,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.some(consumedWindow(dueAt))),
+      canRearmSameGenerationBlockedCycle: () => Effect.succeed(false),
+    })
+    expect(deniedResult).toEqual({ outcome: 'ALREADY_TERMINAL', observedAt: rearmAt, cycle: prior })
+
+    // When hook proves zero-exposure expiry eligibility, consumed window returns ALREADY_TERMINAL + readiness...
+    const waitingResult = await fixture(prior, calendar, readDoc).run({
+      ...context,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.some(consumedWindow(dueAt))),
+      canRearmSameGenerationBlockedCycle: () => Effect.succeed(true),
+    })
+    expect(waitingResult).toEqual({
+      outcome: 'ALREADY_TERMINAL',
+      observedAt: rearmAt,
+      cycle: prior,
+      readiness: consumedWindow(dueAt),
+    })
+
+    // ...and once the next entry window opens, successor ordinal 2 is acquired on the same authority generation.
+    const acquiredResult = await fixture(prior, calendar, readDoc).run({
+      ...context,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+      canRearmSameGenerationBlockedCycle: () => Effect.succeed(true),
+    })
+    expect(acquiredResult).toMatchObject({
+      outcome: 'ACQUIRED',
+      receipt: { cycle: { identity: { entryAttemptOrdinal: 2 } } },
+    })
   })
 })

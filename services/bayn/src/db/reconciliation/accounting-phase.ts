@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Schema } from 'effect'
+import { Context, Effect, Result, Schema } from 'effect'
 
+import type { PreparedAccounting } from '../../accounting/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../../config/model'
 import {
@@ -16,11 +17,20 @@ import {
   isEquityShortProtection,
   isStopProtection,
   type AccountingReceipt,
+  type Discrepancy,
   type Fill,
 } from '../../execution/contracts'
 import { MutationEventType } from '../../execution/mutations/model'
+import {
+  decideAccountingReceipt,
+  decideAccountingReceiptReplay,
+  planAccountingReceipt,
+  type ExecutionStoreDecisionFailure,
+} from '../../execution/store-decisions'
+import { decodeReceipt, decodeReceiptRows } from '../../execution/store-rows'
 import { projectSessionFills } from '../../jev/session-reentry-policy'
 import type { JournalService } from '../../ledger'
+import type { LedgerPlan } from '../../ledger-plan'
 import {
   AccountingReceiptRowSchema,
   AccountingTransactionRowSchema,
@@ -57,6 +67,7 @@ import {
 } from '../../schemas'
 import type { IntentExpectation } from '../../reconciliation/broker-model'
 import { withObservedStage } from '../../telemetry'
+import { currentUtcInstant } from '../../time'
 import type { BrokerFeeAccounting } from '../broker-fees'
 import type { CashSettlementAccounting } from '../cash-settlements'
 import { cashAccrualReportingOffsetMicros } from '../fee-accruals'
@@ -411,6 +422,11 @@ const sameReferenceElements = <A>(left: readonly A[], right: readonly A[]): bool
   return true
 }
 
+export interface PreparedAccountingPhase {
+  readonly expectedPlans: readonly LedgerPlan[]
+  readonly phaseWithoutLedger: Omit<AccountingReadPhase, 'ledgerExact' | 'previousDiscrepancies'>
+}
+
 export const makeAccountingPhaseReader = (
   sql: PgClient.PgClient,
   journal: JournalService,
@@ -499,12 +515,13 @@ export const makeAccountingPhaseReader = (
       return { intents: Object.freeze(intents), unknownMutationCount }
     })
 
-  return (
+  const readPhase = (
     snapshot: BrokerSnapshot,
     feeAccounting: BrokerFeeAccounting,
     cashSettlements: CashSettlementAccounting,
     fingerprints: ReconciliationTableFingerprints,
-  ): Effect.Effect<AccountingReadPhase, ReconciliationStoreError> =>
+    be30CommandsFp = '',
+  ): Effect.Effect<PreparedAccountingPhase, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
@@ -574,7 +591,7 @@ export const makeAccountingPhaseReader = (
           }
         }
 
-        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}`
+        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}|${be30CommandsFp}`
         let childExpectations: readonly IntentExpectation[]
         if (cache.children !== undefined && cache.children.key === childrenKey && !cache.children.hasNonUniform) {
           childExpectations = cache.children.expectations
@@ -836,35 +853,12 @@ export const makeAccountingPhaseReader = (
           )
         }).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
 
-        const verifyLedger = journal
-          .verifyAccount(accountId, [
-            ...plans,
-            ...cashSettlements.plans,
-            ...feeAccounting.plans,
-            ...accruals.map((accrual) => accrual.plan),
-          ])
-          .pipe(
-            withObservedStage('bayn.reconciliation.accounting-ledger-verify', { dependency: 'tigerbeetle' }),
-            Effect.mapError((cause) =>
-              storeError('reconcile', 'ledger', 'TigerBeetle account verification failed during reconciliation', cause),
-            ),
-          )
-
-        // The writer already excludes competing reconciliations. Overlap this independent
-        // read with the ledger RPCs, but join both before comparing or writing anything.
-        const [ledgerExact, [previous]] = yield* Effect.all(
-          [
-            verifyLedger,
-            sql`
-              SELECT discrepancies
-              FROM reconciliations
-              WHERE account_id = ${accountId}
-              ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
-              LIMIT 1
-            `.pipe(Effect.flatMap(decodePreviousReconciliation)),
-          ],
-          { concurrency: 2 },
-        )
+        const expectedPlans: readonly LedgerPlan[] = [
+          ...plans,
+          ...cashSettlements.plans,
+          ...feeAccounting.plans,
+          ...accruals.map((accrual) => accrual.plan),
+        ]
         let frozenFees: readonly import('../../broker/alpaca/model').FeeActivity[]
         if (feeAccounting.fees.length === 0) {
           frozenFees = emptyFrozenFees
@@ -930,26 +924,221 @@ export const makeAccountingPhaseReader = (
         }
 
         return {
-          intents,
-          unknownMutationCount,
-          reentryFills,
-          transactions,
-          receipts,
-          exactReceipts,
-          ledgerExact,
-          previousDiscrepancies: previous?.discrepancies ?? [],
-          fees: frozenFees,
-          accruals: frozenAccruals,
-          cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
-          cashSettlements: {
-            ...cashSettlements,
-            settlements: frozenSettlements,
+          expectedPlans,
+          phaseWithoutLedger: {
+            intents,
+            unknownMutationCount,
+            reentryFills,
+            transactions,
+            receipts,
+            exactReceipts,
+            fees: frozenFees,
+            accruals: frozenAccruals,
+            cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
+            cashSettlements: {
+              ...cashSettlements,
+              settlements: frozenSettlements,
+            },
+            brokerFeeCashDeltaMicros: (
+              BigInt(feeAccounting.cashDeltaMicros) -
+              accruals.reduce((sum, accrual) => sum + BigInt(accrual.cashDebitMicros ?? '0'), 0n)
+            ).toString(),
           },
-          brokerFeeCashDeltaMicros: (
-            BigInt(feeAccounting.cashDeltaMicros) -
-            accruals.reduce((sum, accrual) => sum + BigInt(accrual.cashDebitMicros ?? '0'), 0n)
-          ).toString(),
         }
       }),
     )
+
+  const verifyLedger = (
+    accountId: string,
+    expectedPlans: readonly LedgerPlan[],
+  ): Effect.Effect<boolean, ReconciliationStoreError> =>
+    journal.verifyAccount(accountId, expectedPlans).pipe(
+      withObservedStage('bayn.reconciliation.accounting-ledger-verify', { dependency: 'tigerbeetle' }),
+      Effect.mapError((cause) =>
+        storeError('reconcile', 'ledger', 'TigerBeetle account verification failed during reconciliation', cause),
+      ),
+    )
+
+  const readPreviousDiscrepancies = (
+    accountId: string,
+  ): Effect.Effect<readonly Discrepancy[], ReconciliationStoreError> =>
+    runStore(
+      'reconcile',
+      sql`
+        SELECT discrepancies
+        FROM reconciliations
+        WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+        LIMIT 1
+      `.pipe(
+        Effect.flatMap(decodePreviousReconciliation),
+        Effect.map(([previous]) => previous?.discrepancies ?? []),
+      ),
+    )
+
+  const assembleAccountingPhase = (
+    prepared: PreparedAccountingPhase,
+    ledgerExact: boolean,
+    previousDiscrepancies: readonly Discrepancy[],
+  ): AccountingReadPhase => ({
+    ...prepared.phaseWithoutLedger,
+    ledgerExact,
+    previousDiscrepancies,
+  })
+
+  return {
+    readPhase,
+    verifyLedger,
+    readPreviousDiscrepancies,
+    assembleAccountingPhase,
+  }
 }
+
+export interface DeferredFillLedgerScope {
+  readonly transaction: unknown
+  readonly accountId: string
+  readonly defer: (items: readonly PreparedAccounting[]) => void
+}
+
+export const CurrentDeferredFillLedgerPost = Context.Reference<DeferredFillLedgerScope | undefined>(
+  '@proompteng/bayn/db/reconciliation/accounting-phase/CurrentDeferredFillLedgerPost',
+  { defaultValue: () => undefined },
+)
+
+export const recordAccountingReceiptsInTransaction = <E>(
+  sql: PgClient.PgClient,
+  tigerBeetle: Pick<RuntimeConfig['tigerBeetle'], 'clusterId' | 'ledger'>,
+  preparedItems: readonly PreparedAccounting[],
+  liftDecision: <A>(decision: Result.Result<A, ExecutionStoreDecisionFailure>) => Effect.Effect<A, E>,
+) =>
+  preparedItems.length === 0
+    ? Effect.succeed<readonly AccountingReceipt[]>([])
+    : Effect.gen(function* () {
+        const plannedItems = yield* Effect.forEach(preparedItems, (prepared) =>
+          liftDecision(planAccountingReceipt(prepared, tigerBeetle.clusterId.toString(), tigerBeetle.ledger)),
+        )
+        const recordedAt = yield* currentUtcInstant
+        const candidates = yield* Effect.forEach(plannedItems, (planned) => decodeReceipt({ ...planned, recordedAt }))
+        const uniqueCandidates: AccountingReceipt[] = []
+        const seenBrokerEventIds = new Set<string>()
+        for (const candidate of candidates) {
+          if (seenBrokerEventIds.has(candidate.brokerEventId)) continue
+          seenBrokerEventIds.add(candidate.brokerEventId)
+          uniqueCandidates.push(candidate)
+        }
+
+        const insertPayload = uniqueCandidates.map((candidate) => ({
+          receipt_id: candidate.receiptId,
+          schema_version: candidate.schemaVersion,
+          intent_id: candidate.intentId ?? null,
+          broker_event_id: candidate.brokerEventId,
+          tigerbeetle_cluster_id: candidate.tigerBeetleClusterId,
+          tigerbeetle_ledger: candidate.tigerBeetleLedger,
+          account_ids: [...candidate.accountIds],
+          transfer_ids: [...candidate.transferIds],
+          debit_micros: candidate.debitMicros,
+          credit_micros: candidate.creditMicros,
+          content_hash: candidate.contentHash,
+          recorded_at: candidate.recordedAt,
+        }))
+
+        const inserted = yield* sql<Record<string, unknown>>`
+          INSERT INTO accounting_receipts (
+            receipt_id, schema_version, intent_id, broker_event_id, tigerbeetle_cluster_id, tigerbeetle_ledger,
+            account_ids, transfer_ids, debit_micros, credit_micros, content_hash, recorded_at
+          )
+          SELECT
+            r.receipt_id,
+            r.schema_version,
+            r.intent_id,
+            r.broker_event_id,
+            r.tigerbeetle_cluster_id::numeric,
+            r.tigerbeetle_ledger,
+            r.account_ids::numeric[],
+            r.transfer_ids::numeric[],
+            r.debit_micros::numeric,
+            r.credit_micros::numeric,
+            r.content_hash,
+            r.recorded_at::timestamptz
+          FROM jsonb_to_recordset(${JSON.stringify(insertPayload)}::jsonb) AS r(
+            receipt_id text,
+            schema_version text,
+            intent_id text,
+            broker_event_id text,
+            tigerbeetle_cluster_id text,
+            tigerbeetle_ledger bigint,
+            account_ids text[],
+            transfer_ids text[],
+            debit_micros text,
+            credit_micros text,
+            content_hash text,
+            recorded_at text
+          )
+          ON CONFLICT (broker_event_id) DO NOTHING
+          RETURNING
+            schema_version, receipt_id, intent_id, broker_event_id,
+            tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+            tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+            ARRAY(
+              SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
+            ) AS account_ids,
+            ARRAY(
+              SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
+            ) AS transfer_ids,
+            debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
+            content_hash, recorded_at
+        `.pipe(
+          Effect.flatMap(decodeReceiptRows),
+          Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
+        )
+
+        const storedByEventId = new Map<string, AccountingReceipt>()
+        for (const receipt of inserted) {
+          storedByEventId.set(receipt.brokerEventId, receipt)
+        }
+
+        const missingEventIds: string[] = []
+        for (const candidate of uniqueCandidates) {
+          if (!storedByEventId.has(candidate.brokerEventId)) missingEventIds.push(candidate.brokerEventId)
+        }
+        if (missingEventIds.length > 0) {
+          const existing = yield* sql<Record<string, unknown>>`
+            SELECT
+              schema_version, receipt_id, intent_id, broker_event_id,
+              tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+              tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+              ARRAY(
+                SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
+              ) AS account_ids,
+              ARRAY(
+                SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
+              ) AS transfer_ids,
+              debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
+              content_hash, recorded_at
+            FROM accounting_receipts
+            WHERE broker_event_id = ANY(${missingEventIds}::text[])
+          `.pipe(
+            Effect.flatMap(decodeReceiptRows),
+            Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
+          )
+          const grouped = new Map<string, AccountingReceipt[]>()
+          for (const receipt of existing) {
+            const list = grouped.get(receipt.brokerEventId)
+            if (list !== undefined) list.push(receipt)
+            else grouped.set(receipt.brokerEventId, [receipt])
+          }
+          for (const [brokerEventId, group] of grouped) {
+            const decided = yield* liftDecision(decideAccountingReceipt(group))
+            if (decided !== undefined) storedByEventId.set(brokerEventId, decided)
+          }
+        }
+
+        const receipts: AccountingReceipt[] = []
+        for (const candidate of candidates) {
+          const verified = yield* liftDecision(
+            decideAccountingReceiptReplay(storedByEventId.get(candidate.brokerEventId), candidate),
+          )
+          receipts.push(verified)
+        }
+        return receipts as readonly AccountingReceipt[]
+      })
