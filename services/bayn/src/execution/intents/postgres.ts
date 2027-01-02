@@ -71,7 +71,8 @@ const exitAdviceAuthorization = (sql: PgClient.PgClient, target: JevExitTarget |
   })
 }
 
-// Keep protection on other holdings while an earlier release still has inventory.
+// Serialize scheduled protection releases per symbol so duplicate concurrent releases
+// on the same symbol are rejected while distinct symbols release in parallel.
 // The command survives a lost acknowledgement. Its owner can retry, and protective
 // stops, hard holding deadlines and mandatory liquidation do not wait behind it.
 const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | undefined) => {
@@ -85,16 +86,18 @@ const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | u
     )
   )
     return sql`true`
-  const held = target.evidence.portfolio.brokerState.positions
-    .filter((position) => position.symbol !== target.symbols[0] && BigInt(position.quantityAtoms) !== 0n)
-    .map((position) => position.symbol)
-  if (held.length === 0) return sql`true`
+  const targetSymbol = target.symbols[0]
+  if (targetSymbol === undefined) return sql`true`
+  const symbolHeld = target.evidence.portfolio.brokerState.positions.some(
+    (position) => position.symbol === targetSymbol && BigInt(position.quantityAtoms) !== 0n,
+  )
+  if (!symbolHeld) return sql`true`
   return sql`prior.requested_at IS NOT NULL OR NOT EXISTS (
     SELECT 1 FROM autonomous_cycles active
     JOIN intents sibling USING (account_id, cycle_id)
     JOIN native_protection_cancel_commands command USING (account_id, intent_id)
     WHERE active.account_id = i.account_id AND active.state = 'ACTIVE'
-      AND sibling.symbol IN ${sql.in(held)} AND NOT command.reanchor
+      AND sibling.symbol = ${targetSymbol} AND NOT command.reanchor
   )`
 }
 

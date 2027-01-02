@@ -275,12 +275,25 @@ describeNativeJevPostgres((postgres) => {
                   expect((yield* admit(position.quantityAtoms))._tag).toBe('New')
                   return
                 }
+                // Scheduled releases serialize strictly per symbol: a pending release on distinct symbol SMH
+                // never blocks AAPL, whereas a second active release command on AAPL itself is rejected.
+                const sameSymbolId = '8'.repeat(64)
+                yield* sql`CREATE TEMP TABLE same_symbol ON COMMIT DROP AS SELECT * FROM intents WHERE intent_id=${intentId}`
+                yield* sql`UPDATE same_symbol SET intent_id=${sameSymbolId},cycle_id=${sameSymbolId},symbol='AAPL'`
+                yield* sql`INSERT INTO intents SELECT * FROM same_symbol`
+                yield* sql`INSERT INTO autonomous_cycles SELECT * FROM public.autonomous_cycles WHERE cycle_id=${nativeInput.cycleId}`
+                yield* sql`UPDATE autonomous_cycles SET cycle_id=${sameSymbolId}
+                  WHERE ctid = (SELECT ctid FROM autonomous_cycles WHERE cycle_id=${nativeInput.cycleId} LIMIT 1)`
+                yield* sql`INSERT INTO native_protection_cancel_commands(intent_id,account_id,broker_order_id,requested_at,reanchor)
+                  VALUES (${sameSymbolId},${replayAccountId},'aapl-sibling-child',${observedAt},false)`
                 expect((yield* admit(position.quantityAtoms))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000'))._tag).toBe('NotEligible')
                 expect((yield* admit('1000000000', JevExitReason.XenonPhaseClose))._tag).toBe('NotEligible')
                 expect((yield* admit('-1000000000', JevExitReason.XenonRebalance))._tag).toBe('NotEligible')
-                expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
-                expect((yield* admit('0'))._tag).toBe('New')
+                expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 2 }])
+                // Clearing the same-symbol pending command while keeping distinct-symbol SMH pending admits AAPL.
+                yield* sql`DELETE FROM native_protection_cancel_commands WHERE intent_id=${sameSymbolId}`
+                expect((yield* admit(position.quantityAtoms))._tag).toBe('New')
                 expect((yield* admit(position.quantityAtoms))._tag).toBe('PendingUnknown')
               }),
             )

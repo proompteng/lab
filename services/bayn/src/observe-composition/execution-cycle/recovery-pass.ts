@@ -49,6 +49,11 @@ import type {
 } from '../model'
 import { countOpenPositions, isPreTransmitExpiryDenial, type BoundMutationCycleOutcome } from '../mutation-decisions'
 import { mutationRunnerError } from '../mutation-interpreter'
+import {
+  dispatchProtectionCancelBatch,
+  makeProtectionCancelBatchCollector,
+  withProtectionCancelBatchCollector,
+} from '../position-protection-interpreter'
 import { executeBoundExecutionCycle } from './bound-execution'
 import {
   boundCycleDeferralKey,
@@ -590,6 +595,8 @@ export const runRecoveryFirstCyclePass = (
     const unboundCycles = initialCycles.filter((candidate) => !mutationBound(candidate))
 
     const concurrentRecovery = supportsConcurrentDisjointPositions(input.strategy) && boundCycles.length > 1
+    const protectionCancelBatch =
+      concurrentRecovery && capability._tag !== 'RecoveryOnly' ? makeProtectionCancelBatchCollector() : undefined
     let scheduler = startMultiCycleScheduler()
     const waitingById = new Map<string, RecoveryFirstWaitingCycleResult>()
     // A selected wait can borrow another cycle's wake. Record each deadline using its own broker evidence.
@@ -600,14 +607,21 @@ export const runRecoveryFirstCyclePass = (
 
     for (const [index, boundCycle] of boundCycles.entries()) {
       const resultId = `bound:${index}:${boundCycle.identity.cycleId}`
-      const boundResult = yield* recoverBoundMutationCycle(
-        input,
-        policy,
-        boundCycle,
-        context,
-        reconciliation,
-        capability,
-      )
+      const priorDeferredCancelCount = protectionCancelBatch?.collector.count() ?? 0
+      const boundRecovery = recoverBoundMutationCycle(input, policy, boundCycle, context, reconciliation, capability)
+      const boundResult = yield* protectionCancelBatch === undefined
+        ? boundRecovery
+        : withProtectionCancelBatchCollector(protectionCancelBatch.collector, boundRecovery)
+      if (
+        protectionCancelBatch !== undefined &&
+        protectionCancelBatch.collector.count() > priorDeferredCancelCount &&
+        !isPostMutationReconciliation(boundResult) &&
+        boundResult.outcome === 'RECOVERED' &&
+        boundResult.action === 'WAITING' &&
+        boundResult.waitReason === 'PROTECTION_CANCEL_PENDING'
+      ) {
+        continue
+      }
       if (!isPassiveHeldCycleResult(boundResult)) {
         if (
           isPostMutationReconciliation(boundResult) ||
@@ -655,6 +669,26 @@ export const runRecoveryFirstCyclePass = (
     scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_SCAN_DONE' })
     const earliestWakeResult =
       scheduler.context.earliestWake === undefined ? undefined : waitingById.get(scheduler.context.earliestWake.id)
+    const deferredCancels = protectionCancelBatch?.entries() ?? []
+    if (deferredCancels.length > 0) {
+      yield* clearDeferral
+      const batchResult = yield* dispatchProtectionCancelBatch(deferredCancels)
+      if (batchResult._tag === 'PostMutationReconciliation') {
+        return batchResult
+      }
+      if (batchResult.step._tag === 'Wait') {
+        const waitResult: RecoveryFirstWaitingCycleResult = {
+          outcome: 'RECOVERED',
+          action: 'WAITING',
+          observedAt: batchResult.step.observedAt,
+          cycle: deferredCancels[0]!.cycle,
+          ...(batchResult.step.readiness === undefined
+            ? { waitReason: batchResult.step.waitReason }
+            : { readiness: batchResult.step.readiness }),
+        }
+        return earliestWakeResult === undefined ? waitResult : mergeEarliestHeldTiming(waitResult, earliestWakeResult)
+      }
+    }
     const earliestHeld =
       scheduler.context.earliestHeld === undefined ? undefined : waitingById.get(scheduler.context.earliestHeld.id)
     if (scheduler.matches('DispatchBoundWaiting')) {
