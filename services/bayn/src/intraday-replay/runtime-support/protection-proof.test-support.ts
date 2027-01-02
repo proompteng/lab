@@ -79,6 +79,7 @@ export const verifyProtectionReleaseProofStep = (ctx: RuntimeScenarioContext, cy
       return yield* budget.protectionReadAllowance
     }).pipe(Effect.provideService(Clock.Clock, liveClock))
     expect(allowance).toBeDefined()
+    expect(allowance?.requestCostMs).toBe(300)
     const brokerSnapshot = observedBrokerSnapshotFixture(accountId, ordinary.ticket.startedAt)
     const bookingDate = utcDateFromEpochMillis(publishedAtMs - 2 * 86_400_000)
     const cashFeeWitnesses = ['-0.02', '-0.03'].map((netAmount) =>
@@ -126,10 +127,10 @@ export const verifyProtectionReleaseProofStep = (ctx: RuntimeScenarioContext, cy
       { concurrency: 2 },
     )
     const winner = claims.findIndex((value) => value !== undefined)
-    expect(claims.filter((value) => value !== undefined)).toEqual([ordinaryDueAtMs + 2_400])
+    expect(claims.filter((value) => value !== undefined)).toEqual([ordinaryDueAtMs + 1_200])
     const blocked = yield* observationStore.begin('too-early', 0)
     expect(blocked.status).toBe(BrokerObservationClaimStatus.QuotaWait)
-    expect(blocked.nextPollNotBeforeMs).toBe(ordinaryDueAtMs + 2_400)
+    expect(blocked.nextPollNotBeforeMs).toBe(ordinaryDueAtMs + 1_200)
     if (protectionProofScenario) yield* advanceMarketTo((yield* Clock.currentTimeMillis) + 474)
     const proof = yield* readProtectionRelease(broker.read, basis, 5_000)
     expect(proof._tag).toBe('VerifiedProtectionRelease')
