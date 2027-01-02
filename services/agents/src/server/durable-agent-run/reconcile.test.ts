@@ -1274,4 +1274,178 @@ describe('durable AgentRun recovery orchestration', () => {
     })
     expect(store.inspectRecovery).toHaveBeenCalledTimes(1)
   })
+
+  it('handles FailureTarget=True + Suspended=True with stopped worker, waits on active/unobserved pods, and preserves suspended-only Jobs', async () => {
+    const store = {
+      inspectRecovery: vi.fn<DurableCheckpointStore['inspectRecovery']>(async () => ({
+        kind: 'resumable',
+        checkpoint: makeCommittedCheckpoint('0'.repeat(64)),
+        nextOperationId: 'op-step-2',
+        nextInputDigest: '0'.repeat(64),
+      })),
+      fenceAttempt: vi.fn<DurableCheckpointStore['fenceAttempt']>(async (req) => ({
+        ok: true,
+        fence: {
+          agentRunUid: req.agentRunUid,
+          workspaceUid: req.workspaceUid,
+          attemptGeneration: req.nextAttemptGeneration,
+        },
+      })),
+    }
+
+    // 1. FailureTarget=True + Suspended=True + exit 143 pod (no Failed=True, no DisruptionTarget) -> terminal Failed.
+    const fxTerminal = makeRecoveryFixture()
+    const terminalJob = fxTerminal.makeJob({
+      name: 'example-job',
+      uid: 'job-uid-1',
+      resourceVersion: '40',
+      attemptGeneration: 1,
+      operationId: fxTerminal.initialOpId,
+      suspend: true,
+      dispatched: invocationId,
+      failed: false,
+    })
+    terminalJob.status = {
+      active: 0,
+      terminating: 0,
+      conditions: [
+        {
+          type: 'FailureTarget',
+          status: 'True',
+          reason: 'PodFailurePolicy',
+          message: 'Pod example-job-pod-1 matched rule 1 (exit code 143)',
+        },
+        { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+      ],
+    }
+    fxTerminal.jobs.set('example-job', terminalJob)
+    fxTerminal.setPods([
+      {
+        metadata: {
+          name: 'example-job-pod-1',
+          uid: 'pod-uid-1',
+          labels: {
+            'job-name': 'example-job',
+            'agents.proompteng.ai/run-uid': id.uid,
+            [ATTEMPT_GENERATION_LABEL]: '1',
+          },
+          ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'example-job', uid: 'job-uid-1' }],
+        },
+        status: {
+          phase: 'Failed',
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+        },
+      },
+    ])
+    expect(await reconcileExecution(fxTerminal.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(
+      'Failed',
+    )
+    expect(fxTerminal.run.status).toMatchObject({
+      phase: 'Failed',
+      reason: 'PodFailurePolicy',
+      message: 'Pod example-job-pod-1 matched rule 1 (exit code 143)',
+    })
+    expect(store.inspectRecovery).not.toHaveBeenCalled()
+
+    // The suspended worker may already have been garbage-collected before a new controller observes it.
+    const afterGc = makeRecoveryFixture()
+    afterGc.jobs.set('example-job', structuredClone(terminalJob))
+    afterGc.setPods([])
+    expect(await reconcileExecution(afterGc.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(
+      'Failed',
+    )
+    expect(afterGc.run.status).toMatchObject({ phase: 'Failed', reason: 'PodFailurePolicy' })
+    expect(afterGc.patch).not.toHaveBeenCalled()
+    expect(store.inspectRecovery).not.toHaveBeenCalled()
+
+    // 2. FailureTarget=True + DisruptionTarget terminated pod -> stop proof passes and authorizes Attempt 2.
+    const fxRecover = makeRecoveryFixture({ maxRecoveryAttempts: 2 })
+    const recoverJob = fxRecover.makeJob({
+      name: 'example-job',
+      uid: 'job-uid-1',
+      resourceVersion: '40',
+      attemptGeneration: 1,
+      operationId: fxRecover.initialOpId,
+      suspend: true,
+      dispatched: invocationId,
+      failed: false,
+    })
+    recoverJob.status = {
+      active: 0,
+      terminating: 0,
+      conditions: [
+        { type: 'FailureTarget', status: 'True', reason: 'PodFailurePolicy', message: 'DisruptionTarget matched' },
+        { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+      ],
+    }
+    fxRecover.jobs.set('example-job', recoverJob)
+    const recoverStore: DurableCheckpointStore = {
+      inspectRecovery: vi.fn<DurableCheckpointStore['inspectRecovery']>(async () => ({
+        kind: 'resumable',
+        checkpoint: makeCommittedCheckpoint(fxRecover.specHash),
+        nextOperationId: 'op-step-2',
+        nextInputDigest: fxRecover.specHash,
+      })),
+      fenceAttempt: store.fenceAttempt,
+    }
+    expect(
+      await reconcileExecution(fxRecover.kube, ['agents'], id, invocationId, { checkpointStore: recoverStore }),
+    ).toBe(1000)
+    expect(recoverStore.inspectRecovery).toHaveBeenCalledTimes(1)
+    expect(
+      ((fxRecover.run.status as Record<string, unknown>).runtimeRef as Record<string, unknown>).recovery,
+    ).toMatchObject({
+      fromAttemptGeneration: 1,
+      targetAttemptGeneration: 2,
+      checkpointId: 'cp-1',
+    })
+
+    // 3. FailureTarget=True while pod is still Running or unobserved -> waits 2000ms without failing or fencing.
+    const fxPending = makeRecoveryFixture()
+    const pendingJob = fxPending.makeJob({
+      name: 'example-job',
+      uid: 'job-uid-1',
+      resourceVersion: '40',
+      attemptGeneration: 1,
+      operationId: fxPending.initialOpId,
+      suspend: true,
+      dispatched: invocationId,
+      failed: false,
+    })
+    pendingJob.status = {
+      active: 0,
+      terminating: 0,
+      conditions: [{ type: 'FailureTarget', status: 'True', reason: 'PodFailurePolicy' }],
+    }
+    fxPending.jobs.set('example-job', pendingJob)
+    fxPending.setPods([])
+    expect(await reconcileExecution(fxPending.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(
+      2000,
+    )
+    expect(fxPending.applyStatus).not.toHaveBeenCalled()
+
+    // 4. Dispatched Job suspended WITHOUT FailureTarget -> stays Running and sleeps 30000ms (never unsuspends or fails).
+    const fxSuspended = makeRecoveryFixture()
+    const suspendedJob = fxSuspended.makeJob({
+      name: 'example-job',
+      uid: 'job-uid-1',
+      resourceVersion: '40',
+      attemptGeneration: 1,
+      operationId: fxSuspended.initialOpId,
+      suspend: true,
+      dispatched: invocationId,
+      failed: false,
+    })
+    suspendedJob.status = {
+      active: 0,
+      terminating: 0,
+      conditions: [{ type: 'Suspended', status: 'True', reason: 'JobSuspended' }],
+    }
+    fxSuspended.jobs.set('example-job', suspendedJob)
+    expect(await reconcileExecution(fxSuspended.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(
+      30000,
+    )
+    expect(fxSuspended.patch).not.toHaveBeenCalled()
+    expect(fxSuspended.applyStatus).not.toHaveBeenCalled()
+  })
 })

@@ -2362,4 +2362,248 @@ describe('agents controller agent-run reconciler', () => {
       )
     }
   })
+
+  it.each([true, false])('settles a suspended exit-143 policy failure with pod present = %s', async (podPresent) => {
+    const runUid = '11111111-2222-4333-8444-555555555590'
+    const durableRun: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'agy-bayn5-1228-allocedge',
+        namespace: 'agents',
+        uid: runUid,
+        generation: 1,
+        resourceVersion: '12',
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Allocedge durable job' } },
+      },
+      status: {
+        phase: 'Running',
+        specHash: '',
+        runtimeRef: {
+          type: 'job',
+          name: 'agy-bayn5-1228-allocedge-job',
+          namespace: 'agents',
+          uid: 'job-uid-allocedge',
+          restateInvocationId: 'inv_allocedge',
+          workspaceUid: 'pvc-uid-allocedge',
+          attemptGeneration: 1,
+          operationId: defaultDurableOperationId(runUid),
+          jobObservedAt: '2026-12-28T22:09:00.000Z',
+        },
+      },
+    }
+    ;(durableRun.status as Record<string, unknown>).specHash = hashAgentRunImmutableSpec(durableRun)
+
+    const allocedgeJob = {
+      metadata: {
+        name: 'agy-bayn5-1228-allocedge-job',
+        namespace: 'agents',
+        uid: 'job-uid-allocedge',
+        annotations: { [DISPATCHED_BY]: 'inv_allocedge' },
+      },
+      spec: { suspend: true },
+      status: {
+        active: 0,
+        terminating: 0,
+        conditions: [
+          {
+            type: 'FailureTarget',
+            status: 'True',
+            reason: 'PodFailurePolicy',
+            message: 'Pod matched FailJob on exit code 143',
+          },
+          { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+        ],
+      },
+    }
+    const allocedgePod = {
+      metadata: {
+        name: 'agy-bayn5-1228-allocedge-job-xztw2',
+        uid: 'pod-uid-allocedge',
+        labels: { 'job-name': 'agy-bayn5-1228-allocedge-job', 'agents.proompteng.ai/run-uid': runUid },
+        ownerReferences: [{ kind: 'Job', name: 'agy-bayn5-1228-allocedge-job', uid: 'job-uid-allocedge' }],
+      },
+      status: {
+        phase: 'Failed',
+        containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+      },
+    }
+    const durableSetStatus = vi.fn(async () => undefined)
+    const applyJobTtlAfterStatus = vi.fn(async () => undefined)
+    const durableReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: durableSetStatus,
+        applyJobTtlAfterStatus,
+        isJobFailed: () => false,
+      }),
+    )
+    await reconcileRun(
+      durableReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? allocedgeJob : null)),
+        list: vi.fn(async () => ({ items: podPresent ? [allocedgePod] : [] })),
+        logs: vi.fn(async () => ''),
+      },
+      durableRun,
+    )
+    expect(durableSetStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      durableRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        reason: 'PodFailurePolicy',
+        message: 'Pod matched FailJob on exit code 143',
+      }),
+    )
+    expect(applyJobTtlAfterStatus).toHaveBeenCalledTimes(1)
+
+    // Non-durable Job: waits with 2s retry while pod is still Running, then fails terminally once pod stops.
+    const nonDurableRun: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'nondurable-ft',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555591',
+        generation: 1,
+        resourceVersion: '2',
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: { agentRef: { name: 'codex-agent' }, runtime: { type: 'job' } },
+      status: {
+        phase: 'Running',
+        runtimeRef: {
+          type: 'job',
+          name: 'nondurable-ft-job',
+          namespace: 'agents',
+          uid: 'job-uid-nd',
+          jobObservedAt: '2026-12-28T22:09:00.000Z',
+        },
+      },
+    }
+    const ndJob = {
+      metadata: { name: 'nondurable-ft-job', namespace: 'agents', uid: 'job-uid-nd' },
+      spec: { suspend: true },
+      status: {
+        active: 0,
+        terminating: 0,
+        conditions: [{ type: 'FailureTarget', status: 'True', reason: 'PodFailurePolicy', message: 'exit 143' }],
+      },
+    }
+    const ndSetStatus = vi.fn(async () => undefined)
+    const ndReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: ndSetStatus,
+        isJobFailed: () => false,
+      }),
+    )
+    const retryAt = await reconcileRun(
+      ndReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? ndJob : null)),
+        list: vi.fn(async () => ({ items: [] })),
+        logs: vi.fn(async () => ''),
+      },
+      nonDurableRun,
+    )
+    expect(typeof retryAt).toBe('number')
+    expect(ndSetStatus).not.toHaveBeenCalled()
+
+    // Operator-suspended dispatched Job WITHOUT FailureTarget stays Running and never patches or fails.
+    const suspendedOnlyJob = {
+      metadata: {
+        name: 'agy-bayn5-1228-allocedge-job',
+        namespace: 'agents',
+        uid: 'job-uid-allocedge',
+        annotations: { [DISPATCHED_BY]: 'inv_allocedge' },
+      },
+      spec: { suspend: true },
+      status: {
+        active: 0,
+        terminating: 0,
+        conditions: [{ type: 'Suspended', status: 'True', reason: 'JobSuspended' }],
+      },
+    }
+    const patchSpy = vi.fn(async () => ({}))
+    const suspendedSetStatus = vi.fn(async () => undefined)
+    const suspendedReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: suspendedSetStatus,
+        isJobFailed: () => false,
+      }),
+    )
+    const suspendedResult = await reconcileRun(
+      suspendedReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? suspendedOnlyJob : null)),
+        list: vi.fn(async () => ({ items: podPresent ? [allocedgePod] : [] })),
+        patch: patchSpy,
+      },
+      durableRun,
+    )
+    expect(suspendedResult).toBeUndefined()
+    expect(suspendedSetStatus).not.toHaveBeenCalled()
+    expect(patchSpy).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'undispatched'])(
+    'surfaces a stalled %s Job without authorizing a dispatch or replay',
+    async (scenario) => {
+      const runtimeRef = {
+        type: 'job',
+        name: 'stalled-job',
+        namespace: 'agents',
+        uid: 'job-uid',
+        restateInvocationId: 'inv_stalled',
+        ...(scenario === 'undispatched' ? { jobObservedAt: NOW } : {}),
+      }
+      const run = {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'AgentRun',
+        metadata: {
+          name: 'stalled',
+          namespace: 'agents',
+          uid: '11111111-2222-4333-8444-555555555593',
+          resourceVersion: '23',
+          generation: 1,
+          finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+        },
+        spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job', config: { execution: 'restate' } } },
+        status: { phase: 'Running', runtimeRef, specHash: '' },
+      }
+      run.status.specHash = hashAgentRunImmutableSpec(run)
+      const job = { metadata: { name: runtimeRef.name, uid: runtimeRef.uid }, spec: { suspend: true }, status: {} }
+      const kube = {
+        get: vi.fn(async (kind: string) => (kind === 'job' && scenario === 'undispatched' ? job : null)),
+        patch: vi.fn(),
+        createManifest: vi.fn(),
+        list: vi.fn(async () => ({ items: [] })),
+      }
+      let now = Date.parse(NOW)
+      const setStatus = vi.fn(async (_k: unknown, _r: unknown, patch: Record<string, unknown>) => {
+        Object.assign(run.status, patch)
+      })
+      const controller = () =>
+        createAgentRunReconciler(
+          createBaseDependencies({
+            setStatus,
+            buildConditions: readConditions,
+            nowIso: () => new Date(now).toISOString(),
+            isJobFailed: () => false,
+          }),
+        )
+      expect(typeof (await reconcileRun(controller(), kube, run))).toBe('number')
+      expect(run.status.phase).toBe('Running')
+      now += 6 * 60_000
+      await reconcileRun(controller(), kube, run)
+      expect(run.status).toMatchObject({ phase: 'NeedsReconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+      expect(kube.patch).not.toHaveBeenCalled()
+      expect(kube.createManifest).not.toHaveBeenCalled()
+    },
+  )
 })
