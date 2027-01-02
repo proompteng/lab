@@ -313,7 +313,7 @@ private suspend fun runWebullFeed(
                       fetch = {
                         progress.requestedBars += it
                         val response = api.completedBars(it, cutoff)
-                        resolved += observedClosedBarSymbols(response, cutoff)
+                        resolved += observedClosedBarSymbols(it, response, cutoff)
                       },
                       invalid = { symbol ->
                         progress.invalidBarSymbols.add(symbol)

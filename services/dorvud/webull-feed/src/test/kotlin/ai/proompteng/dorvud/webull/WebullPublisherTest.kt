@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -446,44 +447,54 @@ class WebullPublisherTest {
         priorityProducer.completeNext()
         withTimeout(5_000) { while (progress.priorityAcknowledged.get() < 1L) delay(10) }
 
-        // Drain the 3 pre-overflow items plus both synthetic overflow gaps (bars=10, mqtt=10).
-        while (progress.priorityAcknowledged.get() < 6L) {
+        // Drain the 3 pre-overflow items plus per-symbol synthetic overflow gaps (bars x2, mqtt x2).
+        while (progress.priorityAcknowledged.get() < 8L) {
           val expectedAck = progress.priorityAcknowledged.get() + 1L
           withTimeout(5_000) { while (priorityProducer.history().size < expectedAck.toInt()) delay(10) }
           priorityProducer.completeNext()
           withTimeout(5_000) { while (progress.priorityAcknowledged.get() < expectedAck) delay(10) }
         }
 
-        // Post-recovery capture follows strictly after the synthetic overflow gaps.
+        // Post-recovery capture follows strictly after all per-symbol synthetic overflow gaps.
         val recoveryTick = mqttTickCapture("AAPL")
         input.enqueue(recoveryTick)
-        withTimeout(5_000) { while (priorityProducer.history().size < 7) delay(10) }
+        withTimeout(5_000) { while (priorityProducer.history().size < 9) delay(10) }
         priorityProducer.completeNext()
 
         input.close()
         withTimeout(5_000) { publisher.join() }
 
         deliveredAfterRecovery += priorityProducer.history()
-        assertEquals(7, deliveredAfterRecovery.size)
+        assertEquals(9, deliveredAfterRecovery.size)
         assertEquals(
           expectedPreOverflowIds,
           deliveredAfterRecovery.take(4).map { decodeWebullCapture(it.value()).captureId },
         )
-        val barsGap = parseGapJson(deliveredAfterRecovery[4])
-        val mqttGap = parseGapJson(deliveredAfterRecovery[5])
-        assertEquals("control", deliveredAfterRecovery[4].key())
-        assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
-        assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
-        assertEquals("priority_topic", barsGap["scope"]?.jsonPrimitive?.content)
-        assertEquals(10L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
-        assertEquals("control", deliveredAfterRecovery[5].key())
-        assertEquals("mqtt", mqttGap["channel"]?.jsonPrimitive?.content)
-        assertEquals("priority_buffer_overflow", mqttGap["reason"]?.jsonPrimitive?.content)
-        assertEquals("priority_topic", mqttGap["scope"]?.jsonPrimitive?.content)
-        assertEquals(10L, mqttGap["droppedCaptures"]?.jsonPrimitive?.long)
-        assertEquals(recoveryTick.captureId, decodeWebullCapture(deliveredAfterRecovery[6].value()).captureId)
-        assertEquals(2L, progress.priorityOverflowGaps.get())
-        assertEquals(7L, progress.priorityAcknowledged.get())
+        val barsGapAapl = parseGapJson(deliveredAfterRecovery[4])
+        val barsGapSpy = parseGapJson(deliveredAfterRecovery[5])
+        val mqttGapAapl = parseGapJson(deliveredAfterRecovery[6])
+        val mqttGapSpy = parseGapJson(deliveredAfterRecovery[7])
+        assertEquals(listOf("AAPL", "SPY", "AAPL", "SPY"), deliveredAfterRecovery.subList(4, 8).map { it.key() })
+        for (barsGap in listOf(barsGapAapl, barsGapSpy)) {
+          assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
+          assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
+          assertEquals("priority_topic", barsGap["scope"]?.jsonPrimitive?.content)
+          assertEquals(10L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
+          assertEquals(listOf("AAPL", "SPY"), barsGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        }
+        assertEquals("mqtt", mqttGapAapl["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", mqttGapAapl["reason"]?.jsonPrimitive?.content)
+        assertEquals("priority_topic", mqttGapAapl["scope"]?.jsonPrimitive?.content)
+        assertEquals(10L, mqttGapAapl["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(listOf("AAPL"), mqttGapAapl["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("mqtt", mqttGapSpy["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", mqttGapSpy["reason"]?.jsonPrimitive?.content)
+        assertEquals("priority_topic", mqttGapSpy["scope"]?.jsonPrimitive?.content)
+        assertEquals(10L, mqttGapSpy["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(listOf("SPY"), mqttGapSpy["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals(recoveryTick.captureId, decodeWebullCapture(deliveredAfterRecovery[8].value()).captureId)
+        assertEquals(4L, progress.priorityOverflowGaps.get())
+        assertEquals(9L, progress.priorityAcknowledged.get())
         assertEquals(35L, progress.acknowledged.get())
       } finally {
         input.close()
@@ -706,14 +717,17 @@ class WebullPublisherTest {
 
         val history = priorityProducer.history()
         assertEquals(5, history.size)
+        assertEquals(listOf("AAPL", "AAPL"), history.subList(3, 5).map { it.key() })
         val barsGap = parseGapJson(history[3])
         val mqttGap = parseGapJson(history[4])
         assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
         assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
         assertEquals(1L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(listOf("AAPL"), barsGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals("mqtt", mqttGap["channel"]?.jsonPrimitive?.content)
         assertEquals("priority_buffer_overflow", mqttGap["reason"]?.jsonPrimitive?.content)
         assertEquals(1L, mqttGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(listOf("AAPL"), mqttGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals(2L, progress.priorityOverflowGaps.get())
       } finally {
         input.close()

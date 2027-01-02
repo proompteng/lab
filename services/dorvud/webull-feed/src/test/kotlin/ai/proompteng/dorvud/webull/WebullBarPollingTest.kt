@@ -271,23 +271,179 @@ class WebullBarPollingTest {
     }
 
   @Test
-  fun `observedClosedBarSymbols selects only symbols carrying the just-closed minute bar`() {
+  fun `observedClosedBarSymbols selects only validated symbols carrying the just-closed minute bar`() {
     val cutoff = Instant.parse("2026-11-05T14:32:00Z")
-    val response =
+    val requested = listOf("AAPL", "SPY", "NVDA")
+    val validResponse =
       Json
         .parseToJsonElement(
           """
           {
             "result": [
-              {"symbol": "AAPL", "result": [{"time": "2026-11-05T14:31:00.000+0000"}]},
-              {"symbol": "SPY", "result": [{"time": "2026-11-05T14:30:00.000+0000"}]},
-              {"symbol": "NVDA", "result": []}
+              {
+                "symbol": "AAPL",
+                "delay_minutes": "0",
+                "result": [
+                  {
+                    "time": "2026-11-05T14:31:00.000+0000",
+                    "trading_session": "RTH",
+                    "open": "100",
+                    "high": "101",
+                    "low": "99",
+                    "close": "100.5",
+                    "volume": "1000"
+                  }
+                ]
+              },
+              {
+                "symbol": "SPY",
+                "delay_minutes": "0",
+                "result": [
+                  {
+                    "time": "2026-11-05T14:30:00.000+0000",
+                    "trading_session": "RTH",
+                    "open": "500",
+                    "high": "501",
+                    "low": "499",
+                    "close": "500.5",
+                    "volume": "2000"
+                  }
+                ]
+              },
+              {"symbol": "NVDA", "delay_minutes": "0", "result": []}
             ]
           }
           """.trimIndent(),
         ).jsonObject
-    assertEquals(setOf("AAPL"), observedClosedBarSymbols(response, cutoff))
+    assertEquals(setOf("AAPL"), observedClosedBarSymbols(requested, validResponse, cutoff))
+
+    // Malformed OHLC (low > high) fails full batch validation and returns emptySet so retries still fire.
+    val invalidOhlcResponse =
+      Json
+        .parseToJsonElement(
+          """
+          {
+            "result": [
+              {
+                "symbol": "AAPL",
+                "delay_minutes": "0",
+                "result": [
+                  {
+                    "time": "2026-11-05T14:31:00.000+0000",
+                    "trading_session": "RTH",
+                    "open": "100",
+                    "high": "98",
+                    "low": "102",
+                    "close": "100",
+                    "volume": "1000"
+                  }
+                ]
+              }
+            ]
+          }
+          """.trimIndent(),
+        ).jsonObject
+    assertEquals(emptySet(), observedClosedBarSymbols(listOf("AAPL"), invalidOhlcResponse, cutoff))
   }
+
+  @Test
+  fun `priority polling retries when initial response fails OHLC validation and stops once corrected bar arrives`() =
+    runBlocking {
+      val priority = listOf("AAPL")
+      val cutoff = Instant.parse("2026-11-05T14:32:00Z")
+      val invalidResponse =
+        Json
+          .parseToJsonElement(
+            """
+            {
+              "result": [
+                {
+                  "symbol": "AAPL",
+                  "delay_minutes": "0",
+                  "result": [
+                    {
+                      "time": "2026-11-05T14:31:00.000+0000",
+                      "trading_session": "RTH",
+                      "open": "100",
+                      "high": "95",
+                      "low": "105",
+                      "close": "100",
+                      "volume": "1000"
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+          ).jsonObject
+      val validResponse =
+        Json
+          .parseToJsonElement(
+            """
+            {
+              "result": [
+                {
+                  "symbol": "AAPL",
+                  "delay_minutes": "0",
+                  "result": [
+                    {
+                      "time": "2026-11-05T14:31:00.000+0000",
+                      "trading_session": "RTH",
+                      "open": "100",
+                      "high": "101",
+                      "low": "99",
+                      "close": "100.5",
+                      "volume": "1000"
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+          ).jsonObject
+      val attempts = mutableListOf<Pair<List<String>, Instant>>()
+      val pauses = mutableListOf<Long>()
+      val reachedNextMinute = CompletableDeferred<Unit>()
+      var now = Instant.parse("2026-11-05T14:32:01.000Z")
+      val polling =
+        launch {
+          pollWebullBars(
+            priority,
+            priority,
+            collect = { batch, pollCutoff ->
+              attempts += batch to pollCutoff
+              if (pollCutoff > cutoff) {
+                reachedNextMinute.complete(Unit)
+                awaitCancellation()
+              }
+              val response = if (attempts.size == 1) invalidResponse else validResponse
+              observedClosedBarSymbols(batch, response, pollCutoff)
+            },
+            sweepStarted = { _, _ -> },
+            sweepCompleted = { awaitCancellation() },
+            pause = { millis ->
+              pauses += millis
+              now = now.plusMillis(millis)
+            },
+            clock = { now },
+          )
+        }
+      try {
+        withTimeout(1_000) { reachedNextMinute.await() }
+        // Attempt 1 (:01.0s) returned invalid OHLC -> AAPL stayed missing -> Retry 1 (:02.5s) succeeded -> slept 58.5s.
+        assertEquals(
+          listOf(
+            listOf("AAPL") to cutoff,
+            listOf("AAPL") to cutoff,
+            listOf("AAPL") to cutoff.plus(1, ChronoUnit.MINUTES),
+          ),
+          attempts,
+        )
+        assertEquals(listOf(1_500L, 58_500L), pauses)
+      } finally {
+        polling.cancelAndJoin()
+      }
+    }
 
   @Test
   fun `mqtt reconnect backoff scales 1s to 10s with bounded jitter and catalog reload stays strictly off-hours`() {

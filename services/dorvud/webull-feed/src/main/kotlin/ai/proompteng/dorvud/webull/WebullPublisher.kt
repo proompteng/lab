@@ -136,9 +136,14 @@ internal class WebullPublisher(
 
   private val priorityLock = Any()
   private val priorityQueue = ArrayDeque<PriorityWork>(priorityQueueCapacity)
+  private var preOverflowCount: Int = 0
   private var priorityInFlight: PriorityWork? = null
   private var overflowBarsDropped: Long = 0L
   private var overflowMqttDropped: Long = 0L
+  private val pendingOverflowBarsKeys = ArrayDeque<String>()
+  private var pendingOverflowBarsCount: Long = 0L
+  private val pendingOverflowMqttKeys = ArrayDeque<String>()
+  private var pendingOverflowMqttCount: Long = 0L
   private var priorityClosed: Boolean = false
   private val prioritySignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -212,56 +217,40 @@ internal class WebullPublisher(
     )
   }
 
+  private fun overflowGapKeys(): List<String> = if (prioritySymbols.isEmpty()) listOf("control") else prioritySymbols.sorted()
+
   private fun syntheticOverflowGapWork(
     targetTopic: String,
     channel: String,
+    key: String,
     droppedCount: Long,
   ): PriorityWork {
+    val gapSymbols =
+      when {
+        prioritySymbols.isEmpty() -> null
+        channel == "mqtt" -> listOf(key)
+        else -> prioritySymbols.sorted()
+      }
     val body =
       buildJsonObject {
         put("channel", channel)
         put("reason", "priority_buffer_overflow")
         put("scope", "priority_topic")
         put("droppedCaptures", droppedCount)
+        if (gapSymbols != null) {
+          put("symbols", JsonArray(gapSymbols.map(::JsonPrimitive)))
+        }
       }.toString().toByteArray()
     val capture = webullCapture(WebullSource.Collector("gap"), body)
     val encoded = encodeWebullCapture(capture)
     return PriorityWork(
       capture = capture,
-      record = ProducerRecord(targetTopic, "control", encoded),
+      record = ProducerRecord(targetTopic, key, encoded),
       metricChannel = "gap",
       lossScope = if (channel == "mqtt") PriorityLossScope.MQTT else PriorityLossScope.BARS,
       syntheticOverflowChannel = channel,
       syntheticOverflowCount = droppedCount,
     )
-  }
-
-  private fun flushOverflowGapForChannelLocked(
-    targetTopic: String,
-    channel: String,
-    droppedCount: Long,
-  ): Boolean {
-    if (droppedCount <= 0L) return true
-    val tail = priorityQueue.lastOrNull()
-    if (tail != null && tail.syntheticOverflowChannel == channel) {
-      priorityQueue.removeLast()
-      priorityQueue.addLast(syntheticOverflowGapWork(targetTopic, channel, tail.syntheticOverflowCount + droppedCount))
-      return true
-    }
-    if (priorityQueue.size < priorityQueueCapacity) {
-      priorityQueue.addLast(syntheticOverflowGapWork(targetTopic, channel, droppedCount))
-      return true
-    }
-    return false
-  }
-
-  private fun flushOverflowGapsLocked(targetTopic: String) {
-    if (overflowBarsDropped > 0L && flushOverflowGapForChannelLocked(targetTopic, "bars", overflowBarsDropped)) {
-      overflowBarsDropped = 0L
-    }
-    if (overflowMqttDropped > 0L && flushOverflowGapForChannelLocked(targetTopic, "mqtt", overflowMqttDropped)) {
-      overflowMqttDropped = 0L
-    }
   }
 
   private fun offerPriority(
@@ -270,13 +259,15 @@ internal class WebullPublisher(
   ) {
     var logFreshOverflow = false
     synchronized(priorityLock) {
-      flushOverflowGapsLocked(targetTopic)
-      if (overflowBarsDropped == 0L && overflowMqttDropped == 0L && priorityQueue.size < priorityQueueCapacity) {
+      val hasActiveDrops = overflowBarsDropped > 0L || overflowMqttDropped > 0L
+      val hasPendingGapKeys = pendingOverflowBarsKeys.isNotEmpty() || pendingOverflowMqttKeys.isNotEmpty()
+      if (!hasActiveDrops && !hasPendingGapKeys && preOverflowCount == 0 && priorityQueue.size < priorityQueueCapacity) {
         priorityQueue.addLast(work)
         prioritySignal.trySend(Unit)
         return
       }
-      logFreshOverflow = overflowBarsDropped == 0L && overflowMqttDropped == 0L
+      logFreshOverflow = !hasActiveDrops && !hasPendingGapKeys
+      preOverflowCount = priorityQueue.size
       when (work.lossScope) {
         PriorityLossScope.BARS -> overflowBarsDropped++
         PriorityLossScope.MQTT -> overflowMqttDropped++
@@ -302,24 +293,51 @@ internal class WebullPublisher(
 
   private fun pollPriorityWork(targetTopic: String): PriorityWork? =
     synchronized(priorityLock) {
-      flushOverflowGapsLocked(targetTopic)
-      val item = priorityQueue.removeFirstOrNull()
+      val item =
+        when {
+          preOverflowCount > 0 -> {
+            preOverflowCount--
+            priorityQueue.removeFirstOrNull()
+          }
+          pendingOverflowBarsKeys.isNotEmpty() || overflowBarsDropped > 0L -> {
+            if (pendingOverflowBarsKeys.isEmpty()) {
+              pendingOverflowBarsCount = overflowBarsDropped
+              overflowBarsDropped = 0L
+              pendingOverflowBarsKeys.addAll(overflowGapKeys())
+            }
+            val key = pendingOverflowBarsKeys.removeFirst()
+            syntheticOverflowGapWork(targetTopic, "bars", key, pendingOverflowBarsCount)
+          }
+          pendingOverflowMqttKeys.isNotEmpty() || overflowMqttDropped > 0L -> {
+            if (pendingOverflowMqttKeys.isEmpty()) {
+              pendingOverflowMqttCount = overflowMqttDropped
+              overflowMqttDropped = 0L
+              pendingOverflowMqttKeys.addAll(overflowGapKeys())
+            }
+            val key = pendingOverflowMqttKeys.removeFirst()
+            syntheticOverflowGapWork(targetTopic, "mqtt", key, pendingOverflowMqttCount)
+          }
+          else -> priorityQueue.removeFirstOrNull()
+        }
       if (item != null) {
         priorityInFlight = item
-        flushOverflowGapsLocked(targetTopic)
       }
       item
     }
 
   private fun isPriorityDrainedAndClosed(): Boolean =
     synchronized(priorityLock) {
-      priorityClosed && priorityQueue.isEmpty() && overflowBarsDropped == 0L && overflowMqttDropped == 0L
+      priorityClosed &&
+        priorityQueue.isEmpty() &&
+        overflowBarsDropped == 0L &&
+        overflowMqttDropped == 0L &&
+        pendingOverflowBarsKeys.isEmpty() &&
+        pendingOverflowMqttKeys.isEmpty()
     }
 
-  private fun closePriority(targetTopic: String) {
+  private fun closePriority() {
     synchronized(priorityLock) {
       priorityClosed = true
-      flushOverflowGapsLocked(targetTopic)
       prioritySignal.trySend(Unit)
     }
   }
@@ -329,9 +347,14 @@ internal class WebullPublisher(
       val queuedNonSynthetic = priorityQueue.count { it.syntheticOverflowChannel == null }.toLong()
       val inFlightNonSynthetic = if (priorityInFlight?.syntheticOverflowChannel == null && priorityInFlight != null) 1L else 0L
       priorityQueue.clear()
+      preOverflowCount = 0
       priorityInFlight = null
       overflowBarsDropped = 0L
       overflowMqttDropped = 0L
+      pendingOverflowBarsKeys.clear()
+      pendingOverflowBarsCount = 0L
+      pendingOverflowMqttKeys.clear()
+      pendingOverflowMqttCount = 0L
       queuedNonSynthetic + inFlightNonSynthetic
     }
 
@@ -383,7 +406,7 @@ internal class WebullPublisher(
         normalCompletion = true
       } finally {
         if (priorityTopic != null && priorityWorker != null) {
-          closePriority(priorityTopic)
+          closePriority()
           withContext(NonCancellable) {
             val drained =
               if (normalCompletion) {

@@ -1,12 +1,14 @@
 package ai.proompteng.dorvud.webull
 
-import ai.proompteng.dorvud.platform.webullProviderInstant
+import ai.proompteng.dorvud.platform.WEBULL_BARS_PATH
+import ai.proompteng.dorvud.platform.WebullSource
+import ai.proompteng.dorvud.platform.inspectWebullCapture
+import ai.proompteng.dorvud.platform.webullCapture
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -21,24 +23,37 @@ internal val WEBULL_PRIORITY_RETRY_OFFSETS_MS = longArrayOf(2_500L, 5_000L, 8_00
 internal const val WEBULL_PRIORITY_AVAILABILITY_WINDOW_MS = 10_000L
 
 internal fun observedClosedBarSymbols(
+  requestedSymbols: List<String>,
   response: JsonObject,
   cutoff: Instant,
 ): Set<String> {
-  val targetBarStart = cutoff.minus(1, ChronoUnit.MINUTES)
-  val groups = response["result"] as? JsonArray ?: return emptySet()
-  val observed = mutableSetOf<String>()
-  for (groupElement in groups) {
-    val group = groupElement as? JsonObject ?: continue
-    val symbol = (group["symbol"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: continue
-    val bars = group["result"] as? JsonArray ?: continue
-    val hasJustClosedBar =
-      bars.any { barElement ->
-        val timeText = ((barElement as? JsonObject)?.get("time") as? JsonPrimitive)?.content ?: return@any false
-        webullProviderInstant(timeText) == targetBarStart
-      }
-    if (hasJustClosedBar) observed += symbol
-  }
-  return observed
+  if (requestedSymbols.isEmpty()) return emptySet()
+  val requestBody =
+    buildJsonObject {
+      put("symbols", buildJsonArray { requestedSymbols.forEach { add(JsonPrimitive(it)) } })
+      put("category", "US_STOCK")
+      put("timespan", "M1")
+      put("count", "5")
+      put("real_time_required", true)
+      put("trading_sessions", "PRE,RTH,ATH")
+      put("start_time", cutoff.minus(5, ChronoUnit.MINUTES).toEpochMilli())
+      put("end_time", cutoff.toEpochMilli() - 1)
+    }.toString()
+  val capture =
+    runCatching {
+      webullCapture(
+        source = WebullSource.Http(WEBULL_BARS_PATH, requestedSymbols, requestBody = requestBody),
+        body = response.toString().toByteArray(),
+        receivedAt = cutoff,
+      )
+    }.getOrNull() ?: return emptySet()
+  val payload = runCatching { inspectWebullCapture(capture) }.getOrNull() ?: return emptySet()
+  val targetBarStartMs = cutoff.minus(1, ChronoUnit.MINUTES).toEpochMilli()
+  return payload.minuteBars
+    .asSequence()
+    .filter { it.startMillis == targetBarStartMs }
+    .map { it.symbol }
+    .toSet()
 }
 
 internal fun webullCatalogSweepGap(
