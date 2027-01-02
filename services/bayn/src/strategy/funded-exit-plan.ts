@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 
 import { JevFundedExitPlanSchema } from '../jev/strategy-exit-plan'
+import type { JevSetupProposalBinding } from '../jev/setup-binding'
 import { MomentumFundedExitPlanSchema } from './repeated-momentum/exit-plan'
 import { ShortFundedExitPlanSchema, type ShortFundedExitPlan } from '../jev/short-exit-plan'
 import {
@@ -40,3 +41,6 @@ export const isIntradayAlphaExitPlan = (
 
 export const entryPlanPriceMicros = (plan: FundedEntryExitPlan): bigint =>
   isShortExitPlan(plan) ? BigInt(plan.levels.minimumEntryPriceMicros) : BigInt(plan.levels.maximumEntryPriceMicros)
+
+export const fundedExitPlanSetupBinding = (plan: FundedEntryExitPlan): JevSetupProposalBinding | undefined =>
+  'setupBinding' in plan ? plan.setupBinding : undefined

@@ -136,6 +136,74 @@ export const bindReplayImagePolicy = (
   policy: Policy,
 ) =>
   Result.gen(function* () {
+    if (dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v6') {
+      if (
+        Object.keys(dependencies.files).length === 0 ||
+        Object.keys(dependencies.controlFiles).length === 0 ||
+        Object.keys(dependencies.compilerFiles).length === 0
+      ) {
+        return yield* Result.fail(failure('Compiler dependency receipt v6 requires non-empty file maps'))
+      }
+      const root = yield* validateResearchStrategyBinding(dependencies.applicationStrategyBinding)
+      const entries = yield* Result.all(dependencies.compiledReplayStrategies.map(validateResearchStrategyBinding))
+      const entryHashes = yield* Result.all(entries.map((entry) => canonicalHashV1Result(entry)))
+      const rootHash = yield* canonicalHashV1Result(root)
+      const nonJevEngines = entries
+        .filter((entry) => entry.engine !== ResearchStrategyEngine.Jev)
+        .map((entry) => entry.engine)
+      if (
+        entries.some((entry) => entry.engine === ResearchStrategyEngine.FrozenDeployed) ||
+        new Set(entryHashes).size !== entries.length ||
+        new Set(entries.map((entry) => entry.protocolHash)).size !== entries.length ||
+        new Set(nonJevEngines).size !== nonJevEngines.length ||
+        !entryHashes.includes(rootHash)
+      ) {
+        return yield* Result.fail(
+          failure('Compiled replay v6 manifest has invalid root membership or duplicate identities'),
+        )
+      }
+      const explicit =
+        'strategyBinding' in policy ? yield* validateResearchStrategyBinding(policy.strategyBinding) : null
+      const expectedEngine =
+        explicit?.engine ??
+        (policy.policy === JevResearchPolicy.Ablation
+          ? ResearchStrategyEngine.EntryAblation
+          : policy.policy === JevResearchPolicy.Momentum
+            ? ResearchStrategyEngine.RepeatedMomentum
+            : ResearchStrategyEngine.Jev)
+      const selected =
+        explicit !== null
+          ? entries.find(
+              (entry) =>
+                entry.engine === explicit.engine &&
+                entry.protocolHash === explicit.protocolHash &&
+                entry.strategy.behaviorHash === explicit.strategy.behaviorHash &&
+                entry.strategy.parameterHash === explicit.strategy.parameterHash,
+            )
+          : entries.find(
+              (entry) =>
+                entry.engine === expectedEngine &&
+                entry.protocolHash === policy.protocolHash &&
+                entry.strategy.behaviorHash === policy.strategyHash &&
+                entry.strategy.parameterHash === policy.parametersHash,
+            )
+      if (
+        selected === undefined ||
+        !researchStrategyEngineMatchesRole(policy.policy, selected.engine) ||
+        (explicit !== null && (yield* canonicalHashV1Result(explicit)) !== (yield* canonicalHashV1Result(selected))) ||
+        labels['proompteng.ai/bayn.strategy-behavior-hash'] !== root.strategy.behaviorHash ||
+        labels['proompteng.ai/bayn.strategy-parameter-hash'] !== root.strategy.parameterHash ||
+        labels['proompteng.ai/bayn.strategy-protocol-hash'] !== root.protocolHash ||
+        selected.strategy.behaviorHash !== policy.strategyHash ||
+        selected.strategy.parameterHash !== policy.parametersHash ||
+        selected.protocolHash !== policy.protocolHash
+      ) {
+        return yield* Result.fail(
+          failure('Compiled replay v6 manifest differs from the image root or registered complete policy'),
+        )
+      }
+      return
+    }
     if (dependencies.schemaVersion === 'bayn.jev-compiler-dependencies.v5') {
       const root = yield* validateResearchStrategyBinding(dependencies.applicationStrategyBinding)
       const entries = yield* Result.all(dependencies.compiledReplayStrategies.map(validateResearchStrategyBinding))

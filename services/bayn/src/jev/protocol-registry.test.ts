@@ -112,7 +112,7 @@ describe('jevProtocolRegistry', () => {
   test('classifies executionRiskEnvelope explicitly across standard, V7, and v60 V8 protocols', () => {
     for (const version of JEV_PROTOCOL_VERSIONS) {
       const descriptor = jevProtocolRegistry[version]
-      const expected = descriptor.versionNumber === 60 ? 'v8' : descriptor.versionNumber >= 56 ? 'v7' : 'standard'
+      const expected = descriptor.versionNumber >= 60 ? 'v8' : descriptor.versionNumber >= 56 ? 'v7' : 'standard'
       expect(descriptor.executionRiskEnvelope).toBe(expected)
       expect(jevProtocolExecutionRiskEnvelope({ schemaVersion: version })).toBe(expected)
     }
@@ -207,11 +207,11 @@ describe('jevProtocolRegistry', () => {
       expect(isJevProtocolV59(p)).toBe(v === 59)
       expect(isJevProtocolV60(p)).toBe(v === 60)
 
-      expect(isXenonProtocol(p)).toBe(v === 58 || v === 59 || v === 60)
-      expect(usesXenonJevSystemOneFilter(p)).toBe(v === 59 || v === 60)
-      expect(usesXenonExecutionParityV2(p)).toBe(v === 59 || v === 60)
-      expect(supportsXenonTripleRiskSizing(p)).toBe(v === 60)
-      expect(usesRollingXenon(p)).toBe(v === 59 || v === 60)
+      expect(isXenonProtocol(p)).toBe(v >= 58)
+      expect(usesXenonJevSystemOneFilter(p)).toBe(v >= 59)
+      expect(usesXenonExecutionParityV2(p)).toBe(v >= 59)
+      expect(supportsXenonTripleRiskSizing(p)).toBe(v >= 60)
+      expect(usesRollingXenon(p)).toBe(v >= 59)
 
       expect(isJevProtocolV59OrNewer(p)).toBe(known && v >= 59)
       expect(isJevProtocolV57OrNewer(p)).toBe(known && v >= 57)
@@ -294,11 +294,13 @@ describe('jevProtocolRegistry', () => {
       'bayn.jev.protocol.v58',
       'bayn.jev.protocol.v59',
       'bayn.jev.protocol.v60',
+      'bayn.jev.protocol.v61',
     ])
     expect(jevProtocolVersionsWithCapability('xenon')).toEqual([
       'bayn.jev.protocol.v58',
       'bayn.jev.protocol.v59',
       'bayn.jev.protocol.v60',
+      'bayn.jev.protocol.v61',
     ])
     expect(jevProtocolVersionsWithCapability('breakevenRatchet')).toEqual([
       'bayn.jev.protocol.v47',

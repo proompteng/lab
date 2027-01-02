@@ -15,6 +15,8 @@ export const taSignalSchemaId = 9 as const
 export const taSignalSchemaVersion = 1 as const
 export const taSignalSupportedEnvelopeVersion = 2 as const
 export const taSignalSupportedSource = 'ta' as const
+export const taSignalRecovered1mSource = 'rest' as const
+export type TaSignalSource = typeof taSignalSupportedSource | typeof taSignalRecovered1mSource
 export const taSignalMaxPayloadBytes = 65_536 as const
 
 export type TaSignalWindowSize = 'PT1S' | 'PT1M'
@@ -89,7 +91,7 @@ export interface TaSignal {
   readonly schemaVersion: typeof taSignalSchemaVersion
   readonly version: typeof taSignalSupportedEnvelopeVersion
   readonly isFinal: true
-  readonly source: typeof taSignalSupportedSource
+  readonly source: TaSignalSource
   readonly symbol: string
   readonly seq: string
   readonly eventTs: string
@@ -114,6 +116,10 @@ export interface DecodeTaSignalOptions {
   readonly clockSkewAllowanceMs?: number
   readonly allowedSymbols?: readonly string[]
 }
+
+export type DecodedTaSignalOutcome =
+  | { readonly kind: 'accepted'; readonly signal: TaSignal }
+  | { readonly kind: 'ignored'; readonly symbol: string }
 
 export interface KafkaBinaryRecord {
   readonly topic: string
@@ -549,10 +555,16 @@ const validateIndicators = (wire: WireTaSignal): Result.Result<void, MarketFeatu
   return Result.void
 }
 
-export const decodeTaSignal = (
+const decodeTaSignalWireFrame = (
   bytes: Buffer | Uint8Array,
   options?: DecodeTaSignalOptions,
-): Result.Result<TaSignal, MarketFeatureFailure> =>
+): Result.Result<
+  {
+    readonly timing: { readonly observedAtMs: number | undefined; readonly clockSkewAllowanceMs: number }
+    readonly wire: WireTaSignal
+  },
+  MarketFeatureFailure
+> =>
   Result.gen(function* () {
     const timing = yield* validateTimingOptions(options)
     if (
@@ -578,14 +590,29 @@ export const decodeTaSignal = (
     }
 
     const wire = yield* readWireTaSignal(bytes.subarray(wireHeaderBytes))
+    return { timing, wire }
+  })
+
+const validateWireTaSignal = (
+  wire: WireTaSignal,
+  timing: { readonly observedAtMs: number | undefined; readonly clockSkewAllowanceMs: number },
+  options?: DecodeTaSignalOptions,
+): Result.Result<TaSignal, MarketFeatureFailure> =>
+  Result.gen(function* () {
     if (wire.version !== taSignalSupportedEnvelopeVersion) {
       return yield* Result.fail(fail('identity', 'Unsupported ta-signals envelope version; expected 2'))
     }
     if (wire.isFinal !== true) {
       return yield* Result.fail(fail('identity', 'ta-signals record must be final (is_final === true)'))
     }
-    if (wire.source !== taSignalSupportedSource) {
-      return yield* Result.fail(fail('identity', 'Unsupported ta-signals source; expected "ta"'))
+    const source: TaSignalSource | undefined =
+      wire.source === taSignalSupportedSource
+        ? taSignalSupportedSource
+        : wire.source === taSignalRecovered1mSource && wire.window?.size === 'PT1M'
+          ? taSignalRecovered1mSource
+          : undefined
+    if (source === undefined) {
+      return yield* Result.fail(fail('identity', 'Unsupported ta-signals source; expected "ta" or PT1M "rest"'))
     }
     if (!isEquitySymbol(wire.symbol) || instrumentMarket(wire.symbol) !== MarketKind.Equity) {
       return yield* Result.fail(fail('identity', 'ta-signals symbol must be a valid US equity symbol'))
@@ -666,7 +693,7 @@ export const decodeTaSignal = (
       schemaVersion: taSignalSchemaVersion,
       version: taSignalSupportedEnvelopeVersion,
       isFinal: true,
-      source: taSignalSupportedSource,
+      source,
       symbol: wire.symbol,
       seq: wire.seq.toString(),
       eventTs: event.canonical,
@@ -692,6 +719,33 @@ export const decodeTaSignal = (
       imbalance: wire.imbalance,
       microstructureSignalV1: wire.microstructureSignalV1,
     }
+  })
+
+export const decodeTaSignal = (
+  bytes: Buffer | Uint8Array,
+  options?: DecodeTaSignalOptions,
+): Result.Result<TaSignal, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const { timing, wire } = yield* decodeTaSignalWireFrame(bytes, options)
+    return yield* validateWireTaSignal(wire, timing, options)
+  })
+
+/**
+ * Synchronous universe-scoped decoder for shared TA signal topics: validates wire framing and Avro
+ * schema strictly, ignores non-Bayn symbols outside `allowedSymbols` before envelope identity checks,
+ * and validates every Bayn-universe record with the full `decodeTaSignal` contract.
+ */
+export const decodeTaSignalForUniverse = (
+  bytes: Buffer | Uint8Array,
+  options: DecodeTaSignalOptions & { readonly allowedSymbols: readonly string[] },
+): Result.Result<DecodedTaSignalOutcome, MarketFeatureFailure> =>
+  Result.gen(function* () {
+    const { timing, wire } = yield* decodeTaSignalWireFrame(bytes, options)
+    if (isStrictNonEmptyString(wire.symbol) && !options.allowedSymbols.includes(wire.symbol)) {
+      return { kind: 'ignored' as const, symbol: wire.symbol }
+    }
+    const signal = yield* validateWireTaSignal(wire, timing, options)
+    return { kind: 'accepted' as const, signal }
   })
 
 export const decodeTaSignalKafkaRecord = (

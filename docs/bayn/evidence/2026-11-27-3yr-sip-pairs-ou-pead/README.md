@@ -62,7 +62,7 @@ cmp /tmp/wave2f-score-reproduction.json "$evidence/results.json"
 ```
 
 - [Pre-registered protocol](PROTOCOL.md)
-- [Development-only freeze](freeze.json), committed at `31dd7d0c219d7a7dd37159d3ff80e39088e55542`
+- [Development-only freeze](../archived-results.md#november-27-research-files), committed at `31dd7d0c219d7a7dd37159d3ff80e39088e55542`
 - [Complete results][archived-results]: each panel's `ranges` and `metricColumns` index the result arrays; omitted
   symbol/pair entries use `leaveOutColumns`. SHA-256:
   `4cea00674f453b8620b87b562af43c0728ab647db6904745b6194fe09795e352`.

@@ -196,110 +196,135 @@ export const makeBrokerPayloadCache = (accountId: string, sourceRevision: string
       Effect.gen(function* () {
         const key = yield* Effect.fromResult(payloadKey('snapshot', hash))
         const previous = epoch === materializationEpoch && retained?.hash === hash ? retained : undefined
-        let payload = yield* cache.getVersioned(key, previous?.version)
-        if (payload._tag === 'Unchanged' && epoch !== materializationEpoch) {
-          payload = yield* cache.getVersioned(key)
-        }
-        const canRetainAtStart = epoch === materializationEpoch
-        if (payload._tag === 'Missing') {
-          if (canRetainAtStart) clear()
-          return yield* observationUnavailable('Required Valkey broker materialization is absent')
-        }
-        let reused = payload._tag === 'Unchanged'
+        const previousHistory =
+          previous?.historyCoreHash !== undefined && retainedHistory?.hash === previous.historyCoreHash
+            ? retainedHistory
+            : undefined
+
+        let reused = false
         let historyReused = false
         let format: 'inline-v1' | 'split-v2' = 'inline-v1'
-        let bytes: number
-        let transferredBytes: number
-        let value: ObservedBrokerSnapshot
+        let bytes = 0
+        let transferredBytes = 0
+        let value: ObservedBrokerSnapshot | undefined
 
-        if (payload._tag === 'Unchanged') {
-          if (previous === undefined || !canRetainAtStart)
-            return yield* observationUnavailable('Valkey reported unchanged materialization without a retained version')
-          if (previous.historyCoreHash !== undefined) {
+        if (previous !== undefined && previousHistory !== undefined) {
+          const historyKey = yield* Effect.fromResult(payloadKey('history', previousHistory.hash))
+          const unchanged = yield* cache.existsAll([key, historyKey], [previous.version, previousHistory.version])
+          if (unchanged && epoch === materializationEpoch) {
+            reused = true
+            historyReused = true
             format = 'split-v2'
-            const historyCheck = yield* readHistoryCore(previous.historyCoreHash, epoch)
-            historyReused = historyCheck.reused
-            bytes = previous.bytes
-            transferredBytes = historyCheck.transferredBytes
-            value = previous.value
-          } else {
             bytes = previous.bytes
             transferredBytes = 0
             value = previous.value
           }
-        } else {
-          if (canRetainAtStart) clear()
-          const encoded = payload.value
-          const envelopeBytes = Buffer.byteLength(encoded)
-          const large = encoded.length >= asyncMaterializationMinChars
-          const parsed = parseJsonSafely(encoded)
-          if (large) yield* yieldToEventLoop
+        }
 
-          if (parsed.ok && isBrokerSnapshotEnvelopeV2Candidate(parsed.value)) {
-            format = 'split-v2'
-            if (!isValidBrokerSnapshotEnvelopeV2(parsed.value)) {
-              return yield* observationUnavailable('Valkey broker snapshot envelope failed schema validation')
-            }
-            const envelope = parsed.value
-            const encodedDigest = large ? yield* sha256Effect(encoded) : sha256(encoded)
-            if (encodedDigest !== hash) {
-              const contentHash = large
-                ? yield* canonicalHashV1Effect(envelope)
-                : yield* Effect.fromResult(canonicalHashV1Result(envelope))
-              if (contentHash !== hash)
-                return yield* observationUnavailable('Valkey broker materialization content hash changed')
-            }
-            const historyRead = yield* readHistoryCore(envelope.snapshot.history.coreHash, epoch)
-            historyReused = historyRead.reused
-            value = yield* rehydrateObservedBrokerSnapshot(envelope, historyRead.history)
-            bytes = envelopeBytes + historyRead.history.wireBytes
-            transferredBytes = envelopeBytes + historyRead.transferredBytes
-            if (epoch === materializationEpoch && envelopeBytes <= maximumValkeyValueLength) {
-              retained = {
-                hash,
-                version: payload.version,
-                bytes,
-                value,
-                historyCoreHash: envelope.snapshot.history.coreHash,
-              }
+        if (value === undefined) {
+          const currentPrevious = epoch === materializationEpoch && retained?.hash === hash ? retained : undefined
+          let payload = yield* cache.getVersioned(key, currentPrevious?.version)
+          if (payload._tag === 'Unchanged' && epoch !== materializationEpoch) {
+            payload = yield* cache.getVersioned(key)
+          }
+          const canRetainAtStart = epoch === materializationEpoch
+          if (payload._tag === 'Missing') {
+            if (canRetainAtStart) clear()
+            return yield* observationUnavailable('Required Valkey broker materialization is absent')
+          }
+          reused = payload._tag === 'Unchanged'
+
+          if (payload._tag === 'Unchanged') {
+            if (currentPrevious === undefined || !canRetainAtStart)
+              return yield* observationUnavailable(
+                'Valkey reported unchanged materialization without a retained version',
+              )
+            if (currentPrevious.historyCoreHash !== undefined) {
+              format = 'split-v2'
+              const historyCheck = yield* readHistoryCore(currentPrevious.historyCoreHash, epoch)
+              historyReused = historyCheck.reused
+              bytes = currentPrevious.bytes
+              transferredBytes = historyCheck.transferredBytes
+              value = currentPrevious.value
+            } else {
+              bytes = currentPrevious.bytes
+              transferredBytes = 0
+              value = currentPrevious.value
             }
           } else {
-            const fastValid = !parsed.ok
-              ? false
-              : large
-                ? yield* isValidObservedBrokerSnapshotEffect(parsed.value)
-                : isValidObservedBrokerSnapshot(parsed.value)
-            if (parsed.ok && fastValid) {
-              value = parsed.value as ObservedBrokerSnapshot
-            } else {
-              const decoded = decode(encoded)
-              if (Result.isFailure(decoded)) return yield* decoded.failure
-              value = decoded.success
-            }
+            if (canRetainAtStart) clear()
+            const encoded = payload.value
+            const envelopeBytes = Buffer.byteLength(encoded)
+            const large = encoded.length >= asyncMaterializationMinChars
+            const parsed = parseJsonSafely(encoded)
             if (large) yield* yieldToEventLoop
-            const encodedDigest = large ? yield* sha256Effect(encoded) : sha256(encoded)
-            if (encodedDigest !== hash) {
-              const contentHash = large
-                ? yield* canonicalHashV1Effect(value)
-                : yield* Effect.fromResult(canonicalHashV1Result(value))
-              if (contentHash !== hash)
-                return yield* observationUnavailable('Valkey broker materialization content hash changed')
-            }
-            bytes = envelopeBytes
-            transferredBytes = envelopeBytes
-            if (epoch === materializationEpoch && bytes <= maximumValkeyValueLength) {
-              if (large) {
-                yield* yieldToEventLoop
-                yield* freezeVerifiedBrokerObservationEffect(value)
+
+            if (parsed.ok && isBrokerSnapshotEnvelopeV2Candidate(parsed.value)) {
+              format = 'split-v2'
+              if (!isValidBrokerSnapshotEnvelopeV2(parsed.value)) {
+                return yield* observationUnavailable('Valkey broker snapshot envelope failed schema validation')
+              }
+              const envelope = parsed.value
+              const encodedDigest = large ? yield* sha256Effect(encoded) : sha256(encoded)
+              if (encodedDigest !== hash) {
+                const contentHash = large
+                  ? yield* canonicalHashV1Effect(envelope)
+                  : yield* Effect.fromResult(canonicalHashV1Result(envelope))
+                if (contentHash !== hash)
+                  return yield* observationUnavailable('Valkey broker materialization content hash changed')
+              }
+              const historyRead = yield* readHistoryCore(envelope.snapshot.history.coreHash, epoch)
+              historyReused = historyRead.reused
+              value = yield* rehydrateObservedBrokerSnapshot(envelope, historyRead.history)
+              bytes = envelopeBytes + historyRead.history.wireBytes
+              transferredBytes = envelopeBytes + historyRead.transferredBytes
+              if (epoch === materializationEpoch && envelopeBytes <= maximumValkeyValueLength) {
+                retained = {
+                  hash,
+                  version: payload.version,
+                  bytes,
+                  value,
+                  historyCoreHash: envelope.snapshot.history.coreHash,
+                }
+              }
+            } else {
+              const fastValid = !parsed.ok
+                ? false
+                : large
+                  ? yield* isValidObservedBrokerSnapshotEffect(parsed.value)
+                  : isValidObservedBrokerSnapshot(parsed.value)
+              if (parsed.ok && fastValid) {
+                value = parsed.value as ObservedBrokerSnapshot
               } else {
-                freezeVerifiedBrokerObservation(value)
+                const decoded = decode(encoded)
+                if (Result.isFailure(decoded)) return yield* decoded.failure
+                value = decoded.success
               }
-              if (epoch === materializationEpoch) {
-                retained = { hash, version: payload.version, bytes, value }
+              if (large) yield* yieldToEventLoop
+              const encodedDigest = large ? yield* sha256Effect(encoded) : sha256(encoded)
+              if (encodedDigest !== hash) {
+                const contentHash = large
+                  ? yield* canonicalHashV1Effect(value)
+                  : yield* Effect.fromResult(canonicalHashV1Result(value))
+                if (contentHash !== hash)
+                  return yield* observationUnavailable('Valkey broker materialization content hash changed')
+              }
+              bytes = envelopeBytes
+              transferredBytes = envelopeBytes
+              if (epoch === materializationEpoch && bytes <= maximumValkeyValueLength) {
+                if (large) {
+                  yield* yieldToEventLoop
+                  yield* freezeVerifiedBrokerObservationEffect(value)
+                } else {
+                  freezeVerifiedBrokerObservation(value)
+                }
+                if (epoch === materializationEpoch) {
+                  retained = { hash, version: payload.version, bytes, value }
+                }
               }
             }
+            reused = false
           }
-          reused = false
         }
         yield* Metric.update(
           materializationBytes.pipe(Metric.withAttributes({ namespace: 'bayn', kind: 'snapshot' })),
@@ -328,8 +353,9 @@ export const makeBrokerPayloadCache = (accountId: string, sourceRevision: string
     currentEpoch: () => materializationEpoch,
     advanceAndClear: () => {
       // A read that started before invalidation cannot repopulate any slot.
+      // Content-addressed retainedHistory stays warm across invalidate(): it is keyed
+      // by immutable coreHash and still verified via Valkey tracking + EXISTS.
       materializationEpoch++
-      retainedHistory = undefined
       snapshotPayload.clear()
       statePayload.clear()
     },

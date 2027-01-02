@@ -81,6 +81,8 @@ export const buildReconciliationPass = (
         asOf: snapshot.reconciledAt,
         asOfInclusive: true,
       })
+  const orders = persisted.brokerOrders ?? snapshot.orders
+  // Validate cumulative fills against the full cut before publishing the compact decision state.
   const sessionStoppedSides = deriveSessionStoppedSides({
     orders: snapshot.orders,
     fills: Result.isSuccess(extracted) ? extracted.success.sessionFills : snapshot.fills,
@@ -113,11 +115,12 @@ export const buildReconciliationPass = (
       account: snapshot.account,
       positions: snapshot.positions,
       positionsObservedAt: snapshot.positionsObservedAt,
-      orders: snapshot.orders,
+      orders,
       ordersObservedAt: snapshot.ordersObservedAt,
+      ...(persisted.settledOrderTail === undefined ? {} : { settledOrderTail: persisted.settledOrderTail }),
       accountingHash: persisted.accountingHash,
       reconciliation: persisted.reconciliation,
-      unknownOrderCount: snapshot.orders.filter((order) => order.intentId === undefined).length,
+      unknownOrderCount: orders.filter((order) => order.intentId === undefined).length,
     },
     riskContext: persisted.riskContext,
     protectionGroups,
@@ -159,6 +162,9 @@ const writeReconciliation = (
     const orders = normalized.orderEvents
       .map((event) => event.order)
       .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId))
+    const orderOccurredAtById = new Map(
+      normalized.orderEvents.map((event) => [event.order.brokerOrderId, event.occurredAt] as const),
+    )
     const fills = normalized.fillEvents.map((event) => event.fill)
     const { snapshot, persisted } = yield* store.reconciliation.reconcile(
       normalized.account.accountId,
@@ -170,6 +176,7 @@ const writeReconciliation = (
           positions,
           positionsObservedAt: normalized.positions.observedAt,
           orders,
+          orderOccurredAtById,
           ordersObservedAt,
           fills,
           fees: normalized.fees,

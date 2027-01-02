@@ -74,6 +74,7 @@ const deriveReconciledHash = (facts: RiskFacts): Result.Result<string, RiskEvalu
       positionsObservedAt: facts.state.positionsObservedAt,
       orders: facts.state.orders,
       ordersObservedAt: facts.state.ordersObservedAt,
+      ...(facts.state.settledOrderTail === undefined ? {} : { settledOrderTail: facts.state.settledOrderTail }),
       accountingHash: facts.state.accountingHash,
     }),
     Result.mapError((cause) =>
@@ -120,6 +121,7 @@ const deriveRiskBindingHashes = (facts: RiskFacts): Result.Result<RiskBindingHas
     ordersHash: riskEvidenceHash(facts, {
       items: facts.state.orders,
       observedAt: facts.state.ordersObservedAt,
+      ...(facts.state.settledOrderTail === undefined ? {} : { settledOrderTail: facts.state.settledOrderTail }),
       unknownMutationCount: facts.state.unknownMutationCount,
       ...(facts.state.protectionClose === undefined ? {} : { protectionClose: facts.state.protectionClose }),
       ...(facts.state.closeOnly === true

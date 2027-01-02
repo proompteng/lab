@@ -3,6 +3,7 @@ import { equityShortAccountingSchemaVersion } from '../../accounting/schema'
 import { Context, Data, Effect, Layer, pipe, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 import { databaseUtcInstant } from '../../db/clock'
+import { createBoundedLruMap } from '../../lru'
 
 import {
   type CycleEconomicsObservation,
@@ -491,9 +492,64 @@ interface CycleConcurrency {
   readonly maximumCycles: number
 }
 
+const MAX_HISTORY_CACHE_ENTRIES = 32
+
+interface CachedObservabilityHistory {
+  readonly accountId: string
+  readonly fp: string
+  readonly transactionCount: number
+  readonly receiptCount: number
+  readonly realizedCloseCount: number
+  readonly unreceiptedTransactionCount: number
+  readonly grossRealizedPnlMicros: string
+  readonly feeMicros: string
+  readonly netRealizedPnlMicros: string
+  readonly fillCount: number
+  readonly unaccountedFillCount: number
+  readonly mutationEventCount: number
+  readonly mutationRecoveryFoundCount: number
+  readonly latestMutationAtText: string | null
+}
+
+const InternalHistoryMetaSchema = Schema.Struct({
+  _history_fp: Schema.NullOr(StrictNonEmptyStringSchema),
+  _history_hit: Schema.Boolean,
+  _history_fee_micros: SignedMicrosSchema,
+  _history_net_realized_pnl_micros: SignedMicrosSchema,
+  _history_latest_mutation_at: Schema.NullOr(StrictNonEmptyStringSchema),
+})
+const decodeInternalHistoryMeta = Schema.decodeUnknownResult(InternalHistoryMetaSchema, strictParseOptions)
+
+const extractPublicRowsAndHistoryMeta = (rows: readonly Record<string, unknown>[]) => {
+  let rawHistoryMeta: Record<string, unknown> | undefined
+  const publicRows = rows.map((row, index) => {
+    const {
+      _history_fp,
+      _history_hit,
+      _history_fee_micros,
+      _history_net_realized_pnl_micros,
+      _history_latest_mutation_at,
+      ...publicRow
+    } = row
+    if (index === 0) {
+      rawHistoryMeta = {
+        _history_fp,
+        _history_hit,
+        _history_fee_micros,
+        _history_net_realized_pnl_micros,
+        _history_latest_mutation_at,
+      }
+    }
+    return publicRow
+  })
+  return { publicRows, rawHistoryMeta }
+}
+
 const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
+    const historyByAccount = createBoundedLruMap<string, CachedObservabilityHistory>(MAX_HISTORY_CACHE_ENTRIES)
+    const accountHintByRunId = createBoundedLruMap<string, string>(MAX_HISTORY_CACHE_ENTRIES)
 
     const read = (
       qualificationRunId: string,
@@ -509,8 +565,24 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               Effect.mapError((cause) => readError('decode', 'invalid cycle observability account identity', cause)),
             ),
       ]).pipe(
-        Effect.flatMap(([runId, expectedAccountId]) =>
-          sql<Record<string, unknown>>`
+        Effect.flatMap(([runId, expectedAccountId]) => {
+          const candidateAccountId = expectedAccountId ?? accountHintByRunId.get(runId)
+          const cached = candidateAccountId === undefined ? undefined : historyByAccount.get(candidateAccountId)
+          const cachedAccountId = cached?.accountId ?? null
+          const cachedFp = cached?.fp ?? null
+          const cachedTransactionCount = cached?.transactionCount ?? null
+          const cachedReceiptCount = cached?.receiptCount ?? null
+          const cachedRealizedCloseCount = cached?.realizedCloseCount ?? null
+          const cachedUnreceiptedTransactionCount = cached?.unreceiptedTransactionCount ?? null
+          const cachedGrossRealizedPnlMicros = cached?.grossRealizedPnlMicros ?? null
+          const cachedFeeMicros = cached?.feeMicros ?? null
+          const cachedNetRealizedPnlMicros = cached?.netRealizedPnlMicros ?? null
+          const cachedFillCount = cached?.fillCount ?? null
+          const cachedUnaccountedFillCount = cached?.unaccountedFillCount ?? null
+          const cachedMutationEventCount = cached?.mutationEventCount ?? null
+          const cachedMutationRecoveryFoundCount = cached?.mutationRecoveryFoundCount ?? null
+          const cachedLatestMutationAtText = cached?.latestMutationAtText ?? null
+          return sql<Record<string, unknown>>`
           WITH unfinished_cycles AS (
             SELECT *
             FROM autonomous_cycles
@@ -556,7 +628,7 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             LIMIT 1
           ),
           observed_decision_row AS (
-            SELECT decision.cycle_id, decision.created_at, decision.document
+            SELECT decision.cycle_id, decision.created_at, cycle_decision_document(decision.document) AS document
             FROM autonomous_cycle_shadow_decisions AS decision
             JOIN observed_cycle AS cycle ON cycle.cycle_id = decision.cycle_id
             WHERE NOT EXISTS (SELECT 1 FROM observed_decision_meta)
@@ -793,10 +865,85 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             FROM positions AS position
             JOIN latest_position_snapshot AS snapshot ON snapshot.snapshot_id = position.snapshot_id
           ),
+          history_cache_eligible AS MATERIALIZED (
+            SELECT (
+              (SELECT account_id FROM selected_account) IS NOT NULL
+              AND current_setting('session_replication_role') = 'origin'
+              AND to_regclass('public.reconciliation_account_revisions') IS NOT NULL
+              AND to_regclass('pg_temp.accounting_transactions') IS NULL
+              AND to_regclass('pg_temp.accounting_receipts') IS NULL
+              AND to_regclass('pg_temp.fills') IS NULL
+              AND to_regclass('pg_temp.intents') IS NULL
+              AND to_regclass('pg_temp.mutation_events') IS NULL
+            ) AS eligible
+          ),
+          history_cache_sources AS (
+            SELECT
+              tracked.table_name,
+              string_agg(t.tgrelid::text || ':' || t.oid::text || ':' || t.xmin::text || ':' || t.ctid::text, ',' ORDER BY t.oid) AS stamp
+            FROM (
+              VALUES
+                ('accounting_transactions', to_regclass('public.accounting_transactions')),
+                ('accounting_receipts', to_regclass('public.accounting_receipts')),
+                ('fills', to_regclass('public.fills')),
+                ('intents', to_regclass('public.intents')),
+                ('mutation_events', to_regclass('public.mutation_events'))
+            ) AS tracked(table_name, relid)
+            JOIN pg_catalog.pg_trigger AS t
+              ON t.tgrelid = tracked.relid
+            WHERE (SELECT eligible FROM history_cache_eligible)
+              AND t.tgname IN (
+                'reconciliation_rev_insert',
+                'reconciliation_rev_delete',
+                'reconciliation_rev_update',
+                'reconciliation_rev_truncate'
+              )
+              AND t.tgenabled IN ('O', 'A')
+            GROUP BY tracked.table_name
+            HAVING count(*) = 4
+          ),
+          history_cache_revisions AS (
+            SELECT
+              count(*) AS tracked_table_count,
+              string_agg(
+                s.table_name || '=' || s.stamp || ':' || COALESCE(a.revision, 0)::text || ':' || COALESCE(g.revision, 0)::text,
+                '|'
+                ORDER BY s.table_name
+              ) AS composite_fp
+            FROM history_cache_sources AS s
+            LEFT JOIN public.reconciliation_account_revisions AS a
+              ON a.table_name = s.table_name
+              AND a.account_id = (SELECT account_id FROM selected_account)
+            LEFT JOIN public.reconciliation_account_revisions AS g
+              ON g.table_name = s.table_name
+              AND g.account_id = ''
+          ),
+          history_cache_status AS MATERIALIZED (
+            SELECT
+              fp.history_fp,
+              coalesce(
+                fp.history_fp IS NOT NULL
+                AND ${cachedFp}::text IS NOT NULL
+                AND fp.history_fp = ${cachedFp}::text
+                AND (SELECT account_id FROM selected_account) = ${cachedAccountId}::text,
+                false
+              ) AS hit
+            FROM (
+              SELECT
+                CASE
+                  WHEN (SELECT eligible FROM history_cache_eligible)
+                    AND rev.tracked_table_count = 5
+                  THEN rev.composite_fp
+                  ELSE NULL::text
+                END AS history_fp
+              FROM history_cache_revisions AS rev
+            ) AS fp
+          ),
           selected_fills AS (
             SELECT fill.event_id
             FROM fills AS fill
-            WHERE fill.account_id = (SELECT account_id FROM selected_account)
+            WHERE NOT (SELECT hit FROM history_cache_status)
+              AND fill.account_id = (SELECT account_id FROM selected_account)
           ),
           selected_accounting_transactions AS (
             SELECT
@@ -807,30 +954,52 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               transaction.realized_pnl_micros,
               transaction.fee_micros
             FROM accounting_transactions AS transaction
-            WHERE transaction.account_id = (SELECT account_id FROM selected_account)
+            WHERE NOT (SELECT hit FROM history_cache_status)
+              AND transaction.account_id = (SELECT account_id FROM selected_account)
           ),
-          accounting_summary AS (
+          accounting_summary AS MATERIALIZED (
             SELECT
-              count(*)::integer AS transaction_count,
-              count(receipt.receipt_id)::integer AS receipt_count,
-              count(*) FILTER (
-                WHERE transaction.side = CASE WHEN transaction.schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
-              )::integer AS realized_close_count,
-              count(*) FILTER (WHERE receipt.receipt_id IS NULL)::integer AS unreceipted_transaction_count,
-              coalesce(sum(transaction.realized_pnl_micros), 0) AS gross_realized_pnl_micros,
-              coalesce(sum(transaction.fee_micros), 0) AS fee_micros,
-              coalesce(sum(transaction.realized_pnl_micros - transaction.fee_micros), 0) AS net_realized_pnl_micros
-            FROM selected_accounting_transactions AS transaction
-            LEFT JOIN accounting_receipts AS receipt
-              ON receipt.broker_event_id = transaction.broker_event_id
+              ${cachedTransactionCount}::integer AS transaction_count,
+              ${cachedReceiptCount}::integer AS receipt_count,
+              ${cachedRealizedCloseCount}::integer AS realized_close_count,
+              ${cachedUnreceiptedTransactionCount}::integer AS unreceipted_transaction_count,
+              ${cachedGrossRealizedPnlMicros}::numeric AS gross_realized_pnl_micros,
+              ${cachedFeeMicros}::numeric AS fee_micros,
+              ${cachedNetRealizedPnlMicros}::numeric AS net_realized_pnl_micros
+            WHERE (SELECT hit FROM history_cache_status)
+            UNION ALL
+            SELECT * FROM (
+              SELECT
+                count(*)::integer AS transaction_count,
+                count(receipt.receipt_id)::integer AS receipt_count,
+                count(*) FILTER (
+                  WHERE transaction.side = CASE WHEN transaction.schema_version = ${equityShortAccountingSchemaVersion} THEN 'BUY' ELSE 'SELL' END
+                )::integer AS realized_close_count,
+                count(*) FILTER (WHERE receipt.receipt_id IS NULL)::integer AS unreceipted_transaction_count,
+                coalesce(sum(transaction.realized_pnl_micros), 0) AS gross_realized_pnl_micros,
+                coalesce(sum(transaction.fee_micros), 0) AS fee_micros,
+                coalesce(sum(transaction.realized_pnl_micros - transaction.fee_micros), 0) AS net_realized_pnl_micros
+              FROM selected_accounting_transactions AS transaction
+              LEFT JOIN accounting_receipts AS receipt
+                ON receipt.broker_event_id = transaction.broker_event_id
+            ) AS live
+            WHERE NOT (SELECT hit FROM history_cache_status)
           ),
-          fill_summary AS (
+          fill_summary AS MATERIALIZED (
             SELECT
-              count(*)::integer AS fill_count,
-              count(*) FILTER (WHERE transaction.transaction_id IS NULL)::integer AS unaccounted_fill_count
-            FROM selected_fills AS fill
-            LEFT JOIN selected_accounting_transactions AS transaction
-              ON transaction.broker_event_id = fill.event_id
+              ${cachedFillCount}::integer AS fill_count,
+              ${cachedUnaccountedFillCount}::integer AS unaccounted_fill_count
+            WHERE (SELECT hit FROM history_cache_status)
+            UNION ALL
+            SELECT * FROM (
+              SELECT
+                count(*)::integer AS fill_count,
+                count(*) FILTER (WHERE transaction.transaction_id IS NULL)::integer AS unaccounted_fill_count
+              FROM selected_fills AS fill
+              LEFT JOIN selected_accounting_transactions AS transaction
+                ON transaction.broker_event_id = fill.event_id
+            ) AS live
+            WHERE NOT (SELECT hit FROM history_cache_status)
           ),
           selected_broker_fee_cash AS (
             SELECT coalesce(sum(fee.cash_delta_micros), 0) AS net_amount_micros,
@@ -867,14 +1036,23 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
               count(*) FILTER (WHERE state = 'ACKNOWLEDGED')::integer AS acknowledged_intent_count
             FROM non_terminal_intents
           ),
-          account_mutation_summary AS (
+          account_mutation_summary AS MATERIALIZED (
             SELECT
-              count(*)::integer AS event_count,
-              count(*) FILTER (WHERE events.event_type = 'RECOVERY_FOUND')::integer AS recovery_found_count,
-              max(events.occurred_at) AS latest_occurred_at
-            FROM mutation_events AS events
-            JOIN intents AS intents ON intents.intent_id = events.intent_id
-            WHERE intents.account_id = (SELECT account_id FROM selected_account)
+              ${cachedMutationEventCount}::integer AS event_count,
+              ${cachedMutationRecoveryFoundCount}::integer AS recovery_found_count,
+              ${cachedLatestMutationAtText}::timestamptz AS latest_occurred_at
+            WHERE (SELECT hit FROM history_cache_status)
+            UNION ALL
+            SELECT * FROM (
+              SELECT
+                count(*)::integer AS event_count,
+                count(*) FILTER (WHERE events.event_type = 'RECOVERY_FOUND')::integer AS recovery_found_count,
+                max(events.occurred_at) AS latest_occurred_at
+              FROM mutation_events AS events
+              JOIN intents AS intents ON intents.intent_id = events.intent_id
+              WHERE intents.account_id = (SELECT account_id FROM selected_account)
+            ) AS live
+            WHERE NOT (SELECT hit FROM history_cache_status)
           ),
           nonterminal_mutation_events AS (
             SELECT
@@ -1210,7 +1388,13 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
             (SELECT (document -> 'reconciliationProof' ->> 'accountingReceiptsExact')::boolean FROM latest_performance_receipt)
               AS performance_accounting_receipts_exact,
             (SELECT (document -> 'reconciliationProof' ->> 'ledgerExact')::boolean FROM latest_performance_receipt)
-              AS performance_ledger_exact
+              AS performance_ledger_exact,
+            (SELECT history_fp FROM history_cache_status) AS _history_fp,
+            (SELECT hit FROM history_cache_status) AS _history_hit,
+            (SELECT fee_micros FROM accounting_summary)::text AS _history_fee_micros,
+            (SELECT net_realized_pnl_micros FROM accounting_summary)::text AS _history_net_realized_pnl_micros,
+            to_char((SELECT latest_occurred_at FROM account_mutation_summary) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+              AS _history_latest_mutation_at
           FROM (VALUES (true)) AS singleton(seed)
           LEFT JOIN current_cycle AS current ON true
           LEFT JOIN last_cycle AS last ON true
@@ -1224,14 +1408,47 @@ const makeCycleObservability = (concurrency: CycleConcurrency | null) =>
                 ? readError('query', 'autonomous cycle observability query failed', cause)
                 : readError('query', 'autonomous cycle observability failed unexpectedly', cause),
             ),
-          ),
-        ),
-        Effect.flatMap((rows) =>
-          Effect.fromResult(decodeCycleObservabilityProjectionRows(rows)).pipe(
-            Effect.mapError((cause) => readError('decode', 'autonomous cycle observability decoding failed', cause)),
-          ),
-        ),
-        Effect.flatMap(([row]) => Effect.fromResult(projectCycleObservabilityRow(row))),
+            Effect.flatMap((rawRows) => {
+              const { publicRows, rawHistoryMeta } = extractPublicRowsAndHistoryMeta(rawRows)
+              return Effect.fromResult(decodeCycleObservabilityProjectionRows(publicRows)).pipe(
+                Effect.mapError((cause) =>
+                  readError('decode', 'autonomous cycle observability decoding failed', cause),
+                ),
+                Effect.flatMap(([row]) =>
+                  Effect.fromResult(projectCycleObservabilityRow(row)).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (row.selected_account_id === null) return
+                        accountHintByRunId.set(runId, row.selected_account_id)
+                        if (rawHistoryMeta === undefined) return
+                        const decodedMeta = decodeInternalHistoryMeta(rawHistoryMeta)
+                        if (Result.isFailure(decodedMeta)) return
+                        const meta = decodedMeta.success
+                        if (meta._history_hit || meta._history_fp === null) return
+                        historyByAccount.set(row.selected_account_id, {
+                          accountId: row.selected_account_id,
+                          fp: meta._history_fp,
+                          transactionCount: row.accounting_transaction_count,
+                          receiptCount: row.accounting_receipt_count,
+                          realizedCloseCount: row.accounting_realized_close_count,
+                          unreceiptedTransactionCount: row.unreceipted_transaction_count,
+                          grossRealizedPnlMicros: row.accounting_gross_realized_pnl_micros,
+                          feeMicros: meta._history_fee_micros,
+                          netRealizedPnlMicros: meta._history_net_realized_pnl_micros,
+                          fillCount: row.accounting_fill_count,
+                          unaccountedFillCount: row.unaccounted_fill_count,
+                          mutationEventCount: row.mutation_event_count,
+                          mutationRecoveryFoundCount: row.mutation_recovery_found_count,
+                          latestMutationAtText: meta._history_latest_mutation_at,
+                        })
+                      }),
+                    ),
+                  ),
+                ),
+              )
+            }),
+          )
+        }),
       )
 
     return { read } satisfies CycleObservabilityShape

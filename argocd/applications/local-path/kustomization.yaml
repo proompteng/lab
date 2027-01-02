@@ -5,7 +5,6 @@ kind: Kustomization
 resources:
   - github.com/rancher/local-path-provisioner/deploy?ref=v0.0.39
   - storageclass-ci-amd64.yaml
-  - storageclass-bayn-wal.yaml
   - compute-local-admission.yaml
   - bayn-ledger-retention.yaml
   - bayn-operator-scratch.yaml

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { gzipSync } from 'node:zlib'
+import { constants as zlibConstants, gzipSync, zstdCompressSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { Clock, Deferred, Effect, Fiber, FileSystem, Result } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -1252,6 +1252,127 @@ test('equal-time quotes crossing stream chunks retain exact offsets and wait for
       yield* source.advanceTo(quote.availableAtMs + 1, (work) => work)
       yield* source.finish
       expect(observed).toEqual(events.map((event) => event.record.offset))
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('ndjson-zstd original capture replays multi-frame bayn.original-market-arrival.v3 records and rejects wrong codec or tampered payload', async () => {
+  const data = fixture()
+  const consumerEpoch = 'SYNTHETIC-zstd-v3-original-source'
+  const captureId = sha256(consumerEpoch)
+  let projection = emptyStreamingProjection(consumerEpoch)
+  const v3Events = data.events.map((arrival, index) => {
+    const before = projection
+    projection = incorporateMarketRecord(
+      projection,
+      arrival.record,
+      data.manifest.marketSources[0],
+      arrival.availableAtMs,
+    )
+    const raw = Buffer.from(arrival.record.value, 'utf8')
+    return {
+      schemaVersion: 'bayn.original-market-arrival.v3' as const,
+      availableAtMs: arrival.availableAtMs,
+      record: {
+        topic: arrival.record.topic,
+        partition: arrival.record.partition,
+        offset: arrival.record.offset,
+      },
+      originalTransport: captureKafkaTransport(undefined),
+      rawEncoding: 'utf8' as const,
+      rawValue: arrival.record.value,
+      receipt: {
+        captureId,
+        consumerEpoch,
+        sequence: index + 1,
+        consumerSequence: index + 1,
+        projectionSequence: projection.sequence,
+        disposition: kafkaCaptureDisposition(before, projection),
+        tombstone: false,
+        rawValueSha256: sha256(raw),
+        rawByteLength: raw.byteLength,
+      },
+    }
+  })
+
+  const split = Math.ceil(v3Events.length / 2)
+  const frame1 = zstdCompressSync(
+    `${v3Events
+      .slice(0, split)
+      .map((record) => JSON.stringify(record))
+      .join('\n')}\n`,
+    { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } },
+  )
+  const frame2 = zstdCompressSync(
+    `${v3Events
+      .slice(split)
+      .map((record) => JSON.stringify(record))
+      .join('\n')}\n`,
+    { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } },
+  )
+  const zstdBytes = Buffer.concat([frame1, frame2])
+  const manifest = {
+    ...data.manifest,
+    encoding: 'ndjson-zstd' as const,
+    transport: 'original-capture' as const,
+    dataSha256: sha256(zstdBytes),
+    recordCount: v3Events.length,
+    nativeVisiblePartitions: data.manifest.positions.map(({ topic, partition }) => ({ topic, partition })),
+    deliveryModel: {
+      schemaVersion: 'bayn.original-capture-arrivals.v1' as const,
+      description: 'Synthetic multi-frame zstd v3 original source',
+      tieBreak: 'availability-receipt-sequence' as const,
+      captureId,
+      consumerEpoch,
+      exportManifestHash: '4'.repeat(64),
+      intervalReceiptHash: '5'.repeat(64),
+      finalConsumerSequence: v3Events.length,
+    },
+  }
+  const makeReceipt = (sourceManifest: typeof manifest) => {
+    const text = JSON.stringify({
+      schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+      recordedAt: new Date(sourceManifest.coverageEndMs + 1).toISOString(),
+      origin: sourceManifest.origin,
+      coverageStartMs: sourceManifest.coverageStartMs,
+      coverageEndMs: sourceManifest.coverageEndMs,
+      marketSources: sourceManifest.marketSources,
+      positions: sourceManifest.positions,
+      nativeVisiblePartitions: sourceManifest.nativeVisiblePartitions,
+      deliveryModel: sourceManifest.deliveryModel,
+      sourceDataSha256: sourceManifest.dataSha256,
+    })
+    return Result.getOrThrow(validateBacktestSourceReceipt(text, sha256(text)))
+  }
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const dir = yield* fs.makeTempDirectoryScoped()
+      const zstPath = `${dir}/arrivals.ndjson.zst`
+      yield* fs.writeFile(zstPath, zstdBytes)
+
+      const source = yield* openBacktestSource(zstPath, manifest, data.input.source.runId, makeReceipt(manifest))
+      yield* source.finish
+      expect((yield* source.cursor).processedRecords).toBe(v3Events.length)
+      expect((yield* source.cursor).projection.sequence).toBe(projection.sequence)
+
+      // Gzip bytes with encoding='ndjson-zstd' must fail closed.
+      const gzBytes = gzipSync(`${v3Events.map((record) => JSON.stringify(record)).join('\n')}\n`)
+      const gzPath = `${dir}/wrong-codec.ndjson.zst`
+      yield* fs.writeFile(gzPath, gzBytes)
+      const wrongCodecManifest = { ...manifest, dataSha256: sha256(gzBytes) }
+      const wrongCodecOutcome = yield* Effect.exit(
+        openBacktestSource(gzPath, wrongCodecManifest, data.input.source.runId, makeReceipt(wrongCodecManifest)),
+      )
+      expect(wrongCodecOutcome._tag).toBe('Failure')
+
+      // Zstd bytes with encoding='ndjson-gzip' must also fail closed.
+      const swappedManifest = { ...manifest, encoding: 'ndjson-gzip' as const }
+      const swappedOutcome = yield* Effect.exit(
+        openBacktestSource(zstPath, swappedManifest, data.input.source.runId, makeReceipt(manifest)),
+      )
+      expect(swappedOutcome._tag).toBe('Failure')
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })

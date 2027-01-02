@@ -485,10 +485,15 @@ describeJevBatchPostgres((postgres) => {
             observedAt: timestamp,
             manifest: { ...fixture.observation.payload.manifest, observedAt: timestamp },
           }
-          yield* sql`
+          const conflict = yield* sql`
             INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
             VALUES (${String(index + 1).repeat(64)}, ${plan.cycleId}, ${plan.observedAt}::timestamptz, ${sql.json(payload)})
-          `
+          `.pipe(Effect.result)
+          expect(Result.isFailure(conflict)).toBe(true)
+          // A different spelling of the observation clock is still irrelevant with a valid snapshot.
+          yield* sql`INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
+            VALUES (${String(index + 1).repeat(64)}, ${plan.cycleId}, ${plan.observedAt}::timestamptz,
+              ${sql.json({ ...payload, manifest: fixture.observation.payload.manifest })})`
         }
         yield* sql`ANALYZE intraday_candidate_observations`
         expect((yield* batches.finish(plan.batchId)).result).toBeNull()

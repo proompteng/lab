@@ -172,6 +172,8 @@ const exit = await Effect.runPromiseExit(
               }),
           })
         },
+        undefined,
+        { windows: [{ startMs: Date.now(), untilMs: Date.now() + 120_000 }] },
       )
       yield* Effect.promise(() => (mode === 'invalidate' ? transportClosed.promise : done.promise))
       if (mode === 'interrupt') yield* Effect.never

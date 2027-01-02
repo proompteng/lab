@@ -8,6 +8,7 @@ import {
   Effect,
   Exit,
   Layer,
+  Logger,
   ManagedRuntime,
   Metric,
   Option,
@@ -15,7 +16,7 @@ import {
   Scope,
   ScopedRef,
   Semaphore,
-  type Tracer,
+  Tracer,
 } from 'effect'
 
 import type { ApplicationPlan } from '../app'
@@ -43,6 +44,7 @@ import {
 import { advanceExecutionOnce, TransientExecutionFailure, type AdvanceExecutionCommand } from '../execution/advance'
 import {
   decodeExecutionAdvanceStepResult,
+  summarizeExecutionAdvanceObservation,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerState,
 } from '../execution/controller'
@@ -51,7 +53,6 @@ import { type RecoveryFirstCycleAdvance, type RecoveryFirstRuntime } from '../ob
 import { currentOpenTelemetryLogAnnotations, currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
 import type { NativeExecutionRuntime, ExecutionControllerConfig } from '../restate/restate-execution-controller'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
-import { makeConfiguredTelemetryRuntimeLayer } from '../telemetry'
 import { makeExecutionCycleDriver } from './autonomous-runtime'
 import { nativeActivationPreflight } from './native-activation-preflight'
 import { previousConfiguredController, selectConfiguredBrokerAccount } from '../db/execution-store/observe-authority'
@@ -65,7 +66,7 @@ import {
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import { kafkaHandoffReadiness, KafkaHandoffReadiness } from '../market-data/streaming/bootstrap'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
-import { awaitJevInferenceDispatch } from '../db/jev-inference-work-postgres'
+import { awaitJevInferenceDispatch, type JevInferenceDispatchListener } from '../db/jev-inference-work-postgres'
 import { IntradayMarketData } from '../market-data/intraday/model'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
 
@@ -147,7 +148,7 @@ const executeNativeJevInference = (jobId: string, controller: JevInferenceContro
 export const makeNativeEntryInferenceRuntime = (
   runtime: Pick<
     ManagedRuntime.ManagedRuntime<
-      Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient,
+      Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient | JevInferenceDispatchListener,
       unknown
     >,
     'runPromise'
@@ -159,7 +160,14 @@ export const makeNativeEntryInferenceRuntime = (
     controllerKey,
     epoch,
   })
-  const run = <A, E, R extends Effect.Services<ReturnType<typeof executeNativeJevInference>> | PgClient.PgClient>(
+  const run = <
+    A,
+    E,
+    R extends
+      | Effect.Services<ReturnType<typeof executeNativeJevInference>>
+      | PgClient.PgClient
+      | JevInferenceDispatchListener,
+  >(
     effect: Effect.Effect<A, E, R>,
     signal: AbortSignal,
   ) => {
@@ -435,7 +443,9 @@ const replayProjectedAdvance = (
   return Result.mapError(
     decodeExecutionAdvanceStepResult({
       completedAt: status.completedAt,
-      ...(status.lastPass === undefined ? {} : { observation: status.lastPass }),
+      ...(status.lastPass === undefined
+        ? {}
+        : { observationSummary: summarizeExecutionAdvanceObservation(status.lastPass) }),
       outcome: {
         _tag: status.lastOutcome,
         receiptHash: status.lastReceiptHash,
@@ -500,7 +510,7 @@ const advanceAndProject = (
       'step',
       ({ completedAt, outcome }): ExecutionAdvanceStepResult => ({
         completedAt,
-        observation: outcome.observation,
+        observationSummary: summarizeExecutionAdvanceObservation(outcome.observation),
         outcome: {
           _tag: controllerOutcome(outcome._tag),
           receiptHash: outcome.receiptHash,
@@ -766,15 +776,18 @@ export const acquireNativeExecutionRuntime = (
 ): Effect.Effect<NativeExecutionRuntimeResource, NativeExecutionRuntimeError, Scope.Scope> =>
   Effect.gen(function* () {
     const config = yield* Effect.fromResult(executionControllerConfig(plan))
-    const metricIdentity = Layer.mergeAll(
+    const telemetry = Layer.mergeAll(
       Layer.succeed(Metric.CurrentMetricAttributes, yield* Metric.CurrentMetricAttributes),
       Layer.succeed(Metric.MetricRegistry, yield* Metric.MetricRegistry),
+      Layer.succeed(Logger.CurrentLoggers, yield* Logger.CurrentLoggers),
+      Layer.succeed(Tracer.Tracer, yield* Tracer.Tracer),
+      Layer.succeed(Clock.Clock, yield* Clock.Clock),
     )
     const { layer: prewarmedProjection, market } = yield* prewarmNativeMarketProjection(
       WorkerMarketProjectionLive(plan),
     )
     const projectionManaged = yield* ownManagedRuntime(
-      ManagedRuntime.make(ExecutionControllerStatusResourceLive(plan.config).pipe(Layer.provideMerge(metricIdentity))),
+      ManagedRuntime.make(ExecutionControllerStatusResourceLive(plan.config).pipe(Layer.provideMerge(telemetry))),
     )
     yield* initializeNativeExecutionProjectionRuntime(projectionManaged)
 
@@ -782,12 +795,7 @@ export const acquireNativeExecutionRuntime = (
       Effect.mapError((cause) => runtimeError('initialize', 'native inference resource preparation failed', cause)),
     )
     const inferenceManaged = yield* ownManagedRuntime(
-      ManagedRuntime.make(
-        Layer.succeedContext(inferenceContext).pipe(
-          Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),
-          Layer.provideMerge(metricIdentity),
-        ),
-      ),
+      ManagedRuntime.make(Layer.succeedContext(inferenceContext).pipe(Layer.provideMerge(telemetry))),
     )
     const featureFlagsLayer = Layer.succeed(
       BaynFeatureFlagsService,
@@ -796,10 +804,7 @@ export const acquireNativeExecutionRuntime = (
     const sharedResources = Layer.merge(
       AutonomousWorkerApplicationResourcesLive(plan, prewarmedProjection, featureFlagsLayer),
       ExecutionControllerStatusResourceLive(plan.config),
-    ).pipe(
-      Layer.provideMerge(makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller')),
-      Layer.provideMerge(metricIdentity),
-    )
+    ).pipe(Layer.provideMerge(telemetry))
     const executionResources = Layer.merge(
       sharedResources,
       executionCycleDriverLive(plan, inferenceContext).pipe(Layer.provide(sharedResources)),

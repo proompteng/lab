@@ -142,7 +142,7 @@ export const readSystemBatchEvidence = (accountId: string, generationHash: strin
     const sql = yield* PgClient.PgClient
     return yield* Schema.decodeUnknownEffect(RetainedSystemSourceCutSchema.fields.batches)(
       yield* sql`
-      SELECT plan.payload AS plan, observation.payload AS observation, result.payload AS result
+      SELECT plan.payload AS plan, candidate_observation_payload(observation.payload) AS observation, result.payload AS result
       FROM jev_batch_plans AS plan JOIN autonomous_cycles AS cycle USING (cycle_id)
       LEFT JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash
       LEFT JOIN jev_batch_results AS result USING (batch_id)
@@ -169,7 +169,7 @@ export const readSystemAlphaObservations = (
       strictParseOptions,
     )(
       yield* sql`
-      SELECT observation.content_hash AS "contentHash", observation.payload,
+      SELECT observation.content_hash AS "contentHash", candidate_observation_payload(observation.payload) AS payload,
         to_char(observation.observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
       FROM intraday_candidate_observations AS observation
       WHERE observation.payload->>'schemaVersion' IN ('bayn.intraday-alpha-observation.v2', 'bayn.intraday-alpha-observation.v3', 'bayn.intraday-alpha-observation.v4')
@@ -284,22 +284,69 @@ export const systemControllerPassQuery = (
   closeAt: string,
   asOf: string,
 ) => sql`
-        SELECT DISTINCT pass.controller_key AS "controllerKey",
-          pass.plan_hash AS "planHash", pass.epoch::double precision AS epoch,
-          pass.last_sequence::double precision AS sequence, pass.last_receipt_hash AS "receiptHash",
-          to_char(pass.completed_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt",
-          replay_controller_status(observation)->'last_pass' AS observation
-        FROM execution_controller_observations AS observation
-        CROSS JOIN LATERAL jsonb_to_record(observation.status) AS pass(
-          controller_key text, plan_hash text, active text, epoch text, last_sequence text,
-          last_receipt_hash text, completed_at text, last_pass jsonb
+        WITH candidates AS (
+          SELECT
+            observation,
+            (
+              observation.inserted_xid IS NOT NULL
+              AND observation.xmin <> '2'::xid
+              AND observation.xmin = observation.inserted_xid::xid
+            ) AS trusted
+          FROM execution_controller_observations AS observation
+          WHERE observation.controller_key = ${controllerKey}
+            AND (
+              CASE
+                WHEN observation.inserted_xid IS NOT NULL
+                  AND observation.xmin <> '2'::xid
+                  AND observation.xmin = observation.inserted_xid::xid
+                THEN observation.plan_hash = ${planHash}
+                  AND observation.active IS TRUE
+                  AND observation.last_receipt_hash IS NOT NULL
+                  AND observation.has_last_pass_object IS TRUE
+                  AND observation.completed_at IS NOT NULL
+                  AND observation.completed_at <= ${asOf}::timestamptz
+                  AND (
+                    observation.completed_at BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz
+                    OR observation.execution_issued_at BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz
+                  )
+                ELSE observation.status->>'plan_hash' = ${planHash}
+                  AND observation.status->>'active' = 'true'
+                  AND observation.status->>'last_receipt_hash' IS NOT NULL
+                  AND jsonb_typeof(observation.status->'last_pass') = 'object'
+                  AND (observation.status->>'completed_at')::timestamptz <= ${asOf}::timestamptz
+                  AND (
+                    (observation.status->>'completed_at')::timestamptz BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz
+                    OR (observation.status #>> '{last_pass,executionIssuedAt}')::timestamptz BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz
+                  )
+              END
+            )
         )
-        WHERE observation.controller_key = ${controllerKey} AND pass.plan_hash = ${planHash}
-          AND pass.active = 'true'
-          AND pass.last_receipt_hash IS NOT NULL AND jsonb_typeof(pass.last_pass) = 'object'
-          AND pass.completed_at::timestamptz <= ${asOf}::timestamptz
-          AND (pass.completed_at::timestamptz BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz
-            OR (pass.last_pass->>'executionIssuedAt')::timestamptz BETWEEN ${openAt}::timestamptz AND ${closeAt}::timestamptz)
+        SELECT DISTINCT
+          (c.observation).status->>'controller_key' AS "controllerKey",
+          CASE WHEN c.trusted THEN (c.observation).plan_hash ELSE (c.observation).status->>'plan_hash' END AS "planHash",
+          CASE
+            WHEN c.trusted THEN (c.observation).epoch::double precision
+            ELSE ((c.observation).status->>'epoch')::double precision
+          END AS epoch,
+          CASE
+            WHEN c.trusted THEN (c.observation).last_sequence::double precision
+            ELSE ((c.observation).status->>'last_sequence')::double precision
+          END AS sequence,
+          CASE
+            WHEN c.trusted THEN (c.observation).last_receipt_hash
+            ELSE (c.observation).status->>'last_receipt_hash'
+          END AS "receiptHash",
+          to_char(
+            (
+              CASE
+                WHEN c.trusted THEN (c.observation).completed_at
+                ELSE ((c.observation).status->>'completed_at')::timestamptz
+              END
+            ) AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+          ) AS "completedAt",
+          replay_controller_status(c.observation)->'last_pass' AS observation
+        FROM candidates AS c
         ORDER BY "receiptHash", epoch, sequence, "completedAt"`
 
 export const readSystemControllerPasses = (

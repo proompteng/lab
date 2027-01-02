@@ -376,11 +376,7 @@ describe('ARC Nix runner toolchain', () => {
       { node: 'turin', paths: ['/var/lib/kubelet/ci-amd64'] },
       { node: 'DEFAULT_PATH_FOR_NON_LISTED_NODES', paths: [] },
     ])
-    expect(Object.keys(data.storageClassConfigs).sort()).toEqual([
-      'local-path',
-      'local-path-bayn-wal',
-      'local-path-ci-amd64',
-    ])
+    expect(Object.keys(data.storageClassConfigs).sort()).toEqual(['local-path', 'local-path-ci-amd64'])
   })
 
   it('admits only a separate tmpfs scratch mount before touching files', () => {

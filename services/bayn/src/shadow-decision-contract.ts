@@ -1,4 +1,4 @@
-import { types } from 'node:util'
+import { isDeepStrictEqual, types } from 'node:util'
 import { Data, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from './broker/alpaca-price'
@@ -98,6 +98,7 @@ import {
   isSnapshotExecutionMarketDataBinding,
   reconciledPositionLiquidationBindingSchemaVersion,
   sameStrings,
+  verifiedExecutionMarketDataRowsSnapshot,
 } from './shadow-decision-contract/market-data-binding'
 import {
   ObserveShadowDecisionDocumentSchema,
@@ -788,6 +789,7 @@ const executionMaterialIssues = (
           positionsObservedAt: facts.state.positionsObservedAt,
           orders: facts.state.orders,
           ordersObservedAt: facts.state.ordersObservedAt,
+          ...(facts.state.settledOrderTail === undefined ? {} : { settledOrderTail: facts.state.settledOrderTail }),
           accountingHash: facts.state.accountingHash,
         })
         const expectedMarketDataHash = executionMarketData?.contentHash ?? document.bindings.snapshotContentHash
@@ -1417,6 +1419,16 @@ export const makeExecutionDecisionDocument = (
     ),
     (hash) => {
       const detached = detachCanonicalValue(material) as Record<string, unknown>
+      const retainedExecutionRows =
+        verifiedExecutionMarketDataRowsSnapshot(detached['executionMarketDataRows']) !== undefined
+          ? (detached['executionMarketDataRows'] as ExecutionDecisionDocument['executionMarketDataRows'])
+          : undefined
+      const restoreRetainedExecutionRows = <A extends { readonly executionMarketDataRows?: unknown }>(value: A): A =>
+        retainedExecutionRows !== undefined &&
+        value.executionMarketDataRows !== undefined &&
+        isDeepStrictEqual(value.executionMarketDataRows, retainedExecutionRows)
+          ? { ...value, executionMarketDataRows: retainedExecutionRows }
+          : value
       const detachedTarget = detached['strategyDecision']
       const hasVerifiedTarget =
         detachedTarget !== undefined &&
@@ -1455,6 +1467,7 @@ export const makeExecutionDecisionDocument = (
           let checkedOrders: readonly Order[] | undefined
           let checkedAccountId: string | undefined
           let checkedObservedAt: string | undefined
+          let checkedTailObservedAt: string | undefined
           for (let index = 0; index < detachedDeltaRisk.length; index++) {
             const entry = detachedDeltaRisk[index]
             if (!isPlainEvidenceRecord(entry)) continue
@@ -1468,13 +1481,29 @@ export const makeExecutionDecisionDocument = (
             const accountId = isPlainEvidenceRecord(account) ? account['accountId'] : undefined
             const ordersObservedAt = state['ordersObservedAt']
             if (typeof accountId !== 'string' || typeof ordersObservedAt !== 'string') continue
+            const rawSettledOrderTail = state['settledOrderTail']
+            let tailLatestObservedAt: string | undefined
+            if (rawSettledOrderTail !== undefined) {
+              if (
+                !isPlainEvidenceRecord(rawSettledOrderTail) ||
+                typeof rawSettledOrderTail['latestObservedAt'] !== 'string' ||
+                rawSettledOrderTail['latestObservedAt'] !== ordersObservedAt
+              ) {
+                continue
+              }
+              tailLatestObservedAt = rawSettledOrderTail['latestObservedAt']
+            }
             const alreadyChecked =
-              rawOrders === checkedOrders && accountId === checkedAccountId && ordersObservedAt === checkedObservedAt
+              rawOrders === checkedOrders &&
+              accountId === checkedAccountId &&
+              ordersObservedAt === checkedObservedAt &&
+              tailLatestObservedAt === checkedTailObservedAt
             if (!alreadyChecked) {
-              if (!verifyOrdersBookCoherent(rawOrders, accountId, ordersObservedAt)) continue
+              if (!verifyOrdersBookCoherent(rawOrders, accountId, ordersObservedAt, tailLatestObservedAt)) continue
               checkedOrders = rawOrders
               checkedAccountId = accountId
               checkedObservedAt = ordersObservedAt
+              checkedTailObservedAt = tailLatestObservedAt
             }
             restoredDeltaRiskOrders ??= Array.from({ length: detachedDeltaRisk.length })
             restoredDeltaRiskOrders[index] = rawOrders
@@ -1538,7 +1567,10 @@ export const makeExecutionDecisionDocument = (
               )
             }
             return Result.succeed(
-              retainVerifiedCycleDocument({ ...(decoded as ExecutionDecisionDocument), contentHash: hash }),
+              retainVerifiedCycleDocument({
+                ...(restoreRetainedExecutionRows(decoded) as ExecutionDecisionDocument),
+                contentHash: hash,
+              }),
             )
           },
         )
@@ -1547,7 +1579,7 @@ export const makeExecutionDecisionDocument = (
         Result.mapError(decodeExecutionDecisionMaterialValidated(detached), (cause) =>
           makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
         ),
-        (decoded) => retainVerifiedCycleDocument({ ...decoded, contentHash: hash }),
+        (decoded) => retainVerifiedCycleDocument({ ...restoreRetainedExecutionRows(decoded), contentHash: hash }),
       )
     },
   )

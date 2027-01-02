@@ -429,6 +429,44 @@ describe('concurrent entry deferral predicates', () => {
       Authority.Execution,
     )
     expect(reconciliationDeferralContext(timestampRefreshed)!.brokerStateHash).toBe(recon.brokerStateHash)
+    const v2TailA = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:20.000Z' },
+      },
+    }
+    const v2TailARefreshed = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    const v2TailB = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'b'.repeat(64), orderCount: 100, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    const v2TailCountChanged = {
+      ...timestampRefreshed,
+      brokerState: {
+        ...timestampRefreshed.brokerState,
+        settledOrderTail: { tailHash: 'a'.repeat(64), orderCount: 101, latestObservedAt: '2026-12-30T15:31:25.000Z' },
+      },
+    }
+    expect(reconciliationDeferralContext(v2TailA)!.brokerStateHash).not.toBe(recon.brokerStateHash)
+    expect(reconciliationDeferralContext(v2TailARefreshed)!.brokerStateHash).toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
+    expect(reconciliationDeferralContext(v2TailB)!.brokerStateHash).not.toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
+    expect(reconciliationDeferralContext(v2TailCountChanged)!.brokerStateHash).not.toBe(
+      reconciliationDeferralContext(v2TailA)!.brokerStateHash,
+    )
     const mutations = [
       {
         ...timestampRefreshed,
@@ -1032,6 +1070,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
     readonly flipFeatureFlagAfterTick?: number
     readonly triggerProtectionExitAfterTick?: number
     readonly discoveryOnly?: boolean
+    readonly advanceCutOnEveryTick?: boolean
   }) => {
     const calendar = equityCalendar('2026-12-30', '16:00')
     const session = regularEquitySessions(calendar)[0]!
@@ -1595,6 +1634,9 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
       wakeForward = (candidate) => statefulController.wake(context, candidate)
       const runTick = async (stepMs: number, marketSeq?: number) => {
         nowMs += stepMs
+        if (options.advanceCutOnEveryTick === true && stepMs > 0) {
+          cutGeneration += 1
+        }
         if (options.mutateBrokerAfterTick !== undefined && state.nextSequence === options.mutateBrokerAfterTick) {
           equityMicros += 1_000_000
           cutGeneration += 1
@@ -1833,6 +1875,7 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
       firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
       firstAvailableAt: nextDue,
       discoveryOnly: true,
+      advanceCutOnEveryTick: true,
     })
     try {
       await discovery.runTick(0) // 15:31:03Z -> ALREADY_TERMINAL, sets discovery deferral to 15:32:01Z
@@ -1852,6 +1895,42 @@ describe('real recovery driver + Restate controller concurrent entry scheduling'
       expect(discovery.getReadAuthoritySlotCalls()).toBe(2)
     } finally {
       discovery.restore()
+    }
+  })
+
+  test('reuses held-position reconciliation across unchanged broker cuts and invalidates immediately on cut change or interval expiry', async () => {
+    const calendar = equityCalendar('2026-12-30', '16:00')
+    const openMs = Date.parse(regularEquitySessions(calendar)[0]!.openAt)
+    const createdAt = utcInstantFromEpochMillis(openMs + 61 * 60_000 + 1_000)
+    const nextDue = utcInstantFromEpochMillis(openMs + 62 * 60_000 + 1_000)
+    const held = await runControllerReplay({
+      unboundCreatedAt: createdAt,
+      firstReadinessReason: DecisionReadinessReason.SignalWindowObserved,
+      firstAvailableAt: nextDue,
+      discoveryOnly: true,
+      mutateBrokerAfterTick: 4,
+    })
+    try {
+      // Tick 0: initial full reconciliation while holding MSFT.
+      await held.runTick(0)
+      expect(held.getReconcileCalls()).toBe(1)
+      // Ticks 1..3: unchanged broker cut within 30s interval -> reuses held reconciliation while running protection checks.
+      for (let i = 1; i <= 3; i += 1) {
+        await held.runTick(1_000, i)
+      }
+      expect(held.getProtectionChecks()).toBe(4)
+      expect(held.getReconcileCalls()).toBe(1)
+      // Tick 4 (state.nextSequence === 4): broker cut rotates (equity/fill/mutation) -> immediately runs full reconciliation.
+      await held.runTick(1_000, 4)
+      expect(held.getReconcileCalls()).toBe(2)
+      // Tick 5: unchanged new cut -> reuses tick 4 reconciliation.
+      await held.runTick(1_000, 5)
+      expect(held.getReconcileCalls()).toBe(2)
+      // Advance past 30s reconciliationIntervalMs -> forces full reconciliation even without a cut rotation.
+      await held.runTick(30_000)
+      expect(held.getReconcileCalls()).toBe(3)
+    } finally {
+      held.restore()
     }
   })
 

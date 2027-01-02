@@ -5,24 +5,42 @@ import { TestClock } from 'effect/testing'
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
 import { CycleDecisionBuildError, CycleRunnerError } from '../../cycle/runner/model'
 import { operationalError, retryableOperationalError } from '../../errors'
+import { OrderSide, OrderStatus, OrderType, ReconciliationStatus, TimeInForce } from '../../execution/contracts'
 import { prepareJevDecisionEvidence } from '../../jev/decision'
 import { makeOwnedJevObservation, restoreJevObservation, verifiedObservationSnapshot } from '../../jev/observation'
 import { prepareJevTradingSignalBatch } from '../../jev/trading-signals'
 import { JevBatchPlanVersion } from '../../jev/batch'
 import { xenonEntryFixture } from '../../jev/xenon-entry.test-support'
+import { IntradaySnapshotPurpose } from '../../market-data/intraday/model'
+import { persistIntradayRecordRows } from '../../market-data/intraday/verification'
 import { isOwnedMarketSnapshot } from '../../market-data/streaming/snapshot'
 import { candidateJevProtocolV59Document } from '../../jev/protocol'
 import { makePersistenceDocumentFixture } from '../../system-assessment/decision-persistence.test-support'
 import { isProtectedEntryTarget } from '../../strategy/runtime-decision'
-import { fixtureStreamingReference } from '../../testing/streaming-market-fixture'
+import { fixtureStreamingReference, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
-import type { CycleDecisionDocument } from '../../shadow-decision-contract'
+import {
+  makeExecutionDecisionDocument,
+  type CycleDecisionDocument,
+  type ExecutionDecisionDocument,
+} from '../../shadow-decision-contract'
+import {
+  retainVerifiedExecutionMarketDataRows,
+  verifiedExecutionMarketDataRowsSnapshot,
+} from '../../shadow-decision-contract/market-data-binding'
 import { persistenceDocumentFixture } from '../../system-assessment/decision-persistence.test-support'
-import { reconciliationResultAt } from '../observe-composition-harness.test-support'
+import {
+  accountId,
+  evaluatedAt,
+  heldPosition,
+  reconciliationResultAt,
+} from '../observe-composition-harness.test-support'
 import {
   reconciliationForPreparation,
   reconciliationReusableUntil,
   routeDecisionReconciliationFailure,
+  sourceWaitReconciliationVersion,
+  unchangedCutReconciliationVersion,
   verifyDecisionBindingEvidence,
 } from './reconciliation-cache'
 
@@ -173,6 +191,206 @@ describe('verifyDecisionBindingEvidence identity parity', () => {
     const retainedSnapshot = verifiedObservationSnapshot(evidence.observation)
     expect(retainedSnapshot).toBe(native.snapshot)
     expect(retainedSnapshot !== undefined && isOwnedMarketSnapshot(retainedSnapshot)).toBe(true)
+  })
+
+  test('reuses owned pricingSnapshot on index === 1 across makeExecutionDecisionDocument and rejects tampered pricing evidence', async () => {
+    const coldDocument = await Effect.runPromise(persistenceDocumentFixture)
+    if (!isProtectedEntryTarget(coldDocument.strategyDecision)) throw new Error('Expected protected entry target')
+    const pricingBinding = coldDocument.bindings.executionMarketData
+    if (
+      pricingBinding === undefined ||
+      pricingBinding.schemaVersion !== 'bayn.execution-market-data-binding.v3' ||
+      coldDocument.executionMarketDataRows === undefined
+    )
+      throw new Error('Expected streaming executionMarketData pricing binding and rows')
+
+    const coldCapture = makeCapturingMarketData()
+    const coldEvidence = await Effect.runPromise(verifyDecisionBindingEvidence(coldCapture.marketData, coldDocument))
+    expect(coldCapture.seenSnapshots).toHaveLength(2)
+
+    const restoredDecision = Result.getOrThrow(
+      restoreJevObservation(coldDocument.strategyDecision.evidence.observation),
+    )
+    const ownedPricingSnapshot = streamingFixtureFromRaw(restoredDecision.snapshot, {
+      calendar: pricingBinding.calendar,
+      sessionDate: pricingBinding.sessionDate,
+      rangeStartAt: pricingBinding.rangeStartAt,
+      rangeEndAt: pricingBinding.rangeEndAt,
+      observedAt: pricingBinding.observedAt,
+      symbols: pricingBinding.symbols,
+      universe: pricingBinding.universe,
+      universeSymbolHash: pricingBinding.universeSymbolHash,
+      feed: pricingBinding.feed,
+      delayClass: pricingBinding.delayClass,
+      sourceTopics: pricingBinding.sourceTopics,
+      universeId: pricingBinding.universeId,
+      maximumQuoteAgeMs: pricingBinding.maximumQuoteAgeMs,
+      minimumWatermarkLagMs: pricingBinding.minimumWatermarkLagMs,
+      purpose: IntradaySnapshotPurpose.EntryPricing,
+    }).snapshot
+    expect(isOwnedMarketSnapshot(ownedPricingSnapshot)).toBe(true)
+    expect(ownedPricingSnapshot.manifest.snapshotId).toBe(pricingBinding.snapshotId)
+
+    const retainedRows = retainVerifiedExecutionMarketDataRows(
+      {
+        ...Result.getOrThrow(persistIntradayRecordRows(ownedPricingSnapshot)),
+        ...(coldDocument.executionMarketDataRows.trailing5sTradeBuckets === undefined
+          ? {}
+          : { trailing5sTradeBuckets: coldDocument.executionMarketDataRows.trailing5sTradeBuckets }),
+      },
+      ownedPricingSnapshot,
+    )
+    expect(verifiedExecutionMarketDataRowsSnapshot(retainedRows)).toBe(ownedPricingSnapshot)
+
+    // Verify slot survives makeExecutionDecisionDocument in-process reconstruction.
+    const { contentHash: _ignoredHash, ...material } = coldDocument
+    const sealedDocument: ExecutionDecisionDocument = Result.getOrThrow(
+      makeExecutionDecisionDocument({
+        ...material,
+        executionMarketDataRows: retainedRows,
+      }),
+    )
+    expect(verifiedExecutionMarketDataRowsSnapshot(sealedDocument.executionMarketDataRows)).toBe(ownedPricingSnapshot)
+
+    const warmCapture = makeCapturingMarketData()
+    const warmEvidence = await Effect.runPromise(verifyDecisionBindingEvidence(warmCapture.marketData, sealedDocument))
+    expect(warmEvidence).toEqual(coldEvidence)
+    expect(warmCapture.seenSnapshots[1]).toBe(ownedPricingSnapshot)
+
+    // Tampering pricing binding streaming.sequence while keeping snapshotId/contentHash/observedAt must fail closed.
+    const tamperedPricingBinding = {
+      ...sealedDocument,
+      bindings: {
+        ...sealedDocument.bindings,
+        executionMarketData: {
+          ...pricingBinding,
+          streaming: { ...pricingBinding.streaming, sequence: pricingBinding.streaming.sequence + 1 },
+        },
+      },
+    } as CycleDecisionDocument
+    const tamperedBindingCapture = makeCapturingMarketData()
+    const tamperedBindingExit = await Effect.runPromiseExit(
+      verifyDecisionBindingEvidence(tamperedBindingCapture.marketData, tamperedPricingBinding),
+    )
+    expect(Exit.isFailure(tamperedBindingExit)).toBe(true)
+    expect(tamperedBindingCapture.seenSnapshots).toHaveLength(1)
+
+    // Cloning/corrupting executionMarketDataRows drops the internal slot and fails closed on reconstruction.
+    const tamperedRowsDocument = {
+      ...sealedDocument,
+      executionMarketDataRows: {
+        ...retainedRows,
+        quotes: [],
+      },
+    } as CycleDecisionDocument
+    const tamperedRowsCapture = makeCapturingMarketData()
+    const tamperedRowsExit = await Effect.runPromiseExit(
+      verifyDecisionBindingEvidence(tamperedRowsCapture.marketData, tamperedRowsDocument),
+    )
+    expect(Exit.isFailure(tamperedRowsExit)).toBe(true)
+    expect(tamperedRowsCapture.seenSnapshots).toHaveLength(1)
+  })
+})
+
+describe('held-position unchanged-cut reconciliation reuse', () => {
+  test('unchangedCutReconciliationVersion admits held positions with resting protection orders while rejecting unsafe states', () => {
+    const exact = reconciliationResultAt(evaluatedAt)
+    const now = Date.parse(evaluatedAt)
+    const authority = exact.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in fixture')
+    const position = heldPosition({ observedAt: evaluatedAt })
+    const restingOrder = (status: OrderStatus) => ({
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId: `order-${status}`,
+      clientOrderId: `client-${status}`,
+      symbol: 'NVDA',
+      side: OrderSide.Sell,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      limitPriceMicros: '120000000',
+      status,
+      observedAt: evaluatedAt,
+    })
+
+    const heldWithBracket = {
+      ...exact,
+      brokerState: {
+        ...exact.brokerState,
+        positions: [position],
+        orders: [restingOrder(OrderStatus.New), restingOrder(OrderStatus.Pending)],
+      },
+    }
+    expect(unchangedCutReconciliationVersion(heldWithBracket, now, 30_000)).toEqual({
+      reconciliationId: exact.report.reconciliation.reconciliationId,
+      reconciledAt: exact.report.reconciliation.reconciledAt,
+      authorityGenerationHash: authority.generationHash,
+      authorityVersion: authority.version,
+    })
+    // sourceWaitReconciliationVersion preserves strict flat-only semantics.
+    expect(sourceWaitReconciliationVersion(heldWithBracket, now, 30_000)).toBeUndefined()
+
+    // Rejects PartiallyFilled, unknown orders, unknown mutations, discrepancy, inexact accounting, null authority, expiry.
+    expect(
+      unchangedCutReconciliationVersion(
+        {
+          ...heldWithBracket,
+          brokerState: { ...heldWithBracket.brokerState, orders: [restingOrder(OrderStatus.PartiallyFilled)] },
+        },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(
+      unchangedCutReconciliationVersion(
+        { ...heldWithBracket, brokerState: { ...heldWithBracket.brokerState, unknownOrderCount: 1 } },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(
+      unchangedCutReconciliationVersion(
+        { ...heldWithBracket, riskContext: { ...heldWithBracket.riskContext, unknownMutationCount: 1 } },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(
+      unchangedCutReconciliationVersion(
+        {
+          ...heldWithBracket,
+          report: {
+            ...heldWithBracket.report,
+            reconciliation: { ...heldWithBracket.report.reconciliation, status: ReconciliationStatus.Discrepancy },
+          },
+        },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(
+      unchangedCutReconciliationVersion(
+        {
+          ...heldWithBracket,
+          report: { ...heldWithBracket.report, metrics: { ...heldWithBracket.report.metrics, accountingExact: false } },
+        },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(
+      unchangedCutReconciliationVersion(
+        {
+          ...heldWithBracket,
+          riskContext: { ...heldWithBracket.riskContext, authority: null, authorityObservedAt: null },
+        },
+        now,
+        30_000,
+      ),
+    ).toBeUndefined()
+    expect(unchangedCutReconciliationVersion(heldWithBracket, now + 30_000, 30_000)).toBeUndefined()
   })
 })
 

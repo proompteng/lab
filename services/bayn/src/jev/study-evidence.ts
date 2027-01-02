@@ -32,7 +32,7 @@ import {
   RetainedJevBatchPlanSchema,
 } from './retained-jev-trading-signals'
 import { recordedJevBatchPlanSignalOptions, reproduceJevTradingSignalBatchEvidence } from './trading-signals'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 
 // Development studies read committed evidence; these unions never enter execution admission.
 export const JevStudyObservationSchema = Schema.Union([JevObservationSchema, RetainedJevObservationSchema])
@@ -91,7 +91,7 @@ export const reproduceJevStudyBatchEvidence = (
     if (
       hasEnabledBaynFeatureFlag(effectiveFlags) &&
       !(
-        isV60PaperXenonProtocol(current.observation.protocol) &&
+        isPaperXenonV60OrNewerProtocol(current.observation.protocol) &&
         current.observation.portfolio.purpose === JevPurpose.Entry
       )
     )

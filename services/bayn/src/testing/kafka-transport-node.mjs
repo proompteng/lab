@@ -361,6 +361,7 @@ if (mode === 'ta-signals-mixed-restart') {
                 }
               }),
           },
+          { windows: [{ startMs: observedAtMs, untilMs: observedAtMs + 120_000 }] },
         ).pipe(Effect.provideService(Scope.Scope, scope), Effect.provideService(Clock.Clock, fixtureClock))
 
         // Wait for Epoch 1 ready with 0 TA packets.
@@ -456,11 +457,14 @@ if (mode === 'ta-signals-mixed-restart') {
       CaptureDisposition.Rejected,
     ],
   )
-  assert.equal(Buffer.from(taArrivals[0].rawValueBase64, 'base64').equals(rawTaPt1s), true)
-  assert.equal(taArrivals[0].record.value, rawTaPt1s.toString('base64'))
+  assert.equal(taArrivals[0].schemaVersion, 'bayn.original-market-arrival.v3')
+  assert.equal(taArrivals[0].rawEncoding, 'base64')
+  assert.equal(Buffer.from(taArrivals[0].rawValue, 'base64').equals(rawTaPt1s), true)
   const cryptoArrival = epoch1Records.find((record) => record.record.topic === cryptoSource.topics.quotes)
   assert.ok(cryptoArrival !== undefined)
-  assert.equal(cryptoArrival.record.value, cryptoQuoteRaw.toString('utf8'))
+  assert.equal(cryptoArrival.schemaVersion, 'bayn.original-market-arrival.v3')
+  assert.equal(cryptoArrival.rawEncoding, 'utf8')
+  assert.equal(cryptoArrival.rawValue, cryptoQuoteRaw.toString('utf8'))
 
   const replaySource = {
     runId: '6'.repeat(64),

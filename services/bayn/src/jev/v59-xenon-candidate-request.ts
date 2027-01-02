@@ -2,19 +2,24 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import {
+  computeAnnotatedChartProjection,
   computeXenonBoundedExcursionPrice,
   prewarmXenonCandidateChartBatch,
   renderXenonCandidateChart,
+  validateXenonCandidateChart,
+  type AnnotatedChartProjection,
   type XenonCandidateChartInput,
 } from './annotated-chart-renderer'
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
+import { JevSetupProposalBindingSchema, hashXenonSetupProposal, verifyJevSetupProposalBinding } from './setup-binding'
 import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xenon-evidence'
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
@@ -26,7 +31,7 @@ import {
   maximumUnverifiedGap,
   openingContextMinutes,
 } from './xenon-history'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol, isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
 import { WebullTapeContextSchema } from './xenon-webull-tape'
@@ -40,6 +45,7 @@ import {
 } from './v59-xenon-jev-questions'
 import {
   buildV59XenonJevRequestCompact,
+  validateV59XenonJevStateCompact,
   type V59XenonJevRequest,
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
@@ -58,6 +64,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
   priorSessionPrices: Schema.optionalKey(PriorSessionPricesSchema),
   openingHistory: Schema.optionalKey(ClosingBarsSchema),
+  setupBinding: Schema.optionalKey(JevSetupProposalBindingSchema),
   visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(120),
@@ -101,10 +108,23 @@ export interface BuiltV59XenonCandidateRequest {
   readonly policyHash: string
 }
 
-// Pure read-time memoization cache keyed ONLY by already-frozen EntryInferenceMaterial objects.
+// Pure read-time memoization caches keyed ONLY by already-frozen EntryInferenceMaterial objects.
+const frozenValidatedV59Inputs = new WeakSet<object>()
 const frozenBuiltV59Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 const frozenBuiltRetainedV60Requests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
 const frozenBuiltRetainedV60FocusedLegacyLegendRequests = new WeakMap<object, BuiltV59XenonCandidateRequest>()
+
+const chartScaleLayoutForProjection = (
+  projection: AnnotatedChartProjection,
+  includeSplitScaleLegend: boolean,
+): XenonChartScaleLayout | undefined =>
+  includeSplitScaleLegend && projection.bracketPanel !== undefined
+    ? {
+        mode: 'split_bracket_inset',
+        stopInMainPane: projection.stopPriceY !== null,
+        targetInMainPane: projection.targetPriceY !== null,
+      }
+    : undefined
 
 type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource' | 'numericalState' | 'funding'>
 
@@ -176,12 +196,13 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Prior session prices require consistent observed opening evidence' }),
       )
     }
-    if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
+    if (context.featureInputs.observedMarket !== undefined && !isPaperXenonV60OrNewerProtocol(input.protocol)) {
       return yield* Result.fail(
-        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
+        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER or newer' }),
       )
     }
-    if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
+    const candidateLeg = requireIncumbentLeg(context.tag)
+    if (candidateLeg.requiresObservedFacts && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
     }
     if (
@@ -195,9 +216,10 @@ const extractXenonChartParameters = (
         return yield* Result.fail(
           new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }),
         )
-      const expectedMinute = context.tag.startsWith('P2_MID')
-        ? isRollingXenonMinute(context.originatingMinute)
-        : context.originatingMinute === (context.tag === 'F3_W1B_ETF' ? 29 : 1)
+      const expectedMinute =
+        candidateLeg.requiresOpeningWindowMinute === 'ROLLING'
+          ? isRollingXenonMinute(context.originatingMinute)
+          : context.originatingMinute === candidateLeg.requiresOpeningWindowMinute
       if (!expectedMinute)
         return yield* Result.fail(
           new JevContractError({ message: 'Supplemental facts require the matching observed Xenon window' }),
@@ -229,7 +251,49 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const v60Chart = isV60PaperXenonProtocol(input.protocol)
+    const v60Chart = isPaperXenonV60OrNewerProtocol(input.protocol)
+    const requiresSetupBinding = usesSetupPolicyBinding(input.protocol)
+    if (requiresSetupBinding) {
+      const protocolHash = yield* canonicalHashV1Result(input.protocol).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash protocol for setup binding', cause }),
+        ),
+      )
+      const proposalHash = yield* hashXenonSetupProposal({
+        symbol: input.chartSource.symbol,
+        side: context.side,
+        tag: context.tag,
+        stopBps: context.stopBps,
+        entryPriceMicros: context.entryPriceMicros,
+        stopPriceMicros: context.stopPriceMicros,
+        originatingMinute: context.originatingMinute,
+        signalMinute: context.signalMinute,
+        originatingBarCloseMicros: context.originatingBarCloseMicros,
+      })
+      const session = input.numericalState['session']
+      const observedAt =
+        typeof session === 'object' &&
+        session !== null &&
+        'observedAt' in session &&
+        typeof session['observedAt'] === 'string'
+          ? session['observedAt']
+          : undefined
+      yield* verifyJevSetupProposalBinding(context.setupBinding, {
+        protocolHash,
+        proposalHash,
+        questionSetHash: v60OrderFlowXenonJevPolicyHash,
+        symbol: input.chartSource.symbol,
+        side: context.side,
+        groupTag: context.tag,
+        ...(observedAt === undefined ? {} : { availableAt: observedAt }),
+        requestId: null,
+        batchId: null,
+      })
+    } else if (context.setupBinding !== undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup proposal binding requires a setup-policy-bound protocol' }),
+      )
+    }
     const hasV60SemanticFields =
       context.featureInputs.spreadAdmissionMode !== undefined ||
       context.featureInputs.effectiveHoldMinutes !== undefined ||
@@ -411,6 +475,34 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
 }
 
 /**
+ * Pure fail-closed validation of a Xenon `EntryInferenceMaterial` without rendering a PNG or
+ * serializing a throwaway Jev request. Checks every protocol, v60 semantics, chart bound,
+ * split-scale projection layout, state byte budget, and jaggedness rule enforced by
+ * `buildV59XenonJevRequestFromEntryInput`.
+ */
+export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Result<void, JevContractError> => {
+  const frozen = isFrozenEvidence(input)
+  if (frozen && (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))) {
+    return Result.void
+  }
+  return Result.gen(function* () {
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, 'v60_focused')
+    yield* validateXenonCandidateChart(bars, chartInput)
+    const projection = computeAnnotatedChartProjection(bars, chartInput)
+    const chartScaleLayout = chartScaleLayoutForProjection(projection, true)
+    yield* validateV59XenonJevStateCompact({
+      features: context.featureInputs,
+      questionSet,
+      signalMinute: context.signalMinute,
+      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+    })
+    if (frozen) {
+      frozenValidatedV59Inputs.add(input)
+    }
+  })
+}
+
+/**
  * Deterministically renders the `XENON_CANDIDATE` 4-bit indexed PNG chart and builds the
  * jaggedness-linted 12-question `jev-1.16.0` System One request from an `EntryInferenceMaterial`.
  */
@@ -429,18 +521,12 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
     const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
-    const chartScaleLayout: XenonChartScaleLayout | undefined =
-      includeSplitScaleLegend && rendered.projection.bracketPanel !== undefined
-        ? {
-            mode: 'split_bracket_inset',
-            stopInMainPane: rendered.projection.stopPriceY !== null,
-            targetInMainPane: rendered.projection.targetPriceY !== null,
-          }
-        : undefined
+    const chartScaleLayout = chartScaleLayoutForProjection(rendered.projection, includeSplitScaleLegend)
     const prepared = yield* buildV59XenonJevRequestCompact({
       features,
       pngBase64: rendered.dataBase64,
       pngHash: rendered.pngHash,
+      verifiedChart: rendered,
       questionSet,
       signalMinute: context.signalMinute,
       ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),

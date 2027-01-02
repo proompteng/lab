@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { MacroContextSchema } from './v47-equity-policy'
 import {
   hasEquityShortProtocol,
@@ -11,7 +11,7 @@ import {
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
+import { validateV59XenonEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
@@ -130,7 +130,7 @@ export const compositeEntryContext = (state: EntryInferenceMaterial['numericalSt
   decodeCompositeEntryContext(state)
 
 export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: string) => {
-  if (!isV60PaperXenonProtocol(input.protocol)) return true
+  if (!isPaperXenonV60OrNewerProtocol(input.protocol)) return true
   const session = input.numericalState['session']
   return (
     typeof session === 'object' && session !== null && 'observedAt' in session && session['observedAt'] === observedAt
@@ -154,7 +154,7 @@ const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
     if (usesXenonJevSystemOneFilter(value.protocol)) {
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
-      yield* buildV59XenonJevRequestFromEntryInput(value)
+      yield* validateV59XenonEntryInput(value)
     } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)

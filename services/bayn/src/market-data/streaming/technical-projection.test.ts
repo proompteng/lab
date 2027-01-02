@@ -10,11 +10,12 @@ import {
   TechnicalFeatureDefinition,
   TechnicalReadiness,
 } from '../features/technical-contract'
-import { decodeRollingMarketFeature } from '../features/contract'
-import { canonicalHashV1Result } from '../../hash'
+import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
+import { canonicalHashV1Result, sha256 } from '../../hash'
 import { IntradayCandidateEvidencePolicy, type IntradayBar, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import {
+  createLiveStreamingProjection,
   emptyStreamingProjection,
   incorporateMarketRecord,
   incorporateRecordedMarketValue,
@@ -706,4 +707,207 @@ test('only pinned v2 and v3 technical definitions can validate a receipt for the
     expect(rejected.technicalRejections).toHaveLength(1)
     expect(select(rejected).technical?.features).toHaveLength(0)
   }
+})
+
+test('scopes symbol-identified technicalRejections per symbol while keeping unidentifiable corruption fail-closed', () => {
+  const multiUniverse = {
+    ...universe,
+    universeSymbolHash: sha256(['AAPL', 'MSFT'].join(',')),
+    symbols: ['AAPL', 'MSFT'],
+  }
+  const makeSymbolInputs = (symbol: string, sourcePartition: number) =>
+    feature.material.inputs.map((input, index) => {
+      const eventAt = new Date(Number(BigInt(input.eventTimeNanos) / 1_000_000n)).toISOString()
+      const ingestedAt = new Date(Number(BigInt(input.ingestionTimeNanos) / 1_000_000n)).toISOString()
+      const syntheticBar: IntradayBar = {
+        provider: 'alpaca',
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        marketSession: 'regular',
+        universeId: multiUniverse.universeId,
+        universeSymbolHash: multiUniverse.universeSymbolHash,
+        symbol,
+        channel: 'bars',
+        final: true,
+        schemaVersion: 1,
+        eventAt,
+        ingestedAt,
+        sourceTopic: input.sourceTopic,
+        sourcePartition,
+        sourceOffset: input.sourceOffset,
+        open: 100,
+        high: 101,
+        low: 99,
+        close: 100,
+        volume: 2,
+        vwap: 99.5,
+        tradeCount: '2',
+      }
+      return {
+        bar: syntheticBar,
+        input: {
+          ...input,
+          sourcePartition,
+          contentHash: Result.getOrThrow(featureBarContentHash(syntheticBar)),
+        },
+        inWindow: index >= feature.material.inputs.length - 30,
+      }
+    })
+
+  const aaplSeries = makeSymbolInputs('AAPL', 0)
+  const msftSeries = makeSymbolInputs('MSFT', 1)
+  const makeFeatureForSeries = (symbol: string, series: ReturnType<typeof makeSymbolInputs>) => {
+    const material = {
+      ...feature.material,
+      universeSymbolHash: multiUniverse.universeSymbolHash,
+      symbol,
+      inputs: series.map((entry) => entry.input),
+    }
+    return Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...feature,
+        material,
+        featureId: Result.getOrThrow(canonicalHashV1Result(material)),
+      }),
+    )
+  }
+  const aaplTech = makeFeatureForSeries('AAPL', aaplSeries)
+  const msftTech = makeFeatureForSeries('MSFT', msftSeries)
+  const tslaTech = makeFeatureForSeries('TSLA', makeSymbolInputs('TSLA', 2))
+
+  let base = emptyStreamingProjection('multi-symbol-tech', topic)
+  for (const [symbol, sourcePartition, series] of [
+    ['AAPL', 0, aaplSeries],
+    ['MSFT', 1, msftSeries],
+  ] as const) {
+    for (const entry of series) {
+      if (!entry.inWindow) continue
+      base = incorporateRecordedMarketValue(base, entry.bar, multiUniverse, end + 2000)
+    }
+    for (const channel of ['quotes', 'trades'] as const) {
+      base = incorporateMarketRecord(
+        base,
+        {
+          topic: multiUniverse.topics[channel],
+          partition: sourcePartition,
+          offset: '0',
+          value: JSON.stringify({
+            provider: 'alpaca',
+            feed: 'iex',
+            delayClass: 'real_time_exchange_only',
+            marketSession: 'regular',
+            channel,
+            symbol,
+            eventTs: new Date(end + 2000).toISOString(),
+            ingestTs: new Date(end + 2000).toISOString(),
+            version: 2,
+            payload: {
+              t: new Date(end + 2000).toISOString(),
+              ...(channel === 'quotes' ? { bp: 100, ap: 100.01, bs: 100, as: 100 } : { p: 100, s: 100 }),
+            },
+          }),
+        },
+        multiUniverse,
+        end + 2000,
+      )
+    }
+    const symRollingMaterial = {
+      ...rollingMaterial,
+      universeSymbolHash: multiUniverse.universeSymbolHash,
+      symbol,
+      inputs: series.slice(-30).map((entry) => entry.input),
+    }
+    const symRolling = Result.getOrThrow(
+      decodeRollingMarketFeature({
+        ...rolling,
+        material: symRollingMaterial,
+        featureId: Result.getOrThrow(canonicalHashV1Result(symRollingMaterial)),
+      }),
+    )
+    base = incorporateMarketRecord(
+      base,
+      {
+        topic: multiUniverse.topics.features,
+        partition: sourcePartition,
+        offset: '0',
+        value: JSON.stringify(symRolling),
+      },
+      multiUniverse,
+      end + 2000,
+    )
+  }
+
+  const multiQuery: IntradaySnapshotQuery = {
+    ...query,
+    universeSymbolHash: multiUniverse.universeSymbolHash,
+    universe: multiUniverse.symbols,
+    symbols: multiUniverse.symbols,
+  }
+
+  let state = incorporateMarketRecord(base, record('0', aaplTech), multiUniverse, end + 2200)
+  state = incorporateMarketRecord(state, record('1', msftTech), multiUniverse, end + 2210)
+
+  // Delayed/future MSFT technical record, bad-hash MSFT record, immutable MSFT conflict, and foreign TSLA record
+  // must only withhold MSFT and leave healthy AAPL intact.
+  state = incorporateMarketRecord(
+    state,
+    {
+      topic,
+      partition: 0,
+      offset: '2',
+      timestampMs: end + 20_000,
+      value: JSON.stringify({ ...msftTech, computedAtMs: end + 20_000 }),
+    },
+    multiUniverse,
+    end + 2220,
+  )
+  state = incorporateMarketRecord(
+    state,
+    record('3', {
+      ...msftTech,
+      material: { ...msftTech.material, definitionHash: '0'.repeat(64) },
+    }),
+    multiUniverse,
+    end + 2230,
+  )
+  state = incorporateMarketRecord(
+    state,
+    record('1', { ...msftTech, producerRevision: 'conflict' }),
+    multiUniverse,
+    end + 2240,
+  )
+  state = incorporateMarketRecord(state, record('4', tslaTech), multiUniverse, end + 2250)
+
+  expect(state.technicalRejections.map((r) => r.symbol)).toEqual(['MSFT', 'MSFT', 'MSFT', 'TSLA'])
+  const selected = Result.getOrThrow(selectStreamingInputs(state, multiQuery))
+  expect(selected.technical?.features.map((f) => f.value.material.symbol)).toEqual(['AAPL'])
+  expect(selected.technical?.unavailableSymbols).toEqual(['MSFT'])
+
+  // Unidentifiable corrupt JSON has symbol=undefined and fails closed for all symbols.
+  const corrupted = incorporateMarketRecord(
+    state,
+    { topic, partition: 0, offset: '5', timestampMs: feature.computedAtMs, value: '{' },
+    multiUniverse,
+    end + 2260,
+  )
+  expect(corrupted.technicalRejections.at(-1)?.symbol).toBeUndefined()
+  expect(Result.getOrThrow(selectStreamingInputs(corrupted, multiQuery)).technical?.features).toHaveLength(0)
+
+  // LiveStreamingProjection mutable path records identical per-symbol rejections.
+  const live = createLiveStreamingProjection('live-parity-tech', topic)
+  let pureParity = emptyStreamingProjection('live-parity-tech', topic)
+  const parityRecords = [
+    record('0', aaplTech),
+    record('1', msftTech),
+    record('2', { ...msftTech, computedAtMs: end + 20_000 }),
+    record('3', { ...msftTech, material: { ...msftTech.material, definitionHash: '0'.repeat(64) } }),
+    record('1', { ...msftTech, producerRevision: 'conflict' }),
+    record('4', tslaTech),
+    { topic, partition: 0, offset: '5', timestampMs: feature.computedAtMs, value: '{' },
+  ]
+  for (const [index, rec] of parityRecords.entries()) {
+    pureParity = incorporateMarketRecord(pureParity, rec, multiUniverse, end + 2200 + index * 10)
+    live.incorporate(rec, multiUniverse, end + 2200 + index * 10)
+  }
+  expect(live.snapshot().technicalRejections).toEqual(pureParity.technicalRejections)
 })

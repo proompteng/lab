@@ -15,11 +15,13 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { usesReconciledXenonBaskets, usesXenonVetoes, v60EquityPolicy } from './protocol-schema'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
+import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
+import { requireSetupByTag } from './setups/registry'
 import {
   applyV59BasketHedgePolicy,
-  evaluateV59XenonJevFilter,
   type V59XenonAdmissionMode,
   type XenonOrderTag,
   type V59XenonFilterDecision,
@@ -59,12 +61,7 @@ import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtoco
 export const resolveV59XenonAdmissionMode = (input: {
   readonly protocol: Parameters<typeof usesXenonVetoes>[0]
   readonly tag: XenonOrderTag
-}): V59XenonAdmissionMode => {
-  if (isV60PaperXenonProtocol(input.protocol)) {
-    return input.tag.startsWith('P2_MID') ? v60EquityPolicy.admission.rolling : v60EquityPolicy.admission.opening
-  }
-  return usesXenonVetoes(input.protocol) ? 'VETO_ONLY' : 'CONVICTION'
-}
+}): V59XenonAdmissionMode => requireSetupByTag(incumbentXenonServingPolicy, input.tag).admissionModeFor(input.protocol)
 
 type Capacity = NonNullable<ReturnType<typeof entryCapacity>>
 type BasketLegDecision = Pick<V59XenonFilterDecision, 'admitted' | 'rejectionReason' | 'compositeQualityMicros'>
@@ -105,7 +102,7 @@ export const fundV59Order = (
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-  const isV60 = isV60PaperXenonProtocol(observation.protocol)
+  const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -134,7 +131,14 @@ export const selectFundedXenonBasket = (
   },
   capacity: Capacity,
   plan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>,
-  lookup: (symbol: string) => { readonly request: V59XenonJevRequest; readonly rawResponse: unknown } | undefined,
+  lookup: (symbol: string) =>
+    | {
+        readonly request: V59XenonJevRequest
+        readonly rawResponse: unknown
+        readonly requestHash?: string
+        readonly responseHash?: string
+      }
+    | undefined,
   options?: {
     readonly plannedF1DirNotionalMicros?: bigint
     readonly featureFlags?: BaynFeatureFlags
@@ -144,7 +148,7 @@ export const selectFundedXenonBasket = (
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     if (
-      isV60PaperXenonProtocol(observation.protocol) &&
+      isPaperXenonV60OrNewerProtocol(observation.protocol) &&
       plan.fullOriginatingOrders.some((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
     ) {
       return { entryPlanRejections, selected: [] }
@@ -187,28 +191,33 @@ export const selectFundedXenonBasket = (
         entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
-      const filterDecision = evaluateV59XenonJevFilter({
-        admission: resolveV59XenonAdmissionMode({
+      const setup = requireSetupByTag(incumbentXenonServingPolicy, tag)
+      const filterDecision = setup.entry.interpret(
+        {
+          request: inf.request,
+          response: inf.rawResponse,
+          ...(inf.requestHash === undefined ? {} : { requestHash: inf.requestHash }),
+          ...(inf.responseHash === undefined ? {} : { responseHash: inf.responseHash }),
+        },
+        {
           protocol: observation.protocol,
+          symbol,
           tag,
-        }),
-        protocol: observation.protocol,
-        request: inf.request,
-        rawResponse: inf.rawResponse,
-        symbol,
-        tag,
-        side: order.side,
-      })
+          side: order.side,
+        },
+      )
       decisionsBySymbol[symbol] = filterDecision
       if (!filterDecision.admitted) entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
     }
 
     const fullOriginatingEnters = plan.fullOriginatingOrders.filter((order) => order.action === 'ENTER')
-    const isF1Plan = fullOriginatingEnters.some((order) => order.tag.startsWith('F1_'))
-    const isF3W1aPlan = fullOriginatingEnters.some((order) => order.tag === 'F3_W1A_L' || order.tag === 'F3_W1A_S')
+    const isF1Plan = fullOriginatingEnters.some(
+      (order) => requireSetupByTag(incumbentXenonServingPolicy, order.tag).ref.family === 'OPENING_DIRECTIONAL',
+    )
+    const isF3W1aPlan = fullOriginatingEnters.some((order) => requireIncumbentLeg(order.tag).isPairLeg)
     const filteredF1DirNotionalMicros = isF1Plan
       ? fullOriginatingEnters
-          .filter((order) => order.tag !== 'F1_MEGA_HEDGE')
+          .filter((order) => !requireIncumbentLeg(order.tag).isHedgeLeg)
           .reduce((sum, order) => sum + order.notionalMicros, 0n)
       : undefined
     const suppliedF1DirNotionalMicros = options?.plannedF1DirNotionalMicros
@@ -235,7 +244,7 @@ export const selectFundedXenonBasket = (
       }
     }
 
-    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
     const heldPositionBySymbol = new Map<
       string,
       NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number]
@@ -595,7 +604,9 @@ export const selectFundedXenonBasket = (
         let probeNotionalMicros: bigint
         if (capPpb === BASKET_SCALE_DENOM) {
           const policyCapUsd =
-            (order.tag === 'P2_MID_ETF' ? tripleSizing.etfCapUsd : tripleSizing.p2EquityCapUsd) * ctx.volScale
+            (requireIncumbentLeg(order.tag).role === 'INDEX_ANCHOR'
+              ? tripleSizing.etfCapUsd
+              : tripleSizing.p2EquityCapUsd) * ctx.volScale
           const policyCapMicros = usdToNotionalMicros(policyCapUsd)
           probeNotionalMicros = minBigInt(maxSymbolMicros, maxBigInt(order.notionalMicros, policyCapMicros))
         } else {
@@ -804,7 +815,9 @@ export const selectFundedXenonBasket = (
       if (isF3W1aPlan) {
         return yield* fundV60F3W1aBasket(admittedOrders)
       }
-      const isP2Plan = admittedOrders.every((order) => order.tag.startsWith('P2_MID'))
+      const isP2Plan = admittedOrders.every(
+        (order) => requireSetupByTag(incumbentXenonServingPolicy, order.tag).ref.family === 'ROLLING',
+      )
       if (isP2Plan && capacity.isTripleRisk && options?.featureFlags?.xenonObservedRanking === true) {
         return yield* fundV60P2WaterfillBasket(admittedOrders)
       }
@@ -827,14 +840,18 @@ export const selectFundedXenonBasket = (
       let heldCapPpb = BASKET_SCALE_DENOM
       let heldHedgeExposureMicros = 0n
       let heldDirExposureMicros = 0n
-      const f1HedgeOrder = isF1Plan ? admittedOrders.find((order) => order.tag === 'F1_MEGA_HEDGE') : undefined
-      const f1DirOrders = isF1Plan ? admittedOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE') : []
-      const unfilledDirOrders = isF1Plan ? unfilledBasketOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE') : []
-      const openingHedge = isF1Plan && unfilledBasketOrders.some((order) => order.tag === 'F1_MEGA_HEDGE')
+      const f1HedgeOrder = isF1Plan
+        ? admittedOrders.find((order) => requireIncumbentLeg(order.tag).isHedgeLeg)
+        : undefined
+      const f1DirOrders = isF1Plan ? admittedOrders.filter((order) => !requireIncumbentLeg(order.tag).isHedgeLeg) : []
+      const unfilledDirOrders = isF1Plan
+        ? unfilledBasketOrders.filter((order) => !requireIncumbentLeg(order.tag).isHedgeLeg)
+        : []
+      const openingHedge = isF1Plan && unfilledBasketOrders.some((order) => requireIncumbentLeg(order.tag).isHedgeLeg)
       const admDirMicros = isF1Plan ? f1DirOrders.reduce((sum, order) => sum + order.notionalMicros, 0n) : 0n
       if (isF1Plan) {
-        const heldHedgeOrder = heldBasketOrders.find((order) => order.tag === 'F1_MEGA_HEDGE')
-        const heldDirOrders = heldBasketOrders.filter((order) => order.tag !== 'F1_MEGA_HEDGE')
+        const heldHedgeOrder = heldBasketOrders.find((order) => requireIncumbentLeg(order.tag).isHedgeLeg)
+        const heldDirOrders = heldBasketOrders.filter((order) => !requireIncumbentLeg(order.tag).isHedgeLeg)
         let heldHedgeFillNotionalMicros = 0n
         let heldDirFillNotionalMicros = 0n
         let heldDirPlannedMicros = 0n
@@ -1022,7 +1039,7 @@ export const selectFundedXenonBasket = (
             if (isF1Plan) {
               const touchNotionalMicros =
                 funded.touchPriceMicros !== undefined ? shares * funded.touchPriceMicros : notionalMicros
-              if (order.tag === 'F1_MEGA_HEDGE') {
+              if (requireIncumbentLeg(order.tag).isHedgeLeg) {
                 fundedHedgeNotionalMicros += notionalMicros
                 fundedHedgeExposureMicros += maxBigInt(notionalMicros, exposureNotionalMicros)
               } else {
@@ -1162,7 +1179,9 @@ export const selectFundedXenonBasket = (
         for (const leg of pending) entryPlanRejections[leg.symbol] = 'NO_FUNDED_CANDIDATES'
         return { entryPlanRejections, selected: [] }
       }
-      const rolling = pending.every((order) => order.tag.startsWith('P2_MID'))
+      const rolling = pending.every(
+        (order) => requireSetupByTag(incumbentXenonServingPolicy, order.tag).ref.family === 'ROLLING',
+      )
       const observedQuality =
         rolling && options?.featureFlags?.xenonObservedRanking === true
           ? (order: XenonPlannedEnterOrder) => decisionsBySymbol[order.symbol]!.compositeQualityMicros
@@ -1185,7 +1204,12 @@ export const selectFundedXenonBasket = (
       })
       const choices = fundingChoices(ranked)
       const window = plan.featureContexts[0]
-      const directional = rolling || pending.every((order) => order.tag === 'F3_W1B_ETF')
+      const directional =
+        rolling ||
+        pending.every((order) => {
+          const resolved = requireSetupByTag(incumbentXenonServingPolicy, order.tag)
+          return resolved.ref.family === 'OPENING_PAIR' && !requireIncumbentLeg(order.tag).isPairLeg
+        })
       const allowed =
         pending.length > 0 && directional && window !== undefined
           ? independentXenonChoices({
@@ -1199,7 +1223,7 @@ export const selectFundedXenonBasket = (
           : choices
       const f3ObservedContext =
         isF3W1aPlan && reconciled && options?.featureFlags?.xenonObservedRanking === true
-          ? plan.featureContexts.find((ctx) => ctx.order.tag === 'F3_W1A_L' || ctx.order.tag === 'F3_W1A_S')
+          ? plan.featureContexts.find((ctx) => requireIncumbentLeg(ctx.order.tag).isPairLeg)
           : undefined
       const maxF3PendingLegs =
         f3ObservedContext !== undefined && f3ObservedContext.originatingMinute === 1

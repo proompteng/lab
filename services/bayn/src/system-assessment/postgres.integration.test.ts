@@ -1,3 +1,4 @@
+import { recordDecisionSources } from '../testing/decision-sources.test-support'
 import { legacyReconciliationSchemaVersion } from '../execution/legacy-wire'
 import { readRegisteredFinancialIdentity } from './capital-identity'
 import { registerPairedSystemQualification } from './paired-admission'
@@ -563,6 +564,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         Effect.provideService(ValkeyCache, {
           get: () => Effect.die('No broker observation is published'),
           getVersioned: () => Effect.die('No broker observation is published'),
+          existsAll: () => Effect.die('No broker observation is published'),
           put: () => Effect.die('read only'),
           putAll: () => Effect.die('read only'),
           remove: () => Effect.die('read only'),
@@ -2321,6 +2323,7 @@ postgres('PostgreSQL prospective system qualification', () => {
   })
 
   test('financial capture resolves each exact registered account and rejects scope substitution', async () => {
+    await restorePriorAdmission(296)
     const proposal = registration()
     const definitions = proposal.policies.toReversed()
     await runtime.runPromise(
@@ -2435,12 +2438,13 @@ postgres('PostgreSQL prospective system qualification', () => {
             yield* Effect.scoped(
               Effect.gen(function* () {
                 const peer = yield* Effect.acquireRelease(
-                  Effect.tryPromise(() => template.clone()),
+                  Effect.tryPromise(() => admissionTemplate.clone()),
                   (peer) => Effect.promise(() => peer.dispose()),
                 )
                 const paired = registerPairedSystemQualification(input, fixtureSources(input), sql)
                 yield* Effect.gen(function* () {
                   const candidate = yield* PgClient.PgClient
+                  yield* migratePostgresSchemaWhere((id) => id <= 296)
                   yield* initializeQualificationHistory(history, new Set([history.historySourceHash]))
                   const saved = yield* paired
                   expect(yield* paired).toEqual(saved)
@@ -2786,6 +2790,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${document.createdAt} WHERE account_id = ${account}`
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* recordDecisionSources(sql, document)
             yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id, schema_version, document, created_at)
             VALUES (${document.bindings.cycleId}, ${document.schemaVersion}, ${sql.json(document)}, ${document.createdAt})`
             yield* sql`UPDATE autonomous_cycles SET snapshot_id = ${document.bindings.snapshotId},
@@ -3869,6 +3874,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* sql`UPDATE simulated_execution_clocks SET observed_at=${entry.createdAt} WHERE account_id=${account}`
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* recordDecisionSources(sql, entry)
             yield* sql`INSERT INTO autonomous_cycle_shadow_decisions(cycle_id,schema_version,document,created_at)
           VALUES (${cycleId},${entry.schemaVersion},${sql.json(entry)},${entry.createdAt})`
             yield* sql`UPDATE autonomous_cycles SET snapshot_id=${entry.bindings.snapshotId},decision_hash=${entry.contentHash},

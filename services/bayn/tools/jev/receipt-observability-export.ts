@@ -1221,9 +1221,9 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
               AND obs.payload->>'observedAt' = req.payload->>'observedAt'
               AND obs.payload->'manifest'->>'observedAt' = req.payload->>'observedAt'
               AND obs.payload->'manifest'->>'snapshotId' = req.snapshot_id
-              AND obs.payload->'manifest'->'candidateSymbols' ? req.symbol
+              AND candidate_manifest(obs.payload)->'candidateSymbols' ? req.symbol
               AND NOT EXISTS (
-                SELECT 1 FROM jsonb_array_elements(COALESCE(obs.payload->'manifest'->'candidateExclusions', '[]'::jsonb)) AS excluded
+                SELECT 1 FROM jsonb_array_elements(COALESCE(candidate_manifest(obs.payload)->'candidateExclusions', '[]'::jsonb)) AS excluded
                 WHERE excluded->>'symbol' = req.symbol
               )
               AND q->>'symbol' = req.symbol
@@ -1239,9 +1239,9 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
               AND obs.payload->>'observedAt' = req.payload->>'observedAt'
               AND obs.payload->'manifest'->>'observedAt' = req.payload->>'observedAt'
               AND obs.payload->'manifest'->>'snapshotId' = req.snapshot_id
-              AND obs.payload->'manifest'->'candidateSymbols' ? req.symbol
+              AND candidate_manifest(obs.payload)->'candidateSymbols' ? req.symbol
               AND NOT EXISTS (
-                SELECT 1 FROM jsonb_array_elements(COALESCE(obs.payload->'manifest'->'candidateExclusions', '[]'::jsonb)) AS excluded
+                SELECT 1 FROM jsonb_array_elements(COALESCE(candidate_manifest(obs.payload)->'candidateExclusions', '[]'::jsonb)) AS excluded
                 WHERE excluded->>'symbol' = req.symbol
               )
               AND b->>'symbol' = req.symbol
@@ -1333,7 +1333,7 @@ export const readJevReceiptObservabilityExport = (sql: PgClient.PgClient, accoun
         LEFT JOIN autonomous_cycle_shadow_decisions dec
           ON dec.cycle_id = c.cycle_id AND dec.decision_hash = c.decision_hash
         -- Unpack each large decision once. Repeated paths on the stored value decompress it for every field.
-        LEFT JOIN LATERAL jsonb_to_record(dec.document) AS doc(
+        LEFT JOIN LATERAL jsonb_to_record(cycle_decision_document(dec.document)) AS doc(
           bindings jsonb, "strategyDecision" jsonb, "orderedIntentIds" jsonb, "targetPlan" jsonb
         ) ON true
         WHERE c.account_id = ${accountId}

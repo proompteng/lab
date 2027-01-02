@@ -4,7 +4,7 @@ The shared-account replay covers **2,741 sessions from 2016-01-04 through 2026-1
 retrospective comparison on frozen SIP data, not a new blind experiment or a prospective trading
 qualification. No parameter was selected from the results, and no strategy activation is proposed.
 
-[SUMMARY.json](SUMMARY.json) contains all 27 cost/portfolio results, calendar-year returns, seven windows,
+[SUMMARY.json](../archived-results.md#november-27-research-files) contains all 27 cost/portfolio results, calendar-year returns, seven windows,
 paired bootstrap results, input and ledger hashes, turnover and capacity checks. See the
 [production contract](../../macro-etf-core-architecture.md) for the underlying pure module.
 

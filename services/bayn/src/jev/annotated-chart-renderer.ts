@@ -1,8 +1,8 @@
 import * as zlib from 'node:zlib'
-import { deflate, deflateSync, inflateSync } from 'node:zlib'
 import { Effect, Result } from 'effect'
 
 import { sha256 } from '../hash'
+import { createInternalSlot } from '../internal-brand'
 import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 
@@ -662,7 +662,7 @@ const renderProjectedPng = (
   input?: XenonCandidateChartInput,
 ): Buffer => {
   const raw = renderProjectedScanlines(bars, projection, input)
-  const compressed = deflateSync(raw, { level: 6 })
+  const compressed = zlib.deflateSync(raw, { level: 6 })
   return packIndexedPng(compressed)
 }
 
@@ -671,7 +671,7 @@ const packIndexedPng = (compressed: Buffer): Buffer =>
 
 const deflateAsync = (raw: Buffer): Promise<Buffer> =>
   new Promise((resolve, reject) => {
-    deflate(raw, { level: 6 }, (error, buffer) => {
+    zlib.deflate(raw, { level: 6 }, (error, buffer) => {
       if (error !== null) reject(error)
       else resolve(buffer)
     })
@@ -1128,7 +1128,7 @@ const xenonChartCacheKey = (
 
 const isPositiveFinite = (value: number): boolean => Number.isFinite(value) && value > 0
 
-const validateXenonCandidateChart = (
+export const validateXenonCandidateChart = (
   bars: readonly VisualBar[],
   input: XenonCandidateChartInput,
 ): Result.Result<number, JevContractError> => {
@@ -1316,6 +1316,41 @@ export const prewarmXenonCandidateChartBatch = (
   }).pipe(Effect.ignore)
 }
 
+const verifiedRenderedPngSlot = createInternalSlot<{
+  readonly pngHash: string
+  readonly dataBase64: string
+}>('bayn.jev.verifiedRenderedAnnotatedChartPng')
+
+/**
+ * Returns the authentic SHA-256 digest and base64 payload attached to a `RenderedAnnotatedChart`
+ * minted by `renderXenonCandidateChart`, or `undefined` for forged, cloned, or proxied objects.
+ */
+export const readVerifiedRenderedChartPng = (
+  value: unknown,
+): { readonly pngHash: string; readonly dataBase64: string } | undefined => verifiedRenderedPngSlot.get(value)
+
+const buildRenderedAnnotatedChart = (
+  png: Buffer,
+  pngHash: string,
+  dataBase64: string,
+  projection: AnnotatedChartProjection,
+): RenderedAnnotatedChart => {
+  const rendered: RenderedAnnotatedChart = {
+    png: Buffer.from(png),
+    pngHash,
+    byteLength: png.byteLength,
+    width: ANNOTATED_CHART_WIDTH,
+    height: ANNOTATED_CHART_HEIGHT,
+    bitDepth: ANNOTATED_CHART_BIT_DEPTH,
+    colorType: ANNOTATED_CHART_COLOR_TYPE,
+    paletteSize: 16,
+    projection,
+    dataBase64,
+  }
+  verifiedRenderedPngSlot.attach(rendered, { pngHash, dataBase64 })
+  return rendered
+}
+
 /**
  * Pure deterministic 4-bit indexed PNG renderer (colorType 3, 16-color PLTE, 640x384)
  * for `XENON_CANDIDATE` charts with bounded favorable excursion reference.
@@ -1330,35 +1365,13 @@ export const renderXenonCandidateChart = (
   const projection = computeAnnotatedChartProjection(bars, input)
   const cached = getCachedXenonChart(key)
   if (cached !== undefined) {
-    return Result.succeed({
-      png: Buffer.from(cached.png),
-      pngHash: cached.pngHash,
-      byteLength: cached.png.byteLength,
-      width: ANNOTATED_CHART_WIDTH,
-      height: ANNOTATED_CHART_HEIGHT,
-      bitDepth: ANNOTATED_CHART_BIT_DEPTH,
-      colorType: ANNOTATED_CHART_COLOR_TYPE,
-      paletteSize: 16,
-      projection,
-      dataBase64: cached.dataBase64,
-    })
+    return Result.succeed(buildRenderedAnnotatedChart(cached.png, cached.pngHash, cached.dataBase64, projection))
   }
   const png = renderProjectedPng(bars, projection, input)
   const pngHash = sha256(png)
   const dataBase64 = png.toString('base64')
   setCachedXenonChart(key, png, pngHash, dataBase64)
-  return Result.succeed({
-    png: Buffer.from(png),
-    pngHash,
-    byteLength: png.byteLength,
-    width: ANNOTATED_CHART_WIDTH,
-    height: ANNOTATED_CHART_HEIGHT,
-    bitDepth: ANNOTATED_CHART_BIT_DEPTH,
-    colorType: ANNOTATED_CHART_COLOR_TYPE,
-    paletteSize: 16,
-    projection,
-    dataBase64,
-  })
+  return Result.succeed(buildRenderedAnnotatedChart(png, pngHash, dataBase64, projection))
 }
 
 /**
@@ -1429,7 +1442,7 @@ export const inspectIndexedPng = (png: Uint8Array): Result.Result<DecodedIndexed
 
   let inflated: Buffer
   try {
-    inflated = inflateSync(Buffer.concat(idatChunks))
+    inflated = zlib.inflateSync(Buffer.concat(idatChunks))
   } catch (cause) {
     return Result.fail(new JevContractError({ message: 'Unable to inflate PNG IDAT stream', cause }))
   }

@@ -5,6 +5,7 @@ import {
   candidateJevProtocolV60Document,
   defaultJevProtocolDocument,
   jevBehaviorHash,
+  jevBehaviorHashForProtocol,
   retainedJevProtocolV46Document,
   retainedJevProtocolV49Document,
 } from '../jev/protocol'
@@ -1684,7 +1685,7 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   const { source, receipt } = makeOriginalCapture(base.source)
   const v60Build = {
     ...base.build,
-    strategyBehaviorHash: jevBehaviorHash,
+    strategyBehaviorHash: jevBehaviorHashForProtocol(activeJevProtocolDocument),
     strategyParameterHash: testHash(activeJevProtocolDocument),
   }
   const v59Build = {
@@ -1693,10 +1694,10 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
     strategyParameterHash: testHash(candidateJevProtocolV59Document),
   }
 
-  // v11 active v60 prepareBacktest accepts V8 and rejects V7.
+  // v11 active v61 prepareBacktest accepts V8 and rejects V7.
   const v60V11 = { ...base, source, build: v60Build, retainedOpeningRisk: openingRiskFor(v8) }
   const preparedV60V11 = Result.getOrThrow(prepareWithCapture(v60V11, receipt))
-  expect(preparedV60V11.protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  expect(preparedV60V11.protocol.schemaVersion).toBe('bayn.jev.protocol.v61')
   expect(preparedV60V11.openingRisk?.riskPolicyHash).toBe(
     testHash({ ...v8, accountId: preparedV60V11.identity.accountId }),
   )
@@ -1704,7 +1705,7 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
     true,
   )
 
-  // v13 active v60 strategyBinding prepareBacktest accepts V8 and rejects V7.
+  // v13 active v61 strategyBinding prepareBacktest accepts V8 and rejects V7.
   const v60Binding = Result.getOrThrow(
     makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: activeJevProtocolDocument }),
   )
@@ -1722,7 +1723,7 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
     retainedOpeningRisk: openingRiskFor(v8),
   }
   const preparedV60V13 = Result.getOrThrow(prepareWithCapture(v60V13, receipt))
-  expect(preparedV60V13.protocol.schemaVersion).toBe('bayn.jev.protocol.v60')
+  expect(preparedV60V13.protocol.schemaVersion).toBe('bayn.jev.protocol.v61')
   expect(preparedV60V13.openingRisk?.riskPolicyHash).toBe(
     testHash({ ...v8, accountId: preparedV60V13.identity.accountId }),
   )
@@ -1749,7 +1750,11 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
   // Registered historical V60 captures keep their exact policy. An unregistered run uses the active policy.
   const previous = Schema.decodeUnknownSync(BacktestInputV11Schema)({
     ...v60V11,
-    build: { ...v60Build, strategyParameterHash: testHash(candidateJevProtocolV60Document) },
+    build: {
+      ...v60Build,
+      strategyBehaviorHash: jevBehaviorHash,
+      strategyParameterHash: testHash(candidateJevProtocolV60Document),
+    },
   })
   expect(Result.isFailure(prepareWithCapture(previous, receipt))).toBe(true)
   expect(Result.isSuccess(reproduceRegisteredJevBacktest(previous, receipt, candidateJevProtocolV60Document))).toBe(

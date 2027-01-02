@@ -1,5 +1,11 @@
+import {
+  isJevConsultationUnavailable,
+  type JevConsultationReport,
+  type JevHttpStatusByPurposeReport,
+} from '@/src/jev/exit-advice-reporting'
 import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
+import type { SessionSelectionExclusionsReport } from '@/tools/reports/live-profitability/selection-exclusions-schema'
 import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
 
 type Report = ReturnType<typeof analyzeProfitability>
@@ -51,6 +57,99 @@ export const renderXenonTrading = (
           '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
           ...byPolicy.map(
             (row) => `| ${policyLabel(row.policy)} | ${row.activeAdmitted} / ${row.evaluations} | ${amounts(row)}`,
+          ),
+        ]),
+  ]
+}
+
+const formatStatusCounts = (counts: Readonly<Record<string, number>>) => {
+  const entries = Object.entries(counts)
+  return entries.length === 0 ? 'none' : entries.map(([status, count]) => `${status}=${count}`).join(', ')
+}
+
+export const renderJevConsultationsLine = (summary: JevConsultationReport) =>
+  isJevConsultationUnavailable(summary)
+    ? '- **Jev MANAGE consultations:** unavailable (restricted database role lacks SELECT on Jev evaluation/exit-advice tables).'
+    : `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, pending ${summary.pending}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
+
+export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurposeReport) =>
+  isJevConsultationUnavailable(summary)
+    ? '- **Jev HTTP status by purpose:** unavailable (restricted database role lacks SELECT on Jev evaluation tables).'
+    : `- **Jev HTTP status by purpose:** ${(['ENTRY', 'MANAGE', 'OTHER'] as const)
+        .map((purpose) => {
+          const bucket = summary[purpose]
+          return `${purpose} (n=${bucket.total}, ok=${bucket.received}, failed=${bucket.failed}, notDispatched=${bucket.notDispatched}, unknownUsage=${bucket.unknownUsage}: ${formatStatusCounts(bucket.byStatus)})`
+        })
+        .join('; ')}.`
+
+const renderSelectionExclusions = (summary: SessionSelectionExclusionsReport): readonly string[] => {
+  if (summary.status === 'UNAVAILABLE') {
+    const reason =
+      summary.reason === 'INSUFFICIENT_PRIVILEGES'
+        ? 'restricted database role lacks SELECT on Jev batch plan/result tables'
+        : 'session calendar bounds are unavailable'
+    return [`- **Candidate selection exclusions:** unavailable (${reason}).`]
+  }
+  const categories = [
+    'RANK_DISPLACED',
+    'MISSING_DATA',
+    'FRESHNESS',
+    'NO_SIGNAL',
+    'WEAK_ECONOMICS',
+    'EXECUTION_CONSTRAINT',
+    'OCCUPIED_SYMBOL',
+    'JEV_INFERENCE_FAILURE',
+    'JEV_REJECTION',
+    'FUNDING_REJECTION',
+    'EXPIRY',
+    'UNKNOWN',
+  ] as const
+  const cohort = summary.rankDisplacementCohort
+  const integrityIssues = [
+    ...(summary.integrity.invalidPlanBatches > 0 ? [`invalidPlan=${summary.integrity.invalidPlanBatches}`] : []),
+    ...(summary.integrity.invalidResultBatches > 0 ? [`invalidResult=${summary.integrity.invalidResultBatches}`] : []),
+    ...(summary.integrity.observationHashMismatchBatches > 0
+      ? [`observationHashMismatch=${summary.integrity.observationHashMismatchBatches}`]
+      : []),
+    ...(summary.integrity.missingRangeEndBatches > 0
+      ? [`missingRangeEnd=${summary.integrity.missingRangeEndBatches}`]
+      : []),
+    ...(summary.integrity.missingObservationBatches > 0
+      ? [`missingObservation=${summary.integrity.missingObservationBatches}`]
+      : []),
+    ...(summary.integrity.replayUnavailableBatches > 0
+      ? [`replayUnavailable=${summary.integrity.replayUnavailableBatches}`]
+      : []),
+  ]
+  const unplannedMinutes =
+    summary.unplannedWindows.length === 0
+      ? 'none'
+      : summary.unplannedWindows.map((window) => `m${window.originatingMinute}`).join(', ')
+  const planExcluded = formatStatusCounts(summary.rawBatchPlanCounts.excludedByReason)
+  return [
+    '',
+    '### Candidate Selection & Exclusion Audit',
+    '',
+    `- **Scheduled windows:** ${summary.scheduledWindows.length} scheduled, ${summary.scheduledWindows.length - summary.unplannedWindows.length} planned/attempted, ${summary.unplannedWindows.length} unplanned (${unplannedMinutes}); ${summary.observedWindows.length} observed tick windows.`,
+    `- **Saved batch attempts:** ${summary.totalAttempts} (${summary.verifiedReplayAttempts} verified replay, ${summary.unverifiedReplayAttempts} unverified); raw candidate checks: ${summary.totalRawCandidateChecks} (selected: ${summary.totalSelectedRawChecks}, reconciled: ${summary.reconciled ? 'yes' : 'NO'})${integrityIssues.length === 0 ? '' : `; integrity/replay notes: ${integrityIssues.join(', ')}`}.`,
+    `- **Raw batch-plan status:** requested=${summary.rawBatchPlanCounts.requested}; excluded: ${planExcluded}.`,
+    `- **Rank-displacement experiment:** **${cohort.verdict}** (${cohort.distinctDisplacedAlternatives} distinct displaced alternatives, ${cohort.rawDisplacedChecks} raw displaced checks; stages: ${formatStatusCounts(cohort.byStage)}${cohort.inconclusiveReason === null ? '' : `; reason: ${cohort.inconclusiveReason}`}).`,
+    '',
+    '| Category | Raw checks | Distinct opportunities |',
+    '| --- | ---: | ---: |',
+    ...categories.map(
+      (category) =>
+        `| ${category} | ${summary.rawAttemptCounts[category]} | ${summary.distinctOpportunityCounts[category]} |`,
+    ),
+    ...(summary.displacedAlternatives.length === 0
+      ? []
+      : [
+          '',
+          '| Minute | Setup | Displaced | Side | Stage | Selected | Cluster |',
+          '| ---: | --- | --- | --- | --- | --- | --- |',
+          ...summary.displacedAlternatives.map(
+            (row) =>
+              `| ${row.originatingMinute ?? '—'} | ${row.setupFamily ?? '—'} | ${row.displacedSymbol ?? row.symbol} | ${row.side ?? '—'} | ${row.stage} | ${row.selectedSymbol ?? '—'} | ${row.cluster ?? '—'} |`,
           ),
         ]),
   ]
@@ -178,6 +277,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               `- Execution latency (median / p95 ms): barClose→decision ${ms(session.executionLatency.barCloseToDecisionMs.medianMs)}/${ms(session.executionLatency.barCloseToDecisionMs.p95Ms)} (n=${session.executionLatency.barCloseToDecisionMs.samples}), decision→submit ${ms(session.executionLatency.decisionToSubmitMs.medianMs)}/${ms(session.executionLatency.decisionToSubmitMs.p95Ms)} (n=${session.executionLatency.decisionToSubmitMs.samples}), submit→ack ${ms(session.executionLatency.submitToAckMs.medianMs)}/${ms(session.executionLatency.submitToAckMs.p95Ms)} (n=${session.executionLatency.submitToAckMs.samples}), ack→fill ${ms(session.executionLatency.ackToFirstFillMs.medianMs)}/${ms(session.executionLatency.ackToFirstFillMs.p95Ms)} (n=${session.executionLatency.ackToFirstFillMs.samples}), fill→protectionAck ${ms(session.executionLatency.fillToProtectionAckMs.medianMs)}/${ms(session.executionLatency.fillToProtectionAckMs.p95Ms)} (n=${session.executionLatency.fillToProtectionAckMs.samples}), barClose→fill ${ms(session.executionLatency.barCloseToFirstFillMs.medianMs)}/${ms(session.executionLatency.barCloseToFirstFillMs.p95Ms)} (n=${session.executionLatency.barCloseToFirstFillMs.samples}).`,
             ]
           : []),
+        ...(session.jevConsultations === undefined ? [] : [renderJevConsultationsLine(session.jevConsultations)]),
+        ...(session.jevHttpStatusByPurpose === undefined
+          ? []
+          : [renderJevHttpStatusByPurposeLine(session.jevHttpStatusByPurpose)]),
+        ...(session.selectionExclusions === undefined ? [] : renderSelectionExclusions(session.selectionExclusions)),
         ...(session.xenonAttribution !== undefined
           ? (() => {
               const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution

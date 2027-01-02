@@ -9,8 +9,14 @@ import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 import { TestClock } from 'effect/testing'
 
 import { sha256 } from '../hash'
-import { nativeReplayPolicyManifest, nativeReplayStrategyManifest } from '../intraday-replay/native-policy'
-import { loadSharedJevProtocol } from '../strategy'
+import {
+  nativeReplayPolicyManifest,
+  nativeReplayStrategyManifest,
+  compiledReplayStrategyManifest,
+} from '../intraday-replay/native-policy'
+import { loadActiveStrategyProtocol, loadSharedJevProtocol } from '../strategy'
+import { candidateJevProtocolV60OrderFlowDocument } from '../jev/protocol'
+import { makeResearchStrategyBinding } from './strategy-binding'
 import { nativeRegistrationFixture, registrationFixture, testHash } from './fixtures.test-support'
 import {
   bindReplayImagePolicy,
@@ -20,7 +26,11 @@ import {
 } from './replay-image'
 import { frozenControlOrigin, frozenDeployedControlIdentity } from './frozen-control-identity'
 import { JevResearchPolicy } from '../jev/acceptance'
-import { JevCompilerDependencyReceiptSchema, JevCompilerDependencyReceiptV5Schema } from '../jev/instruction-variant'
+import {
+  JevCompilerDependencyReceiptSchema,
+  JevCompilerDependencyReceiptV5Schema,
+  JevCompilerDependencyReceiptV6Schema,
+} from '../jev/instruction-variant'
 import { ResearchStrategyEngine } from './strategy-binding'
 import { Schema } from 'effect'
 import {
@@ -106,6 +116,58 @@ test.each([
     nativeReplayPolicies: Result.getOrThrow(Result.flatMap(loadSharedJevProtocol(), nativeReplayPolicyManifest)),
   })
   expect(Result.isFailure(bindReplayImagePolicy(oldReceipt, labels, policy))).toBe(true)
+})
+
+test('compiler receipt v6 binds one v61 root and resolves distinct v61/v60 Jev versions alongside non-Jev engines', () => {
+  const entries = Result.getOrThrow(compiledReplayStrategyManifest())
+  const root = Result.getOrThrow(
+    makeResearchStrategyBinding({
+      engine: ResearchStrategyEngine.Jev,
+      parameters: Result.getOrThrow(loadActiveStrategyProtocol()),
+    }),
+  )
+  const v60 = Result.getOrThrow(
+    makeResearchStrategyBinding({
+      engine: ResearchStrategyEngine.Jev,
+      parameters: candidateJevProtocolV60OrderFlowDocument,
+    }),
+  )
+  const registered = nativeRegistrationFixture(registrationFixture()).policies.find(
+    (entry) => entry.policy === JevResearchPolicy.Candidate,
+  )!
+  const receipt = Schema.decodeUnknownSync(JevCompilerDependencyReceiptV6Schema)({
+    schemaVersion: 'bayn.jev-compiler-dependencies.v6',
+    sourceRevision: registered.sourceRevision,
+    bunVersion: '1.4.2',
+    files: { 'src/backtest-command.ts': testHash('backtest') },
+    controlFiles: { 'src/control-study-command.ts': testHash('control') },
+    compilerFiles: { 'tools/jev/jev-instruction-variant.ts': testHash('compiler') },
+    applicationStrategyBinding: root,
+    compiledReplayStrategies: entries,
+  })
+  const labels = {
+    'proompteng.ai/bayn.strategy-behavior-hash': root.strategy.behaviorHash,
+    'proompteng.ai/bayn.strategy-parameter-hash': root.strategy.parameterHash,
+    'proompteng.ai/bayn.strategy-protocol-hash': root.protocolHash,
+  }
+  const makePolicy = (binding: typeof root) => ({
+    ...registered,
+    strategyBinding: binding,
+    strategyHash: binding.strategy.behaviorHash,
+    parametersHash: binding.strategy.parameterHash,
+    protocolHash: binding.protocolHash,
+  })
+  expect(Result.isSuccess(bindReplayImagePolicy(receipt, labels, makePolicy(root)))).toBe(true)
+  expect(Result.isSuccess(bindReplayImagePolicy(receipt, labels, makePolicy(v60)))).toBe(true)
+  expect(Result.isFailure(bindReplayImagePolicy({ ...receipt, files: {} }, labels, makePolicy(root)))).toBe(true)
+  expect(
+    Result.isFailure(bindReplayImagePolicy({ ...receipt, applicationStrategyBinding: v60 }, labels, makePolicy(root))),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      bindReplayImagePolicy({ ...receipt, compiledReplayStrategies: [...entries, v60] }, labels, makePolicy(root)),
+    ),
+  ).toBe(true)
 })
 
 test('the rebuilt frozen control binds its own compiler, original source tree and all registered policy material', () => {

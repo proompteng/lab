@@ -30,7 +30,7 @@ export const checkBe30Command = (sql: PgClient.PgClient, command: Be30Command, p
             (i.state='ACKNOWLEDGED' AND i.protection->>'_tag' IN ('Oco','EquityShortOco')))
           AND d.decision_hash=${command.entryDecisionHash}
           AND d.document #>> '{strategyDecision,schemaVersion}'='bayn.jev-entry-target.v7'
-          AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}'=g.strategy_parameter_schema_version
+          AND cycle_decision_document(d.document) #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}'=g.strategy_parameter_schema_version
           AND i.symbol=${snapshot.symbol} AND i.quantity_atoms=${snapshot.entry.filledQuantityAtoms.toString()}::numeric
           AND i.protection->>'_tag' = ANY(${snapshot.side === 'LONG' ? ['Bracket', 'Oco'] : ['EquityShortBracket', 'EquityShortOco']}::text[])
           AND i.protection->>'stopPriceMicros'=${protection.stopPriceMicros.toString()}

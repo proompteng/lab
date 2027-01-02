@@ -4,7 +4,7 @@ import { decodeBrokerConnection, type BrokerConnection } from '../broker/connect
 import { EmbeddedBuildMetadataSchema, type EmbeddedBuildMetadata } from '../build'
 import { BrokerAccess } from '../execution/authority'
 import { CapitalAuthoritySelection, resolveExecutionPolicy, type ExecutionPolicy } from '../execution/configuration'
-import { strictParseOptions as StrictParseOptions, UtcInstantSchema } from '../schemas'
+import { strictParseOptions as StrictParseOptions } from '../schemas'
 import { validateNativeArrivalCaptureWindows } from '../market-data/streaming/native-arrival-schedule'
 import {
   defaultFeatureFlagsRuntimeConfig,
@@ -136,20 +136,11 @@ const validateNativeArrivalCapture = (
   if (parsed.nativeArrivalCapture === true && parsed.kafka === undefined) {
     return fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
   }
-  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCapture !== true) {
-    return fail({ _tag: 'NativeArrivalCaptureUntilRequiresCapture' })
+  if (parsed.nativeArrivalCapture === true && parsed.nativeArrivalCaptureWindows === undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureRequiresWindows' })
   }
   if (parsed.nativeArrivalCaptureWindows !== undefined && parsed.nativeArrivalCapture !== true) {
     return fail({ _tag: 'NativeArrivalCaptureWindowsRequiresCapture' })
-  }
-  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCaptureWindows !== undefined) {
-    return fail({ _tag: 'NativeArrivalCaptureBoundaryConflict' })
-  }
-  if (
-    parsed.nativeArrivalCaptureUntil !== undefined &&
-    !Schema.is(UtcInstantSchema)(parsed.nativeArrivalCaptureUntil)
-  ) {
-    return fail({ _tag: 'InvalidNativeArrivalCaptureUntil', value: parsed.nativeArrivalCaptureUntil })
   }
   if (parsed.nativeArrivalCaptureWindows !== undefined) {
     const validated = validateNativeArrivalCaptureWindows(parsed.nativeArrivalCaptureWindows)
@@ -312,7 +303,6 @@ const baseConfig = (
   kafka: parsed.kafka,
   featureFlags,
   nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
-  nativeArrivalCaptureUntil: parsed.nativeArrivalCaptureUntil,
   nativeArrivalCaptureWindows: parsed.nativeArrivalCaptureWindows,
   jevKey: parsed.jevKey,
   clickhouse: parsed.clickhouse,

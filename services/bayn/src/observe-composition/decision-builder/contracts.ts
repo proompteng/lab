@@ -239,6 +239,7 @@ export type ObserveDecisionCommonFacts = {
 
 export type ObserveDecisionFacts = ObserveDecisionCommonFacts & {
   readonly schemaVersion: 'bayn.observe-decision-facts.v2'
+  readonly requestedFeatureFlags?: BaynFeatureFlags
 }
 
 export type ObserveAuthorityObservation = {

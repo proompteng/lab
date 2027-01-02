@@ -8,6 +8,7 @@ import {
   arrivalPosition,
   compareArrivalPositions,
   type HistoricalMarketArrival,
+  type SuppliedMarketArrival,
 } from '../market-data/streaming/historical'
 import {
   backtestSourcePartitions,
@@ -28,8 +29,8 @@ export const retainedReplayCaptureFixture = (manifest: BacktestSourceManifest) =
   return validateBacktestSourceReceipt(text, sha256(text)).pipe(Result.getOrThrow)
 }
 
-export const retainReplayArrivals = (
-  arrivals: readonly HistoricalMarketArrival[],
+export const retainReplayArrivals = <T extends HistoricalMarketArrival>(
+  arrivals: readonly T[],
   marketSources: BacktestSourceManifest['marketSources'],
   deliveryModel: BacktestSourceManifest['deliveryModel'],
 ) => {
@@ -81,7 +82,7 @@ const retainedReplayFromSimulation = <
   A extends ReturnType<typeof simulationFixture> | ReturnType<typeof nativeSimulationFixture>,
 >(
   input: A,
-  arrivals = input.input.arrivals.events,
+  arrivals: readonly SuppliedMarketArrival[] = input.input.arrivals.events,
 ) => ({
   ...retainReplayArrivals(
     arrivals.map((event) =>

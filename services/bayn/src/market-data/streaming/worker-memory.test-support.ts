@@ -19,6 +19,9 @@ await mock.module('./kafka', () => ({
       return {
         status,
         check: Effect.void,
+        hasEntryFeature: () => Effect.never,
+        inspectPricingQuote: () => Effect.never,
+        readCompact: () => Effect.never,
         read: Effect.never,
         readForLiquidation: Effect.never,
         startWakeups: () => Effect.void,

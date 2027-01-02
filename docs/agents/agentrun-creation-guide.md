@@ -115,19 +115,79 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use direct Kubernetes authentication for the Ofz-authorized `agy-ultra` Agent in `agents` (shared control-plane API
-submissions via `agents-sa` are denied for Ofz-protected providers). Submit directly with
-`agentctl --kube ... run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in
-without user-supplied model secrets. Arbitrary `AgentRun` names are supported once Ofz provider authorization is active;
-owner-authorized native `Swarm` resources may also delegate `agy-ultra` to scoped members via single-assignment Ofz
-leases. See [provider-authorization.md](provider-authorization.md) for the complete Ofz + Kubernetes admission design,
-prerequisites, staged rollout, and rollback procedure.
+The default operator submission path for `agy-ultra` in `agents` is the authorized shared AgentRun API
+(`POST /v1/agent-runs` or MCP `create_agent_run`). Per `#17480` (`96f3d98b19`), `AgentProvider/agy-ultra` runs with
+`spec.authorization.mode: none` and `protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode, not Ofz
+mode). Shared API submissions are allowed for authenticated callers with `create agentruns` RBAC in `agents`:
+
+- **Signed-in Agents Shell** (`https://agents-shell.proompteng.ai/mcp` or `agents-shell-tunnel`): calls `create_agent_run`
+  using its rotating projected ServiceAccount token (`agents.proompteng.ai/agent-run-submit`).
+- **Authenticated Agents control-plane MCP** (`https://agents.k8s.proompteng.ai/mcp` with
+  `Authorization: Bearer $AGENTCTL_TOKEN`): forwards the caller's HTTP `Authorization` header to `POST /v1/agent-runs`.
+  Plaintext URL-only `/mcp` registrations send no bearer header and fail closed with HTTP `401`
+  (`Kubernetes bearer token required to submit workload-isolated provider agy-ultra`).
+- **Direct HTTP API** (`POST /v1/agent-runs` with `Idempotency-Key` and `Authorization: Bearer <k8s-token>`).
+
+Minimal MCP `create_agent_run` GitHub VCS dry-run payload (`runtime` defaults to `{ type: "job" }` when omitted; omit
+`workload.image` to keep the pinned runner image; `secretBindingRef` defaults to `agy-ultra-github-token` for
+`agents/agy-ultra` with `vcsRef.name: "github"` on an allowed repository such as `proompteng/lab`):
+
+```json
+{
+  "deliveryId": "agy-ultra-dry-run-1",
+  "dryRun": true,
+  "payload": {
+    "namespace": "agents",
+    "agentRef": { "name": "agy-ultra" },
+    "implementation": {
+      "text": "Reply with exactly AGY_READY. Do not use tools."
+    },
+    "parameters": {
+      "repository": "proompteng/lab"
+    },
+    "runtime": { "type": "job" },
+    "vcsRef": { "name": "github" },
+    "vcsPolicy": { "required": true, "mode": "read-write" }
+  }
+}
+```
+
+Workload isolation remains enforced on every submission:
+
+- `spec.runtime.type` must be `job` (workflow runs are rejected).
+- `spec.workload.image` overrides are rejected so the pinned runner image is used.
+- `AgentRun.spec` is immutable on `UPDATE`.
+- `agy-ultra-shared-session` must be mounted `readOnly: true` on the `agy-ultra` runner `ServiceAccount`.
+- Service accounts cannot run `pods/{exec,attach,portforward,proxy,ephemeralcontainers}` or copy/snapshot
+  `agy-ultra-shared-session`.
+- Unauthenticated callers, runner steering tokens, unrelated service accounts, and principals without
+  `create agentruns` RBAC in `agents` are denied (`401`/`403`).
+
+**VCS and `SecretBinding` rule:** `SecretBinding/agy-ultra-github-token` (`argocd/applications/agents/agy-ultra-secretbinding.yaml`)
+authorizes only `Agent/agy-ultra` in namespace `agents` to use `github-token`. When an authenticated `POST /v1/agent-runs`,
+`POST /mcp`, or signed-in Agents Shell `create_agent_run` request targets `agents/agy-ultra` with `vcsRef: { name: "github" }`
+(token auth using `github-token`), no explicit `secrets` or `secretBindingRef`, and a repository allowed by
+`VersionControlProvider/github` (such as `proompteng/lab`), the submission API defaults `secretBindingRef` to
+`agy-ultra-github-token` and still runs full `SecretBinding` and repository policy validation. The existing
+`SecretBinding/codex-github-token` still omits `agy-ultra` and must not be reused for it. Explicit `secretBindingRef`
+values are always validated as-is, and no default is inferred for arbitrary `secrets`, other agents, other namespaces,
+or non-GitHub VCS providers. For credentialless runs, set `vcsPolicy: { required: false, mode: "none" }`.
+
+Direct Kubernetes submission remains available as an alternative:
 
 ```bash
+agentctl --kube --context galactic-tailscale -n agents run submit \
+  --agent agy-ultra --runtime job --vcs github --repo proompteng/lab \
+  --inline-prompt 'Open a bounded PR for the requested change.' --wait
+
+# Credentialless run without VCS:
 agentctl --kube --context galactic-tailscale -n agents run submit \
   --agent agy-ultra --runtime job --vcs-mode none \
   --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
 ```
+
+The Ofz authorization flow documented in [provider-authorization.md](provider-authorization.md) applies only when an
+`AgentProvider` explicitly sets `spec.authorization.mode: ofz`.
 
 The `agy-ultra-shared-session` claim holds the personal Antigravity OAuth sign-in. Jobs mount the claim read-only and copy
 the session into their own writable CLI home before launch. Each job can refresh its access token in that home.

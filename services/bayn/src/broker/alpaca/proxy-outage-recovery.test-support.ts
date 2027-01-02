@@ -161,6 +161,15 @@ await test('real Undici ProxyAgent fails closed on Squid-style 503 CONNECT, reco
     assert(!outageResult.failure.message.includes(testKey))
     assert(!outageResult.failure.message.includes(testSecret))
     assert.equal(upstreamRequests, 0)
+    assert.equal(observedOptions[0]?.allowH2, false)
+    assert.equal(observedOptions[0]?.connections, 16)
+    assert.equal(typeof observedOptions[0]?.clientFactory, 'function')
+    const connectPool = observedOptions[0]!.clientFactory!(new URL(proxyUrl), {})
+    try {
+      assert(connectPool instanceof Undici.Pool)
+    } finally {
+      await connectPool.destroy()
+    }
     assert.equal(observedOptions[0]?.connectTimeout, alpacaProxyConnectTimeoutMs)
     assert.deepEqual(connectSeen, [{ target: 'paper-api.alpaca.markets:443', hasAuth: false }])
 

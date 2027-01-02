@@ -177,3 +177,66 @@ test.each([
   expect(Result.isSuccess(reproduceJevCandidateObservation(withBrokerTime(field, 23_039)))).toBe(true)
   expect(Result.isSuccess(reproduceJevCandidateObservation(withBrokerTime(field, 59_999)))).toBe(true)
 })
+
+test('decodeJevPortfolio and reproduceJevCandidateObservation support broker-state.v2 settledOrderTail and reject invalid bounds', () => {
+  const { observation } = nativeJevFixture()
+  const payload = observation.payload
+  const original = payload.portfolio.brokerState
+  const settledOrderTail = {
+    tailHash: 'd'.repeat(64),
+    orderCount: 3_460,
+    latestObservedAt: original.ordersObservedAt,
+  }
+  const v2State = {
+    ...original,
+    orders: [] as const,
+    settledOrderTail,
+  }
+  const v2Hash = Result.getOrThrow(reconciledStateHash(v2State))
+  const v2Portfolio = {
+    ...payload.portfolio,
+    brokerState: {
+      ...v2State,
+      reconciliation: {
+        ...original.reconciliation,
+        expectedHash: v2Hash,
+        observedHash: v2Hash,
+      },
+    },
+  }
+  const decoded = Result.getOrThrow(decodeJevPortfolio(v2Portfolio))
+  expect(decoded.brokerState.settledOrderTail).toEqual(settledOrderTail)
+  expect(Result.isSuccess(reproduceJevCandidateObservation({ ...payload, portfolio: v2Portfolio }))).toBe(true)
+
+  // Rejects settledOrderTail.latestObservedAt > ordersObservedAt.
+  const futureTail = {
+    ...settledOrderTail,
+    latestObservedAt: new Date(Date.parse(original.ordersObservedAt) + 1_000).toISOString(),
+  }
+  const futureState = { ...v2State, settledOrderTail: futureTail }
+  const futureHash = Result.getOrThrow(reconciledStateHash(futureState))
+  expect(
+    Result.isFailure(
+      decodeJevPortfolio({
+        ...payload.portfolio,
+        brokerState: {
+          ...futureState,
+          reconciliation: { ...original.reconciliation, expectedHash: futureHash, observedHash: futureHash },
+        },
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects v2 state claiming a v1 hash.
+  expect(
+    Result.isFailure(
+      decodeJevPortfolio({
+        ...payload.portfolio,
+        brokerState: {
+          ...v2State,
+          reconciliation: original.reconciliation,
+        },
+      }),
+    ),
+  ).toBe(true)
+})

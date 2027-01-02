@@ -47,7 +47,7 @@ import {
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { jevPricingQuery } from '../jev/runtime'
 import { jevPendingEntryBoundaryCrossed } from '../jev/entry-invalidation'
-import { isV60PaperXenonProtocol } from '../jev/xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from '../jev/xenon-rolling-flags'
 import {
   isProtectedEntryTarget,
   protectedEntryBuyPriceCeilings,
@@ -472,7 +472,10 @@ export const effectiveEntryOrderExpiresAt = (
 ): string => {
   const base = executionSubmitExpiresAt(submissionCutoffAt, riskDecisionExpiresAt)
   const entryTarget = document.strategyDecision
-  if (isProtectedEntryTarget(entryTarget) && isV60PaperXenonProtocol(entryTarget.evidence.observation.protocol)) {
+  if (
+    isProtectedEntryTarget(entryTarget) &&
+    isPaperXenonV60OrNewerProtocol(entryTarget.evidence.observation.protocol)
+  ) {
     const rangeEndMs = Date.parse(String(entryTarget.evidence.observation.manifest['rangeEndAt']))
     if (Number.isFinite(rangeEndMs)) {
       const rolloverAt = utcInstantFromEpochMillis(
@@ -1033,7 +1036,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 )
           const matchedOrder = matchingOrders.length === 1 ? matchingOrders[0] : undefined
           const reconciledTerminalRecoveryConfirmed =
-            mutationPhase === 'ENTRY' &&
             disposition === 'FILLED' &&
             record.intent.state === IntentState.Terminal &&
             record.intent.terminalOutcome === TerminalOutcome.Filled &&
@@ -1361,7 +1363,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             reconciledAt >= latest.occurredAt
           const reconciledFullFillAt =
             reconciledTerminalObservation &&
-            mutationPhase === 'ENTRY' &&
             observation.order !== undefined &&
             observation.order.status === OrderStatus.Filled &&
             observation.order.quantityAtoms !== undefined &&

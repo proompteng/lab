@@ -1,4 +1,5 @@
-import { gzip, gzipSync, gunzipSync } from 'node:zlib'
+import { isUtf8 } from 'node:buffer'
+import { constants as zlibConstants, gunzipSync, zstdCompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { Data, Effect, Result, Schema } from 'effect'
 
 import { EmbeddedBuildMetadataSchema } from '../../build'
@@ -6,9 +7,15 @@ import { canonicalHashV1Result, sha256 } from '../../hash'
 import { ImageDigestSchema, NonNegativeIntegerSchema, Sha256Schema, strictParseOptions } from '../../schemas'
 import type { KafkaBootstrapEvidence } from './bootstrap'
 import { StreamingSnapshotEvidenceSchema } from './evidence-schema'
-import { HistoricalMarketArrivalSchema, type HistoricalMarketArrival } from './historical'
+import {
+  HistoricalMarketArrivalSchema,
+  isOriginalMarketArrival,
+  verifyOriginalMarketArrivalPayload,
+  type OriginalMarketArrival,
+  type OriginalMarketArrivalV3,
+} from './historical'
 import type { KafkaConsumedRecord } from './kafka'
-import { expectedKafkaRecordValue, marketSourceForTopic, MarketSourcesSchema, type MarketSources } from './raw-events'
+import { marketSourceForTopic, MarketSourcesSchema, type MarketSources } from './raw-events'
 import { captureKafkaTransport, CaptureDisposition } from './transport-evidence'
 
 export class NativeArrivalCaptureError extends Data.TaggedError('NativeArrivalCaptureError')<{
@@ -49,8 +56,7 @@ export interface NativeArrivalObservation {
   readonly assignmentInvalidated: boolean
 }
 
-export const NativeArrivalChunkHeaderSchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.native-arrival-chunk.v1'),
+const NativeArrivalChunkHeaderCommonFields = {
   captureId: Sha256Schema,
   ordinal: NonNegativeIntegerSchema,
   previousHash: Schema.NullOr(Sha256Schema),
@@ -61,26 +67,58 @@ export const NativeArrivalChunkHeaderSchema = Schema.Struct({
   uncompressedBytes: NonNegativeIntegerSchema,
   recordsHash: Sha256Schema,
   compressedHash: Sha256Schema,
+}
+
+export const NativeArrivalChunkHeaderV1Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.native-arrival-chunk.v1'),
+  ...NativeArrivalChunkHeaderCommonFields,
 })
+export type NativeArrivalChunkHeaderV1 = typeof NativeArrivalChunkHeaderV1Schema.Type
+
+export const NativeArrivalChunkHeaderV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.native-arrival-chunk.v2'),
+  compression: Schema.Literal('zstd'),
+  ...NativeArrivalChunkHeaderCommonFields,
+})
+export type NativeArrivalChunkHeaderV2 = typeof NativeArrivalChunkHeaderV2Schema.Type
+
+export const NativeArrivalChunkHeaderSchema = Schema.Union([
+  NativeArrivalChunkHeaderV1Schema,
+  NativeArrivalChunkHeaderV2Schema,
+])
 export type NativeArrivalChunkHeader = typeof NativeArrivalChunkHeaderSchema.Type
 export interface NativeArrivalChunk {
   readonly header: NativeArrivalChunkHeader
   readonly contentHash: string
   readonly compressed: Uint8Array
 }
-export type NativeArrival = Extract<HistoricalMarketArrival, { schemaVersion: 'bayn.original-market-arrival.v2' }>
+export type NativeArrival = OriginalMarketArrival
+export type NativeArrivalV3 = OriginalMarketArrivalV3
 
-export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObservation): NativeArrival => ({
-  schemaVersion: 'bayn.original-market-arrival.v2',
+const encodeRawValueV3 = (
+  rawValue: Uint8Array | null | undefined,
+):
+  | { readonly rawEncoding: 'utf8' | 'base64'; readonly rawValue: string }
+  | { readonly rawEncoding: 'tombstone'; readonly rawValue: null } => {
+  if (rawValue === null) return { rawEncoding: 'tombstone', rawValue: null }
+  if (rawValue === undefined) return { rawEncoding: 'utf8', rawValue: '' }
+  const buffer = Buffer.isBuffer(rawValue)
+    ? rawValue
+    : Buffer.from(rawValue.buffer, rawValue.byteOffset, rawValue.byteLength)
+  if (isUtf8(buffer)) return { rawEncoding: 'utf8', rawValue: buffer.toString('utf8') }
+  return { rawEncoding: 'base64', rawValue: buffer.toString('base64') }
+}
+
+export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObservation): NativeArrivalV3 => ({
+  schemaVersion: 'bayn.original-market-arrival.v3',
   availableAtMs: input.availableAtMs,
   record: {
     topic: input.record.topic,
     partition: input.record.partition,
     offset: input.record.offset,
-    value: input.record.value,
   },
   originalTransport: captureKafkaTransport(input.record.timestampMs),
-  rawValueBase64: input.record.rawValue === null ? null : Buffer.from(input.record.rawValue ?? []).toString('base64'),
+  ...encodeRawValueV3(input.record.rawValue),
   receipt: {
     captureId: epoch.captureId,
     consumerEpoch: epoch.bootstrap.epoch,
@@ -128,17 +166,21 @@ export interface NativeArrivalChunkBounds {
 }
 
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
-const minGzipChunkSize = 64 * 1024
+const minZstdChunkSize = 64 * 1024
 
-// Compress batches up to 1 MiB at level 6 to cut compressed queue, WAL, and TOAST footprint.
-// Larger outlier records (> 1 MiB) keep the level-1 fast path to drain staging during bursts.
-const gzipLevel = (bytes: number) => (bytes <= 1024 * 1024 ? 6 : 1)
+// Zstd level 1 (ZSTD_fast) empirically outperforms level 3 on BOTH compressed size (7-13% smaller
+// across Alpaca quote/trade/bar/feature NDJSON with 64-byte SHA-256 hex tokens) and CPU speed
+// (~6-10x faster than gzip level 6) across all chunk sizes up to 4 MiB in Node 24 and Bun 1.4.
+export const nativeArrivalZstdCompressionLevel = 1
 
-// Node's default 16 KiB zlib chunkSize splits a single 256 KiB chunk into 3-12 sequential libuv
-// round-trips through the main event loop; sizing chunkSize to the chunk completes compression
-// in one libuv turn while staying bounded by maxChunkUncompressedBytes.
-const gzipChunkSize = (uncompressedBytes: number): number =>
-  Math.min(maxChunkUncompressedBytes, Math.max(minGzipChunkSize, uncompressedBytes + 1024))
+const zstdCompressParams = {
+  [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel,
+} as const
+
+// Sizing chunkSize to the chunk completes async zstd compression in one libuv turn while staying
+// bounded by maxChunkUncompressedBytes.
+const zstdChunkSize = (uncompressedBytes: number): number =>
+  Math.min(maxChunkUncompressedBytes, Math.max(minZstdChunkSize, uncompressedBytes + 1024))
 
 const validateChunkBounds = (bounds: NativeArrivalChunkBounds, uncompressedBytes: number) =>
   !Number.isSafeInteger(bounds.firstConsumerSequence) ||
@@ -166,8 +208,9 @@ const finalizeNativeArrivalChunk = (
 ): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
   Result.gen(function* () {
     yield* validateChunkBounds(bounds, uncompressedBytes)
-    const header: NativeArrivalChunkHeader = {
-      schemaVersion: 'bayn.native-arrival-chunk.v1',
+    const header: NativeArrivalChunkHeaderV2 = {
+      schemaVersion: 'bayn.native-arrival-chunk.v2',
+      compression: 'zstd',
       captureId: epoch.captureId,
       ordinal,
       previousHash,
@@ -193,7 +236,7 @@ export const makeNativeArrivalChunk = (
     const { first, last } = yield* validateChunkRecords(records)
     const utf8 = Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''), 'utf8')
     const compressed = yield* Result.try({
-      try: () => gzipSync(utf8, { level: gzipLevel(utf8.byteLength) }),
+      try: () => zstdCompressSync(utf8, { params: zstdCompressParams }),
       catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause }),
     })
     return yield* finalizeNativeArrivalChunk(
@@ -228,12 +271,15 @@ export const compressEncodedNativeArrivalPayloadAsync = (
     yield* Effect.fromResult(validateChunkBounds(bounds, uncompressedBytes))
     const recordsHash = sha256(utf8)
     const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
-      const level = gzipLevel(uncompressedBytes)
-      gzip(utf8, { level, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
-        if (cause !== null)
-          resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
-        else resume(Effect.succeed(result))
-      })
+      zstdCompress(
+        utf8,
+        { chunkSize: zstdChunkSize(uncompressedBytes), params: zstdCompressParams },
+        (cause, result) => {
+          if (cause !== null)
+            resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
+          else resume(Effect.succeed(result))
+        },
+      )
     })
     return { bounds, uncompressedBytes, recordsHash, compressed }
   }).pipe(
@@ -302,6 +348,18 @@ export const makeNativeArrivalChunkAsync = (
     Effect.flatMap((payload) => Effect.fromResult(sealNativeArrivalChunk(epoch, ordinal, previousHash, payload))),
   )
 
+export const decompressNativeArrivalChunkBytes = (
+  header: NativeArrivalChunkHeader,
+  compressed: Uint8Array,
+): Result.Result<Buffer, NativeArrivalCaptureError> =>
+  Result.try({
+    try: () =>
+      header.schemaVersion === 'bayn.native-arrival-chunk.v2'
+        ? zstdDecompressSync(compressed, { maxOutputLength: maxChunkUncompressedBytes })
+        : gunzipSync(compressed, { maxOutputLength: maxChunkUncompressedBytes }),
+    catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival decompression failed', cause }),
+  })
+
 export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: NativeArrivalEpoch) =>
   Result.gen(function* () {
     if (!(chunk.compressed instanceof Uint8Array))
@@ -311,13 +369,10 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: Nativ
       header.captureId !== epoch.captureId ||
       (yield* canonicalHashV1Result(header)) !== chunk.contentHash ||
       sha256(chunk.compressed) !== header.compressedHash ||
-      header.uncompressedBytes > 4 * 1024 * 1024
+      header.uncompressedBytes > maxChunkUncompressedBytes
     )
       return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk identity differs' }))
-    const bytes = yield* Result.try({
-      try: () => gunzipSync(chunk.compressed, { maxOutputLength: 4 * 1024 * 1024 }),
-      catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival decompression failed', cause }),
-    })
+    const bytes = yield* decompressNativeArrivalChunkBytes(header, chunk.compressed)
     if (bytes.byteLength !== header.uncompressedBytes || sha256(bytes) !== header.recordsHash)
       return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival bytes differ' }))
     const text = bytes.toString('utf8')
@@ -329,33 +384,22 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: Nativ
     for (const line of text.slice(0, -1).split('\n')) {
       const raw = yield* Result.try({ try: (): unknown => JSON.parse(line), catch: (cause) => cause })
       const record = yield* Schema.decodeUnknownResult(HistoricalMarketArrivalSchema, strictParseOptions)(raw)
-      if (!('schemaVersion' in record) || record.schemaVersion !== 'bayn.original-market-arrival.v2')
+      if (!isOriginalMarketArrival(record))
         return yield* Result.fail(
           new NativeArrivalCaptureError({ message: 'Native chunk contains an unreceipted arrival' }),
         )
       const previous = records.at(-1)
-      const rawBytes = record.rawValueBase64 === null ? null : Buffer.from(record.rawValueBase64, 'base64')
+      const verified = verifyOriginalMarketArrivalPayload(
+        record,
+        marketSourceForTopic(epoch.sources, record.record.topic),
+      )
       if (
+        verified === undefined ||
         record.receipt.captureId !== header.captureId ||
         record.receipt.consumerEpoch !== epoch.bootstrap.epoch ||
         record.receipt.consumerSequence !== header.firstConsumerSequence + records.length ||
         record.receipt.sequence !== record.receipt.consumerSequence ||
-        record.record.timestampMs !== undefined ||
-        (previous !== undefined && record.availableAtMs < previous.availableAtMs) ||
-        (rawBytes === null
-          ? !record.receipt.tombstone ||
-            record.record.value !== '' ||
-            record.receipt.rawValueSha256 !== null ||
-            record.receipt.rawByteLength !== null
-          : record.receipt.tombstone ||
-            rawBytes.toString('base64') !== record.rawValueBase64 ||
-            sha256(rawBytes) !== record.receipt.rawValueSha256 ||
-            rawBytes.byteLength !== record.receipt.rawByteLength ||
-            expectedKafkaRecordValue(
-              rawBytes,
-              marketSourceForTopic(epoch.sources, record.record.topic),
-              record.record.topic,
-            ) !== record.record.value)
+        (previous !== undefined && record.availableAtMs < previous.availableAtMs)
       )
         return yield* Result.fail(
           new NativeArrivalCaptureError({ message: 'Native arrival lost its bytes, epoch, sequence or timing' }),

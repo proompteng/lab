@@ -131,7 +131,8 @@ class SerializationSchemasTest {
   }
 
   @Test
-  fun `watermark idle timeout is bounded away from zero`() {
+  fun `watermark idle timeout defaults to 5s and is bounded away from zero`() {
+    assertEquals(5_000L, DEFAULT_WATERMARK_IDLE_TIMEOUT_MS)
     assertEquals(1_000, normalizeWatermarkIdleTimeoutMs(0))
     assertEquals(1_000, normalizeWatermarkIdleTimeoutMs(999))
     assertEquals(

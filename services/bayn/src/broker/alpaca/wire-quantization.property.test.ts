@@ -18,12 +18,16 @@ import {
   type Order as ContractOrder,
 } from '../../execution/contracts'
 import { legacyOrderV2SchemaVersion } from '../../execution/legacy-wire'
-import { canonicalJsonV1Result } from '../../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '../../hash'
 import type { IsoDate } from '../../schemas'
 import {
+  brokerStateV1SchemaVersion,
+  brokerStateV2SchemaVersion,
   reconciledStateHash,
   registerFrozenOrderCanonicalJson,
+  settledOrderTailHash,
   type ReconciledStateMaterial,
+  type SettledOrderTail,
 } from '../../reconciliation/broker-model'
 import { checkProperty } from '../../testing/property-test-support'
 import {
@@ -448,51 +452,114 @@ test('property: fastBrokerStateHash matches full canonical reconciledStateHash w
 
   checkProperty(
     'reconciled-state-fast-vs-canonical-hash',
-    fc.property(fc.array(orderArb, { minLength: 0, maxLength: 16 }), (orders) => {
-      const account = {
-        schemaVersion: accountSnapshotSchemaVersion,
-        accountId: sampleAccountId,
-        status: ContractAccountStatus.Active,
-        currency: 'USD' as const,
-        cashMicros: '100000000000',
-        equityMicros: '100000000000',
-        buyingPowerMicros: '200000000000',
-        cryptoFeeTier: null,
-        observedAt: sampleObservedAt,
-      }
-
-      const unfrozenMaterial: ReconciledStateMaterial = {
-        account,
-        positions: [],
-        positionsObservedAt: sampleObservedAt,
-        orders: orders.map((order) => ({ ...order })),
-        ordersObservedAt: sampleObservedAt,
-        accountingHash: 'a'.repeat(64),
-      }
-
-      const frozenOrders = orders.map((order) => {
-        const frozen = Object.freeze({ ...order })
-        const encoded = canonicalJsonV1Result(frozen)
-        expect(Result.isSuccess(encoded)).toBe(true)
-        if (Result.isSuccess(encoded)) {
-          registerFrozenOrderCanonicalJson(frozen, encoded.success)
+    fc.property(
+      fc.array(orderArb, { minLength: 0, maxLength: 16 }),
+      fc.option(
+        fc.record({
+          tailHash: fc.constant('b'.repeat(64)),
+          orderCount: fc.integer({ min: 1, max: 10_000 }),
+          latestObservedAt: fc.constantFrom('2026-07-22T14:29:59.000Z', sampleObservedAt),
+        }),
+        { nil: undefined },
+      ),
+      (orders, settledOrderTail: SettledOrderTail | undefined) => {
+        const account = {
+          schemaVersion: accountSnapshotSchemaVersion,
+          accountId: sampleAccountId,
+          status: ContractAccountStatus.Active,
+          currency: 'USD' as const,
+          cashMicros: '100000000000',
+          equityMicros: '100000000000',
+          buyingPowerMicros: '200000000000',
+          cryptoFeeTier: null,
+          observedAt: sampleObservedAt,
         }
-        return frozen
-      })
 
-      const frozenMaterial: ReconciledStateMaterial = {
-        ...unfrozenMaterial,
-        orders: frozenOrders,
-      }
+        const unfrozenMaterial: ReconciledStateMaterial = {
+          account,
+          positions: [],
+          positionsObservedAt: sampleObservedAt,
+          orders: orders.map((order) => ({ ...order })),
+          ordersObservedAt: sampleObservedAt,
+          ...(settledOrderTail === undefined ? {} : { settledOrderTail }),
+          accountingHash: 'a'.repeat(64),
+        }
 
-      const slowHash = reconciledStateHash(unfrozenMaterial)
-      const fastHash = reconciledStateHash(frozenMaterial)
-      expect(Result.isSuccess(slowHash)).toBe(true)
-      expect(Result.isSuccess(fastHash)).toBe(true)
-      if (Result.isSuccess(slowHash) && Result.isSuccess(fastHash)) {
-        expect(fastHash.success).toBe(slowHash.success)
-      }
-    }),
+        const frozenOrders = Object.freeze(
+          orders.map((order) => {
+            const frozen = Object.freeze({ ...order })
+            const encoded = canonicalJsonV1Result(frozen)
+            expect(Result.isSuccess(encoded)).toBe(true)
+            if (Result.isSuccess(encoded)) {
+              registerFrozenOrderCanonicalJson(frozen, encoded.success)
+            }
+            return frozen
+          }),
+        )
+
+        const frozenMaterial: ReconciledStateMaterial = {
+          ...unfrozenMaterial,
+          orders: frozenOrders,
+        }
+
+        const slowHash = reconciledStateHash(unfrozenMaterial)
+        const fastHash = reconciledStateHash(frozenMaterial)
+        const directBrokerHash = canonicalHashV1Result(
+          settledOrderTail === undefined
+            ? {
+                schemaVersion: brokerStateV1SchemaVersion,
+                account,
+                positions: [],
+                positionsObservedAt: sampleObservedAt,
+                orders: unfrozenMaterial.orders,
+                ordersObservedAt: sampleObservedAt,
+              }
+            : {
+                schemaVersion: brokerStateV2SchemaVersion,
+                account,
+                positions: [],
+                positionsObservedAt: sampleObservedAt,
+                orders: unfrozenMaterial.orders,
+                ordersObservedAt: sampleObservedAt,
+                settledOrderTail,
+              },
+        )
+        const directStateHash = Result.flatMap(directBrokerHash, (brokerStateHash) =>
+          canonicalHashV1Result({
+            schemaVersion: 'bayn.paper-risk-reconciled-state.v1',
+            brokerStateHash,
+            accountingHash: unfrozenMaterial.accountingHash,
+          }),
+        )
+        expect(Result.isSuccess(slowHash)).toBe(true)
+        expect(Result.isSuccess(fastHash)).toBe(true)
+        expect(Result.isSuccess(directStateHash)).toBe(true)
+        if (Result.isSuccess(slowHash) && Result.isSuccess(fastHash) && Result.isSuccess(directStateHash)) {
+          expect(fastHash.success).toBe(slowHash.success)
+          expect(fastHash.success).toBe(directStateHash.success)
+        }
+      },
+    ),
     100,
+  )
+
+  checkProperty(
+    'settled-order-tail-hash-observedAt-invariance',
+    fc.property(
+      fc.array(orderArb, { minLength: 1, maxLength: 12 }),
+      fc.integer({ min: 1, max: 59 }),
+      (orders, second) => {
+        const nextObservedAt = `2026-07-22T14:31:${String(second).padStart(2, '0')}.000Z`
+        const repolled = orders.map((order) => ({ ...order, observedAt: nextObservedAt }))
+        const firstHash = settledOrderTailHash(sampleAccountId, orders)
+        const secondHash = settledOrderTailHash(sampleAccountId, repolled)
+        expect(Result.isSuccess(firstHash)).toBe(true)
+        expect(Result.isSuccess(secondHash)).toBe(true)
+        if (Result.isSuccess(firstHash) && Result.isSuccess(secondHash)) {
+          expect(secondHash.success).toBe(firstHash.success)
+        }
+      },
+    ),
+    80,
   )
 })

@@ -86,7 +86,7 @@ buy-and-hold SHY P&L, not merely the interest on the strategy's remaining cash.
 
 1. [Protocol and pricing sources](protocol.md) were pushed in
    [`8462d3bc3`](https://github.com/proompteng/lab/commit/8462d3bc3b2f9f0fc8be9f6e729bc5d96e6c9a8f).
-2. The [development freeze](freeze.json) was committed and pushed in
+2. The [development freeze](../archived-results.md#november-27-research-files) was committed and pushed in
    [`87cc50131`](https://github.com/proompteng/lab/commit/87cc50131822672c547efa3016fffc7b65436c14), before scoring.
    It binds the dataset, exact source versions, 85-trial ledger hash, centers, probes and DSR references.
 3. The single [scoring result][archived-results] contains all 11 calendar years for each center, every split,

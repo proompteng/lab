@@ -40,6 +40,7 @@ resources:
   - provider-admission-certificate.yaml
   - agy-ultra-admission.yaml
   - agy-ultra-agent.yaml
+  - agy-ultra-secretbinding.yaml
   - codex-agentprovider.yaml
   - runner-steering-service.yaml
   - agentrun-triage-rbac.yaml

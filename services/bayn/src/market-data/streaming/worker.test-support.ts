@@ -15,6 +15,8 @@ import { nativeArrivalCaptureId } from './native-arrival'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { serveProjectionWorker } from './market-projection-worker'
 import { hasObservedEntryFeature } from './inputs'
+import { compactStreamingProjection } from './query-cut'
+import { inspectStreamingPricingQuote } from './snapshot'
 import { sha256 } from '../../hash'
 import { MarketChangeReason, marketChangedEventId } from '../../execution/events'
 import { CaptureDisposition } from './transport-evidence'
@@ -82,6 +84,15 @@ const program = Effect.gen(function* () {
         startWakeups: () => Effect.void,
         check: Effect.void,
         hasEntryFeature: (query) => Effect.succeed(hasObservedEntryFeature(cut.projection, query)),
+        inspectPricingQuote: (query, sustainedStaleAfterMs) =>
+          Effect.succeed(inspectStreamingPricingQuote(cut, query, sustainedStaleAfterMs)),
+        readCompact: (query) =>
+          Effect.suspend(() => {
+            read = true
+            return Effect.fromResult(compactStreamingProjection(cut, query)).pipe(
+              Effect.map((bounded) => ({ ...cut, projection: bounded })),
+            )
+          }),
         read: Effect.sync(() => {
           read = true
           return cut
@@ -175,6 +186,8 @@ const program = Effect.gen(function* () {
             ),
         }
       }),
+    undefined,
+    { windows: [{ startMs: Date.now(), untilMs: Date.now() + 120_000 }] },
   ).pipe(Effect.provideService(Scope.Scope, scope))
   yield* Effect.gen(function* () {
     while (Atomics.load(signals, 0) === 0) yield* Effect.sleep('1 millis')
@@ -247,6 +260,7 @@ const program = Effect.gen(function* () {
               Effect.onInterrupt(() => Effect.sync(() => Atomics.add(signals, 5, 1))),
             ),
           read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
+          readCompact: () => Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
         }
       : projection
   if (mode === 'fail') throw new Error('Synthetic projection startup failure')
