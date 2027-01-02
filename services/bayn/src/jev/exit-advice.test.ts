@@ -12,14 +12,18 @@ import {
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
   jevExitAdviceCooldownMinutes,
+  jevExitAdvicePolicy,
   JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
+  JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
   jevExitAdvicePolicyHash,
+  lintJevExitAdviceRequest,
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
   recheckJevExitAdviceActionableZone,
+  RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
   resolveJevExitAdviceCheckpointSlot,
   verifyJevExitAdviceTrigger,
 } from './exit-advice'
@@ -394,12 +398,20 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(built.request.state).toHaveProperty('technical')
     expect(built.request.state).toHaveProperty('tape')
     expect(built.request.state).toHaveProperty('market')
+    expect(lintJevExitAdviceRequest(built.request)).toEqual([])
+    expect(built.request.state).toMatchObject({ schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION })
+    const chartKey = (built.request.state as Record<string, unknown>)['chart']
     const stateIssues: SingleStageJaggednessLintIssue[] = []
-    checkSingleStageStateValue(built.request.state, '$', stateIssues, new Set(), {
-      path: '$.symbol',
-      value: facts.symbol,
-    })
-    expect(stateIssues).toEqual([])
+    checkSingleStageStateValue(
+      built.request.state,
+      '$',
+      stateIssues,
+      new Set(),
+      typeof chartKey === 'string' && chartKey.startsWith('bayn_chart_image_')
+        ? { path: '$.chart', value: chartKey }
+        : { path: '$.symbol', value: facts.symbol },
+    )
+    expect(stateIssues.filter((issue) => issue.path !== '$.symbol')).toEqual([])
     const stateBytes = Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')
     expect(stateBytes).toBeLessThanOrEqual(SINGLE_STAGE_MAX_STATE_BYTES)
     expect(stateBytes).toBeLessThan(3_000)
@@ -424,6 +436,23 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(
       evaluateJevExitAdviceResponse({ facts: wideFacts, request: built.request, rawResponse: rawExit }).action,
     ).toBe('HOLD')
+  })
+
+  test('versions MANAGE state and policy identity to v2 while preserving model, thresholds, and cooldowns', () => {
+    expect(RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION).toBe('bayn.jev-exit-advice-state.v1')
+    expect(JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION).toBe('bayn.jev-exit-advice-state.v2')
+    expect(jevExitAdvicePolicy.schemaVersion).toBe('bayn.jev-exit-advice-policy.v2')
+    expect(jevExitAdvicePolicy.stateSchemaVersion).toBe('bayn.jev-exit-advice-state.v2')
+    expect(jevExitAdvicePolicy.model).toBe(jevModel)
+    expect(jevExitAdvicePolicy.minElapsedMinutes).toBe(5)
+    expect(jevExitAdvicePolicy.cooldownScheduleMinutes).toEqual([5, 10, 15])
+    expect(jevExitAdvicePolicy.maxEvaluationsPerPosition).toBe(12)
+    expect(jevExitAdvicePolicy.minRemainingHoldMs).toBe(120_000)
+    expect(jevExitAdvicePolicy.maxSpreadBps).toBe(35)
+    expect(jevExitAdvicePolicy.evidenceIdentifiableAtLeastMicros).toBe(700_000n)
+    expect(jevExitAdvicePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(buildJevExitAdviceQuestions('LONG')).toBeDefined()
+    expect(buildJevExitAdviceQuestions('SHORT')).toBeDefined()
   })
 
   test('Priority 2 PROTECT_WINNER fires on reversal after >=30bp peak & >=15bp giveback, but holds orderly pullback', () => {

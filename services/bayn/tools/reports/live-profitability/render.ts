@@ -1,3 +1,4 @@
+import type { JevConsultationSummary, JevHttpStatusByPurposeSummary } from '@/src/jev/exit-advice-reporting'
 import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
@@ -55,6 +56,22 @@ export const renderXenonTrading = (
         ]),
   ]
 }
+
+const formatStatusCounts = (counts: Readonly<Record<string, number>>) => {
+  const entries = Object.entries(counts)
+  return entries.length === 0 ? 'none' : entries.map(([status, count]) => `${status}=${count}`).join(', ')
+}
+
+export const renderJevConsultationsLine = (summary: JevConsultationSummary) =>
+  `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
+
+export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurposeSummary) =>
+  `- **Jev HTTP status by purpose:** ${(['ENTRY', 'MANAGE', 'OTHER'] as const)
+    .map((purpose) => {
+      const bucket = summary[purpose]
+      return `${purpose} (n=${bucket.total}, ok=${bucket.received}, failed=${bucket.failed}, notDispatched=${bucket.notDispatched}, unknownUsage=${bucket.unknownUsage}: ${formatStatusCounts(bucket.byStatus)})`
+    })
+    .join('; ')}.`
 
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
@@ -178,6 +195,10 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
               `- Execution latency (median / p95 ms): barClose→decision ${ms(session.executionLatency.barCloseToDecisionMs.medianMs)}/${ms(session.executionLatency.barCloseToDecisionMs.p95Ms)} (n=${session.executionLatency.barCloseToDecisionMs.samples}), decision→submit ${ms(session.executionLatency.decisionToSubmitMs.medianMs)}/${ms(session.executionLatency.decisionToSubmitMs.p95Ms)} (n=${session.executionLatency.decisionToSubmitMs.samples}), submit→ack ${ms(session.executionLatency.submitToAckMs.medianMs)}/${ms(session.executionLatency.submitToAckMs.p95Ms)} (n=${session.executionLatency.submitToAckMs.samples}), ack→fill ${ms(session.executionLatency.ackToFirstFillMs.medianMs)}/${ms(session.executionLatency.ackToFirstFillMs.p95Ms)} (n=${session.executionLatency.ackToFirstFillMs.samples}), fill→protectionAck ${ms(session.executionLatency.fillToProtectionAckMs.medianMs)}/${ms(session.executionLatency.fillToProtectionAckMs.p95Ms)} (n=${session.executionLatency.fillToProtectionAckMs.samples}), barClose→fill ${ms(session.executionLatency.barCloseToFirstFillMs.medianMs)}/${ms(session.executionLatency.barCloseToFirstFillMs.p95Ms)} (n=${session.executionLatency.barCloseToFirstFillMs.samples}).`,
             ]
           : []),
+        ...(session.jevConsultations === undefined ? [] : [renderJevConsultationsLine(session.jevConsultations)]),
+        ...(session.jevHttpStatusByPurpose === undefined
+          ? []
+          : [renderJevHttpStatusByPurposeLine(session.jevHttpStatusByPurpose)]),
         ...(session.xenonAttribution !== undefined
           ? (() => {
               const { byPhase, concentration, fees, jevFilter, cancellations } = session.xenonAttribution

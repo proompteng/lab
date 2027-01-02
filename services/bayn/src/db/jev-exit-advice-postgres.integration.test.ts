@@ -35,7 +35,11 @@ import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { utcInstantFromEpochMillis } from '../time'
-import { makeJevExitAdviceStore, recordedExitAuthorization } from './jev-exit-advice-postgres'
+import {
+  makeJevExitAdviceStore,
+  readJevConsultationMetrics,
+  recordedExitAuthorization,
+} from './jev-exit-advice-postgres'
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
@@ -693,6 +697,242 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         const planText = JSON.stringify(explainRows[0]?.['QUERY PLAN'] ?? [])
         expect(planText).toContain('jev_exit_advice_claims_pkey')
         expect(planText).not.toContain('"Seq Scan"')
+      }),
+    )
+  })
+
+  test('enforces v2 chart check constraints and derives truthful readJevConsultationMetrics joined on request_id', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const store = yield* makeJevExitAdviceStore
+
+        const slot1Minute = '2026-09-04T14:47:00.000Z'
+        const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z')
+        expect((slot1.evalRequest.request.state as Record<string, unknown>)['schemaVersion']).toBe(
+          'bayn.jev-exit-advice-state.v2',
+        )
+
+        // v2 check constraint rejects unused asset, legend without assets, and chart handle without assets
+        const baseState = slot1.evalRequest.request.state as Record<string, unknown>
+        const { legend: _legend, ...stateWithoutLegend } = baseState
+        const { assets: _assets, ...reqWithoutAssets } = slot1.evalRequest.request
+        const fakeAssetKey = 'bayn_chart_image_' + '0'.repeat(64)
+        const fakeAssets = {
+          [fakeAssetKey]: { type: 'image', format: 'png', data_base64: 'iVBORw0KGgo=' },
+        }
+        const invalidCases = [
+          {
+            id: 'f'.repeat(63) + '1',
+            snap: 'e'.repeat(63) + '1',
+            request: {
+              ...reqWithoutAssets,
+              assets: fakeAssets,
+              state: { ...stateWithoutLegend, chart: 'AVAILABLE', legend: { blue_dashed_line: 'entry' } },
+            },
+          },
+          {
+            id: 'f'.repeat(63) + '2',
+            snap: 'e'.repeat(63) + '2',
+            request: {
+              ...reqWithoutAssets,
+              state: { ...stateWithoutLegend, chart: 'UNAVAILABLE', legend: { blue_dashed_line: 'entry' } },
+            },
+          },
+          {
+            id: 'f'.repeat(63) + '3',
+            snap: 'e'.repeat(63) + '3',
+            request: {
+              ...reqWithoutAssets,
+              state: { ...stateWithoutLegend, chart: fakeAssetKey },
+            },
+          },
+        ]
+        for (const bad of invalidCases) {
+          const payload = { ...slot1.evalRequest, requestId: bad.id, snapshotId: bad.snap, request: bad.request }
+          const res = yield* Effect.exit(
+            sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+              VALUES (${bad.id}, ${cycleId}, ${generationHash}, ${sql.json(payload)})`,
+          )
+          expect(res._tag).toBe('Failure')
+        }
+
+        // Slot 1: VALID_EXIT with recorded closure referencing requestId -> actionTaken = 1
+        expect(
+          yield* store.claimRequest({
+            request: slot1.evalRequest,
+            entryDecisionHash: slot1.entryDecisionHash,
+            checkpointMinuteEndAt: slot1Minute,
+          }),
+        ).toBe('CLAIMED')
+        const decodedExit = Result.getOrThrow(decodeJevResponse(slot1.evalRequest.request, slot1.rawResponse))
+        const exitRespHash = Result.getOrThrow(canonicalHashV1Result(decodedExit))
+        const receipt1 = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot1.evalRequest, {
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt: '2026-09-04T14:47:10.200Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: slot1.evalRequest.requestHash,
+                responseHash: exitRespHash,
+                startedAt: '2026-09-04T14:47:10.050Z',
+                completedAt: '2026-09-04T14:47:10.200Z',
+                response: authenticateJevResponse(slot1.evalRequest.requestHash, exitRespHash, decodedExit),
+              },
+            },
+          }),
+        )
+        yield* store.recordOutcome({
+          request: slot1.evalRequest,
+          receipt: receipt1,
+          resolution: Result.getOrThrow(makeJevExitAdviceResolution(slot1.evalRequest, receipt1)),
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+          factsHash: slot1.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+        })
+        const closureAt = '2026-09-04T14:47:11.000Z'
+        const closureExpiresAt = '2026-09-04T14:47:41.000Z'
+        const closureDoc = {
+          schemaVersion: 'bayn.paper-cycle-closure.v1',
+          cycleId,
+          createdAt: closureAt,
+          expiresAt: closureExpiresAt,
+          contentHash: '1'.repeat(64),
+          document: {
+            schemaVersion: 'bayn.paper-cycle-decision.v2',
+            contentHash: '2'.repeat(64),
+            mode: 'PAPER',
+            bindings: { cycleId },
+            submissionCutoffAt: closureExpiresAt,
+            expiresAt: closureExpiresAt,
+            strategyDecision: {
+              reason: 'JEV_EXIT_ADVICE',
+              evidence: {
+                trigger: {
+                  advice: {
+                    requestId: slot1.evalRequest.requestId,
+                  },
+                },
+              },
+            },
+          },
+        }
+        yield* sql`
+          INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+          VALUES (${cycleId}, ${sql.json(closureDoc)}, ${closureAt}::timestamptz, ${closureExpiresAt}::timestamptz)
+        `
+
+        // Slot 2: VALID_HOLD (received 200)
+        const slot2Minute = '2026-09-04T14:52:00.000Z'
+        const slot2 = buildRequestForSlot(native, cycleId, slot2Minute, '2026-09-04T14:52:10.000Z')
+        expect(
+          yield* store.claimRequest({
+            request: slot2.evalRequest,
+            entryDecisionHash: slot2.entryDecisionHash,
+            checkpointMinuteEndAt: slot2Minute,
+          }),
+        ).toBe('CLAIMED')
+        const decodedHold = Result.getOrThrow(decodeJevResponse(slot2.evalRequest.request, slot2.rawResponse))
+        const holdRespHash = Result.getOrThrow(canonicalHashV1Result(decodedHold))
+        const receipt2 = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot2.evalRequest, {
+            startedAt: '2026-09-04T14:52:10.050Z',
+            completedAt: '2026-09-04T14:52:10.200Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: slot2.evalRequest.requestHash,
+                responseHash: holdRespHash,
+                startedAt: '2026-09-04T14:52:10.050Z',
+                completedAt: '2026-09-04T14:52:10.200Z',
+                response: authenticateJevResponse(slot2.evalRequest.requestHash, holdRespHash, decodedHold),
+              },
+            },
+          }),
+        )
+        yield* store.recordOutcome({
+          request: slot2.evalRequest,
+          receipt: receipt2,
+          resolution: Result.getOrThrow(makeJevExitAdviceResolution(slot2.evalRequest, receipt2)),
+          entryDecisionHash: slot2.entryDecisionHash,
+          checkpointMinuteEndAt: slot2Minute,
+          factsHash: slot2.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'HOLD',
+          subreason: null,
+        })
+
+        // Slot 3: HTTP 400 with safe HOLD evaluation (Dec 31 failure pattern) -> FAILED_HTTP, never validHold
+        const slot3Minute = '2026-09-04T14:57:00.000Z'
+        const slot3 = buildRequestForSlot(native, cycleId, slot3Minute, '2026-09-04T14:57:10.000Z')
+        expect(
+          yield* store.claimRequest({
+            request: slot3.evalRequest,
+            entryDecisionHash: slot3.entryDecisionHash,
+            checkpointMinuteEndAt: slot3Minute,
+          }),
+        ).toBe('CLAIMED')
+        const receipt3 = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot3.evalRequest, {
+            startedAt: '2026-09-04T14:57:10.050Z',
+            completedAt: '2026-09-04T14:57:10.200Z',
+            outcome: {
+              status: 'FAILED',
+              failure: JevFailure.Status,
+              httpStatus: 400,
+              responseHash: null,
+              rejectedResponse: null,
+            },
+          }),
+        )
+        yield* store.recordOutcome({
+          request: slot3.evalRequest,
+          receipt: receipt3,
+          resolution: Result.getOrThrow(makeJevExitAdviceResolution(slot3.evalRequest, receipt3)),
+          entryDecisionHash: slot3.entryDecisionHash,
+          checkpointMinuteEndAt: slot3Minute,
+          factsHash: slot3.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'HOLD',
+          subreason: null,
+        })
+
+        const metrics = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', '2026-09-04T22:00:00.000Z')
+        expect(metrics).not.toBeNull()
+        expect(metrics!.jevConsultations).toEqual({
+          total: 3,
+          validHold: 1,
+          validExit: 1,
+          failedHttp: 1,
+          invalidAnswer: 0,
+          expired: 0,
+          skipped: 0,
+          actionTaken: 1,
+          metered: 2,
+          notDispatched: 0,
+          unknownUsage: 1,
+          inputTokens: '840',
+          outputTokens: '64',
+          httpStatuses: { '200': 2, '400': 1 },
+        })
+        expect(metrics!.jevHttpStatusByPurpose.MANAGE).toEqual({
+          total: 3,
+          received: 2,
+          failed: 1,
+          notDispatched: 0,
+          metered: 2,
+          unknownUsage: 1,
+          inputTokens: '840',
+          outputTokens: '64',
+          byStatus: { '200': 2, '400': 1 },
+        })
       }),
     )
   })

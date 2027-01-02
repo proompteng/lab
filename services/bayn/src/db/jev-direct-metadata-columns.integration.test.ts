@@ -21,6 +21,7 @@ import {
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   prepareJevExitAdviceQuote,
+  RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
 } from '../jev/exit-advice'
 import { nativeJevCycleDraft, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation, ownJevObservation } from '../jev/observation'
@@ -837,11 +838,22 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
           obs.observedAt,
           plan.expiresAt,
         )
+        // Schema at 0291 predates 0297, so test the retained v1 MANAGE exit advice shape here.
+        const retainedV1AdviceEvalReq = {
+          ...adviceEvalReq,
+          request: {
+            ...adviceEvalReq.request,
+            state: {
+              ...(adviceEvalReq.request.state as Record<string, unknown>),
+              schemaVersion: RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+            },
+          },
+        }
         // Attempt to forge payload_sha256 & inserted_xid on INSERT -> trigger overwrites both.
         yield* sql`INSERT INTO jev_evaluation_requests
           (request_id, cycle_id, authority_generation_hash, payload, inserted_xid, payload_sha256)
-          VALUES (${adviceEvalReq.requestId}, ${adviceEvalReq.cycleId}, ${adviceEvalReq.authorityGenerationHash},
-            ${sql.json(adviceEvalReq)}, '1'::xid8, decode(${'00'.repeat(32)}, 'hex'))`
+          VALUES (${retainedV1AdviceEvalReq.requestId}, ${retainedV1AdviceEvalReq.cycleId}, ${retainedV1AdviceEvalReq.authorityGenerationHash},
+            ${sql.json(retainedV1AdviceEvalReq)}, '1'::xid8, decode(${'00'.repeat(32)}, 'hex'))`
         const [adviceRow] = yield* sql<{
           readonly xid_matches: boolean
           readonly sha_matches: boolean

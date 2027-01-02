@@ -7,7 +7,13 @@ import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { afterDirectFees, isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
-import { dollars, renderXenonTrading } from '@/tools/reports/live-profitability/render'
+import { mergeJevConsultationSummaries, mergeJevHttpStatusByPurposeSummaries } from '@/src/jev/exit-advice-reporting'
+import {
+  dollars,
+  renderJevConsultationsLine,
+  renderJevHttpStatusByPurposeLine,
+  renderXenonTrading,
+} from '@/tools/reports/live-profitability/render'
 import {
   analyzeJevCohort,
   inJevScope,
@@ -1039,6 +1045,12 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       jev !== undefined && (mixedJevProtocols || (cohortSelection?.distinctProtocolHashes.length ?? 0) > 0)
         ? summarizeJevProtocolCohorts(auditValues, jev, new Map(rows.map((row) => [row.date, row.net])))
         : undefined
+    const sessionConsultations = auditValues.flatMap((audit) =>
+      audit.jevConsultations === undefined ? [] : [audit.jevConsultations],
+    )
+    const sessionHttpByPurpose = auditValues.flatMap((audit) =>
+      audit.jevHttpStatusByPurpose === undefined ? [] : [audit.jevHttpStatusByPurpose],
+    )
     return {
       schemaVersion: 'bayn.multi-horizon-scorecard.v1',
       QUALIFICATION_GATE: critical.length > 0 ? Gate.Fail : missing.length > 0 ? Gate.Incomplete : Gate.Pass,
@@ -1059,6 +1071,12 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       executionQuality: summarizeExecutionQuality(receipts.executionQuality, audits),
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
       ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
+      ...(sessionConsultations.length > 0
+        ? { jevConsultations: mergeJevConsultationSummaries(sessionConsultations) }
+        : {}),
+      ...(sessionHttpByPurpose.length > 0
+        ? { jevHttpStatusByPurpose: mergeJevHttpStatusByPurposeSummaries(sessionHttpByPurpose) }
+        : {}),
       sessions: rows.map(({ net, adjusted, adjustedBeforeFees: _adjustedBeforeFees, samples, ...row }) => ({
         ...row,
         ...(economicsByDate.get(row.date) ?? { cumulativeNetMicros: null, rolling20NetMicros: null }),
@@ -1201,6 +1219,12 @@ export const renderScorecardMarkdown = (scorecard: Scorecard): string => {
       : `- B0 round-trip slippage: ${bp(slips.medianBps)} median / ${bp(slips.meanBps)} mean bp (n=${slips.samples}); median gate ≤ ${slips.promotionBps} bp, research breakeven ${slips.breakevenBps.toFixed(2)} bp (median / mean: ${breakeven(slips.medianBelowBreakeven)} / ${breakeven(slips.meanBelowBreakeven)}).`,
     `- Observed anomalies (${scorecard.observedAuditSessions} audited sessions): ${intraday.gapThroughCount} stop-limit gap-through, ${intraday.noAdmissibleCutCount} NO_ADMISSIBLE_CUT, ${intraday.eodStrandedCount} stranded at EOD.`,
     ...eqLine,
+    ...('jevConsultations' in scorecard && scorecard.jevConsultations !== undefined
+      ? [renderJevConsultationsLine(scorecard.jevConsultations)]
+      : []),
+    ...('jevHttpStatusByPurpose' in scorecard && scorecard.jevHttpStatusByPurpose !== undefined
+      ? [renderJevHttpStatusByPurposeLine(scorecard.jevHttpStatusByPurpose)]
+      : []),
     ...xenonDiagLines,
     ...scorecard.blockingReasons.map((reason) => `- Blocker: ${reason}`),
     ...('cohort' in slips ? tradingLines(sessions) : []),
