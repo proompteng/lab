@@ -46,7 +46,10 @@ import {
   prepareJevPositionExitConsultation,
 } from '../jev/exit-consultation'
 import { decideJevPositionHold, type JevPositionHold } from '../jev/hold'
-import { compileResearchOpeningRangePolicy, createOpeningRangeBreakoutSetup } from '../jev/setups/opening-range-breakout/registration'
+import {
+  compileResearchOpeningRangePolicy,
+  createOpeningRangeBreakoutSetup,
+} from '../jev/setups/opening-range-breakout/registration'
 import { incumbentXenonServingPolicy } from '../jev/setups/incumbent'
 import { xenonTestSession } from '../jev/xenon-observed.test-support'
 import { verifyJevExitTargetOnce } from '../shadow-decision-contract'
@@ -3424,7 +3427,11 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             IntradaySnapshotPurpose.Liquidation,
           ),
         )
-        const pricingRaw = makeIntradayMomentumTestSnapshot(v61, { ...pricingQuery, archiveWatermarks: [] }, { [symbol]: 0 })
+        const pricingRaw = makeIntradayMomentumTestSnapshot(
+          v61,
+          { ...pricingQuery, archiveWatermarks: [] },
+          { [symbol]: 0 },
+        )
         const pricingQuotes = pricingRaw.quotes.map((q) => ({
           ...q,
           bidPrice: insidePrice - 0.01,
@@ -3511,8 +3518,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         const mockHttp = HttpClient.make((request) =>
           Effect.sync(() => {
             const body = request.body as { readonly body?: Uint8Array }
-            const bytes =
-              request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(body.body!) : body.body!
+            const bytes = request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(body.body!) : body.body!
             const parsed = JSON.parse(Buffer.from(bytes).toString('utf8')) as {
               readonly questions: Record<string, unknown>
             }
@@ -3522,7 +3528,9 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         )
         const liveLayer = Layer.mergeAll(
           Logger.layer([]),
-          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp))),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(
+            Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttp)),
+          ),
           Layer.succeed(JevExitAdviceStore, pgStore),
         )
 
@@ -3544,9 +3552,9 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(exitTarget).toBeDefined()
         expect(exitTarget!.reason).toBe(JevExitReason.JevExitAdvice)
         const coldTarget = JSON.parse(JSON.stringify(exitTarget!))
-        expect(Result.isSuccess(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(coldTarget))).toBe(
-          true,
-        )
+        expect(
+          Result.isSuccess(Schema.decodeUnknownResult(makeJevExitTargetSchema({ servingPolicy }))(coldTarget)),
+        ).toBe(true)
         expect(Result.isSuccess(verifyJevExitTargetOnce(coldTarget, { servingPolicy }))).toBe(true)
 
         const advice =
@@ -3608,9 +3616,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(recoveredTarget).toBeDefined()
         expect(recoveredTarget!.reason).toBe(JevExitReason.JevExitAdvice)
         expect(
-          Result.isSuccess(
-            verifyJevExitTargetOnce(JSON.parse(JSON.stringify(recoveredTarget!)), { servingPolicy }),
-          ),
+          Result.isSuccess(verifyJevExitTargetOnce(JSON.parse(JSON.stringify(recoveredTarget!)), { servingPolicy })),
         ).toBe(true)
 
         // Wrong servingPolicy (ORB omitted) fails closed with zero recovery.

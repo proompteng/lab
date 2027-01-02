@@ -192,10 +192,7 @@ export const prepareJevEvaluationRequest = (
   )
 }
 
-export const makeJevEvaluationRequest = (
-  input: unknown,
-  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
-) =>
+export const makeJevEvaluationRequest = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
   Result.gen(function* () {
     const material = yield* Schema.decodeUnknownResult(RequestMaterialEnvelopeSchema, strictParseOptions)(input)
     const prepared = yield* prepareEntryInferenceInput(
@@ -237,10 +234,8 @@ export const decodePreparedJevEvaluationRequest = (
   )
 }
 
-export const decodeJevEvaluationRequest = (
-  input: unknown,
-  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
-) => Result.map(decodePreparedJevEvaluationRequest(input, servingPolicy), ({ request }) => request)
+export const decodeJevEvaluationRequest = (input: unknown, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>) =>
+  Result.map(decodePreparedJevEvaluationRequest(input, servingPolicy), ({ request }) => request)
 
 const ReceiptEnvelopeMaterialSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-evaluation-receipt.v3'),
@@ -298,8 +293,7 @@ const sealJevEvaluationReceipt = (
     let sealedMaterial: typeof ReceiptMaterialSchema.Type
     const policyVersionHash = policyVersionHashOf(servingPolicy)
     if (material.outcome.status === JevOutcome.Completed) {
-      const effectivePolicy =
-        servingPolicy ?? ({ policyVersionHash } as CompiledServingPolicy<AnySetupDefinition>)
+      const effectivePolicy = servingPolicy ?? ({ policyVersionHash } as CompiledServingPolicy<AnySetupDefinition>)
       const authenticated = isAuthenticatedEntryInferenceCompletion(
         completionBinding(request),
         material.outcome.completion,
