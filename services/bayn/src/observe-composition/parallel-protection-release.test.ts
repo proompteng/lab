@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { Deferred, Effect, Option, Result, Schema } from 'effect'
+import { Deferred, Effect, Logger, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { BrokerMutationError, MutationFailure, MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerRead, MarketCalendarObservationSchema, type BrokerReadShape } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
@@ -200,11 +201,24 @@ const makeExactRecon = (
   } as unknown as ReconciliationPassResult
 }
 
-const makePlan = (symbol: string, shares: number, entryAt: string, xenonTag?: 'P2_MID_SEMI'): FundedEntryExitPlan => {
+const roundToCent = (priceMicros: bigint): bigint => (priceMicros / 10_000n) * 10_000n
+
+const makePlan = (
+  symbol: string,
+  shares: number,
+  entryAt: string,
+  xenonTag?: 'P2_MID_SEMI',
+  roundProtectionToCents = false,
+): FundedEntryExitPlan => {
   const entryMicros = entryPriceBySymbol[symbol] ?? 100_000_000n
-  const stopPriceMicros = priceWithBps(entryMicros, -150)
-  const stopLimitPriceMicros = priceWithBps(stopPriceMicros, -20)
-  const profitLimitPriceMicros = priceWithBps(entryMicros, v58SafetyTakeProfitBps)
+  const rawStopPriceMicros = priceWithBps(entryMicros, -150)
+  const rawStopLimitPriceMicros = priceWithBps(rawStopPriceMicros, -20)
+  const rawProfitLimitPriceMicros = priceWithBps(entryMicros, v58SafetyTakeProfitBps)
+  const stopPriceMicros = roundProtectionToCents ? roundToCent(rawStopPriceMicros) : rawStopPriceMicros
+  const stopLimitPriceMicros = roundProtectionToCents ? roundToCent(rawStopLimitPriceMicros) : rawStopLimitPriceMicros
+  const profitLimitPriceMicros = roundProtectionToCents
+    ? roundToCent(rawProfitLimitPriceMicros)
+    : rawProfitLimitPriceMicros
   const sourceEndMs = Math.floor(Date.parse(entryAt) / 60_000) * 60_000
   const sourceEndAt = new Date(sourceEndMs).toISOString()
   const sourceStartAt = new Date(sourceEndMs - 30 * 60_000).toISOString()
@@ -266,11 +280,12 @@ const buildSymbolCycleFixture = async (options: {
   readonly shares?: number
   readonly xenonTag?: 'P2_MID_SEMI'
   readonly includeOpenBracket?: boolean
+  readonly roundProtectionToCents?: boolean
 }): Promise<SymbolCycleFixture> => {
   const shares = options.shares ?? 10
   const qtyAtoms = sh(shares)
   const entryMicros = entryPriceBySymbol[options.symbol] ?? 100_000_000n
-  const plan = makePlan(options.symbol, shares, options.entryAt, options.xenonTag)
+  const plan = makePlan(options.symbol, shares, options.entryAt, options.xenonTag, options.roundProtectionToCents)
   const exitPolicy = jevPositionExitPolicy(v61, { [options.symbol]: plan })
   const cycleDraft = Result.getOrThrow(
     makeIntradayCycleDraft(
@@ -1234,5 +1249,684 @@ describe('parallel multi-symbol phase and EOD protection releases', () => {
       _tag: 'PostMutationReconciliation',
       protectionReleaseCycleId: msft.cycle.identity.cycleId,
     })
+  })
+
+  test('later bound cycle recovery failure flushes a single earlier queued release once and logs the sibling failure', async () => {
+    const entryAt = '2026-09-04T15:00:02.000Z'
+    const eodAt = '2026-09-04T19:56:00.000Z'
+    const nvda = await buildSymbolCycleFixture({ symbol: 'NVDA', nonce: 51, entryAt, observedAt: eodAt })
+    const msft = await buildSymbolCycleFixture({ symbol: 'MSFT', nonce: 52, entryAt, observedAt: eodAt })
+    const fixtures = [nvda, msft]
+    const recon = makeExactRecon(
+      eodAt,
+      fixtures.map((fx) => fx.position),
+      fixtures.flatMap((fx) => [fx.parentOrder, fx.profitOrder, fx.stopOrder]),
+    )
+    const byCycleId = new Map(fixtures.map((fx) => [fx.cycle.identity.cycleId, fx]))
+    const byIntentId = new Map(fixtures.map((fx) => [fx.entryIntent.intentId, fx]))
+    const canceledSymbols: string[] = []
+    const logs: { readonly level: string; readonly message: unknown; readonly annotations: Record<string, unknown> }[] =
+      []
+    const logger = Logger.map(Logger.formatStructured, ({ level, message, annotations }) => {
+      logs.push({ level, message, annotations })
+    })
+
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
+      readDecisionDocument: (id) => {
+        if (id === msft.cycle.identity.cycleId) return Effect.succeed(Option.none())
+        const fx = byCycleId.get(id)
+        return Effect.succeed(fx === undefined ? Option.none() : Option.some(fx.document))
+      },
+      readUnfinished: () => Effect.succeed(fixtures.map((fx) => fx.cycle)),
+      readOldestUnfinished: () => Effect.succeed(Option.some(fixtures[0]!.cycle)),
+    })
+    const broker: BrokerReadShape = {
+      ...services.brokerRead,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: calendar,
+          evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: eodAt },
+        }),
+    }
+    const context: CycleRunContext = {
+      cycleBindingId: baseDraft.identity.qualificationRunId,
+      accountId,
+      strategyName: 'jev',
+      strategyProtocolHash: baseDraft.identity.strategyProtocolHash,
+      executionPolicy,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+      buildDecision: unexpected,
+      buildDecisionEvidence: unexpected,
+    }
+
+    const result = await Effect.runPromise(
+      TestClock.setTime(Date.parse(eodAt)).pipe(
+        Effect.andThen(
+          runRecoveryFirstCyclePass(
+            {
+              accountId,
+              authorityGenerationHash: generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: v61Strategy,
+              intradayMarketData: makeQuoteMarketData(eodAt),
+            },
+            basePolicy,
+            context,
+            { read: Effect.succeed(recon), refresh: Effect.succeed(recon) },
+            {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                  Effect.sync(() => {
+                    canceledSymbols.push(byIntentId.get(intentId)!.symbol)
+                    return makeFreshCancelReceipt(intentId, brokerOrderId, eodAt)
+                  }),
+              } as never,
+            },
+            recon,
+            { cycles: fixtures.map((fx) => fx.cycle) },
+          ),
+        ),
+        Effect.provideService(BrokerRead, broker),
+        Effect.provideService(CycleStore, cycleStore),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => unexpected(),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        withExecutionStores(services.executionStore),
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(byIntentId.get(id)?.storedIntent)),
+          protectionForCycle: (cycleId) => {
+            const fx = byCycleId.get(cycleId)
+            return Effect.succeed(fx === undefined ? [] : [fx.storedIntent])
+          },
+        }),
+        withFixtureMutationStore({
+          latest: (id, op) =>
+            Effect.succeed(op === MutationOperation.Submit ? byIntentId.get(id)?.submitEvent : undefined),
+        }),
+        Effect.provideService(WriterFence, services.writerFence),
+        provideJevTestServices,
+        Effect.provide(Logger.layer([logger])),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(canceledSymbols).toEqual(['NVDA'])
+    expect(result).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      protectionReleaseCycleId: nvda.cycle.identity.cycleId,
+      logContext: { mutationAction: 'CANCEL', mutationPhase: 'CLOSE' },
+    })
+    const siblingWarning = logs.find(
+      (entry) => entry.level === 'WARN' && entry.annotations['cycleId'] === msft.cycle.identity.cycleId,
+    )
+    expect(siblingWarning).toBeDefined()
+    expect(siblingWarning?.annotations['failure']).toBe('store')
+    expect(String(siblingWarning?.annotations['message'])).toContain('missing its durable shadow plan')
+  })
+
+  test('later bound cycle recovery failure flushes multiple earlier queued releases concurrently and omits single-cycle probe ID', async () => {
+    const entryAt = '2026-09-04T15:00:02.000Z'
+    const eodAt = '2026-09-04T19:56:00.000Z'
+    const nvda = await buildSymbolCycleFixture({ symbol: 'NVDA', nonce: 61, entryAt, observedAt: eodAt })
+    const aapl = await buildSymbolCycleFixture({ symbol: 'AAPL', nonce: 62, entryAt, observedAt: eodAt })
+    const msft = await buildSymbolCycleFixture({ symbol: 'MSFT', nonce: 63, entryAt, observedAt: eodAt })
+    const fixtures = [nvda, aapl, msft]
+    const recon = makeExactRecon(
+      eodAt,
+      fixtures.map((fx) => fx.position),
+      fixtures.flatMap((fx) => [fx.parentOrder, fx.profitOrder, fx.stopOrder]),
+    )
+    const byCycleId = new Map(fixtures.map((fx) => [fx.cycle.identity.cycleId, fx]))
+    const byIntentId = new Map(fixtures.map((fx) => [fx.entryIntent.intentId, fx]))
+    const bothInFlight = Deferred.makeUnsafe<void>()
+    let inFlight = 0
+    let maxConcurrentInFlight = 0
+    const canceledSymbols: string[] = []
+    const logs: { readonly level: string; readonly message: unknown; readonly annotations: Record<string, unknown> }[] =
+      []
+    const logger = Logger.map(Logger.formatStructured, ({ level, message, annotations }) => {
+      logs.push({ level, message, annotations })
+    })
+
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
+      readDecisionDocument: (id) => {
+        if (id === msft.cycle.identity.cycleId) return Effect.succeed(Option.none())
+        const fx = byCycleId.get(id)
+        return Effect.succeed(fx === undefined ? Option.none() : Option.some(fx.document))
+      },
+      readUnfinished: () => Effect.succeed(fixtures.map((fx) => fx.cycle)),
+      readOldestUnfinished: () => Effect.succeed(Option.some(fixtures[0]!.cycle)),
+    })
+    const broker: BrokerReadShape = {
+      ...services.brokerRead,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: calendar,
+          evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: eodAt },
+        }),
+    }
+    const context: CycleRunContext = {
+      cycleBindingId: baseDraft.identity.qualificationRunId,
+      accountId,
+      strategyName: 'jev',
+      strategyProtocolHash: baseDraft.identity.strategyProtocolHash,
+      executionPolicy,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+      buildDecision: unexpected,
+      buildDecisionEvidence: unexpected,
+    }
+
+    const result = await Effect.runPromise(
+      TestClock.setTime(Date.parse(eodAt)).pipe(
+        Effect.andThen(
+          runRecoveryFirstCyclePass(
+            {
+              accountId,
+              authorityGenerationHash: generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: v61Strategy,
+              intradayMarketData: makeQuoteMarketData(eodAt),
+            },
+            basePolicy,
+            context,
+            { read: Effect.succeed(recon), refresh: Effect.succeed(recon) },
+            {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                  Effect.gen(function* () {
+                    inFlight += 1
+                    maxConcurrentInFlight = Math.max(maxConcurrentInFlight, inFlight)
+                    canceledSymbols.push(byIntentId.get(intentId)!.symbol)
+                    if (inFlight === 2) {
+                      yield* Deferred.succeed(bothInFlight, undefined)
+                    }
+                    yield* Deferred.await(bothInFlight)
+                    inFlight -= 1
+                    return makeFreshCancelReceipt(intentId, brokerOrderId, eodAt)
+                  }),
+              } as never,
+            },
+            recon,
+            { cycles: fixtures.map((fx) => fx.cycle) },
+          ),
+        ),
+        Effect.provideService(BrokerRead, broker),
+        Effect.provideService(CycleStore, cycleStore),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => unexpected(),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        withExecutionStores(services.executionStore),
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(byIntentId.get(id)?.storedIntent)),
+          protectionForCycle: (cycleId) => {
+            const fx = byCycleId.get(cycleId)
+            return Effect.succeed(fx === undefined ? [] : [fx.storedIntent])
+          },
+        }),
+        withFixtureMutationStore({
+          latest: (id, op) =>
+            Effect.succeed(op === MutationOperation.Submit ? byIntentId.get(id)?.submitEvent : undefined),
+        }),
+        Effect.provideService(WriterFence, services.writerFence),
+        provideJevTestServices,
+        Effect.provide(Logger.layer([logger])),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(maxConcurrentInFlight).toBe(2)
+    expect(canceledSymbols.toSorted()).toEqual(['AAPL', 'NVDA'])
+    expect(result).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      logContext: { mutationAction: 'CANCEL', mutationPhase: 'CLOSE' },
+    })
+    if ('_tag' in result && result._tag === 'PostMutationReconciliation') {
+      expect(result.protectionReleaseCycleId).toBeUndefined()
+      expect(result.protectionExitOrigin).toBeUndefined()
+    }
+    const siblingWarning = logs.find(
+      (entry) => entry.level === 'WARN' && entry.annotations['cycleId'] === msft.cycle.identity.cycleId,
+    )
+    expect(siblingWarning).toBeDefined()
+    expect(siblingWarning?.annotations['failure']).toBe('store')
+  })
+
+  test.each([
+    ['BrokerMutationError', 'broker-error'],
+    ['non-fresh Accepted', 'replayed'],
+  ] as const)(
+    'later bound cycle recovery failure is never dropped when earlier queued cancel yields wait (%s)',
+    async (_label, mode) => {
+      const entryAt = '2026-09-04T15:00:02.000Z'
+      const eodAt = '2026-09-04T19:56:00.000Z'
+      const nvda = await buildSymbolCycleFixture({
+        symbol: 'NVDA',
+        nonce: mode === 'broker-error' ? 71 : 73,
+        entryAt,
+        observedAt: eodAt,
+      })
+      const msft = await buildSymbolCycleFixture({
+        symbol: 'MSFT',
+        nonce: mode === 'broker-error' ? 72 : 74,
+        entryAt,
+        observedAt: eodAt,
+      })
+      const fixtures = [nvda, msft]
+      const recon = makeExactRecon(
+        eodAt,
+        fixtures.map((fx) => fx.position),
+        fixtures.flatMap((fx) => [fx.parentOrder, fx.profitOrder, fx.stopOrder]),
+      )
+      const byCycleId = new Map(fixtures.map((fx) => [fx.cycle.identity.cycleId, fx]))
+      const byIntentId = new Map(fixtures.map((fx) => [fx.entryIntent.intentId, fx]))
+      const canceledSymbols: string[] = []
+
+      const services = makeExactReconciliationServices(Authority.Execution)
+      const cycleStore: CycleStoreShape = cycleStoreFixture({
+        readDecisionDocument: (id) => {
+          if (id === msft.cycle.identity.cycleId) return Effect.succeed(Option.none())
+          const fx = byCycleId.get(id)
+          return Effect.succeed(fx === undefined ? Option.none() : Option.some(fx.document))
+        },
+        readUnfinished: () => Effect.succeed(fixtures.map((fx) => fx.cycle)),
+        readOldestUnfinished: () => Effect.succeed(Option.some(fixtures[0]!.cycle)),
+      })
+      const broker: BrokerReadShape = {
+        ...services.brokerRead,
+        marketCalendar: () =>
+          Effect.succeed({
+            value: calendar,
+            evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: eodAt },
+          }),
+      }
+      const context: CycleRunContext = {
+        cycleBindingId: baseDraft.identity.qualificationRunId,
+        accountId,
+        strategyName: 'jev',
+        strategyProtocolHash: baseDraft.identity.strategyProtocolHash,
+        executionPolicy,
+        nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+        buildDecision: unexpected,
+        buildDecisionEvidence: unexpected,
+      }
+
+      const outcome = await Effect.runPromise(
+        TestClock.setTime(Date.parse(eodAt)).pipe(
+          Effect.andThen(
+            Effect.result(
+              runRecoveryFirstCyclePass(
+                {
+                  accountId,
+                  authorityGenerationHash: generationHash,
+                  reconciliationIntervalMs: 30_000,
+                  reconciliationPassTimeoutMs: 30_000,
+                  strategy: v61Strategy,
+                  intradayMarketData: makeQuoteMarketData(eodAt),
+                },
+                basePolicy,
+                context,
+                { read: Effect.succeed(recon), refresh: Effect.succeed(recon) },
+                {
+                  _tag: 'Mutation',
+                  executionProgram: {
+                    cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                      Effect.gen(function* () {
+                        canceledSymbols.push(byIntentId.get(intentId)!.symbol)
+                        if (mode === 'broker-error') {
+                          return yield* new BrokerMutationError({
+                            operation: MutationOperation.Cancel,
+                            failure: MutationFailure.Unknown,
+                            outcome: MutationOutcome.Unknown,
+                            message: 'simulated NVDA timeout',
+                          })
+                        }
+                        return { ...makeFreshCancelReceipt(intentId, brokerOrderId, eodAt), phase: 'Replayed' as const }
+                      }),
+                  } as never,
+                },
+                recon,
+                { cycles: fixtures.map((fx) => fx.cycle) },
+              ),
+            ),
+          ),
+          Effect.provideService(BrokerRead, broker),
+          Effect.provideService(CycleStore, cycleStore),
+          Effect.provideService(CandidateObservationStore, {
+            record: () => unexpected(),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          withExecutionStores(services.executionStore),
+          withFixtureIntentStore({
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(byIntentId.get(id)?.storedIntent)),
+            protectionForCycle: (cycleId) => {
+              const fx = byCycleId.get(cycleId)
+              return Effect.succeed(fx === undefined ? [] : [fx.storedIntent])
+            },
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(op === MutationOperation.Submit ? byIntentId.get(id)?.submitEvent : undefined),
+          }),
+          Effect.provideService(WriterFence, services.writerFence),
+          provideJevTestServices,
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+      expect(canceledSymbols).toEqual(['NVDA'])
+      expect(Result.isFailure(outcome)).toBe(true)
+      if (Result.isFailure(outcome)) {
+        expect(outcome.failure.failure).toBe('store')
+        expect(outcome.failure.message).toContain('missing its durable shadow plan')
+      }
+    },
+  )
+
+  test.each([
+    ['Fresh', 'fresh'],
+    ['Replayed', 'replayed'],
+  ] as const)(
+    'later bound cycle COMPLETED early return flushes earlier queued release (%s)',
+    async (_label, cancelPhase) => {
+      const entryAt = '2026-09-04T15:00:02.000Z'
+      const eodAt = '2026-09-04T19:56:00.000Z'
+      const nvda = await buildSymbolCycleFixture({
+        symbol: 'NVDA',
+        nonce: cancelPhase === 'fresh' ? 81 : 83,
+        entryAt,
+        observedAt: eodAt,
+      })
+      const msft = await buildSymbolCycleFixture({
+        symbol: 'MSFT',
+        nonce: cancelPhase === 'fresh' ? 82 : 84,
+        entryAt,
+        observedAt: eodAt,
+      })
+      const fixtures = [nvda, msft]
+      const recon = makeExactRecon(eodAt, [nvda.position], [nvda.parentOrder, nvda.profitOrder, nvda.stopOrder])
+      const byCycleId = new Map(fixtures.map((fx) => [fx.cycle.identity.cycleId, fx]))
+      const byIntentId = new Map(fixtures.map((fx) => [fx.entryIntent.intentId, fx]))
+      const canceledSymbols: string[] = []
+      const finishedCycleIds: string[] = []
+
+      const services = makeExactReconciliationServices(Authority.Execution)
+      const cycleStore: CycleStoreShape = cycleStoreFixture({
+        readDecisionDocument: (id) => {
+          const fx = byCycleId.get(id)
+          return Effect.succeed(fx === undefined ? Option.none() : Option.some(fx.document))
+        },
+        readUnfinished: () => Effect.succeed(fixtures.map((fx) => fx.cycle)),
+        readOldestUnfinished: () => Effect.succeed(Option.some(fixtures[0]!.cycle)),
+        finish: (cycleId, state, updatedAt) => {
+          finishedCycleIds.push(cycleId)
+          const fx = byCycleId.get(cycleId)!
+          return Effect.succeed({
+            cycle: { ...fx.cycle, state, updatedAt },
+            changed: true,
+          })
+        },
+      })
+      const broker: BrokerReadShape = {
+        ...services.brokerRead,
+        marketCalendar: () =>
+          Effect.succeed({
+            value: calendar,
+            evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: eodAt },
+          }),
+      }
+      const context: CycleRunContext = {
+        cycleBindingId: baseDraft.identity.qualificationRunId,
+        accountId,
+        strategyName: 'jev',
+        strategyProtocolHash: baseDraft.identity.strategyProtocolHash,
+        executionPolicy,
+        nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+        buildDecision: unexpected,
+        buildDecisionEvidence: unexpected,
+      }
+
+      const result = await Effect.runPromise(
+        TestClock.setTime(Date.parse(eodAt)).pipe(
+          Effect.andThen(
+            runRecoveryFirstCyclePass(
+              {
+                accountId,
+                authorityGenerationHash: generationHash,
+                reconciliationIntervalMs: 30_000,
+                reconciliationPassTimeoutMs: 30_000,
+                strategy: v61Strategy,
+                intradayMarketData: makeQuoteMarketData(eodAt),
+              },
+              basePolicy,
+              context,
+              { read: Effect.succeed(recon), refresh: Effect.succeed(recon) },
+              {
+                _tag: 'Mutation',
+                executionProgram: {
+                  cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                    Effect.sync(() => {
+                      canceledSymbols.push(byIntentId.get(intentId)!.symbol)
+                      const base = makeFreshCancelReceipt(intentId, brokerOrderId, eodAt)
+                      return cancelPhase === 'fresh' ? base : { ...base, phase: 'Replayed' as const }
+                    }),
+                } as never,
+              },
+              recon,
+              { cycles: fixtures.map((fx) => fx.cycle) },
+            ),
+          ),
+          Effect.provideService(BrokerRead, broker),
+          Effect.provideService(CycleStore, cycleStore),
+          Effect.provideService(CandidateObservationStore, {
+            record: () => unexpected(),
+            latestJevWindowEnd: () => Effect.succeed(Option.none()),
+          }),
+          withExecutionStores(services.executionStore),
+          withFixtureIntentStore({
+            read: (id) => Effect.succeed(Option.fromUndefinedOr(byIntentId.get(id)?.storedIntent)),
+            protectionForCycle: (cycleId) => {
+              const fx = byCycleId.get(cycleId)
+              return Effect.succeed(fx === undefined ? [] : [fx.storedIntent])
+            },
+          }),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(op === MutationOperation.Submit ? byIntentId.get(id)?.submitEvent : undefined),
+          }),
+          Effect.provideService(WriterFence, services.writerFence),
+          provideJevTestServices,
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+
+      expect(canceledSymbols).toEqual(['NVDA'])
+      expect(finishedCycleIds).toEqual([msft.cycle.identity.cycleId])
+      if (cancelPhase === 'fresh') {
+        expect(result).toMatchObject({
+          _tag: 'PostMutationReconciliation',
+          protectionReleaseCycleId: nvda.cycle.identity.cycleId,
+        })
+      } else {
+        expect(result).toMatchObject({
+          outcome: 'RECOVERED',
+          action: 'COMPLETED',
+          hasRemainingActiveCycles: true,
+        })
+      }
+    },
+  )
+
+  test('later bound cycle PostMutationReconciliation early return flushes earlier queued release into shared reconciliation', async () => {
+    const entryAt = '2026-09-04T15:00:02.000Z'
+    const eodAt = '2026-09-04T19:56:00.000Z'
+    const nvda = await buildSymbolCycleFixture({ symbol: 'NVDA', nonce: 91, entryAt, observedAt: eodAt })
+    const msftRaw = await buildSymbolCycleFixture({
+      symbol: 'MSFT',
+      nonce: 92,
+      entryAt,
+      observedAt: eodAt,
+      roundProtectionToCents: true,
+    })
+    const { terminalOutcome: _terminalOutcome, ...msftEntryIntentBase } = msftRaw.entryIntent
+    const msftOpenIntent: Intent = {
+      ...msftEntryIntentBase,
+      state: IntentState.Acknowledged,
+    }
+    const msftRequestHash = Result.getOrThrow(
+      canonicalHashV1Result(Result.getOrThrow(orderRequestBody(msftOpenIntent))),
+    )
+    const msft: SymbolCycleFixture = {
+      ...msftRaw,
+      document: {
+        ...msftRaw.document,
+        strategyDecision: {
+          ...msftRaw.document.strategyDecision,
+          evidence: {
+            observation: {
+              protocol: v61,
+              manifest: { rangeEndAt: entryAt },
+            },
+          },
+        },
+      } as unknown as ExecutionDecisionDocument,
+      entryIntent: msftOpenIntent,
+      storedIntent: { ...msftRaw.storedIntent, intent: msftOpenIntent },
+      submitEvent: { ...msftRaw.submitEvent, requestHash: msftRequestHash },
+      parentOrder: {
+        ...msftRaw.parentOrder,
+        status: OrderStatus.New,
+        filledQuantityAtoms: '0',
+      },
+    }
+    const fixtures = [nvda, msft]
+    const recon = makeExactRecon(
+      eodAt,
+      [nvda.position],
+      [nvda.parentOrder, nvda.profitOrder, nvda.stopOrder, msft.parentOrder],
+    )
+    const byCycleId = new Map(fixtures.map((fx) => [fx.cycle.identity.cycleId, fx]))
+    const byIntentId = new Map(fixtures.map((fx) => [fx.entryIntent.intentId, fx]))
+    const canceledProtectionSymbols: string[] = []
+    const canceledEntryIntentIds: string[] = []
+
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const cycleStore: CycleStoreShape = cycleStoreFixture({
+      readDecisionDocument: (id) => {
+        const fx = byCycleId.get(id)
+        return Effect.succeed(fx === undefined ? Option.none() : Option.some(fx.document))
+      },
+      readUnfinished: () => Effect.succeed(fixtures.map((fx) => fx.cycle)),
+      readOldestUnfinished: () => Effect.succeed(Option.some(fixtures[0]!.cycle)),
+    })
+    const broker: BrokerReadShape = {
+      ...services.brokerRead,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: calendar,
+          evidence: { requestId: 'cal', status: 200, contentHash: 'f'.repeat(64), observedAt: eodAt },
+        }),
+    }
+    const context: CycleRunContext = {
+      cycleBindingId: baseDraft.identity.qualificationRunId,
+      accountId,
+      strategyName: 'jev',
+      strategyProtocolHash: baseDraft.identity.strategyProtocolHash,
+      executionPolicy,
+      nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
+      buildDecision: unexpected,
+      buildDecisionEvidence: unexpected,
+    }
+
+    const result = await Effect.runPromise(
+      TestClock.setTime(Date.parse(eodAt)).pipe(
+        Effect.andThen(
+          runRecoveryFirstCyclePass(
+            {
+              accountId,
+              authorityGenerationHash: generationHash,
+              reconciliationIntervalMs: 30_000,
+              reconciliationPassTimeoutMs: 30_000,
+              strategy: v61Strategy,
+              intradayMarketData: makeQuoteMarketData(eodAt),
+            },
+            basePolicy,
+            context,
+            { read: Effect.succeed(recon), refresh: Effect.succeed(recon) },
+            {
+              _tag: 'Mutation',
+              executionProgram: {
+                cancelProtectionOrder: (intentId: string, brokerOrderId: string) =>
+                  Effect.sync(() => {
+                    canceledProtectionSymbols.push(byIntentId.get(intentId)!.symbol)
+                    return makeFreshCancelReceipt(intentId, brokerOrderId, eodAt)
+                  }),
+                cancel: (intentId: string, consistencyDelayMs: number) =>
+                  Effect.sync(() => {
+                    canceledEntryIntentIds.push(intentId)
+                    const cancelEvent: MutationEvent = {
+                      schemaVersion: 'bayn.paper-mutation-event.v1',
+                      eventId: Result.getOrThrow(canonicalHashV1Result({ intentId, kind: 'cancel-accepted' })),
+                      mutationId: Result.getOrThrow(canonicalHashV1Result({ intentId, kind: 'cancel-mutation' })),
+                      intentId,
+                      sequence: 2,
+                      operation: MutationOperation.Cancel,
+                      eventType: MutationEventType.CancelAccepted,
+                      requestHash: '4'.repeat(64),
+                      consistencyDelayMs,
+                      brokerOrderId: msft.parentOrder.brokerOrderId,
+                      occurredAt: eodAt,
+                    }
+                    return cancelEvent
+                  }),
+              } as never,
+            },
+            recon,
+            { cycles: fixtures.map((fx) => fx.cycle) },
+          ),
+        ),
+        Effect.provideService(BrokerRead, broker),
+        Effect.provideService(CycleStore, cycleStore),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => unexpected(),
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        withExecutionStores(services.executionStore),
+        withFixtureIntentStore({
+          read: (id) => Effect.succeed(Option.fromUndefinedOr(byIntentId.get(id)?.storedIntent)),
+          protectionForCycle: (cycleId) => {
+            const fx = byCycleId.get(cycleId)
+            return Effect.succeed(fx === undefined ? [] : [fx.storedIntent])
+          },
+        }),
+        withFixtureMutationStore({
+          latest: (id, op) =>
+            Effect.succeed(op === MutationOperation.Submit ? byIntentId.get(id)?.submitEvent : undefined),
+        }),
+        Effect.provideService(WriterFence, services.writerFence),
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(canceledProtectionSymbols).toEqual(['NVDA'])
+    expect(canceledEntryIntentIds).toEqual([msft.entryIntent.intentId])
+    expect(result).toMatchObject({
+      _tag: 'PostMutationReconciliation',
+      logContext: { mutationAction: 'CANCEL', mutationPhase: 'CLOSE' },
+    })
+    if ('_tag' in result && result._tag === 'PostMutationReconciliation') {
+      expect(result.protectionReleaseCycleId).toBeUndefined()
+      expect(result.protectionExitOrigin).toBeUndefined()
+      expect(result.cancellationConfirmationIntentId).toBeUndefined()
+      expect(result.brokerRefreshRequired).toBeUndefined()
+    }
   })
 })

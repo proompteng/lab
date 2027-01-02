@@ -1,4 +1,4 @@
-import { Effect, Option } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
 import { withPassMarketCalendarRead } from '../../broker/alpaca/calendar-cache'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
@@ -605,13 +605,30 @@ export const runRecoveryFirstCyclePass = (
         observeTimedWait?.(wait)
     }
 
+    let boundActionableResult: RecoveryFirstCyclePassResult | undefined
+    let boundEarlyWaitingResult: RecoveryFirstWaitingCycleResult | undefined
+    let boundRecoveryFailure: { readonly cycle: AutonomousCycle; readonly error: CycleRunnerError } | undefined
+
     for (const [index, boundCycle] of boundCycles.entries()) {
       const resultId = `bound:${index}:${boundCycle.identity.cycleId}`
       const priorDeferredCancelCount = protectionCancelBatch?.collector.count() ?? 0
       const boundRecovery = recoverBoundMutationCycle(input, policy, boundCycle, context, reconciliation, capability)
-      const boundResult = yield* protectionCancelBatch === undefined
-        ? boundRecovery
-        : withProtectionCancelBatchCollector(protectionCancelBatch.collector, boundRecovery)
+      let boundResult: RecoveryFirstCyclePassResult
+      if (protectionCancelBatch === undefined) {
+        boundResult = yield* boundRecovery
+      } else {
+        const boundOutcome = yield* Effect.result(
+          withProtectionCancelBatchCollector(protectionCancelBatch.collector, boundRecovery),
+        )
+        if (Result.isFailure(boundOutcome)) {
+          if (!protectionCancelBatch.collector.hasPending()) {
+            return yield* boundOutcome.failure
+          }
+          boundRecoveryFailure = { cycle: boundCycle, error: boundOutcome.failure }
+          break
+        }
+        boundResult = boundOutcome.success
+      }
       if (
         protectionCancelBatch !== undefined &&
         protectionCancelBatch.collector.count() > priorDeferredCancelCount &&
@@ -628,16 +645,17 @@ export const runRecoveryFirstCyclePass = (
           boundResult.outcome === 'ALREADY_TERMINAL' ||
           (boundResult.outcome === 'RECOVERED' && boundResult.action !== 'WAITING')
         ) {
-          yield* clearDeferral
           scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
-          if (
-            boundCycles.length > 1 &&
-            !isPostMutationReconciliation(boundResult) &&
-            boundResult.outcome === 'RECOVERED'
-          ) {
-            return { ...boundResult, hasRemainingActiveCycles: true as const }
+          const actionable =
+            boundCycles.length > 1 && !isPostMutationReconciliation(boundResult) && boundResult.outcome === 'RECOVERED'
+              ? { ...boundResult, hasRemainingActiveCycles: true as const }
+              : boundResult
+          if (protectionCancelBatch?.collector.hasPending() === true) {
+            boundActionableResult = actionable
+            break
           }
-          return boundResult
+          yield* clearDeferral
+          return actionable
         }
         if (boundResult.outcome === 'RECOVERED' && boundResult.action === 'WAITING') {
           trackWait(boundResult)
@@ -648,13 +666,21 @@ export const runRecoveryFirstCyclePass = (
             candidate: waitingCandidateDescriptor(boundResult, resultId),
           })
           if (scheduler.matches('DispatchBoundWaiting')) {
+            if (protectionCancelBatch?.collector.hasPending() === true) {
+              boundEarlyWaitingResult = boundResult
+              break
+            }
             yield* clearDeferral
             return boundResult
           }
           continue
         }
-        yield* clearDeferral
         scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_ACTIONABLE', id: resultId })
+        if (protectionCancelBatch?.collector.hasPending() === true) {
+          boundActionableResult = boundResult
+          break
+        }
+        yield* clearDeferral
         return boundResult
       }
       trackWait(boundResult)
@@ -666,15 +692,83 @@ export const runRecoveryFirstCyclePass = (
       })
     }
 
-    scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_SCAN_DONE' })
+    if (
+      boundRecoveryFailure === undefined &&
+      boundActionableResult === undefined &&
+      boundEarlyWaitingResult === undefined
+    ) {
+      scheduler = stepMultiCycleScheduler(scheduler, { type: 'BOUND_SCAN_DONE' })
+    }
     const earliestWakeResult =
       scheduler.context.earliestWake === undefined ? undefined : waitingById.get(scheduler.context.earliestWake.id)
     const deferredCancels = protectionCancelBatch?.entries() ?? []
     if (deferredCancels.length > 0) {
       yield* clearDeferral
-      const batchResult = yield* dispatchProtectionCancelBatch(deferredCancels)
+      const batchOutcome = yield* Effect.result(dispatchProtectionCancelBatch(deferredCancels))
+      if (Result.isFailure(batchOutcome)) {
+        if (boundRecoveryFailure !== undefined) {
+          yield* Effect.logWarning(
+            'Later bound cycle recovery failed while flushing queued protection cancellations',
+          ).pipe(
+            Effect.annotateLogs({
+              cycleId: boundRecoveryFailure.cycle.identity.cycleId,
+              operation: boundRecoveryFailure.error.operation,
+              failure: boundRecoveryFailure.error.failure,
+              message: boundRecoveryFailure.error.message,
+            }),
+          )
+          return yield* batchOutcome.failure
+        }
+        if (boundActionableResult !== undefined && isPostMutationReconciliation(boundActionableResult)) {
+          yield* Effect.logWarning(
+            'Queued protection cancellation dispatch failed after a later bound cycle mutated; reconciling the later mutation first',
+          ).pipe(
+            Effect.annotateLogs({
+              cycleId: boundActionableResult.cycle.identity.cycleId,
+              operation: batchOutcome.failure.operation,
+              failure: batchOutcome.failure.failure,
+              message: batchOutcome.failure.message,
+            }),
+          )
+          return boundActionableResult
+        }
+        return yield* batchOutcome.failure
+      }
+      const batchResult = batchOutcome.success
       if (batchResult._tag === 'PostMutationReconciliation') {
+        if (boundRecoveryFailure !== undefined) {
+          yield* Effect.logWarning(
+            'Later bound cycle recovery failed after earlier protection releases were queued; reconciling fresh releases first',
+          ).pipe(
+            Effect.annotateLogs({
+              cycleId: boundRecoveryFailure.cycle.identity.cycleId,
+              operation: boundRecoveryFailure.error.operation,
+              failure: boundRecoveryFailure.error.failure,
+              message: boundRecoveryFailure.error.message,
+            }),
+          )
+          return batchResult
+        }
+        if (boundActionableResult !== undefined && isPostMutationReconciliation(boundActionableResult)) {
+          const {
+            cancellationConfirmationIntentId: _cancelConfirm,
+            protectionReleaseCycleId: _releaseCycleId,
+            protectionExitOrigin: _exitOrigin,
+            brokerRefreshRequired: _refreshRequired,
+            ...sharedReconciliation
+          } = batchResult
+          return {
+            ...sharedReconciliation,
+            delayMs: Math.max(boundActionableResult.delayMs, batchResult.delayMs),
+          }
+        }
         return batchResult
+      }
+      if (boundRecoveryFailure !== undefined) {
+        return yield* boundRecoveryFailure.error
+      }
+      if (boundActionableResult !== undefined) {
+        return boundActionableResult
       }
       if (batchResult.step._tag === 'Wait') {
         const waitResult: RecoveryFirstWaitingCycleResult = {
@@ -687,6 +781,11 @@ export const runRecoveryFirstCyclePass = (
             : { readiness: batchResult.step.readiness }),
         }
         return earliestWakeResult === undefined ? waitResult : mergeEarliestHeldTiming(waitResult, earliestWakeResult)
+      }
+      if (boundEarlyWaitingResult !== undefined) {
+        return earliestWakeResult === undefined
+          ? boundEarlyWaitingResult
+          : mergeEarliestHeldTiming(boundEarlyWaitingResult, earliestWakeResult)
       }
     }
     const earliestHeld =
