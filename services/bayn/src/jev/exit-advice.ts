@@ -81,8 +81,6 @@ export const JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS = 500
 export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 2_500
 export const JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS = 30_000
 export const JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS = 2_000
-export const RETAINED_JEV_EXIT_ADVICE_POLICY_SCHEMA_VERSION = 'bayn.jev-exit-advice-policy.v1' as const
-export const RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v1' as const
 export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v2' as const
 export const JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-exit-advice.v1' as const
 export const JEV_EXIT_ADVICE_CHART_ASSET_PREFIX = 'bayn_chart_image_' as const
@@ -506,7 +504,7 @@ export const buildJevExitAdviceQuestions = (side: 'LONG' | 'SHORT'): Record<stri
   return frozen
 }
 
-const policyHashMaterial = {
+const policyHashResult = canonicalHashV1Result({
   schemaVersion: jevExitAdvicePolicy.schemaVersion,
   model: jevExitAdvicePolicy.model,
   stateSchemaVersion: jevExitAdvicePolicy.stateSchemaVersion,
@@ -559,22 +557,11 @@ const policyHashMaterial = {
     LONG: buildJevExitAdviceQuestions('LONG'),
     SHORT: buildJevExitAdviceQuestions('SHORT'),
   },
-}
-const policyHashResult = canonicalHashV1Result(policyHashMaterial)
+})
 if (Result.isFailure(policyHashResult)) {
   throw new Error('Failed to compute canonical Jev exit advice policy hash')
 }
 export const jevExitAdvicePolicyHash: string = policyHashResult.success
-
-const retainedV1PolicyHashResult = canonicalHashV1Result({
-  ...policyHashMaterial,
-  schemaVersion: RETAINED_JEV_EXIT_ADVICE_POLICY_SCHEMA_VERSION,
-  stateSchemaVersion: RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
-})
-if (Result.isFailure(retainedV1PolicyHashResult)) {
-  throw new Error('Failed to compute retained v1 canonical Jev exit advice policy hash')
-}
-export const retainedV1JevExitAdvicePolicyHash: string = retainedV1PolicyHashResult.success
 
 export const jevExitAdviceCooldownMinutes = (evaluationCount: number): number => {
   if (evaluationCount <= 0) return 0
@@ -1446,15 +1433,13 @@ export const validateJevExitAdviceRequest = (request: unknown): Result.Result<Je
   return prepareJevRequest(request).pipe(Result.map((prepared) => prepared.request))
 }
 
-const buildJevExitAdviceCandidate = (
+export const buildJevExitAdviceRequest = (
   facts: JevExitAdviceFacts,
-  version: 'v1' | 'v2',
-): Result.Result<JevRequest, JevContractError> =>
+): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
   Result.gen(function* () {
     const chart = yield* renderJevExitAdviceChart(facts)
     const state = {
-      schemaVersion:
-        version === 'v1' ? RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION : JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+      schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
       symbol: facts.symbol,
       task: {
         decisionPurpose: 'MANAGE' as const,
@@ -1472,7 +1457,7 @@ const buildJevExitAdviceCandidate = (
         holdStage: bucketHoldStage(facts.holdProgressFraction),
       },
       ...buildJevExitAdviceEvidenceState(facts),
-      chart: chart === null ? 'UNAVAILABLE' : version === 'v1' ? 'AVAILABLE' : chart.assetKey,
+      chart: chart === null ? 'UNAVAILABLE' : chart.assetKey,
       ...(chart === null
         ? {}
         : {
@@ -1486,7 +1471,7 @@ const buildJevExitAdviceCandidate = (
             },
           }),
     }
-    return {
+    const candidate: JevRequest = {
       model: jevModel,
       state,
       questions: buildJevExitAdviceQuestions(facts.positionSide),
@@ -1502,22 +1487,6 @@ const buildJevExitAdviceCandidate = (
             },
           }),
     }
-  })
-
-const buildRetainedV1JevExitAdviceRequest = (
-  facts: JevExitAdviceFacts,
-): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
-  Result.gen(function* () {
-    const candidate = yield* buildJevExitAdviceCandidate(facts, 'v1')
-    const prepared = yield* prepareJevRequest(candidate)
-    return { request: prepared.request, requestHash: prepared.requestHash }
-  })
-
-export const buildJevExitAdviceRequest = (
-  facts: JevExitAdviceFacts,
-): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
-  Result.gen(function* () {
-    const candidate = yield* buildJevExitAdviceCandidate(facts, 'v2')
     const issues = lintJevExitAdviceRequest(candidate)
     if (issues.length > 0) {
       return yield* Result.fail(
@@ -1851,8 +1820,6 @@ export const verifyJevExitAdviceTrigger = (input: {
 }): Result.Result<true, JevContractError> =>
   Result.gen(function* () {
     const { advice } = input
-    const isCurrentV2 = advice.policyHash === jevExitAdvicePolicyHash
-    const isRetainedV1 = advice.policyHash === retainedV1JevExitAdvicePolicyHash
     if (
       advice.cycleId !== input.cycleId ||
       advice.entryDecisionHash !== input.entryDecisionHash ||
@@ -1860,7 +1827,7 @@ export const verifyJevExitAdviceTrigger = (input: {
       advice.positionSide !== input.positionSide ||
       advice.facts.symbol !== input.symbol ||
       advice.facts.positionSide !== input.positionSide ||
-      (!isCurrentV2 && !isRetainedV1) ||
+      advice.policyHash !== jevExitAdvicePolicyHash ||
       advice.request.model !== jevModel ||
       advice.decision.action !== 'EXIT' ||
       advice.decision.subreason === null
@@ -1898,9 +1865,7 @@ export const verifyJevExitAdviceTrigger = (input: {
         new JevContractError({ message: 'Exit advice causal timestamps are invalid or expired' }),
       )
     }
-    const rebuilt = yield* isCurrentV2
-      ? buildJevExitAdviceRequest(advice.facts)
-      : buildRetainedV1JevExitAdviceRequest(advice.facts)
+    const rebuilt = yield* buildJevExitAdviceRequest(advice.facts)
     if (rebuilt.requestHash !== advice.requestHash || !canonicalJsonEqualV1(rebuilt.request, advice.request)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request does not reproduce from facts' }))
     }

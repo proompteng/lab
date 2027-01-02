@@ -88,6 +88,28 @@ export const JevHttpStatusByPurposeSummarySchema = Schema.Struct({
 })
 export type JevHttpStatusByPurposeSummary = typeof JevHttpStatusByPurposeSummarySchema.Type
 
+export const JevConsultationUnavailableSchema = Schema.Struct({
+  status: Schema.Literal('UNAVAILABLE'),
+  reason: Schema.Literal('INSUFFICIENT_PRIVILEGES'),
+})
+export type JevConsultationUnavailable = typeof JevConsultationUnavailableSchema.Type
+
+export const JevConsultationReportSchema = Schema.Union([
+  JevConsultationSummarySchema,
+  JevConsultationUnavailableSchema,
+])
+export type JevConsultationReport = typeof JevConsultationReportSchema.Type
+
+export const JevHttpStatusByPurposeReportSchema = Schema.Union([
+  JevHttpStatusByPurposeSummarySchema,
+  JevConsultationUnavailableSchema,
+])
+export type JevHttpStatusByPurposeReport = typeof JevHttpStatusByPurposeReportSchema.Type
+
+export const isJevConsultationUnavailable = (
+  value: JevConsultationReport | JevHttpStatusByPurposeReport,
+): value is JevConsultationUnavailable => 'status' in value && value.status === 'UNAVAILABLE'
+
 const MeteredUsageSchema = Schema.Struct({
   model: StrictNonEmptyStringSchema,
   usage: JevResponseSchema.fields.usage,

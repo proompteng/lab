@@ -5,9 +5,11 @@ export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
   yield* sql`SET LOCAL lock_timeout = '2s'`
 
-  // Admit v2 Jev System One MANAGE requests whose state.chart either binds to an attached
+  // Hard-migrate new Jev System One MANAGE requests to v2: state.chart either binds to an attached
   // bayn_chart_image_<sha256> asset with legend or sets chart='UNAVAILABLE' with neither asset
-  // nor legend. Preserve previous_check so retained v1 rows remain readable for historical audits.
+  // nor legend. NOT VALID retains existing historical v1 rows without re-validating them, while
+  // excluding MANAGE and v1 exit-advice state rows from previous_check so no new v1 MANAGE row
+  // can be inserted. Unaffected ENTRY rows continue through previous_check.
   yield* sql`DO $migration$
   DECLARE previous_check text;
   BEGIN
@@ -18,7 +20,11 @@ export default Effect.gen(function* () {
     EXECUTE format($check$
       ALTER TABLE public.jev_evaluation_requests DROP CONSTRAINT jev_evaluation_requests_check,
         ADD CONSTRAINT jev_evaluation_requests_check CHECK (
-          (%s) OR COALESCE(
+          (
+            (%s)
+            AND (payload #>> '{request,state,task,decisionPurpose}') IS DISTINCT FROM 'MANAGE'
+            AND (payload #>> '{request,state,schemaVersion}') IS DISTINCT FROM 'bayn.jev-exit-advice-state.v1'
+          ) OR COALESCE(
             jsonb_typeof(payload) = 'object'
             AND payload->>'schemaVersion' = 'bayn.jev-evaluation-request.v1'
             AND payload->>'requestId' = request_id

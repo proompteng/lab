@@ -7,7 +7,11 @@ import { sipUniverse } from '@/src/market-data/sip/universe'
 import { strictParseOptions } from '@/src/schemas'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
 import { afterDirectFees, isXenonAuditSleeve } from '@/tools/reports/live-profitability/evidence'
-import { mergeJevConsultationSummaries, mergeJevHttpStatusByPurposeSummaries } from '@/src/jev/exit-advice-reporting'
+import {
+  isJevConsultationUnavailable,
+  mergeJevConsultationSummaries,
+  mergeJevHttpStatusByPurposeSummaries,
+} from '@/src/jev/exit-advice-reporting'
 import {
   dollars,
   renderJevConsultationsLine,
@@ -1072,10 +1076,22 @@ export const buildScorecard = (input: unknown, daily?: DailyScope) =>
       ...(includeXenonDiagnostics ? { xenonDiagnostics: xenonDiag.summary } : {}),
       ...(protocolCohorts === undefined ? {} : { protocolCohorts }),
       ...(sessionConsultations.length > 0
-        ? { jevConsultations: mergeJevConsultationSummaries(sessionConsultations) }
+        ? {
+            jevConsultations: sessionConsultations.some(isJevConsultationUnavailable)
+              ? { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const }
+              : mergeJevConsultationSummaries(
+                  sessionConsultations.flatMap((item) => (isJevConsultationUnavailable(item) ? [] : [item])),
+                ),
+          }
         : {}),
       ...(sessionHttpByPurpose.length > 0
-        ? { jevHttpStatusByPurpose: mergeJevHttpStatusByPurposeSummaries(sessionHttpByPurpose) }
+        ? {
+            jevHttpStatusByPurpose: sessionHttpByPurpose.some(isJevConsultationUnavailable)
+              ? { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const }
+              : mergeJevHttpStatusByPurposeSummaries(
+                  sessionHttpByPurpose.flatMap((item) => (isJevConsultationUnavailable(item) ? [] : [item])),
+                ),
+          }
         : {}),
       sessions: rows.map(({ net, adjusted, adjustedBeforeFees: _adjustedBeforeFees, samples, ...row }) => ({
         ...row,

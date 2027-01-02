@@ -15,6 +15,7 @@ import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
+import { renderAuditMarkdown } from '@/tools/reports/live-profitability/render'
 import { buildScorecard, renderScorecardMarkdown } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { ScorecardReceipt } from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
 import { JevClient, JevClientLive } from './client'
@@ -1028,5 +1029,182 @@ describe('Jev HTTP status by purpose and scorecard reporting', () => {
     expect(markdown).toContain('HTTP: 400=4')
     expect(markdown).toContain('ENTRY (n=1, ok=1, failed=0, notDispatched=0, unknownUsage=0: 200=1)')
     expect(markdown).toContain('MANAGE (n=4, ok=0, failed=4, notDispatched=0, unknownUsage=4: 400=4)')
+  })
+
+  test('explicit UNAVAILABLE flows through audit, scorecard, weekly receipt, and fails closed across mixed sessions', () => {
+    const unavailable = { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const }
+    const makeSession = (date: string, jevConsultations: unknown, jevHttpStatusByPurpose: unknown) => {
+      const at = (time: string) => `${date}T${time}Z`
+      return analyzeProfitability(
+        Result.getOrThrow(
+          decodeAuditInput({
+            schemaVersion: 'bayn.live-profitability-evidence.v3',
+            sessions: [
+              {
+                date,
+                asOf: at('22:05:00.000'),
+                expectedSession: null,
+                dayStartAt: at('05:00:00.000'),
+                calendar: { openAt: at('14:30:00.000'), closeAt: at('21:00:00.000') },
+                openingEquityMicros: '100000000000',
+                openingPositions: [],
+                positionMarks: [],
+                jevConsultations,
+                jevHttpStatusByPurpose,
+                entries: [
+                  {
+                    id: 'entry',
+                    sleeve: 'JEV_V60',
+                    symbol: 'NVDA',
+                    side: OrderSide.Sell,
+                    quantityAtoms: '1000000000',
+                    signalMicros: '100000000',
+                    referenceMicros: '100000000',
+                    holdMinutes: 45,
+                  },
+                ],
+                orders: [
+                  {
+                    id: 'enter',
+                    entryId: 'entry',
+                    side: OrderSide.Sell,
+                    openedAt: at('15:00:00.000000001'),
+                    terminalAt: at('15:00:00.000000003'),
+                    exitReferenceMicros: null,
+                  },
+                  {
+                    id: 'exit',
+                    entryId: null,
+                    side: OrderSide.Buy,
+                    openedAt: at('15:40:00.000000001'),
+                    terminalAt: at('15:40:00.000000003'),
+                    exitReferenceMicros: '100000000',
+                  },
+                ].map((order) => ({
+                  ...order,
+                  parentId: null,
+                  symbol: 'NVDA',
+                  type: OrderType.Limit,
+                  status: OrderStatus.Filled,
+                  quantityAtoms: '1000000000',
+                  limitMicros: '100000000',
+                  stopMicros: null,
+                  protective: false,
+                })),
+                fills: [
+                  {
+                    id: 'a',
+                    orderId: 'enter',
+                    side: OrderSide.Sell,
+                    at: at('15:00:00.000000002'),
+                    priceAtoms: '100000000000',
+                    realizedMicros: '0',
+                  },
+                  {
+                    id: 'b',
+                    orderId: 'exit',
+                    side: OrderSide.Buy,
+                    at: at('15:40:00.000000002'),
+                    priceAtoms: '100000000000',
+                    realizedMicros: '1000000',
+                  },
+                ].map((fill) => ({ ...fill, symbol: 'NVDA', quantityAtoms: '1000000000', feeMicros: '0' })),
+                reconciliation: {
+                  at: at('22:01:00.000'),
+                  positionsAt: at('22:00:00.000'),
+                  exact: true,
+                  coversActivity: true,
+                  positionCount: 0,
+                  positions: [],
+                },
+                controller: [
+                  {
+                    id: 'pass',
+                    at: at('15:01:00.000'),
+                    noAdmissibleCut: false,
+                    closeMarketDataUnavailable: false,
+                    closeWindowExpired: false,
+                  },
+                ],
+                market: { bars: [], quotes: [] },
+                postedFeeDebitMicros: '0',
+                pendingFees: 0,
+                missingFillEvents: 0,
+                unverifiedDecisions: 0,
+              },
+            ],
+          }),
+        ),
+      )
+    }
+
+    const restrictedAudit = makeSession('2026-01-02', unavailable, unavailable)
+    const auditMd = renderAuditMarkdown(restrictedAudit)
+    expect(auditMd).toContain(
+      'unavailable (restricted database role lacks SELECT on Jev evaluation/exit-advice tables)',
+    )
+    expect(auditMd).toContain('unavailable (restricted database role lacks SELECT on Jev evaluation tables)')
+
+    const availableAudit = makeSession(
+      '2026-01-05',
+      {
+        total: 1,
+        validHold: 0,
+        validExit: 0,
+        failedHttp: 1,
+        invalidAnswer: 0,
+        expired: 0,
+        skipped: 0,
+        actionTaken: 0,
+        metered: 0,
+        notDispatched: 0,
+        unknownUsage: 1,
+        inputTokens: '0',
+        outputTokens: '0',
+        httpStatuses: { '400': 1 },
+      },
+      {
+        ENTRY: {
+          total: 0,
+          received: 0,
+          failed: 0,
+          notDispatched: 0,
+          metered: 0,
+          unknownUsage: 0,
+          inputTokens: '0',
+          outputTokens: '0',
+          byStatus: {},
+        },
+        MANAGE: {
+          total: 1,
+          received: 0,
+          failed: 1,
+          notDispatched: 0,
+          metered: 0,
+          unknownUsage: 1,
+          inputTokens: '0',
+          outputTokens: '0',
+          byStatus: { '400': 1 },
+        },
+        OTHER: {
+          total: 0,
+          received: 0,
+          failed: 0,
+          notDispatched: 0,
+          metered: 0,
+          unknownUsage: 0,
+          inputTokens: '0',
+          outputTokens: '0',
+          byStatus: {},
+        },
+      },
+    )
+    const card = Result.getOrThrow(buildScorecard({ intraday: [restrictedAudit, availableAudit] }))
+    const decoded = Result.getOrThrow(Schema.decodeUnknownResult(ScorecardReceipt, strictParseOptions)(card))
+    expect(decoded.jevConsultations).toEqual(unavailable)
+    expect(decoded.jevHttpStatusByPurpose).toEqual(unavailable)
+    const md = renderScorecardMarkdown(card)
+    expect(md).toContain('unavailable (restricted database role lacks SELECT on Jev evaluation/exit-advice tables)')
+    expect(md).toContain('unavailable (restricted database role lacks SELECT on Jev evaluation tables)')
   })
 })

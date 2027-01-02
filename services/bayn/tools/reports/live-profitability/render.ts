@@ -1,4 +1,8 @@
-import type { JevConsultationSummary, JevHttpStatusByPurposeSummary } from '@/src/jev/exit-advice-reporting'
+import {
+  isJevConsultationUnavailable,
+  type JevConsultationReport,
+  type JevHttpStatusByPurposeReport,
+} from '@/src/jev/exit-advice-reporting'
 import { feesSettled, type XenonPolicy } from '@/tools/reports/live-profitability/evidence'
 import type { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import type { SessionTrading } from '@/tools/reports/scorecard/multi-horizon-scorecard-receipts'
@@ -62,16 +66,20 @@ const formatStatusCounts = (counts: Readonly<Record<string, number>>) => {
   return entries.length === 0 ? 'none' : entries.map(([status, count]) => `${status}=${count}`).join(', ')
 }
 
-export const renderJevConsultationsLine = (summary: JevConsultationSummary) =>
-  `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
+export const renderJevConsultationsLine = (summary: JevConsultationReport) =>
+  isJevConsultationUnavailable(summary)
+    ? '- **Jev MANAGE consultations:** unavailable (restricted database role lacks SELECT on Jev evaluation/exit-advice tables).'
+    : `- **Jev MANAGE consultations:** total ${summary.total} (valid HOLD ${summary.validHold}, valid EXIT ${summary.validExit}, failed HTTP ${summary.failedHttp}, invalid answer ${summary.invalidAnswer}, expired ${summary.expired}, skipped ${summary.skipped}, action taken ${summary.actionTaken}); usage: ${summary.metered} metered (${summary.inputTokens} in / ${summary.outputTokens} out tokens), ${summary.notDispatched} not dispatched, ${summary.unknownUsage} unknown; HTTP: ${formatStatusCounts(summary.httpStatuses)}.`
 
-export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurposeSummary) =>
-  `- **Jev HTTP status by purpose:** ${(['ENTRY', 'MANAGE', 'OTHER'] as const)
-    .map((purpose) => {
-      const bucket = summary[purpose]
-      return `${purpose} (n=${bucket.total}, ok=${bucket.received}, failed=${bucket.failed}, notDispatched=${bucket.notDispatched}, unknownUsage=${bucket.unknownUsage}: ${formatStatusCounts(bucket.byStatus)})`
-    })
-    .join('; ')}.`
+export const renderJevHttpStatusByPurposeLine = (summary: JevHttpStatusByPurposeReport) =>
+  isJevConsultationUnavailable(summary)
+    ? '- **Jev HTTP status by purpose:** unavailable (restricted database role lacks SELECT on Jev evaluation tables).'
+    : `- **Jev HTTP status by purpose:** ${(['ENTRY', 'MANAGE', 'OTHER'] as const)
+        .map((purpose) => {
+          const bucket = summary[purpose]
+          return `${purpose} (n=${bucket.total}, ok=${bucket.received}, failed=${bucket.failed}, notDispatched=${bucket.notDispatched}, unknownUsage=${bucket.unknownUsage}: ${formatStatusCounts(bucket.byStatus)})`
+        })
+        .join('; ')}.`
 
 export const renderAuditMarkdown = ({ sessions }: Report) =>
   [

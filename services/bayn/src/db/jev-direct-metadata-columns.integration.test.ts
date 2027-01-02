@@ -21,7 +21,6 @@ import {
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   prepareJevExitAdviceQuote,
-  RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
 } from '../jev/exit-advice'
 import { nativeJevCycleDraft, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation, ownJevObservation } from '../jev/observation'
@@ -845,7 +844,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
             ...adviceEvalReq.request,
             state: {
               ...(adviceEvalReq.request.state as Record<string, unknown>),
-              schemaVersion: RETAINED_JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+              schemaVersion: 'bayn.jev-exit-advice-state.v1',
             },
           },
         }

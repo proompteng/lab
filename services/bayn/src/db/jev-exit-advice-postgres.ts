@@ -298,34 +298,76 @@ const HttpStatusJoinRowSchema = Schema.Struct({
 })
 const decodeHttpStatusJoinRows = Schema.decodeUnknownEffect(Schema.Array(HttpStatusJoinRowSchema), strictParseOptions)
 
-export interface JevSessionConsultationMetrics {
-  readonly jevConsultations: JevConsultationSummary
-  readonly jevHttpStatusByPurpose: JevHttpStatusByPurposeSummary
-}
+const REQUIRED_CONSULTATION_METRIC_TABLES = [
+  'public.jev_evaluation_requests',
+  'public.jev_evaluation_receipts',
+  'public.jev_exit_advice_claims',
+  'public.jev_exit_advice_evaluations',
+  'public.autonomous_cycle_paper_closures',
+  'public.autonomous_cycle_paper_close_replans',
+] as const
+
+export type JevSessionConsultationMetrics =
+  | {
+      readonly status: 'AVAILABLE'
+      readonly jevConsultations: JevConsultationSummary
+      readonly jevHttpStatusByPurpose: JevHttpStatusByPurposeSummary
+    }
+  | {
+      readonly status: 'UNAVAILABLE'
+      readonly reason: 'INSUFFICIENT_PRIVILEGES'
+      readonly missingTables: readonly string[]
+    }
 
 /**
  * Read truthful MANAGE consultation outcomes (joined on `request_id` across request, receipt,
  * evaluation, and recorded closures) and HTTP status counts by purpose.
- * Returns `null` without failing when the caller role (e.g. `bayn_audit_ro`) lacks SELECT grants.
+ * Returns explicit `UNAVAILABLE` without failing when the caller role (e.g. `bayn_audit_ro`)
+ * lacks SELECT grants on any required table.
  */
 export const readJevConsultationMetrics = (
   sql: PgClient.PgClient,
   accountId: string,
   sessionDate: string,
   endAt: Date | string,
-): Effect.Effect<JevSessionConsultationMetrics | null, ReturnType<typeof persistError>> =>
+): Effect.Effect<JevSessionConsultationMetrics, ReturnType<typeof persistError>> =>
   Effect.gen(function* () {
-    const [privilege] = yield* sql<{ readable: boolean }>`
-      SELECT (
-        has_table_privilege('public.jev_evaluation_requests', 'SELECT')
-        AND has_table_privilege('public.jev_evaluation_receipts', 'SELECT')
-        AND has_table_privilege('public.jev_exit_advice_claims', 'SELECT')
-        AND has_table_privilege('public.jev_exit_advice_evaluations', 'SELECT')
-        AND has_table_privilege('public.autonomous_cycle_paper_closures', 'SELECT')
-        AND has_table_privilege('public.autonomous_cycle_paper_close_replans', 'SELECT')
-      ) AS readable
+    const [privilege] = yield* sql<{
+      readonly jev_evaluation_requests: boolean
+      readonly jev_evaluation_receipts: boolean
+      readonly jev_exit_advice_claims: boolean
+      readonly jev_exit_advice_evaluations: boolean
+      readonly autonomous_cycle_paper_closures: boolean
+      readonly autonomous_cycle_paper_close_replans: boolean
+    }>`
+      SELECT
+        has_table_privilege('public.jev_evaluation_requests', 'SELECT') AS jev_evaluation_requests,
+        has_table_privilege('public.jev_evaluation_receipts', 'SELECT') AS jev_evaluation_receipts,
+        has_table_privilege('public.jev_exit_advice_claims', 'SELECT') AS jev_exit_advice_claims,
+        has_table_privilege('public.jev_exit_advice_evaluations', 'SELECT') AS jev_exit_advice_evaluations,
+        has_table_privilege('public.autonomous_cycle_paper_closures', 'SELECT') AS autonomous_cycle_paper_closures,
+        has_table_privilege('public.autonomous_cycle_paper_close_replans', 'SELECT') AS autonomous_cycle_paper_close_replans
     `
-    if (privilege?.readable !== true) return null
+    const missingTables: string[] =
+      privilege === undefined
+        ? [...REQUIRED_CONSULTATION_METRIC_TABLES]
+        : [
+            ...(privilege.jev_evaluation_requests === true ? [] : ['public.jev_evaluation_requests']),
+            ...(privilege.jev_evaluation_receipts === true ? [] : ['public.jev_evaluation_receipts']),
+            ...(privilege.jev_exit_advice_claims === true ? [] : ['public.jev_exit_advice_claims']),
+            ...(privilege.jev_exit_advice_evaluations === true ? [] : ['public.jev_exit_advice_evaluations']),
+            ...(privilege.autonomous_cycle_paper_closures === true ? [] : ['public.autonomous_cycle_paper_closures']),
+            ...(privilege.autonomous_cycle_paper_close_replans === true
+              ? []
+              : ['public.autonomous_cycle_paper_close_replans']),
+          ]
+    if (missingTables.length > 0) {
+      return {
+        status: 'UNAVAILABLE' as const,
+        reason: 'INSUFFICIENT_PRIVILEGES' as const,
+        missingTables,
+      }
+    }
 
     const joinedRows = yield* sql`
       SELECT
@@ -397,6 +439,7 @@ export const readJevConsultationMetrics = (
     }
 
     return {
+      status: 'AVAILABLE' as const,
       jevConsultations: summarizeJevConsultations(records),
       jevHttpStatusByPurpose: summarizeJevHttpStatusByPurpose(httpRows),
     }

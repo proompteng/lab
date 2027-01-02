@@ -4,6 +4,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
+import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
 import { BrokerEnvironment } from '../broker/identity'
 import { makeCycleStore } from '../cycle/store/postgres'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
@@ -32,7 +33,10 @@ import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
-import { resetAndMigratePostgresSchema } from '../testing/postgres-schema.test-support'
+import {
+  resetAndMigratePostgresSchema,
+  resetAndMigratePostgresSchemaWhere,
+} from '../testing/postgres-schema.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { utcInstantFromEpochMillis } from '../time'
 import {
@@ -905,8 +909,9 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         })
 
         const metrics = yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', '2026-09-04T22:00:00.000Z')
-        expect(metrics).not.toBeNull()
-        expect(metrics!.jevConsultations).toEqual({
+        expect(metrics.status).toBe('AVAILABLE')
+        if (metrics.status !== 'AVAILABLE') throw new Error('expected AVAILABLE metrics')
+        expect(metrics.jevConsultations).toEqual({
           total: 3,
           validHold: 1,
           validExit: 1,
@@ -922,7 +927,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           outputTokens: '64',
           httpStatuses: { '200': 2, '400': 1 },
         })
-        expect(metrics!.jevHttpStatusByPurpose.MANAGE).toEqual({
+        expect(metrics.jevHttpStatusByPurpose.MANAGE).toEqual({
           total: 3,
           received: 2,
           failed: 1,
@@ -933,6 +938,268 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           outputTokens: '64',
           byStatus: { '200': 2, '400': 1 },
         })
+      }),
+    )
+  })
+
+  test('0297 retains pre-existing v1 MANAGE rows, blocks new v1 MANAGE inserts, admits v2, and reports UNAVAILABLE to bayn_audit_ro', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        // Ensure production restricted audit role exists for the duration of this test only, then drop it cleanly.
+        const [existingRole] = yield* sql<{ readonly exists: boolean }>`
+          SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bayn_audit_ro') AS exists
+        `
+        const createdRole = existingRole?.exists !== true
+        if (createdRole) {
+          yield* sql`CREATE ROLE bayn_audit_ro NOLOGIN`
+        }
+        yield* Effect.gen(function* () {
+          yield* resetAndMigratePostgresSchemaWhere((id) => id <= 296)
+
+          const native = nativeJevFixture(
+            JevPurpose.Manage,
+            fillAt,
+            accountId,
+            candidateJevProtocolV60OrderFlowDocument,
+          )
+          const cycleId = yield* seedV60CycleAndAuthority(native)
+          const slot1Minute = '2026-09-04T14:47:00.000Z'
+          const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z')
+          const baseState = slot1.evalRequest.request.state as Record<string, unknown>
+          const { legend: _legend, ...stateWithoutLegend } = baseState
+          const { assets: _assets, ...reqWithoutAssets } = slot1.evalRequest.request
+          const fakeAssetKey = 'bayn_chart_image_' + '0'.repeat(64)
+          const fakeAssets = {
+            [fakeAssetKey]: { type: 'image' as const, format: 'png' as const, data_base64: 'iVBORw0KGgo=' },
+          }
+
+          // Pre-0297: insert a real retained historical Dec-31-shaped v1 MANAGE row (chart: 'AVAILABLE' + assets + legend)
+          const retainedV1Request = {
+            ...reqWithoutAssets,
+            assets: fakeAssets,
+            state: {
+              ...stateWithoutLegend,
+              schemaVersion: 'bayn.jev-exit-advice-state.v1',
+              chart: 'AVAILABLE',
+              legend: { blue_dashed_line: 'entry' },
+            },
+          }
+          const retainedV1ReqHash = Result.getOrThrow(canonicalHashV1Result(retainedV1Request))
+          const retainedV1Material = {
+            schemaVersion: 'bayn.jev-evaluation-request.v1' as const,
+            cycleId,
+            authorityGenerationHash: generationHash,
+            snapshotId: 'a'.repeat(63) + '1',
+            symbol: slot1.evalRequest.symbol,
+            observedAt: slot1.evalRequest.observedAt,
+            expiresAt: slot1.evalRequest.expiresAt,
+            requestHash: retainedV1ReqHash,
+            request: retainedV1Request,
+          }
+          const retainedV1RequestId = Result.getOrThrow(canonicalHashV1Result(retainedV1Material))
+          const retainedV1EvalRequest = { ...retainedV1Material, requestId: retainedV1RequestId }
+          const retainedV1ReceiptMaterial = {
+            schemaVersion: 'bayn.jev-evaluation-receipt.v1' as const,
+            requestId: retainedV1RequestId,
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt: '2026-09-04T14:47:10.200Z',
+            outcome: {
+              status: 'FAILED' as const,
+              failure: JevFailure.Status,
+              httpStatus: 400,
+              responseHash: null,
+              rejectedResponse: null,
+            },
+          }
+          const retainedV1ReceiptHash = Result.getOrThrow(canonicalHashV1Result(retainedV1ReceiptMaterial))
+          const retainedV1Receipt = { ...retainedV1ReceiptMaterial, receiptHash: retainedV1ReceiptHash }
+          const retainedV1Resolution = Result.getOrThrow(
+            makeJevExitAdviceResolution(
+              retainedV1EvalRequest as unknown as typeof slot1.evalRequest,
+              retainedV1Receipt,
+            ),
+          )
+
+          yield* sql`
+          INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          VALUES (${retainedV1RequestId}, ${cycleId}, ${generationHash}, ${sql.json(retainedV1EvalRequest)})
+        `
+          yield* sql`
+          INSERT INTO jev_exit_advice_claims (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at, request_id)
+          VALUES (${cycleId}, ${slot1.entryDecisionHash}, ${slot1.evalRequest.symbol}, ${slot1Minute}::timestamptz, ${retainedV1RequestId})
+        `
+          yield* sql`
+          INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+          VALUES (${retainedV1RequestId}, ${retainedV1ReceiptHash}, ${sql.json(retainedV1Receipt)})
+        `
+          yield* sql`
+          INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+          VALUES (${retainedV1RequestId}, ${retainedV1Resolution.resolutionHash}, ${sql.json(retainedV1Resolution)})
+        `
+          yield* sql`
+          INSERT INTO jev_exit_advice_evaluations (request_id, facts_hash, policy_hash, action, subreason, evaluated_at)
+          VALUES (${retainedV1RequestId}, ${slot1.factsHash}, ${'b'.repeat(64)}, 'HOLD', NULL, '2026-09-04T14:47:10.200Z'::timestamptz)
+        `
+
+          // Apply migration 0297 on top of the retained v1 row.
+          yield* sql.withTransaction(jevExitAdviceV2)
+
+          // Retained historical v1 row remains readable by authorized operator and classifies truthfully as FAILED_HTTP 400.
+          const operatorMetrics = yield* readJevConsultationMetrics(
+            sql,
+            accountId,
+            '2026-09-04',
+            '2026-09-04T22:00:00.000Z',
+          )
+          expect(operatorMetrics).toEqual({
+            status: 'AVAILABLE',
+            jevConsultations: {
+              total: 1,
+              validHold: 0,
+              validExit: 0,
+              failedHttp: 1,
+              invalidAnswer: 0,
+              expired: 0,
+              skipped: 0,
+              actionTaken: 0,
+              metered: 0,
+              notDispatched: 0,
+              unknownUsage: 1,
+              inputTokens: '0',
+              outputTokens: '0',
+              httpStatuses: { '400': 1 },
+            },
+            jevHttpStatusByPurpose: {
+              ENTRY: {
+                total: 0,
+                received: 0,
+                failed: 0,
+                notDispatched: 0,
+                metered: 0,
+                unknownUsage: 0,
+                inputTokens: '0',
+                outputTokens: '0',
+                byStatus: {},
+              },
+              MANAGE: {
+                total: 1,
+                received: 0,
+                failed: 1,
+                notDispatched: 0,
+                metered: 0,
+                unknownUsage: 1,
+                inputTokens: '0',
+                outputTokens: '0',
+                byStatus: { '400': 1 },
+              },
+              OTHER: {
+                total: 0,
+                received: 0,
+                failed: 0,
+                notDispatched: 0,
+                metered: 0,
+                unknownUsage: 0,
+                inputTokens: '0',
+                outputTokens: '0',
+                byStatus: {},
+              },
+            },
+          })
+
+          // Post-0297: new v1 MANAGE inserts (both malformed chart='AVAILABLE' and no-chart v1) MUST be rejected.
+          const rejectedV1Cases = [
+            {
+              id: 'c'.repeat(63) + '1',
+              snap: 'd'.repeat(63) + '1',
+              request: retainedV1Request,
+            },
+            {
+              id: 'c'.repeat(63) + '2',
+              snap: 'd'.repeat(63) + '2',
+              request: {
+                ...reqWithoutAssets,
+                state: {
+                  ...stateWithoutLegend,
+                  schemaVersion: 'bayn.jev-exit-advice-state.v1',
+                  chart: 'UNAVAILABLE',
+                },
+              },
+            },
+          ]
+          for (const bad of rejectedV1Cases) {
+            const payload = { ...slot1.evalRequest, requestId: bad.id, snapshotId: bad.snap, request: bad.request }
+            const res = yield* Effect.exit(
+              sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+              VALUES (${bad.id}, ${cycleId}, ${generationHash}, ${sql.json(payload)})`,
+            )
+            expect(res._tag).toBe('Failure')
+          }
+
+          // Post-0297: valid v2 MANAGE no-chart AND chart-bound inserts MUST succeed.
+          const validV2NoChartId = 'e'.repeat(63) + '1'
+          const validV2NoChart = {
+            ...slot1.evalRequest,
+            requestId: validV2NoChartId,
+            snapshotId: 'f'.repeat(63) + '1',
+            request: {
+              ...reqWithoutAssets,
+              state: {
+                ...stateWithoutLegend,
+                schemaVersion: 'bayn.jev-exit-advice-state.v2',
+                chart: 'UNAVAILABLE',
+              },
+            },
+          }
+          yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          VALUES (${validV2NoChartId}, ${cycleId}, ${generationHash}, ${sql.json(validV2NoChart)})`
+
+          const validV2ChartId = 'e'.repeat(63) + '2'
+          const validV2Chart = {
+            ...slot1.evalRequest,
+            requestId: validV2ChartId,
+            snapshotId: 'f'.repeat(63) + '2',
+            request: {
+              ...reqWithoutAssets,
+              assets: fakeAssets,
+              state: {
+                ...stateWithoutLegend,
+                schemaVersion: 'bayn.jev-exit-advice-state.v2',
+                chart: fakeAssetKey,
+                legend: { blue_dashed_line: 'entry' },
+              },
+            },
+          }
+          yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          VALUES (${validV2ChartId}, ${cycleId}, ${generationHash}, ${sql.json(validV2Chart)})`
+
+          // Restricted bayn_audit_ro role receives explicit UNAVAILABLE (no SQL error, no fabricated zeros, no grant change).
+          const restrictedMetrics = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET LOCAL ROLE bayn_audit_ro`
+              return yield* readJevConsultationMetrics(sql, accountId, '2026-09-04', '2026-09-04T22:00:00.000Z')
+            }),
+          )
+          expect(restrictedMetrics).toEqual({
+            status: 'UNAVAILABLE',
+            reason: 'INSUFFICIENT_PRIVILEGES',
+            missingTables: [
+              'public.jev_evaluation_requests',
+              'public.jev_evaluation_receipts',
+              'public.jev_exit_advice_claims',
+              'public.jev_exit_advice_evaluations',
+            ],
+          })
+        }).pipe(
+          Effect.ensuring(
+            createdRole
+              ? Effect.gen(function* () {
+                  yield* sql`DROP OWNED BY bayn_audit_ro`
+                  yield* sql`DROP ROLE IF EXISTS bayn_audit_ro`
+                }).pipe(Effect.orDie)
+              : Effect.void,
+          ),
+        )
       }),
     )
   })
