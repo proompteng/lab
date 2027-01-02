@@ -75,6 +75,7 @@ export interface IntentProjectionRow {
   readonly mutation_occurred_at: string | null
   readonly submit_request_body?: unknown
   readonly submit_request_hash: string | null
+  readonly submit_lease_expires_at?: string | null
 }
 
 export interface IntentProjection {
@@ -262,7 +263,23 @@ const invalidSubmitRepresentation = (row: IntentProjectionRow, cause: unknown): 
 const submittedOrderRepresentation = (
   row: IntentProjectionRow,
 ): Result.Result<SubmittedOrderRepresentation, ReconciliationAlgebraFailure> => {
-  if (row.broker_order_id === null) return Result.succeed({ submittedOrderType: row.order_type })
+  if (row.broker_order_id === null) {
+    if (
+      row.state === IntentState.IoStarted &&
+      row.submit_request_hash !== null &&
+      row.submit_request_body !== undefined &&
+      row.submit_request_body !== null
+    ) {
+      const evidence = submittedOrderEvidence(row.submit_request_body, {
+        requestHash: row.submit_request_hash,
+        symbol: row.symbol,
+        side: row.side,
+        clientOrderId: row.client_order_id,
+      })
+      if (Result.isSuccess(evidence)) return Result.succeed(evidence.success)
+    }
+    return Result.succeed({ submittedOrderType: row.order_type })
+  }
   if (row.submit_request_hash === null) {
     return Result.fail(
       invalidSubmitRepresentation(row, 'accepted broker order is missing its durable submit request hash'),
@@ -303,6 +320,9 @@ const projectIntentExpectation = (
     ...(mutationIsUnresolved(row) && row.mutation_occurred_at !== null
       ? { unknownSince: row.mutation_occurred_at }
       : {}),
+    ...(row.submit_lease_expires_at === undefined || row.submit_lease_expires_at === null
+      ? {}
+      : { submitLeaseExpiresAt: row.submit_lease_expires_at }),
   }))
 
 export const projectIntentExpectations = (

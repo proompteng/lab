@@ -28,8 +28,11 @@ import {
   cancellationIdentity,
   decideRecoverySuccess,
   decideSubmitSuccess,
+  deriveSubmitLeaseDurationMs,
   encodeOrder,
   ensureRecoveryDelay,
+  resolveSubmitLeaseDurationMs,
+  submitLeaseExpiresAt,
   exactOrder,
   makeDryRunSubmit,
   nextInstant,
@@ -311,6 +314,51 @@ describe('execution coordinator decisions', () => {
     expect(
       Result.getOrThrow(ensureRecoveryDelay(MutationOperation.Submit, submit, Date.parse(submit.occurredAt) + 1_000)),
     ).toEqual(submit)
+
+    const startedSubmit = mutation(MutationOperation.Submit, MutationEventType.SubmitStarted, unknownIntent)
+    const leaseExpiry = Result.getOrThrow(submitLeaseExpiresAt(startedSubmit.occurredAt, 35_000))
+    expect(leaseExpiry).toBe('2026-07-25T00:01:35.000Z')
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(
+          ensureRecoveryDelay(
+            MutationOperation.Submit,
+            startedSubmit,
+            Date.parse(startedSubmit.occurredAt) + 2_000,
+            leaseExpiry,
+          ),
+        ),
+      ),
+    ).toEqual({
+      _tag: 'RecoveryTooEarly',
+      operation: MutationOperation.Submit,
+      eligibleAt: leaseExpiry,
+    })
+    expect(
+      Result.getOrThrow(
+        ensureRecoveryDelay(
+          MutationOperation.Submit,
+          startedSubmit,
+          Date.parse(startedSubmit.occurredAt) + 35_000,
+          leaseExpiry,
+        ),
+      ),
+    ).toEqual(startedSubmit)
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(
+          ensureRecoveryDelay(
+            MutationOperation.Submit,
+            startedSubmit,
+            Date.parse(startedSubmit.occurredAt) + 2_000,
+            'not-an-instant',
+          ),
+        ),
+      ),
+    ).toMatchObject({
+      _tag: 'InvalidInstant',
+      field: 'submit-lease-expires-at',
+    })
   })
 
   test('rejects a recovery hash from a retired order representation', () => {
@@ -570,5 +618,36 @@ describe('execution coordinator decisions', () => {
       decideRecoverySuccess(acknowledged, MutationOperation.Cancel, cancel, { value: order(), evidence }, submitted)
         ._tag,
     ).not.toBe('RecoveryFound')
+  })
+
+  test('derives submit lease duration from broker operationTimeoutMs and rejects leases <= operationTimeoutMs', () => {
+    expect(deriveSubmitLeaseDurationMs(30_000)).toBe(35_000)
+    expect(deriveSubmitLeaseDurationMs(5_000)).toBe(35_000)
+    expect(deriveSubmitLeaseDurationMs(60_000)).toBe(65_000)
+
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs())).toBe(35_000)
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000 }))).toBe(65_000)
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 5_000 }))).toBe(35_000)
+    expect(
+      Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 70_000 })),
+    ).toBe(70_000)
+
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 60_000 })),
+      ),
+    ).toMatchObject({ _tag: 'InvalidInstant', field: 'submit-lease-expires-at', value: 60_000 })
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 35_000 })),
+      ),
+    ).toMatchObject({ _tag: 'InvalidInstant', field: 'submit-lease-expires-at', value: 35_000 })
+    expect(
+      Option.getOrUndefined(Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 0 }))),
+    ).toMatchObject({
+      _tag: 'InvalidInstant',
+      field: 'submit-lease-expires-at',
+      value: 0,
+    })
   })
 })

@@ -1,5 +1,5 @@
 import { intentPlanSchemaVersion } from '../execution/contracts'
-import { Duration, Effect, Option, Result } from 'effect'
+import { Context, Duration, Effect, Option, Result } from 'effect'
 import { withObservedStage } from '../telemetry'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
@@ -509,30 +509,6 @@ export const effectiveEntryOrderExpiresAt = (
   return rolloverAt !== undefined && rolloverAt < base ? rolloverAt : base
 }
 
-const MAX_TRACKED_PARTIAL_FILL_ANCHORS = 512
-const firstObservedPartialFillAnchors = new Map<string, string>()
-
-const recordFirstObservedPartialFillAt = (key: string, observedAt: string): string => {
-  const existing = firstObservedPartialFillAnchors.get(key)
-  if (existing !== undefined) {
-    if (compareIntradayInstants(observedAt, existing) < 0) {
-      firstObservedPartialFillAnchors.set(key, observedAt)
-      return observedAt
-    }
-    return existing
-  }
-  if (firstObservedPartialFillAnchors.size >= MAX_TRACKED_PARTIAL_FILL_ANCHORS) {
-    const oldestKey = firstObservedPartialFillAnchors.keys().next().value
-    if (oldestKey !== undefined) firstObservedPartialFillAnchors.delete(oldestKey)
-  }
-  firstObservedPartialFillAnchors.set(key, observedAt)
-  return observedAt
-}
-
-const clearObservedPartialFillAnchor = (key: string): void => {
-  firstObservedPartialFillAnchors.delete(key)
-}
-
 export type V62RestingSubmitAnchor =
   | string
   | {
@@ -587,14 +563,58 @@ export const effectiveRestingEntryOrderExpiresAt = (
   })
 }
 
+const earlierInstant = (left: string, right: string): string =>
+  compareIntradayInstants(left, right) <= 0 ? left : right
+
+export interface PartialFillObservationTracker {
+  readonly observeFirstPartialFill: (orderKey: string, observedAt: string) => string
+  readonly clear: (orderKey: string) => void
+}
+
+export const defaultPartialFillObservationTrackerMaxEntries = 1_024
+
+export const makePartialFillObservationTracker = (
+  maxEntries = defaultPartialFillObservationTrackerMaxEntries,
+): PartialFillObservationTracker => {
+  if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
+    throw new RangeError(
+      `PartialFillObservationTracker requires a positive integer maxEntries, received ${String(maxEntries)}`,
+    )
+  }
+  const anchors = new Map<string, string>()
+  return {
+    observeFirstPartialFill: (orderKey, observedAt) => {
+      const existing = anchors.get(orderKey)
+      if (existing !== undefined) {
+        const earliest = earlierInstant(existing, observedAt)
+        if (earliest !== existing) anchors.set(orderKey, earliest)
+        return earliest
+      }
+      if (anchors.size >= maxEntries) {
+        const oldestKey = anchors.keys().next().value
+        if (oldestKey !== undefined) anchors.delete(oldestKey)
+      }
+      anchors.set(orderKey, observedAt)
+      return observedAt
+    },
+    clear: (orderKey) => {
+      anchors.delete(orderKey)
+    },
+  }
+}
+
+export const PartialFillObservationAnchors = Context.Reference<PartialFillObservationTracker | undefined>(
+  '@proompteng/bayn/observe-composition/PartialFillObservationAnchors',
+  { defaultValue: () => undefined },
+)
+
 /**
  * Under `v62`, a partially filled entry order waits `3–5s` (default `4s`, capped by resting expiry)
  * for residual shares to complete before canceling instead of triggering immediate full-basket cancel
  * on a 1-share fill. Under `v61` and earlier, returns `undefined` (immediate cancel preserved).
  *
- * When `sessionFills` lags `/v2/orders`, anchors strictly to `firstPartialFillObservedAt` (or
- * `orderObservedAt`), NEVER to submission time, so late partial fills retain their completion grace
- * without ever exceeding `restingExpiresAt`.
+ * The grace window is always anchored to the earliest observed partial fill (from `sessionFills`
+ * or the retained first-partial-fill observation timestamp), never to order submission time.
  */
 export const partialFillCancelDueAtForEntry = (input: {
   readonly document: ExecutionDecisionDocument
@@ -615,12 +635,17 @@ export const partialFillCancelDueAtForEntry = (input: {
   if (input.sessionFills !== undefined) {
     for (const fill of input.sessionFills) {
       if (fill.brokerOrderId !== input.brokerOrderId) continue
-      if (earliestFillAt === undefined || compareIntradayInstants(fill.occurredAt, earliestFillAt) < 0) {
-        earliestFillAt = fill.occurredAt
-      }
+      earliestFillAt = earliestFillAt === undefined ? fill.occurredAt : earlierInstant(earliestFillAt, fill.occurredAt)
     }
   }
-  const anchorObservedAt = earliestFillAt ?? input.firstPartialFillObservedAt ?? input.orderObservedAt
+  const anchorObservedAt =
+    earliestFillAt !== undefined
+      ? input.firstPartialFillObservedAt !== undefined
+        ? earlierInstant(earliestFillAt, input.firstPartialFillObservedAt)
+        : earliestFillAt
+      : input.firstPartialFillObservedAt !== undefined
+        ? earlierInstant(input.firstPartialFillObservedAt, input.orderObservedAt)
+        : input.orderObservedAt
   return computeV62PartialFillCancelDueAt({
     anchorObservedAt,
     restingExpiresAt: input.restingExpiresAt,
@@ -826,6 +851,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
 
     const intentStore = yield* IntentStore
     const mutationStore = yield* MutationStore
+    const partialFillTracker = yield* PartialFillObservationAnchors
     const preparedIntents = yield* readPreparedExecutionIntents(document)
 
     const recoveryObservedAt = yield* dependencies.now
@@ -1176,6 +1202,9 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       )
       switch (decision._tag) {
         case 'SkipTerminal': {
+          if (latest?.brokerOrderId !== undefined) {
+            partialFillTracker?.clear(`${record.intent.intentId}:${latest.brokerOrderId}`)
+          }
           const disposition = decideExecutionIntentTerminalDisposition({
             phase: mutationPhase,
             intent: record.intent,
@@ -1266,24 +1295,44 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               prepared.riskBinding.evaluation.decision.expiresAt,
               latest === undefined ? undefined : { latestSubmit: latest },
             )
-            const partialFillAnchorKey = `${record.intent.accountId}:${record.intent.intentId}:${observation.order.brokerOrderId}:${document.createdAt}`
-            const firstPartialFillObservedAt =
-              mutationPhase === 'ENTRY' && partialFillObserved
-                ? recordFirstObservedPartialFillAt(partialFillAnchorKey, observation.order.observedAt)
-                : undefined
+            const orderKey = `${record.intent.intentId}:${observation.order.brokerOrderId}`
             const partialFillCancelDueAt =
-              mutationPhase === 'ENTRY' && partialFillObserved
-                ? partialFillCancelDueAtForEntry({
-                    document,
-                    brokerOrderId: observation.order.brokerOrderId,
-                    symbol: record.intent.symbol,
-                    orderObservedAt: observation.order.observedAt,
-                    ...(firstPartialFillObservedAt === undefined ? {} : { firstPartialFillObservedAt }),
-                    ...(facts.reconciliation.sessionFills === undefined
-                      ? {}
-                      : { sessionFills: facts.reconciliation.sessionFills }),
-                    restingExpiresAt: entryExpiresAt,
-                  })
+              mutationPhase === 'ENTRY' && partialFillObserved && isV62EntryDocument(document)
+                ? (() => {
+                    const partialFillObservedAt =
+                      BigInt(observation.order.filledQuantityAtoms) > 0n
+                        ? observation.order.observedAt
+                        : (facts.reconciliation.brokerState.positions.find(
+                            (position) =>
+                              position.symbol === record.intent.symbol && BigInt(position.quantityAtoms) !== 0n,
+                          )?.observedAt ?? facts.evaluatedAt)
+                    let earliestSessionFillAt: string | undefined
+                    if (facts.reconciliation.sessionFills !== undefined) {
+                      for (const fill of facts.reconciliation.sessionFills) {
+                        if (fill.brokerOrderId !== observation.order.brokerOrderId) continue
+                        earliestSessionFillAt =
+                          earliestSessionFillAt === undefined
+                            ? fill.occurredAt
+                            : earlierInstant(earliestSessionFillAt, fill.occurredAt)
+                      }
+                    }
+                    const candidateAnchorAt = earliestSessionFillAt ?? partialFillObservedAt
+                    const firstPartialFillObservedAt =
+                      partialFillTracker === undefined
+                        ? candidateAnchorAt
+                        : partialFillTracker.observeFirstPartialFill(orderKey, candidateAnchorAt)
+                    return partialFillCancelDueAtForEntry({
+                      document,
+                      brokerOrderId: observation.order.brokerOrderId,
+                      symbol: record.intent.symbol,
+                      orderObservedAt: partialFillObservedAt,
+                      firstPartialFillObservedAt,
+                      ...(facts.reconciliation.sessionFills === undefined
+                        ? {}
+                        : { sessionFills: facts.reconciliation.sessionFills }),
+                      restingExpiresAt: entryExpiresAt,
+                    })
+                  })()
                 : undefined
             const partialFillCancelDue =
               partialFillObserved &&
@@ -1314,7 +1363,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                   ? compareIntradayInstants(facts.evaluatedAt, entryExpiresAt) >= 0
                   : allowSubmit && compareIntradayInstants(facts.evaluatedAt, cancelDueAt) >= 0))
             if (immediateCancel) {
-              if (partialFillObserved) clearObservedPartialFillAnchor(partialFillAnchorKey)
+              if (partialFillObserved) partialFillTracker?.clear(orderKey)
               return {
                 _tag: 'Execute',
                 action: 'CANCEL',

@@ -153,11 +153,15 @@ export const inspectBracketRiskBudget = (
 
   let sessionState
   if (isV60Paper && isV62) {
+    const recorded = input.reconciliation.riskContext.sessionDrawdown
+    if (recorded === undefined) {
+      return Result.fail('Session drawdown risk context is unavailable for V62 PAPER bracket sizing')
+    }
     const openingDailyLoss = evaluateV62OpeningEquityDailyLossState({
       openingEquityMicros: dayStartEquityMicros,
       currentEquityMicros: input.equityMicros,
       maxDailyLossMicros: effectiveMaxDailyLossMicros,
-      priorDenial: input.reconciliation.riskContext.sessionDrawdown?.priorDenial ?? false,
+      priorDenial: recorded.priorDenial,
       symbol: input.entryDecision.selectedSymbols[0] ?? 'ACCOUNT',
     })
     if (Result.isFailure(openingDailyLoss)) {

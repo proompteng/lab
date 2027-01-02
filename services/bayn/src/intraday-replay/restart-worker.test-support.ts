@@ -159,7 +159,12 @@ const main = Effect.scoped(
       yield* advanceTo((yield* Clock.currentTimeMillis) + 1)
       for (let pass = 0; pass < 120; pass++) {
         const outcome = yield* runtime.advance
-        if (outcome.observation.result === 'FAILURE')
+        const isAuthorityRebind =
+          outcome.observation.result === 'FAILURE' &&
+          outcome.observation.operation === 'read-authority-slot' &&
+          outcome.observation.failure === 'context' &&
+          outcome.observation.message.includes('preparing the current authority driver')
+        if (outcome.observation.result === 'FAILURE' && !isAuthorityRebind)
           return yield* new ReplayBrokerFailure({ message: JSON.stringify(outcome.observation) })
         yield* advanceTo((yield* Clock.currentTimeMillis) + (outcome.nextDelayMs ?? runtime.nextDelayMs))
         if (mode === 'recover') {

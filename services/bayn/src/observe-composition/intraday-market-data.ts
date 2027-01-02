@@ -127,11 +127,6 @@ export const adverseQuotePrices = (
   })
 }
 
-export interface AdverseClosingQuotePrices extends AdverseQuotePrices {
-  /** Guarded closing limit prices per equity symbol (e.g. passive midpoint for `PASSIVE_TIMED`). */
-  readonly guardedLimitPriceMicros?: Readonly<Record<string, string>>
-}
-
 export interface AdverseClosingQuoteOptions {
   readonly positionSides?: Readonly<Record<string, ExitPositionSide>>
   readonly urgency?: ExitUrgency
@@ -352,19 +347,22 @@ export const adverseClosingQuotePrices = (
   snapshot: StrategyMarketSnapshot,
   symbols: readonly string[],
   options?: AdverseClosingQuoteOptions,
-): Result.Result<AdverseClosingQuotePrices, IntradayMarketDataFailure> => {
+): Result.Result<AdverseQuotePrices, IntradayMarketDataFailure> => {
   const maximumQuoteAge = millisecondsAsNanos(snapshot.manifest.maximumQuoteAgeMs)
+  const urgency: ExitUrgency = options?.urgency ?? 'URGENT_CLOSE'
   const snapshotQuoteAgeMs = Math.min(30_000, Math.max(100, snapshot.manifest.maximumQuoteAgeMs))
   const effectivePolicy: GuardedExitPricingPolicy = {
     ...(options?.policy ?? defaultQuoteOnlyLiquidationExitPricingPolicy),
     maximumQuoteAgeMs: snapshotQuoteAgeMs,
   }
-  const urgency = options?.urgency ?? 'URGENT_CLOSE'
-  const guardedLimitPriceMicros: Record<string, string> = {}
   const snapshotAnchors = extractSnapshotClosingAnchors(snapshot, symbols, {
     maximumTradeAgeMs: effectivePolicy.maximumTradeAgeMs,
     tightQuoteAnchorSpreadBps: effectivePolicy.tightSpreadThresholdBps,
   })
+  const guardedPassiveLimitBySymbol = new Map<
+    string,
+    { readonly side: ExitPositionSide; readonly limitPriceMicros: bigint }
+  >()
   for (const symbol of [...new Set(symbols)].sort()) {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) {
@@ -441,7 +439,6 @@ export const adverseClosingQuotePrices = (
           }),
         )
       }
-      guardedLimitPriceMicros[symbol] = guarded.success.limitPriceMicros.toString()
       if (guarded.success.anchorSource === 'trade-anchored' || guarded.success.anchorSource === 'bar-anchored') {
         const executableQuoteMicros = positionSide === 'SHORT' ? prices.success.ask : prices.success.bid
         const anchorPriceMicros = guarded.success.anchorPriceMicros
@@ -474,11 +471,35 @@ export const adverseClosingQuotePrices = (
           )
         }
       }
+      if (urgency === 'PASSIVE_TIMED') {
+        guardedPassiveLimitBySymbol.set(symbol, {
+          side: positionSide,
+          limitPriceMicros: guarded.success.limitPriceMicros,
+        })
+      }
     }
   }
-  return Result.map(adverseQuotePrices(snapshot, symbols), (prices) =>
-    Object.keys(guardedLimitPriceMicros).length === 0
-      ? prices
-      : { ...prices, guardedLimitPriceMicros: Object.freeze(guardedLimitPriceMicros) },
-  )
+  const basePrices = adverseQuotePrices(snapshot, symbols)
+  if (Result.isFailure(basePrices) || guardedPassiveLimitBySymbol.size === 0) return basePrices
+  const bidPriceMicros = { ...basePrices.success.bidPriceMicros }
+  const askPriceMicros = { ...basePrices.success.askPriceMicros }
+  for (const [symbol, { side, limitPriceMicros }] of guardedPassiveLimitBySymbol) {
+    if (side === 'LONG') {
+      bidPriceMicros[symbol] = limitPriceMicros.toString()
+      const currentAsk = askPriceMicros[symbol]
+      if (currentAsk !== undefined && limitPriceMicros > BigInt(currentAsk)) {
+        askPriceMicros[symbol] = limitPriceMicros.toString()
+      }
+    } else {
+      askPriceMicros[symbol] = limitPriceMicros.toString()
+      const currentBid = bidPriceMicros[symbol]
+      if (currentBid !== undefined && limitPriceMicros < BigInt(currentBid)) {
+        bidPriceMicros[symbol] = limitPriceMicros.toString()
+      }
+    }
+  }
+  return Result.succeed({
+    bidPriceMicros: Object.freeze(bidPriceMicros),
+    askPriceMicros: Object.freeze(askPriceMicros),
+  })
 }

@@ -14,7 +14,7 @@ import {
 } from '../execution/mutations/model'
 import { executionCycleRestrictionSubject } from '../execution/mandate'
 import type { ExecutionProgram } from '../execution/runtime-program'
-import type { PreparedProtectionClose } from '../execution/coordinator'
+import { ExecutionError, ExecutionFailure, type PreparedProtectionClose } from '../execution/coordinator'
 import { WriterFence } from '../execution/writer-fence'
 import { currentUtcInstant } from '../time'
 import { inspectPreparedMutation, operationForMutationAction, type MutationAction } from './mutation-lifecycle'
@@ -192,22 +192,39 @@ export const executeMutationIntentWithExecutor = <E, R>(
           })
         event = existing
         break
-      case 'Lookup':
-        event = yield* executor
+      case 'Lookup': {
+        const recovered = yield* executor
           .recover(
             intentId,
             operation,
             input.preserveBrokerStateCache === true ? { preserveBrokerStateCache: true } : undefined,
           )
-          .pipe(
-            Effect.mapError((cause) =>
-              mutationRunnerError({
-                message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
-                cause,
-              }),
-            ),
-          )
+          .pipe(Effect.result)
+        if (recovered._tag === 'Failure') {
+          // While an active in-flight submit lease defers SUBMIT_STARTED recovery past consistencyDelayMs,
+          // return a non-advancing wait result so bound-execution backs off (MUTATION_NOT_ADVANCED) without
+          // triggering a fatal cycle failure or false authority restriction.
+          if (
+            action === 'RECOVER_SUBMIT' &&
+            existing?.eventType === MutationEventType.SubmitStarted &&
+            recovered.failure instanceof ExecutionError &&
+            recovered.failure.failure === ExecutionFailure.RecoveryTooEarly
+          ) {
+            return {
+              settlement: { _tag: 'Settled', outcome: 'accepted' },
+              consistencyDelayMs: existing.consistencyDelayMs,
+              operation,
+              mutationAdvanced: false,
+            }
+          }
+          return yield* mutationRunnerError({
+            message: `lookup-only execution ${operation.toLowerCase()} recovery failed`,
+            cause: recovered.failure,
+          })
+        }
+        event = recovered.success
         break
+      }
       default:
         return yield* mutationRunnerError({
           message: 'durable mutation read returned a different intent or operation',

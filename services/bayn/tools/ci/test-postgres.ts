@@ -35,6 +35,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/jev-trade-plan-migration.integration.test.ts',
   'src/db/jev-entry-limits-migration.integration.test.ts',
   'src/execution/writer-fence.integration.test.ts',
+  'src/execution/writer-fence-submit.integration.test.ts',
   'src/execution/dispatch-latency.integration.test.ts',
   'src/execution/mutations/expired-entry-cancellation.integration.test.ts',
   'src/db/postgres-backend-tracing.integration.test.ts',

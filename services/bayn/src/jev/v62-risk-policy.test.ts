@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'bun:test'
-import { Effect, Option, Result } from 'effect'
+import { Cause, Clock, Effect, Exit, Option, Result, Schema } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import {
   AccountStatus,
   AssetClass,
   AssetExchange,
+  BrokerRead,
   OrderClass,
   OrderSide as BrokerOrderSide,
   OrderStatus as BrokerOrderStatus,
@@ -14,11 +16,17 @@ import {
   PositionSide,
   TimeInForce as BrokerTimeInForce,
   type Account,
+  type BrokerReadShape,
   type Order as BrokerOrder,
   type Position as BrokerPosition,
+  type ReadEvidence,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { PRIOR_SESSION_HALT_DENIAL_REASONS } from '../db/reconciliation/risk-context'
+import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../contracts'
+import { AutonomousCycleSchema, CycleState } from '../cycle/model'
+import { DecisionConstruction, type DecisionConstructionShape } from '../decision-construction'
+import { atTestTime } from '../effect-test-support'
 import {
   BrokerAccess,
   grantedCapitalAuthority,
@@ -26,18 +34,28 @@ import {
   type ExecutionCapitalLimits,
 } from '../execution/authority'
 import {
+  brokerAssetFixture,
+  cachedBrokerStateFixture,
+  submissionProjectionFixture,
+} from '../execution/broker-state-cache.fixture'
+import {
+  Authority,
+  intentPlanSchemaVersion,
   IntentState,
+  KillState,
   OrderSide,
   OrderStatus,
   OrderType,
   ReconciliationStatus,
   RiskOutcome,
   TimeInForce,
+  type AuthorityState,
   type Intent,
   type NativeProtection,
+  type RiskDecision,
 } from '../execution/contracts'
 import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
-import { IntentStore } from '../execution/intents/domain'
+import { IntentStore, planExecutionIntent, type StoredIntent } from '../execution/intents/domain'
 import {
   evaluateEntryRiskBudget,
   heldBracketRisk,
@@ -49,18 +67,22 @@ import { validateExecutionCapitalLimits } from '../execution/mutation-authority/
 import type { ExecutionCapitalLimitContext, ExecutionCapitalSnapshot } from '../execution/mutation-authority/types'
 import { MutationEventType } from '../execution/mutations/model'
 import { resolveProtocolEntryBracketProtection } from '../execution/position-protection'
-import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeV8PaperExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
 import { SubmissionDenialReason, submissionDenialReason } from '../execution/submission-denial'
 import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
+import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import {
   constrainAllocationCapitalByBracketRisk,
   inspectBracketRiskBudget,
 } from '../observe-composition/decision-builder/bracket-risk-sizing'
 import {
-  applyV62PassiveClosingLimits,
+  prepareClosingExecutionCycleDecision,
   resolveClosingPricingForProtocol,
 } from '../observe-composition/decision-builder/closing'
+import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
 import {
   resolveExecutionEntryLimitSlippageBps,
   resolveExecutionEntryLimitSlippageBpsBySymbol,
@@ -69,8 +91,11 @@ import { adverseClosingQuotePrices } from '../observe-composition/intraday-marke
 import {
   effectiveEntryOrderExpiresAt,
   effectiveRestingEntryOrderExpiresAt,
+  makePartialFillObservationTracker,
   partialFillCancelDueAtForEntry,
+  PartialFillObservationAnchors,
   prepareMutationIntent,
+  readPreparedExecutionIntents,
 } from '../observe-composition/mutation-intent-interpreter'
 import {
   acceptedSubmit,
@@ -78,6 +103,7 @@ import {
   reconciliationResultAt,
   storedIntent,
 } from '../observe-composition/observe-composition-harness.test-support'
+import { prepareObserveStartup } from '../observe-composition/startup'
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -89,17 +115,34 @@ import {
   type RiskFacts,
 } from '../risk/exposure'
 import { v8PaperLimits } from '../risk/paper-limits'
-import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
-import { loadActiveStrategyProtocol } from '../strategy'
+import { strictParseOptions } from '../schemas'
+import type { ExecutionDecisionInput } from '../shadow-decision'
+import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
+import { isSnapshotExecutionMarketDataBinding, type ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { quoteBoundLiquidationSnapshotIssues } from '../shadow-decision-contract/streaming-pricing-verification'
+import { loadActiveStrategyProtocol, makeJevStrategyRuntime } from '../strategy'
+import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { intentStoreFixture, noProtection, withFixtureMutationStore } from '../testing/execution-stores.test-support'
-import { utcInstantFromEpochMillis } from '../time'
+import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
+import { fixtureRuntime } from '../testing/runtime-fixtures'
+import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
+import { JevBatchStore } from './batch-evaluation'
+import { JevClient } from './client'
 import { entryCapacity } from './entry-capacity'
+import { entryInferenceFixtureLayer, entryProviderFixture } from './entry-inference.test-support'
+import { JevEvaluationStore } from './evaluation'
 import { evaluateJevEntryEvidenceDrift } from './entry-invalidation'
-import { JevExitReason } from './exit'
+import { decideJevExit, JevExitReason } from './exit'
 import { heldStopRisk } from './held-stop-risk'
-import { xenonOpeningPortfolioAt } from './native.test-support'
-import { decodeJevPortfolio, JevPurpose } from './portfolio'
-import { activeJevProtocolDocument, candidateJevProtocolV61Document, candidateJevProtocolV61Identity } from './protocol'
+import { nativeJevBatchResult, nativeJevFixture, xenonOpeningPortfolioAt } from './native.test-support'
+import { decodeJevPortfolio, JevPositionStore, JevPurpose } from './portfolio'
+import {
+  activeJevProtocolDocument,
+  candidateJevProtocolV61Document,
+  candidateJevProtocolV61Identity,
+  jevBehaviorHashForProtocol,
+} from './protocol'
 import { isJevProtocolV61OrNewer, isJevProtocolV62, isJevProtocolV62OrNewer } from './protocol-features'
 import { incumbentJevServingPolicy } from './serving-policy'
 import { computeV62NonAnchoredEntryLimitMicros, TradeAnchoredEntrySide } from './trade-anchored-entry'
@@ -783,7 +826,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     expect(leg4Intent.symbol).toBe('AVGO')
   })
 
-  test('v62 opening-equity daily loss ignores +250bp -> 0bp unrealized HWM retracement + -150bp stop, but halts at $12,000 loss', () => {
+  test('v62 opening-equity daily loss ignores +250bp -> 0bp unrealized HWM retracement + -150bp stop, but halts at $12,000 loss', async () => {
     // Morning equity opens at $100,000, rises +250bp unrealized to $102,500 (HWM), retraces to $100,000,
     // then hits a -150bp stop -> equity = $98,500 (or $98,400 = 400bp below HWM!).
     const openingEquity = '100000000000' // $100,000
@@ -880,7 +923,9 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     expect(v62Cap).not.toBeNull()
     expect(v62Cap!.remainingOpenRiskMicros).toBe(10_400_000_000n)
 
-    // When actual opening-equity loss hits $12,000 (equity = $88,000), v62 MUST halt!
+    // When actual opening-equity loss hits $12,000 (equity = $88,000), v62 MUST halt with
+    // SessionDrawdownHalted so submissionDenialReason persists SESSION_DRAWDOWN_HALTED — the exact
+    // canonical halt marker read by priorSessionHaltQuery across recovery and restart!
     const breachEquity = '88000000000'
     const v62Breached = validateExecutionCapitalLimits(
       v62Authority,
@@ -905,11 +950,317 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     expect(v62Breached).toMatchObject({
       _tag: 'Failure',
       failure: {
-        _tag: 'DailyLossLimitExceeded',
-        limitMicros: '12000000000',
-        observedMicros: '12000000000',
+        _tag: 'SessionDrawdownHalted',
+        limitBps: 1_200,
+        observedBpsFloor: 1_200,
       },
     })
+    if (Result.isFailure(v62Breached)) {
+      expect(submissionDenialReason(v62Breached.failure)).toBe(SubmissionDenialReason.SessionDrawdownHalted)
+    }
+
+    // Missing sessionDrawdown fails closed under v62 PAPER (never silently drops priorDenial).
+    const { sessionDrawdown: _omittedSessionDrawdown, ...missingSessionBase } = makeLimitContext({
+      dayStartEquityMicros: openingEquity,
+      peakEquityMicros: openingEquity,
+    })
+    const v62MissingSession = validateExecutionCapitalLimits(
+      v62Authority,
+      v8Limits,
+      freshEntry,
+      {
+        account: makeAccount({ equityMicros: openingEquity, lastEquityMicros: openingEquity }),
+        positions: [],
+        openOrders: [],
+      },
+      (s) => priceSnapshot(s, freshEntry),
+      missingSessionBase,
+    )
+    expect(v62MissingSession).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'EntryProtectionUnverified', symbol: freshEntry.symbol },
+    })
+
+    // End-to-end authorizeFinalBrokerSubmit latch:
+    // 1) First breach under v62 PAPER returns SessionDrawdownHalted (-> SESSION_DRAWDOWN_HALTED) and queries committed entry context.
+    // 2) After equity recovers to opening balance ($100,000) and restart reloads priorDenial: true,
+    //    authorizeFinalBrokerSubmit, validateExecutionCapitalLimits, inspectBracketRiskBudget,
+    //    constrainAllocationCapitalByBracketRisk, and entryCapacity ALL stay halted!
+    const submitReadEvidence: ReadEvidence = {
+      requestId: 'req-v62-halt',
+      status: 200,
+      contentHash: 'd'.repeat(64),
+      observedAt: activeAt,
+    }
+    const makeSubmitDeps = (input: {
+      readonly equityMicros: string
+      readonly priorDenial: boolean
+      readonly maxDrawdownBpsFloor?: number
+      readonly onRiskContextCall: (intentId: string | undefined) => void
+    }): ExecutionProgramDependencies => {
+      const account = makeAccount({ equityMicros: input.equityMicros, lastEquityMicros: openingEquity })
+      const decision: RiskDecision = {
+        schemaVersion: 'bayn.paper-risk-decision.v1',
+        decisionId: freshEntry.riskDecisionId!,
+        inputHash: '7'.repeat(64),
+        intentId: freshEntry.intentId,
+        policyHash: freshEntry.policyHash,
+        outcome: RiskOutcome.Approved,
+        reasonCodes: [],
+        decidedAt: activeAt,
+        expiresAt: '2026-12-30T18:00:00.000Z',
+      }
+      const stored: StoredIntent = {
+        intent: { ...freshEntry, state: IntentState.IoStarted },
+        decision,
+        stateVersion: 1,
+        updatedAt: activeAt,
+      }
+      const observed = <A>(value: A) => ({ value, evidence: submitReadEvidence })
+      const brokerRead: BrokerReadShape = submissionProjectionFixture({
+        account: Effect.succeed(observed(account)),
+        accountConfiguration: Effect.die('unused'),
+        assetBySymbol: (symbol) => Effect.succeed(observed(brokerAssetFixture(symbol, activeAt))),
+        positions: Effect.succeed(observed([])),
+        orders: () => Effect.succeed(observed([])),
+        orderById: () => Effect.die('unused'),
+        orderByClientId: () => Effect.die('unused'),
+        feeActivities: () => Effect.die('unused'),
+        fillActivities: () => Effect.die('unused'),
+        marketCalendar: () => Effect.die('unused'),
+      })
+      return {
+        brokerStateCache: {
+          record: () => Effect.void,
+          invalidate: Effect.void,
+          take: () => Effect.succeed(cachedBrokerStateFixture(account, [], [])),
+        },
+        verifyBrokerStateVersion: () => Effect.succeed(null),
+        brokerRead,
+        brokerMutation: {
+          submit: () => Effect.die('unused'),
+          cancel: () => Effect.die('unused'),
+        },
+        intentStore: {
+          read: () => Effect.succeed(Option.some(stored)),
+        } as unknown as ExecutionProgramDependencies['intentStore'],
+        mutationStore: {
+          authorizeSubmit: () => Effect.void,
+          beginSubmit: () => Effect.die('unused'),
+          submitAccepted: () => Effect.die('unused'),
+          submitDenied: () => Effect.die('unused'),
+          submitRejected: () => Effect.die('unused'),
+          submitUnknown: () => Effect.die('unused'),
+        } as unknown as ExecutionProgramDependencies['mutationStore'],
+        writerFence: { check: Effect.void, transaction: (effect) => effect },
+        riskPolicy: v8Policy,
+        readFinalExecutionRiskContext: (_observedAt, committedEntryIntentId) => {
+          input.onRiskContextCall(committedEntryIntentId)
+          return Effect.succeed({
+            dailyTradedNotionalMicros: '0',
+            dayStartEquityMicros: openingEquity,
+            peakEquityMicros: openingEquity,
+            committedXenonTripleRisk: true,
+            sessionDrawdown: {
+              highWaterEquityMicros: openingEquity,
+              maxDrawdownBpsFloor: input.maxDrawdownBpsFloor ?? 0,
+              priorDenial: input.priorDenial,
+            },
+          })
+        },
+        persistedCapitalGrants: {
+          lockForSubmit: () => Effect.die('unused'),
+          read: () => Effect.die('unused'),
+        },
+        currentUtcInstant: Effect.succeed(activeAt),
+        entrySubmitExpiresAt: decision.expiresAt,
+        closeSubmitExpiresAt: decision.expiresAt,
+      }
+    }
+
+    const firstRiskContextCalls: (string | undefined)[] = []
+    let posts = 0
+    const firstSubmitExit = await Effect.runPromise(
+      authorizeFinalBrokerSubmit(
+        v62Authority,
+        freshEntry,
+        Effect.sync(() => {
+          posts += 1
+        }),
+        makeSubmitDeps({
+          equityMicros: breachEquity,
+          priorDenial: false,
+          onRiskContextCall: (intentId) => firstRiskContextCalls.push(intentId),
+        }),
+        undefined,
+        undefined,
+        '2026-12-30T21:00:00.000Z',
+      ).pipe(Effect.exit),
+    )
+    expect(posts).toBe(0)
+    expect(firstRiskContextCalls).toEqual([freshEntry.intentId])
+    expect(Exit.isFailure(firstSubmitExit)).toBe(true)
+    if (Exit.isFailure(firstSubmitExit)) {
+      const cause = Cause.squash(firstSubmitExit.cause)
+      expect(cause).toMatchObject({ _tag: 'SessionDrawdownHalted', limitBps: 1_200, observedBpsFloor: 1_200 })
+      expect(submissionDenialReason(cause)).toBe(SubmissionDenialReason.SessionDrawdownHalted)
+    }
+
+    // Recovery & restart with equity fully back to $100,000 and priorDenial: true loaded from mutation_events:
+    const restartRiskContextCalls: (string | undefined)[] = []
+    const afterRecoveryExit = await Effect.runPromise(
+      authorizeFinalBrokerSubmit(
+        v62Authority,
+        freshEntry,
+        Effect.sync(() => {
+          posts += 1
+        }),
+        makeSubmitDeps({
+          equityMicros: openingEquity,
+          priorDenial: true,
+          onRiskContextCall: (intentId) => restartRiskContextCalls.push(intentId),
+        }),
+        undefined,
+        undefined,
+        '2026-12-30T21:00:00.000Z',
+      ).pipe(Effect.exit),
+    )
+    expect(posts).toBe(0)
+    expect(restartRiskContextCalls).toEqual([freshEntry.intentId])
+    expect(Exit.isFailure(afterRecoveryExit)).toBe(true)
+    if (Exit.isFailure(afterRecoveryExit)) {
+      expect(Cause.squash(afterRecoveryExit.cause)).toMatchObject({
+        _tag: 'SessionDrawdownHalted',
+        limitBps: 1_200,
+        observedBpsFloor: null,
+      })
+    }
+
+    const v62RecoveredHalted = validateExecutionCapitalLimits(
+      v62Authority,
+      v8Limits,
+      freshEntry,
+      {
+        account: makeAccount({ equityMicros: openingEquity, lastEquityMicros: openingEquity }),
+        positions: [],
+        openOrders: [],
+      },
+      (s) => priceSnapshot(s, freshEntry),
+      makeLimitContext({
+        dayStartEquityMicros: openingEquity,
+        peakEquityMicros: openingEquity,
+        sessionDrawdown: {
+          highWaterEquityMicros: openingEquity,
+          maxDrawdownBpsFloor: 0,
+          priorDenial: true,
+        },
+      }),
+    )
+    expect(v62RecoveredHalted).toMatchObject({
+      _tag: 'Failure',
+      failure: { _tag: 'SessionDrawdownHalted', limitBps: 1_200, observedBpsFloor: null },
+    })
+
+    const v62LatchedEntryDecision = {
+      schemaVersion: 'bayn.jev-entry-target.v7',
+      selectedSymbols: ['AAPL'],
+      exitPolicy: {
+        plans: {
+          AAPL: {
+            kind: 'equity-bracket',
+            levels: {
+              source: { setup: 'XENON_V2D', tag: 'P2_MID_SEMI', targetBasis: 'PROTECTIVE_BRACKET' },
+              maximumEntryPriceMicros: '100000000',
+              stopPriceMicros: '98100000',
+              stopLimitPriceMicros: '98000000',
+              profitLimitPriceMicros: '112000000',
+            },
+          },
+        },
+      },
+      evidence: { observation: { protocol: dormantV62Protocol } },
+      featureFlags: tripleFlags,
+    }
+    const recMissingSession = makeReconciliation({
+      account: makeAccount({ equityMicros: openingEquity, lastEquityMicros: openingEquity }),
+      dayStartEquityMicros: openingEquity,
+      peakEquityMicros: openingEquity,
+    })
+    expect(
+      Result.isFailure(
+        inspectBracketRiskBudget({
+          equityMicros: BigInt(openingEquity),
+          protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+          riskPolicySchemaVersion: v8Policy.schemaVersion,
+          maxDailyLossMicros: v8Policy.maxDailyLossMicros,
+          maxDrawdownMicros: v8Policy.maxDrawdownMicros,
+          reconciliation: recMissingSession,
+          entryDecision: v62LatchedEntryDecision as never,
+        }),
+      ),
+    ).toBe(true)
+
+    const recRecoveredLatched = makeReconciliation({
+      account: makeAccount({ equityMicros: openingEquity, lastEquityMicros: openingEquity }),
+      dayStartEquityMicros: openingEquity,
+      peakEquityMicros: openingEquity,
+      sessionDrawdown: { highWaterEquityMicros: openingEquity, maxDrawdownBpsFloor: 0, priorDenial: true },
+    })
+    expect(
+      Result.isFailure(
+        inspectBracketRiskBudget({
+          equityMicros: BigInt(openingEquity),
+          protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+          riskPolicySchemaVersion: v8Policy.schemaVersion,
+          maxDailyLossMicros: v8Policy.maxDailyLossMicros,
+          maxDrawdownMicros: v8Policy.maxDrawdownMicros,
+          reconciliation: recRecoveredLatched,
+          entryDecision: v62LatchedEntryDecision as never,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        constrainAllocationCapitalByBracketRisk({
+          allocationCapitalMicros: 50_000_000_000n,
+          equityMicros: BigInt(openingEquity),
+          protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+          riskPolicySchemaVersion: v8Policy.schemaVersion,
+          maxDailyLossMicros: v8Policy.maxDailyLossMicros,
+          maxDrawdownMicros: v8Policy.maxDrawdownMicros,
+          reconciliation: recRecoveredLatched,
+          entryDecision: v62LatchedEntryDecision as never,
+          planningTargetWeights: { AAPL: 0.5 },
+          bidPriceMicros: { AAPL: '99990000' },
+          askPriceMicros: { AAPL: '100000000' },
+          maximumBuyQuantityAtoms: { AAPL: '1000000000000' },
+          maximumSellQuantityAtoms: { AAPL: '0' },
+          entryLimitSlippageBps: 0,
+          precision: {
+            quantityIncrementAtoms: quantityScale.toString(),
+            priceIncrementMicros: '10000',
+            minimumBuyNotionalMicros: '1000000',
+          },
+        }),
+      ),
+    ).toBe(true)
+
+    const recoveredLatchedPortfolio = makeEntryPortfolio({
+      equityMicros: openingEquity,
+      dayStartEquityMicros: openingEquity,
+      highWaterEquityMicros: openingEquity,
+      maxDrawdownBpsFloor: 0,
+      priorDenial: true,
+    })
+    expect(
+      entryCapacity(
+        {
+          protocol: dormantV62Protocol as unknown as typeof candidateJevProtocolV61Document,
+          portfolio: recoveredLatchedPortfolio,
+        },
+        { featureFlags: tripleFlags },
+      ),
+    ).toBeNull()
   })
 
   test('F1 and F3 opposing hedged legs net open-stop risk with 25% residual under v62, never net untagged/P2_MID or daily/drawdown caps, and agree across all 3 risk layers', () => {
@@ -1604,9 +1955,26 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       readonly evaluatedAt: string
       readonly filledShares: bigint
       readonly firstFillAt?: string
+      readonly sessionFills?: readonly {
+        readonly schemaVersion: 'bayn.fill.v2'
+        readonly fillId: string
+        readonly accountId: string
+        readonly brokerOrderId: string
+        readonly clientOrderId: string
+        readonly intentId: string
+        readonly symbol: string
+        readonly side: OrderSide
+        readonly quantityAtoms: string
+        readonly priceAtoms: string
+        readonly feeMicros: string
+        readonly occurredAt: string
+      }[]
+      readonly orderObservedAt?: string
+      readonly acceptedAtOverride?: string
+      readonly tracker?: ReturnType<typeof makePartialFillObservationTracker>
     }) => {
       const intent = baseFixture.intent
-      const submitEvent = acceptedSubmit(intent, 'broker-ord-v62', acceptedAtIso)
+      const submitEvent = acceptedSubmit(intent, 'broker-ord-v62', input.acceptedAtOverride ?? acceptedAtIso)
       const baseRec = reconciliationResultAt(input.evaluatedAt)
       const brokerOrderId = submitEvent.brokerOrderId!
       const openOrder = {
@@ -1623,7 +1991,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         filledQuantityAtoms: (input.filledShares * quantityScale).toString(),
         limitPriceMicros: intent.limitPriceMicros,
         status: input.filledShares > 0n ? OrderStatus.PartiallyFilled : OrderStatus.New,
-        observedAt: input.evaluatedAt,
+        observedAt: input.orderObservedAt ?? input.evaluatedAt,
       }
       const reconciliation: ReconciliationPassResult = {
         ...baseRec,
@@ -1631,28 +1999,30 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
           ...baseRec.brokerState,
           orders: [openOrder],
         },
-        ...(input.firstFillAt === undefined
-          ? {}
-          : {
-              sessionFills: [
-                {
-                  schemaVersion: 'bayn.fill.v2' as const,
-                  fillId: 'fill-partial-1',
-                  accountId: intent.accountId,
-                  brokerOrderId,
-                  clientOrderId: intent.clientOrderId,
-                  intentId: intent.intentId,
-                  symbol: intent.symbol,
-                  side: intent.side,
-                  quantityAtoms: (input.filledShares * quantityScale).toString(),
-                  priceAtoms: (BigInt(intent.limitPriceMicros) * 1000n).toString(),
-                  feeMicros: '0',
-                  occurredAt: input.firstFillAt,
-                },
-              ],
-            }),
+        ...(input.sessionFills !== undefined
+          ? { sessionFills: input.sessionFills }
+          : input.firstFillAt === undefined
+            ? {}
+            : {
+                sessionFills: [
+                  {
+                    schemaVersion: 'bayn.fill.v2' as const,
+                    fillId: 'fill-partial-1',
+                    accountId: intent.accountId,
+                    brokerOrderId,
+                    clientOrderId: intent.clientOrderId,
+                    intentId: intent.intentId,
+                    symbol: intent.symbol,
+                    side: intent.side,
+                    quantityAtoms: (input.filledShares * quantityScale).toString(),
+                    priceAtoms: (BigInt(intent.limitPriceMicros) * 1000n).toString(),
+                    feeMicros: '0',
+                    occurredAt: input.firstFillAt,
+                  },
+                ],
+              }),
       }
-      const stored = storedIntent(intent, IntentState.Acknowledged, acceptedAtIso)
+      const stored = storedIntent(intent, IntentState.Acknowledged, input.acceptedAtOverride ?? acceptedAtIso)
       return Effect.runPromise(
         prepareMutationIntent(
           {
@@ -1681,6 +2051,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
             restrictAuthority: () => Effect.void,
           },
         ).pipe(
+          Effect.provideService(PartialFillObservationAnchors, input.tracker),
           Effect.provideService(
             IntentStore,
             intentStoreFixture({
@@ -1789,6 +2160,162 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         restingExpiresAt: decisionExpiresAt,
       }),
     ).toBeUndefined()
+
+    // Scenario C (Defect 3 regression): order submitted at T+0 (resting expiry T+18s), first partially
+    // fills at T+10s with missing sessionFills (undefined AND empty array).
+    // Grace MUST anchor to first partial fill T+10s -> T+14s (never submission T+0s -> T+4s, never sliding forward!).
+    const submitAtT0 = utcInstantFromEpochMillis(createdMs)
+    const evalAtT10 = utcInstantFromEpochMillis(createdMs + 10_000)
+    const evalAtT12Missing = utcInstantFromEpochMillis(createdMs + 12_000)
+    const evalAtT13 = utcInstantFromEpochMillis(createdMs + 13_000)
+    const evalAtT14 = utcInstantFromEpochMillis(createdMs + 14_000)
+    const evalAtT16 = utcInstantFromEpochMillis(createdMs + 16_000)
+    const evalAtT18 = utcInstantFromEpochMillis(createdMs + 18_000)
+    const tracker = makePartialFillObservationTracker()
+
+    // v61 control: immediate cancel on partial fill with missing sessionFills.
+    expect(
+      await runPendingStep({
+        doc: v61Doc,
+        evaluatedAt: evalAtT10,
+        orderObservedAt: evalAtT10,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker,
+      }),
+    ).toMatchObject({ _tag: 'Execute', action: 'CANCEL' })
+
+    // v62 with sessionFills: undefined at T+10s -> WAITS with deadline T+14s (not immediate cancel at T+4s!).
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT10,
+        orderObservedAt: evalAtT10,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT14,
+    })
+
+    // v62 at T+12s with sessionFills: undefined still missing -> anchor stays pinned at T+10s (deadline stays T+14s, never slides to T+16s!).
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT12Missing,
+        orderObservedAt: evalAtT12Missing,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT14,
+    })
+
+    // v62 at T+12s with sessionFills: [] (fill not yet extracted) -> still anchored to T+10s (deadline T+14s).
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT12Missing,
+        orderObservedAt: evalAtT12Missing,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        sessionFills: [],
+        tracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT14,
+    })
+
+    // v62 at T+14s with sessionFills still missing -> CANCELS cleanly after full 4s grace.
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT14,
+        orderObservedAt: evalAtT14,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker,
+      }),
+    ).toMatchObject({ _tag: 'Execute', action: 'CANCEL' })
+
+    // Late-arriving sessionFills with an earlier occurredAt (T+9s) tightens the deadline to T+13s.
+    const lateTracker = makePartialFillObservationTracker()
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT10,
+        orderObservedAt: evalAtT10,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker: lateTracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT14,
+    })
+    const fillAtT9 = utcInstantFromEpochMillis(createdMs + 9_000)
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT12Missing,
+        orderObservedAt: evalAtT12Missing,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        firstFillAt: fillAtT9,
+        tracker: lateTracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT13,
+    })
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT13,
+        orderObservedAt: evalAtT13,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        firstFillAt: fillAtT9,
+        tracker: lateTracker,
+      }),
+    ).toMatchObject({ _tag: 'Execute', action: 'CANCEL' })
+
+    // Resting expiry cap: first partial fill at T+16s caps deadline at resting expiry T+18s (not T+20s).
+    const capTracker = makePartialFillObservationTracker()
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT16,
+        orderObservedAt: evalAtT16,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker: capTracker,
+      }),
+    ).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalAtT18,
+    })
+    expect(
+      await runPendingStep({
+        doc: v62Doc,
+        evaluatedAt: evalAtT18,
+        orderObservedAt: evalAtT18,
+        acceptedAtOverride: submitAtT0,
+        filledShares: 1n,
+        tracker: capTracker,
+      }),
+    ).toMatchObject({ _tag: 'Execute', action: 'CANCEL' })
   })
 
   test('v62EntryDriftPolicy is semi-calibrated (15bp standard / 20bp semiconductors) and integrated with drift evaluation', () => {
@@ -2175,14 +2702,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         policy: passivePricing.guardedExitPolicy!,
       }),
     )
-    expect(passiveLongQuotes.guardedLimitPriceMicros?.['MU']).toBe('100070000') // exact midpoint!
-    const passiveLongBounds = applyV62PassiveClosingLimits({
-      closingPricing: passivePricing,
-      intentTargets: [{ symbol: 'MU', side: OrderSide.Sell }],
-      guardedLimitPriceMicros: passiveLongQuotes.guardedLimitPriceMicros!,
-      minimumSellPriceMicros: {},
-      maximumBuyPriceMicros: {},
-    })
+    expect(passiveLongQuotes.bidPriceMicros['MU']).toBe('100070000') // exact midpoint!
     const passiveLongOrder = Result.getOrThrow(
       deriveExecutionIntentPricing({
         symbol: 'MU',
@@ -2192,7 +2712,6 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         quantityAtoms: 10n * quantityScale,
         referencePriceMicros: BigInt(passiveLongQuotes.bidPriceMicros['MU']!),
         limitSlippageBps: BigInt(passivePricing.limitSlippageBps),
-        minimumSellPriceMicros: passiveLongBounds.minimumSellPriceMicros['MU']!,
       }),
     )
     expect(passiveLongOrder.expectedExecutionPriceMicros).toBe(100_070_000n) // rests passively at midpoint, not $100.00!
@@ -2204,14 +2723,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         policy: passivePricing.guardedExitPolicy!,
       }),
     )
-    expect(passiveShortQuotes.guardedLimitPriceMicros?.['MU']).toBe('100070000')
-    const passiveShortBounds = applyV62PassiveClosingLimits({
-      closingPricing: passivePricing,
-      intentTargets: [{ symbol: 'MU', side: OrderSide.Buy }],
-      guardedLimitPriceMicros: passiveShortQuotes.guardedLimitPriceMicros!,
-      minimumSellPriceMicros: {},
-      maximumBuyPriceMicros: {},
-    })
+    expect(passiveShortQuotes.askPriceMicros['MU']).toBe('100070000')
     const passiveShortOrder = Result.getOrThrow(
       deriveExecutionIntentPricing({
         symbol: 'MU',
@@ -2221,7 +2733,6 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         quantityAtoms: 10n * quantityScale,
         referencePriceMicros: BigInt(passiveShortQuotes.askPriceMicros['MU']!),
         limitSlippageBps: BigInt(passivePricing.limitSlippageBps),
-        maximumBuyPriceMicros: passiveShortBounds.maximumBuyPriceMicros['MU']!,
       }),
     )
     expect(passiveShortOrder.expectedExecutionPriceMicros).toBe(100_070_000n) // rests passively at midpoint, not $100.14!
@@ -2379,6 +2890,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     const acceptedAtT0 = utcInstantFromEpochMillis(createdMs)
     const submitAtT0 = acceptedSubmit(intent, 'broker-ord-lagging-fills', acceptedAtT0)
     const stored = storedIntent(intent, IntentState.Acknowledged, acceptedAtT0)
+    const laggingFillTracker = makePartialFillObservationTracker()
     const runLaggingPartialStep = (evaluatedAt: string) => {
       const baseRec = reconciliationResultAt(evaluatedAt)
       const openOrder = {
@@ -2427,6 +2939,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
             restrictAuthority: () => Effect.void,
           },
         ).pipe(
+          Effect.provideService(PartialFillObservationAnchors, laggingFillTracker),
           Effect.provideService(
             IntentStore,
             intentStoreFixture({
@@ -2492,6 +3005,782 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     const timingSrc = readFileSync(new URL('../risk/v62-timing.ts', import.meta.url), 'utf8')
     expect(exposureSrc).not.toContain('../jev/')
     expect(timingSrc).not.toContain('../jev/')
+  })
+
+  test('v62 PASSIVE_TIMED closing urgency and guarded midpoint limit reach actual order construction while v61 stays urgent', async () => {
+    const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, strictParseOptions)
+    const runWithConstruction = <A, E>(program: Effect.Effect<A, E, DecisionConstruction>) =>
+      Effect.runPromise(
+        program.pipe(
+          Effect.provideService(DecisionConstruction, {
+            observe: constructObserveShadowDecision,
+            execution: constructExecutionDecision,
+          }),
+        ),
+      )
+
+    const native = nativeJevFixture(
+      JevPurpose.Entry,
+      undefined,
+      'jev-native-test',
+      fixtureRuntime.definition.parameters,
+    )
+    const managed = nativeJevFixture(
+      JevPurpose.Manage,
+      undefined,
+      'jev-native-test',
+      fixtureRuntime.definition.parameters,
+    ).portfolio
+    const fixtureAccountId = native.portfolio.brokerState.account.accountId
+    const entryAt = native.query.observedAt
+    const symbol = 'AAPL'
+    const closeGenHash = 'b'.repeat(64)
+
+    const makeQuoteMarket = (bidPrice: number, askPrice: number): IntradayMarketDataService => ({
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          const raw = makeJevMarketTestSnapshot(
+            native.protocol,
+            { ...query, archiveWatermarks: [] },
+            { [symbol]: 0.02 },
+            10,
+          )
+          return streamingFixtureFromRaw(
+            {
+              ...raw,
+              quotes: raw.quotes.map((quote) => (quote.symbol === symbol ? { ...quote, bidPrice, askPrice } : quote)),
+            },
+            query,
+          ).snapshot
+        }),
+      verifyReference: fixtureStreamingReference,
+    })
+
+    // 1) Direct adverseClosingQuotePrices regression on tight $100.00 x $100.04 quote (4 bp spread):
+    //    - PASSIVE_TIMED LONG returns midpoint $100.02 in bidPriceMicros (leaving ask = $100.04).
+    //    - PASSIVE_TIMED SHORT returns midpoint $100.02 in askPriceMicros (leaving bid = $100.00).
+    //    - Omitted urgency (v61) and URGENT_CLOSE return raw $100.00 / $100.04.
+    const tightMarket = makeQuoteMarket(100.0, 100.04)
+    const {
+      candidateEvidencePolicy: _dropCandidatePolicy,
+      candidateSymbols: _dropCandidateSymbols,
+      ...baseNativeQuery
+    } = native.query
+    const tightSnap = await Effect.runPromise(
+      tightMarket.loadSnapshot({
+        ...baseNativeQuery,
+        symbols: [symbol],
+        purpose: 'LIQUIDATION',
+      } as never),
+    )
+    const passiveLong = Result.getOrThrow(
+      adverseClosingQuotePrices(tightSnap, [symbol], {
+        positionSides: { [symbol]: 'LONG' },
+        urgency: 'PASSIVE_TIMED',
+      }),
+    )
+    expect(passiveLong.bidPriceMicros[symbol]).toBe('100020000')
+    expect(passiveLong.askPriceMicros[symbol]).toBe('100040000')
+
+    const passiveShort = Result.getOrThrow(
+      adverseClosingQuotePrices(tightSnap, [symbol], {
+        positionSides: { [symbol]: 'SHORT' },
+        urgency: 'PASSIVE_TIMED',
+      }),
+    )
+    expect(passiveShort.bidPriceMicros[symbol]).toBe('100000000')
+    expect(passiveShort.askPriceMicros[symbol]).toBe('100020000')
+
+    const urgentControl = Result.getOrThrow(
+      adverseClosingQuotePrices(tightSnap, [symbol], {
+        positionSides: { [symbol]: 'LONG' },
+        urgency: 'URGENT_CLOSE',
+      }),
+    )
+    expect(urgentControl.bidPriceMicros[symbol]).toBe('100000000')
+    expect(urgentControl.askPriceMicros[symbol]).toBe('100040000')
+
+    const v61Default = Result.getOrThrow(
+      adverseClosingQuotePrices(tightSnap, [symbol], {
+        positionSides: { [symbol]: 'LONG' },
+      }),
+    )
+    expect(v61Default).toEqual(urgentControl)
+
+    // 2) End-to-end prepareClosingExecutionCycleDecision -> readPreparedExecutionIntents regression:
+    const makeEmptyFacts = (observedAt: string): ReconciliationPassResult => {
+      const source = native.portfolio.brokerState
+      const state = {
+        ...source,
+        account: { ...source.account, observedAt },
+        positions: [],
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+      }
+      const hash = Result.getOrThrow(reconciledStateHash(state))
+      const reconciliation = {
+        ...source.reconciliation,
+        reconciledAt: observedAt,
+        expectedHash: hash,
+        observedHash: hash,
+      }
+      return {
+        report: {
+          reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        brokerState: { ...state, reconciliation },
+        riskContext: {
+          tradingDate: native.query.sessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: closeGenHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+          authorityObservedAt: observedAt,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: state.account.equityMicros,
+          peakEquityMicros: state.account.equityMicros,
+        },
+      }
+    }
+
+    const makeHeldFacts = (observedAt: string, quantityAtoms: string): ReconciliationPassResult => {
+      const source = managed.brokerState
+      const qty = BigInt(quantityAtoms)
+      const mark = 100_020_000n
+      const marketValueMicros = ((qty * mark) / quantityScale).toString()
+      const state = {
+        ...source,
+        account: { ...source.account, observedAt },
+        positions: [
+          {
+            schemaVersion: 'bayn.position.v2' as const,
+            accountId: fixtureAccountId,
+            symbol,
+            quantityAtoms,
+            averageEntryPriceMicros: mark.toString(),
+            costBasisMicros: marketValueMicros,
+            marketPriceMicros: mark.toString(),
+            marketValueMicros,
+            unrealizedPnlMicros: '0',
+            observedAt,
+          },
+        ],
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+      }
+      const hash = Result.getOrThrow(reconciledStateHash(state))
+      const reconciliation = {
+        ...source.reconciliation,
+        reconciledAt: observedAt,
+        expectedHash: hash,
+        observedHash: hash,
+      }
+      return {
+        report: {
+          reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        brokerState: { ...state, reconciliation },
+        riskContext: {
+          tradingDate: native.query.sessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: closeGenHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+          authorityObservedAt: observedAt,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: state.account.equityMicros,
+          peakEquityMicros: state.account.equityMicros,
+        },
+      }
+    }
+
+    const baseEntryMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(
+          () =>
+            streamingFixtureFromRaw(
+              makeJevMarketTestSnapshot(native.protocol, { ...query, archiveWatermarks: [] }, { [symbol]: 0.02 }, 10),
+              query,
+            ).snapshot,
+        ),
+      verifyReference: fixtureStreamingReference,
+    }
+    const baseInput = {
+      accountId: fixtureAccountId,
+      authorityGenerationHash: closeGenHash,
+      pollIntervalMs: 30_000,
+      reconciliationIntervalMs: 30_000,
+      reconciliationPassTimeoutMs: 30_000,
+      strategy: fixtureRuntime,
+      intradayMarketData: baseEntryMarket,
+    }
+    const basePrep = Result.getOrThrow(prepareObserveStartup(baseInput))
+    const basePolicy = await runWithConstruction(
+      Effect.fromResult(strategyExecutionRiskPolicy(fixtureAccountId, fixtureRuntime)),
+    )
+    const unused = Effect.die(new Error('Unexpected fixture I/O'))
+    const broker: BrokerReadShape = {
+      ...longEntryBrokerReads(native.portfolio.brokerState.account, entryAt),
+      positions: unused,
+      orders: () => unused,
+      orderById: () => unused,
+      orderByClientId: () => unused,
+      feeActivities: () => unused,
+      fillActivities: () => unused,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: native.query.calendar,
+          evidence: {
+            requestId: 'fixture',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: entryAt,
+          },
+        }),
+    }
+    const entryCycle = decodeFixtureCycle({
+      ...native.draft,
+      state: CycleState.Active,
+      bindings: {},
+      stateVersion: 1,
+      createdAt: entryAt,
+      updatedAt: entryAt,
+    })
+    const entryDocument = await runWithConstruction(
+      atTestTime(Date.parse(entryAt), () =>
+        buildMutationShadowCycleDecision({
+          authorityGenerationHash: closeGenHash,
+          cycle: entryCycle,
+          executionModel: basePrep.executionModel,
+          policy: basePolicy,
+          reconcile: Effect.succeed(makeEmptyFacts(entryAt)),
+          strategy: fixtureRuntime,
+          intradayMarketData: baseEntryMarket,
+        }),
+      ).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.void,
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Effect.provideService(JevBatchStore, {
+          read: () => unused,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan }) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((now) => ({
+                plan,
+                dispatches: [],
+                result: nativeJevBatchResult(plan, new Date(now).toISOString(), (s) => s === symbol),
+              })),
+            ),
+          complete: () => unused,
+          finish: () => unused,
+        }),
+        Effect.provideService(JevEvaluationStore, {
+          read: () => unused,
+          recordAll: () => unused,
+          abandon: () => unused,
+        }),
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provideService(JevClient, entryProviderFixture({ evaluate: () => unused })),
+        Effect.provideService(JevPositionStore, { read: () => unused }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    const v62RuntimeProtocol = Object.freeze({
+      ...fixtureRuntime.definition.parameters,
+      schemaVersion: DORMANT_V62_SCHEMA_VERSION,
+    })
+    const v62Provenance = Result.getOrThrow(
+      makeRuntimeProvenanceResult({
+        sourceRevision: fixtureRuntime.provenance.sourceRevision,
+        image: fixtureRuntime.provenance.image,
+        strategy: {
+          name: 'jev',
+          behaviorHash: jevBehaviorHashForProtocol(fixtureRuntime.definition.parameters),
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(v62RuntimeProtocol)),
+          parameterSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+        },
+      }),
+    )
+    const v62Strategy = makeJevStrategyRuntime(
+      v62RuntimeProtocol as unknown as typeof fixtureRuntime.definition.parameters,
+      v62Provenance,
+    )
+    const v62StrategyInput = {
+      ...baseInput,
+      strategy: v62Strategy,
+      intradayMarketData: tightMarket,
+    }
+    const v62Prep = {
+      ...basePrep,
+      strategyProtocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(v62Provenance.strategy)),
+    }
+    const { cycleId: _v61CycleId, ...baseIdentityMaterial } = entryCycle.identity
+    const v62IdentityMaterial = {
+      ...baseIdentityMaterial,
+      strategyProtocolHash: v62Prep.strategyProtocolHash,
+    }
+    const v62BoundCycle = decodeFixtureCycle({
+      ...entryCycle,
+      identity: {
+        ...v62IdentityMaterial,
+        cycleId: Result.getOrThrow(canonicalHashV1Result(v62IdentityMaterial)),
+      },
+      bindings: { snapshotId: entryDocument.bindings.snapshotId, decisionHash: entryDocument.contentHash },
+      stateVersion: 2,
+      updatedAt: entryDocument.createdAt,
+    })
+    const v61BoundCycle = decodeFixtureCycle({
+      ...entryCycle,
+      bindings: { snapshotId: entryDocument.bindings.snapshotId, decisionHash: entryDocument.contentHash },
+      stateVersion: 2,
+      updatedAt: entryDocument.createdAt,
+    })
+
+    const entryTarget = entryDocument.strategyDecision!
+    if (entryTarget.schemaVersion !== 'bayn.jev-entry-target.v7') {
+      throw new Error(`expected bayn.jev-entry-target.v7, got ${entryTarget.schemaVersion}`)
+    }
+    const entryPlan = entryTarget.exitPolicy.plans[symbol]!
+    const entryHoldMinutes = entryPlan.levels.maximumHoldingMinutes ?? entryTarget.exitPolicy.maximumHoldingMinutes
+    const entryFillAt = entryDocument.createdAt
+    const entryIntentId = entryDocument.orderedIntentIds[0]!
+    const protectionIntentId = 'a'.repeat(64)
+    const entryPrice = entryDocument.deltaRisk[0]!.limitPriceMicros
+
+    // 2) Full v61 control via real constructExecutionDecision -> readPreparedExecutionIntents:
+    const runRealV61Close = async () => {
+      const minHoldDueMs = Date.parse(entryFillAt) + entryHoldMinutes * 60_000
+      const closeAtMs = minHoldDueMs + 5_000
+      const exitObservedAt = utcInstantFromEpochMillis(closeAtMs)
+      const baseFacts = makeHeldFacts(exitObservedAt, (10n * quantityScale).toString())
+      const absQty = (10n * quantityScale).toString()
+      const entryOrder = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'entry-order-1',
+        clientOrderId: 'entry-client-1',
+        intentId: entryIntentId,
+        symbol,
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: absQty,
+        limitPriceMicros: entryPrice,
+        status: OrderStatus.Filled,
+        observedAt: exitObservedAt,
+      }
+      const stopLeg = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'prot-leg-1',
+        clientOrderId: 'prot-leg-1-client',
+        intentId: protectionIntentId,
+        symbol,
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: '0',
+        stopPriceMicros: entryPlan.levels.stopPriceMicros,
+        limitPriceMicros: entryPlan.levels.stopLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: exitObservedAt,
+      }
+      const profitLeg = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'prot-leg-2',
+        clientOrderId: 'prot-leg-2-client',
+        intentId: protectionIntentId,
+        symbol,
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: '0',
+        limitPriceMicros: entryPlan.levels.profitLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: exitObservedAt,
+      }
+      const exitBrokerStateBase = {
+        ...baseFacts.brokerState,
+        orders: [entryOrder, profitLeg, stopLeg].sort((a, b) => (a.brokerOrderId < b.brokerOrderId ? -1 : 1)),
+        ordersObservedAt: exitObservedAt,
+      }
+      const exitBrokerHash = Result.getOrThrow(reconciledStateHash(exitBrokerStateBase))
+      const exitBrokerState = {
+        ...exitBrokerStateBase,
+        reconciliation: {
+          ...exitBrokerStateBase.reconciliation,
+          expectedHash: exitBrokerHash,
+          observedHash: exitBrokerHash,
+        },
+      }
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Manage,
+          entryDecisionHash: entryDocument.contentHash,
+          exitPolicy: entryTarget.exitPolicy,
+          brokerState: exitBrokerState,
+          protectionIntentIds: [protectionIntentId],
+          entryIntentIds: [entryIntentId],
+          entryFills: [
+            {
+              schemaVersion: 'bayn.fill.v2',
+              accountId: fixtureAccountId,
+              fillId: 'fill-1',
+              brokerOrderId: 'entry-order-1',
+              clientOrderId: 'entry-client-1',
+              intentId: entryIntentId,
+              symbol,
+              side: OrderSide.Buy,
+              quantityAtoms: absQty,
+              priceAtoms: String(BigInt(entryPrice) * 1000n),
+              feeMicros: '0',
+              occurredAt: entryFillAt,
+            },
+          ],
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+          exitRequestedAt: null,
+          profitExitRequested: false,
+        }),
+      )
+      const exitTarget = Result.getOrThrow(
+        decideJevExit({
+          cycleId: v61BoundCycle.identity.cycleId,
+          sessionDate: v61BoundCycle.identity.executionSessionDate,
+          protocol: fixtureRuntime.definition.parameters,
+          portfolio,
+          observedAt: exitObservedAt,
+          trigger: { reason: JevExitReason.MaximumHold },
+        }),
+      )
+      const res = await runWithConstruction(
+        atTestTime(closeAtMs, () =>
+          prepareClosingExecutionCycleDecision({
+            input: { ...baseInput, intradayMarketData: tightMarket },
+            preparation: basePrep,
+            policy: basePolicy,
+            cycle: v61BoundCycle,
+            entryDocument,
+            closeExpiresAt: v61BoundCycle.window.executionCloseAt,
+            exitTarget,
+            reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, absQty))),
+          }),
+        ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+      )
+      const [preparedIntent] = await Effect.runPromise(
+        readPreparedExecutionIntents(res.document).pipe(
+          Effect.provideService(
+            IntentStore,
+            intentStoreFixture({
+              ...noProtection,
+              read: () => Effect.succeed(Option.none()),
+            }),
+          ),
+          withFixtureMutationStore({
+            latest: () => Effect.as(Effect.void, undefined),
+          }),
+        ),
+      )
+      return { document: res.document, intent: preparedIntent!.intent, exitTarget }
+    }
+
+    const v61Long = await runRealV61Close()
+    expect(basePolicy.maxAdverseSlippageBps).toBe(10)
+    expect(v61Long.document.closeLimitSlippageBps).toBe(10)
+    expect(v61Long.document.targetPlan.targets[0]?.referencePriceMicros).toBe('100000000')
+    expect(v61Long.document.deltaRisk[0]?.limitPriceMicros).toBe('99900000')
+    expect(v61Long.intent.side).toBe(OrderSide.Sell)
+    expect(v61Long.intent.limitPriceMicros).toBe('99900000')
+
+    // 3) End-to-end v62 closing order construction (keeping v62 strictly dormant / unregistered in protocol-registry.ts):
+    //    Captures the exact ExecutionDecisionInput built by prepareClosingExecutionCycleDecision (REAL planTargets,
+    //    REAL reduceRiskInputs / deriveExecutionIntentPricing, REAL executionMarketData & decisionMarketDataRows)
+    //    and constructs the real Intent via planExecutionIntent!
+    const runV62CloseCapture = async (params: {
+      readonly quantityAtoms: string
+      readonly exitReason: JevExitReason.MaximumHold | JevExitReason.ProtectionReleased | JevExitReason.ProtectiveStop
+      readonly elapsedMs: number
+      readonly atMs?: number
+    }) => {
+      const minHoldDueMs = Date.parse(entryFillAt) + entryHoldMinutes * 60_000
+      const closeAtMs = params.atMs ?? minHoldDueMs + params.elapsedMs + 5_000
+      const exitObservedAt = utcInstantFromEpochMillis(closeAtMs - params.elapsedMs)
+      const exitTarget = {
+        schemaVersion: 'bayn.jev-exit-target.v5' as const,
+        strategyName: 'jev' as const,
+        cycleId: v62BoundCycle.identity.cycleId,
+        entryDecisionHash: entryDocument.contentHash,
+        sessionDate: v62BoundCycle.identity.executionSessionDate,
+        symbols: [symbol],
+        targetWeights: { [symbol]: 0 as const },
+        reason: params.exitReason,
+        observedAt: exitObservedAt,
+        commitDeadlineAt: utcInstantFromEpochMillis(closeAtMs + 60_000),
+        evidence: {
+          cycleId: v62BoundCycle.identity.cycleId,
+          sessionDate: v62BoundCycle.identity.executionSessionDate,
+          protocol: v62RuntimeProtocol,
+          portfolio: {
+            ...v61Long.exitTarget.evidence.portfolio,
+            profitExitRequested: false,
+            exitRequestedAt: params.exitReason === JevExitReason.ProtectionReleased ? exitObservedAt : null,
+          },
+          observedAt: exitObservedAt,
+          trigger: { reason: params.exitReason },
+        },
+      }
+      let capturedInput: ExecutionDecisionInput | undefined
+      const capturingConstruction: DecisionConstructionShape = {
+        observe: constructObserveShadowDecision,
+        execution: (input) => {
+          capturedInput = input
+          return Effect.succeed({
+            ...v61Long.document,
+            closeLimitSlippageBps: input.closeLimitSlippageBps,
+            targetPlan: input.targetPlan,
+          } as ExecutionDecisionDocument)
+        },
+      }
+      await Effect.runPromise(
+        atTestTime(closeAtMs, () =>
+          prepareClosingExecutionCycleDecision({
+            input: v62StrategyInput,
+            preparation: v62Prep,
+            policy: basePolicy,
+            cycle: v62BoundCycle,
+            entryDocument,
+            closeExpiresAt: v62BoundCycle.window.executionCloseAt,
+            exitTarget: exitTarget as never,
+            reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, params.quantityAtoms))),
+          }),
+        ).pipe(
+          Effect.provideService(DecisionConstruction, capturingConstruction),
+          Effect.provide(entryInferenceFixtureLayer),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      if (capturedInput === undefined) throw new Error('expected closing.ts to invoke DecisionConstruction.execution')
+      const targetIntent = capturedInput.targetPlan.intentTargets[0]!
+      const plannedTarget = capturedInput.targetPlan.targets[0]!
+      const riskInput = capturedInput.riskInputs[0]!
+      const slippageBps = capturedInput.closeLimitSlippageBps ?? 0
+      const reproducedPricing = Result.getOrThrow(
+        deriveExecutionIntentPricing({
+          symbol: targetIntent.symbol,
+          side: targetIntent.side,
+          orderType: targetIntent.orderType,
+          timeInForce: targetIntent.timeInForce,
+          quantityAtoms: BigInt(targetIntent.quantityAtoms),
+          referencePriceMicros: BigInt(plannedTarget.referencePriceMicros),
+          limitSlippageBps: BigInt(slippageBps),
+        }),
+      )
+      expect(reproducedPricing.expectedExecutionPriceMicros.toString()).toBe(riskInput.limitPriceMicros)
+      expect(reproducedPricing.notionalLimitMicros.toString()).toBe(riskInput.notionalLimitMicros)
+      const authorityState: AuthorityState = {
+        schemaVersion: 'bayn.paper-authority.v1',
+        generationHash: closeGenHash,
+        maximum: Authority.Execution,
+        effective: Authority.Execution,
+        kill: KillState.Clear,
+        version: 1,
+        updatedAt: capturedInput.plannerInput.observedAt,
+      }
+      const intent = await Effect.runPromise(
+        planExecutionIntent(
+          {
+            schemaVersion: intentPlanSchemaVersion,
+            ...targetIntent,
+            notionalLimitMicros: riskInput.notionalLimitMicros,
+            limitPriceMicros: riskInput.limitPriceMicros,
+            createdAt: capturedInput.plannerInput.observedAt,
+          },
+          { authority: authorityState },
+        ),
+      )
+      return { capturedInput, plannedTarget, riskInput, intent, exitTarget }
+    }
+
+    // v62 LONG scheduled close (step 0, elapsed = 0ms): sells at midpoint $100.02 (NOT raw bid $100.00)!
+    const v62LongStep0 = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.MaximumHold,
+      elapsedMs: 0,
+    })
+    expect(v62LongStep0.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(v62LongStep0.plannedTarget.referencePriceMicros).toBe('100020000')
+    expect(v62LongStep0.riskInput.limitPriceMicros).toBe('100020000')
+    expect(v62LongStep0.intent.side).toBe(OrderSide.Sell)
+    expect(v62LongStep0.intent.limitPriceMicros).toBe('100020000')
+
+    // v62 SHORT scheduled close (step 0, elapsed = 0ms): covers at midpoint $100.02 (NOT raw ask $100.04)!
+    const v62ShortStep0 = await runV62CloseCapture({
+      quantityAtoms: (-10n * quantityScale).toString(),
+      exitReason: JevExitReason.MaximumHold,
+      elapsedMs: 0,
+    })
+    expect(v62ShortStep0.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(v62ShortStep0.plannedTarget.referencePriceMicros).toBe('100020000')
+    expect(v62ShortStep0.riskInput.limitPriceMicros).toBe('100020000')
+    expect(v62ShortStep0.intent.side).toBe(OrderSide.Buy)
+    expect(v62ShortStep0.intent.limitPriceMicros).toBe('100020000')
+
+    // v62 step 1 (elapsed = 12s): PASSIVE_TIMED midpoint $100.02 with 3 bp slippage -> SELL $99.99!
+    const v62LongStep1 = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.MaximumHold,
+      elapsedMs: 12_000,
+    })
+    expect(v62LongStep1.capturedInput.closeLimitSlippageBps).toBe(3)
+    expect(v62LongStep1.plannedTarget.referencePriceMicros).toBe('100020000')
+    expect(v62LongStep1.intent.limitPriceMicros).toBe('99990000')
+
+    // v62 step 3 (elapsed = 35s): escalates to URGENT_CLOSE at raw bid $100.00 (15 bp capped by policy 10 bp) -> SELL $99.90!
+    const v62LongStep3 = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.MaximumHold,
+      elapsedMs: 35_000,
+    })
+    expect(v62LongStep3.capturedInput.closeLimitSlippageBps).toBe(10)
+    expect(v62LongStep3.plannedTarget.referencePriceMicros).toBe('100000000')
+    expect(v62LongStep3.intent.limitPriceMicros).toBe('99900000')
+
+    // v62 stop-gap rescue: URGENT_CLOSE at raw bid $100.00 (25 bp rescue collar capped by policy 10 bp) -> SELL $99.90!
+    const v62StopRescue = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.ProtectiveStop,
+      elapsedMs: 0,
+    })
+    expect(v62StopRescue.capturedInput.closeLimitSlippageBps).toBe(10)
+    expect(v62StopRescue.plannedTarget.referencePriceMicros).toBe('100000000')
+    expect(v62StopRescue.intent.limitPriceMicros).toBe('99900000')
+
+    // v62 non-profit ProtectionReleased rescue: URGENT_CLOSE at raw bid $100.00 (25 bp capped by policy 10 bp) -> SELL $99.90!
+    const v62Rescue = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.ProtectionReleased,
+      elapsedMs: 0,
+    })
+    expect(v62Rescue.capturedInput.closeLimitSlippageBps).toBe(10)
+    expect(v62Rescue.plannedTarget.referencePriceMicros).toBe('100000000')
+    expect(v62Rescue.intent.limitPriceMicros).toBe('99900000')
+
+    // v62 EOD flatten: URGENT_CLOSE at raw bid $100.00 (25 bp capped by policy 10 bp) -> SELL $99.90!
+    const eodCloseMs =
+      Date.parse(v62BoundCycle.window.executionCloseAt) -
+      v62Strategy.definition.parameters.flattenBeforeCloseMinutes * 60_000 +
+      2_000
+    const v62EodFlatten = await runV62CloseCapture({
+      quantityAtoms: (10n * quantityScale).toString(),
+      exitReason: JevExitReason.MaximumHold,
+      elapsedMs: 0,
+      atMs: eodCloseMs,
+    })
+    expect(v62EodFlatten.capturedInput.closeLimitSlippageBps).toBe(10)
+    expect(v62EodFlatten.plannedTarget.referencePriceMicros).toBe('100000000')
+    expect(v62EodFlatten.intent.limitPriceMicros).toBe('99900000')
+
+    // 4) Durable contract verification regression (quoteBoundLiquidationSnapshotIssues):
+    const makeVerificationMaterial = (
+      captured: Awaited<ReturnType<typeof runV62CloseCapture>>,
+      protocolOverride?: typeof v62RuntimeProtocol | typeof fixtureRuntime.definition.parameters,
+      priceOverride?: {
+        readonly bidPriceMicros: Readonly<Record<string, string>>
+        readonly askPriceMicros: Readonly<Record<string, string>>
+        readonly priceMicros: Readonly<Record<string, string>>
+      },
+    ) => {
+      const binding = captured.capturedInput.executionMarketData!
+      if (!isSnapshotExecutionMarketDataBinding(binding)) {
+        throw new Error('expected snapshot execution market-data binding')
+      }
+      return {
+        binding,
+        material: {
+          createdAt: captured.capturedInput.plannerInput.observedAt,
+          executionSession: captured.capturedInput.executionSession,
+          riskPolicy: captured.capturedInput.policy,
+          strategyDecision: {
+            ...captured.exitTarget,
+            evidence: {
+              ...captured.exitTarget.evidence,
+              protocol: protocolOverride ?? v62RuntimeProtocol,
+            },
+          },
+          decisionMarketDataRows: captured.capturedInput.decisionMarketDataRows,
+          plannerInput:
+            priceOverride === undefined
+              ? captured.capturedInput.plannerInput
+              : {
+                  ...captured.capturedInput.plannerInput,
+                  referencePrices: {
+                    ...captured.capturedInput.plannerInput.referencePrices,
+                    ...priceOverride,
+                  },
+                },
+        } as unknown as Parameters<typeof quoteBoundLiquidationSnapshotIssues>[0],
+      }
+    }
+
+    // Valid: v62 LONG passive midpoint ($100.02 / $100.04) and v62 SHORT passive midpoint ($100.00 / $100.02).
+    const longMat = makeVerificationMaterial(v62LongStep0)
+    expect(quoteBoundLiquidationSnapshotIssues(longMat.material, longMat.binding)).toEqual([])
+    const shortMat = makeVerificationMaterial(v62ShortStep0)
+    expect(quoteBoundLiquidationSnapshotIssues(shortMat.material, shortMat.binding)).toEqual([])
+
+    // Invalid: v62 PASSIVE_TIMED claiming raw bid ($100.00) instead of passive midpoint ($100.02).
+    const v62RawBidMat = makeVerificationMaterial(v62LongStep0, v62RuntimeProtocol, {
+      bidPriceMicros: { [symbol]: '100000000' },
+      askPriceMicros: { [symbol]: '100040000' },
+      priceMicros: { [symbol]: '100040000' },
+    })
+    expect(quoteBoundLiquidationSnapshotIssues(v62RawBidMat.material, v62RawBidMat.binding).length).toBeGreaterThan(0)
+
+    // Invalid: v61 claiming passive midpoint ($100.02) instead of raw bid ($100.00).
+    const v61PassiveMat = makeVerificationMaterial(v62LongStep0, fixtureRuntime.definition.parameters)
+    expect(quoteBoundLiquidationSnapshotIssues(v61PassiveMat.material, v61PassiveMat.binding).length).toBeGreaterThan(0)
   })
 
   test('xenonPaperEntryLimits preserves v61 limits identically and binds v62 3x policy when v62 protocol is passed', () => {

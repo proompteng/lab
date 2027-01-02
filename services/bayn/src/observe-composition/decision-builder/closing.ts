@@ -6,7 +6,7 @@ import type { AutonomousCycle } from '../../cycle/model'
 import type { CycleRunnerError } from '../../cycle/runner/model'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
 import { buildExecutionDecision, type DecisionConstruction } from '../../decision-construction'
-import { OrderSide, OrderType, ReconciliationStatus, type Position } from '../../execution/contracts'
+import { OrderType, ReconciliationStatus, type Position } from '../../execution/contracts'
 import {
   GuardedExitPricingError,
   type ExitPositionSide,
@@ -133,53 +133,6 @@ export const resolveClosingPricingForProtocol = (input: {
     limitSlippageBps: v62Plan.limitSlippageBps,
     guardedExitPolicy: v62Plan.guardedExitPolicy,
     v62Plan,
-  }
-}
-
-/**
- * Applies the guarded `PASSIVE_TIMED` midpoint limit into closing order bounds during the initial
- * `0 bp` passive window of a dormant `v62` scheduled or profit close so the order rests passively
- * inside the spread rather than crossing immediately. Preserves any stricter profit floor/ceiling
- * and leaves `v61`, rescue closes, EOD flattens, and stepped escalation windows untouched.
- */
-export const applyV62PassiveClosingLimits = (input: {
-  readonly closingPricing: ClosingPricingResolution
-  readonly intentTargets: readonly { readonly symbol: string; readonly side: OrderSide }[]
-  readonly guardedLimitPriceMicros?: Readonly<Record<string, string>>
-  readonly minimumSellPriceMicros: Readonly<Record<string, bigint>>
-  readonly maximumBuyPriceMicros: Readonly<Record<string, bigint>>
-}): {
-  readonly minimumSellPriceMicros: Readonly<Record<string, bigint>>
-  readonly maximumBuyPriceMicros: Readonly<Record<string, bigint>>
-} => {
-  if (
-    input.closingPricing.v62Plan?.urgency !== 'PASSIVE_TIMED' ||
-    input.closingPricing.v62Plan.limitSlippageBps !== 0 ||
-    input.guardedLimitPriceMicros === undefined
-  ) {
-    return {
-      minimumSellPriceMicros: input.minimumSellPriceMicros,
-      maximumBuyPriceMicros: input.maximumBuyPriceMicros,
-    }
-  }
-  const nextSellFloors: Record<string, bigint> = { ...input.minimumSellPriceMicros }
-  const nextBuyCeilings: Record<string, bigint> = { ...input.maximumBuyPriceMicros }
-  for (const target of input.intentTargets) {
-    const limitStr = input.guardedLimitPriceMicros[target.symbol]
-    if (limitStr === undefined) continue
-    const passiveLimit = BigInt(limitStr)
-    if (passiveLimit <= 0n) continue
-    if (target.side === OrderSide.Sell) {
-      const existing = nextSellFloors[target.symbol]
-      nextSellFloors[target.symbol] = existing === undefined || passiveLimit > existing ? passiveLimit : existing
-    } else {
-      const existing = nextBuyCeilings[target.symbol]
-      nextBuyCeilings[target.symbol] = existing === undefined || passiveLimit < existing ? passiveLimit : existing
-    }
-  }
-  return {
-    minimumSellPriceMicros: nextSellFloors,
-    maximumBuyPriceMicros: nextBuyCeilings,
   }
 }
 
@@ -605,9 +558,10 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
+      const closingUrgency = closingPricing.v62Plan?.urgency
       let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
         positionSides,
-        ...(closingPricing.v62Plan === undefined ? {} : { urgency: closingPricing.v62Plan.urgency }),
+        ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
         ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
       })
       if (
@@ -667,7 +621,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         if (Object.keys(entryAnchors.trades).length > 0 || Object.keys(priorBarCloseMicros).length > 0) {
           quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
             positionSides,
-            ...(closingPricing.v62Plan === undefined ? {} : { urgency: closingPricing.v62Plan.urgency }),
+            ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
             ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
             trades: entryAnchors.trades,
             priorBarCloseMicros,
@@ -760,22 +714,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
     const closeLimitSlippageBps = closingPricing.limitSlippageBps
-    const profitSellFloors = yield* Effect.fromResult(
+    const minimumSellPriceMicros = yield* Effect.fromResult(
       jevProfitTargetLimitFloors(request.exitTarget, evaluatedAt, targetPlan.targets),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
-    const profitBuyCeilings = yield* Effect.fromResult(
+    const maximumBuyPriceMicros = yield* Effect.fromResult(
       jevProfitTargetLimitCeilings(request.exitTarget, evaluatedAt, targetPlan.targets),
     ).pipe(Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })))
-    const { minimumSellPriceMicros, maximumBuyPriceMicros } = applyV62PassiveClosingLimits({
-      closingPricing,
-      intentTargets: targetPlan.intentTargets,
-      ...('guardedLimitPriceMicros' in closeExecutionMarketData &&
-      closeExecutionMarketData.guardedLimitPriceMicros !== undefined
-        ? { guardedLimitPriceMicros: closeExecutionMarketData.guardedLimitPriceMicros }
-        : {}),
-      minimumSellPriceMicros: profitSellFloors,
-      maximumBuyPriceMicros: profitBuyCeilings,
-    })
     const riskInputs = yield* Effect.fromResult(
       reduceRiskInputs({
         limitSlippageBps: closeLimitSlippageBps,

@@ -30,6 +30,7 @@ import {
   type Position,
 } from '../execution/contracts'
 import { partitionBrokerOrders, reconciledStateHash, type IntentExpectation } from './broker-model'
+import { compareOrders, hasActiveSubmitLease } from './broker-order-comparison'
 import {
   canonicalAccountingReceiptMaterial,
   compareOpeningCash,
@@ -1961,5 +1962,106 @@ describe('PostgreSQL reconciliation algebra', () => {
     expect(v1Bytes).toBeGreaterThan(1_000_000)
     expect(v2Bytes).toBeLessThan(35_000)
     expect(v2Bytes / v1Bytes).toBeLessThan(0.03)
+  })
+
+  test('active in-flight submit lease defers negative mutation discrepancy, accepts positive order matches, and invalidates cache on expiry', () => {
+    const leaseExpiresAt = '2026-07-24T14:30:35.000Z'
+    const whileActiveAt = '2026-07-24T14:30:02.000Z'
+    const atExpiryAt = leaseExpiresAt
+    const body = Result.getOrThrow(orderRequestBody(requestIntent))
+    const bodyHash = Result.getOrThrow(canonicalHashV1Result(body))
+
+    const projected = successOf(
+      projectIntentExpectations([
+        {
+          ...intentRow,
+          state: IntentState.IoStarted,
+          terminal_outcome: null,
+          broker_order_id: null,
+          mutation_operation: MutationOperation.Submit,
+          mutation_event_type: MutationEventType.SubmitStarted,
+          mutation_occurred_at: observedAt,
+          submit_request_hash: bodyHash,
+          submit_request_body: body,
+          submit_lease_expires_at: leaseExpiresAt,
+        },
+      ]),
+    )
+
+    expect(projected.unknownMutationCount).toBe(1)
+    expect(projected.intents[0]).toMatchObject({
+      state: IntentState.IoStarted,
+      expectsBrokerOrder: false,
+      unknownSince: observedAt,
+      submitLeaseExpiresAt: leaseExpiresAt,
+      submittedOrderType: OrderType.Limit,
+      submittedQuantityAtoms: fill.quantityAtoms,
+      submittedLimitPriceMicros: fillPriceMicros,
+    })
+    expect(hasActiveSubmitLease(projected.intents[0]!, whileActiveAt)).toBe(true)
+    expect(hasActiveSubmitLease(projected.intents[0]!, atExpiryAt)).toBe(false)
+
+    const snapshotFor = (reconciledAt: string, orders: readonly Order[]) => ({
+      accountId,
+      stateHash: hash('lease-state'),
+      account: { ...account, observedAt: reconciledAt },
+      positions: [],
+      orders,
+      fills: [],
+      intents: projected.intents,
+      durableFills: [],
+      projectedPositions: [],
+      expectedCashMicros: account.cashMicros,
+      valuation: {
+        schemaVersion: 'bayn.paper-valuation.v1' as const,
+        valuationId: hash('lease-valuation'),
+        accountId,
+        sourceHash: hash('lease-valuation-source'),
+        cashMicros: account.cashMicros,
+        longMarketValueMicros: '0',
+        shortMarketValueMicros: '0',
+        equityMicros: account.equityMicros,
+        asOf: reconciledAt,
+      },
+      accountingHash: hash('lease-acct'),
+      ledgerExact: true,
+      reconciledAt,
+    })
+
+    // 1. Order not yet visible at broker during active lease: zero Mutation discrepancy.
+    expect(Result.getOrThrow(compareOrders(snapshotFor(whileActiveAt, [])))).toEqual([])
+
+    // 2. Order becomes positively visible at broker before TX 3: accepted immediately with zero presence discrepancy.
+    const matchingOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: 'broker-in-flight-1',
+      clientOrderId: requestIntent.clientOrderId,
+      intentId: intentRow.intent_id,
+      symbol: requestIntent.symbol,
+      side: requestIntent.side,
+      orderType: requestIntent.orderType,
+      timeInForce: requestIntent.timeInForce,
+      quantityAtoms: requestIntent.quantityAtoms,
+      filledQuantityAtoms: '0',
+      limitPriceMicros: requestIntent.limitPriceMicros,
+      status: OrderStatus.New,
+      observedAt: whileActiveAt,
+    }
+    expect(Result.getOrThrow(compareOrders(snapshotFor(whileActiveAt, [matchingOrder])))).toEqual([])
+
+    // 3. Mismatched order still fails closed with Order presence discrepancy even while lease is active.
+    const mismatchedOrder: Order = { ...matchingOrder, quantityAtoms: '9000000000' }
+    const mismatched = Result.getOrThrow(compareOrders(snapshotFor(whileActiveAt, [mismatchedOrder])))
+    expect(mismatched.some((d) => d.kind === DiscrepancyKind.Order && d.identity.endsWith(':presence'))).toBe(true)
+
+    // 4. Once lease expires without TX 3 outcome, orderComparisonCache invalidates and Mutation discrepancy fires.
+    const expiredNoOrder = Result.getOrThrow(compareOrders(snapshotFor(atExpiryAt, [])))
+    expect(expiredNoOrder.some((d) => d.kind === DiscrepancyKind.Mutation)).toBe(true)
+    const expiredWithOrder = Result.getOrThrow(compareOrders(snapshotFor(atExpiryAt, [matchingOrder])))
+    expect(expiredWithOrder.some((d) => d.kind === DiscrepancyKind.Mutation)).toBe(true)
+    expect(expiredWithOrder.some((d) => d.kind === DiscrepancyKind.Order && d.identity.endsWith(':presence'))).toBe(
+      true,
+    )
   })
 })

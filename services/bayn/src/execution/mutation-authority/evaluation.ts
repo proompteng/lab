@@ -105,7 +105,8 @@ export const validateExecutionCapitalLimits = <E>(
   // A verified entry balance can recover before the next valuation. Record
   // a halt before pricing or any other order check can mask the breach.
   if (isV8PaperEntry && isJevV62) {
-    if (context.dayStartEquityMicros === null) {
+    const recorded = context.sessionDrawdown
+    if (context.dayStartEquityMicros === null || recorded === undefined) {
       return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: intent.symbol })
     }
     const v62PaperLimits = xenonPaperEntryLimits(BigInt(snapshot.account.equityMicros), tripleRiskActive, protocol)
@@ -114,23 +115,16 @@ export const validateExecutionCapitalLimits = <E>(
       openingEquityMicros: context.dayStartEquityMicros,
       currentEquityMicros: snapshot.account.equityMicros,
       maxDailyLossMicros: v62DailyLossLimitMicros,
-      priorDenial: context.sessionDrawdown?.priorDenial ?? false,
+      priorDenial: recorded.priorDenial,
       symbol: intent.symbol,
     })
     if (Result.isFailure(openingDailyLoss)) return Result.fail(openingDailyLoss.failure)
     if (openingDailyLoss.success.halted) {
-      if (context.sessionDrawdown?.priorDenial === true) {
-        const policy = v62PortfolioRiskPolicyForRiskScale(tripleRiskActive)
-        return Result.fail({
-          _tag: 'SessionDrawdownHalted',
-          limitBps: policy.hardHaltDrawdownBps,
-          observedBpsFloor: openingDailyLoss.success.observedLossBpsFloor,
-        })
-      }
+      const policy = v62PortfolioRiskPolicyForRiskScale(tripleRiskActive)
       return Result.fail({
-        _tag: 'DailyLossLimitExceeded',
-        limitMicros: v62DailyLossLimitMicros.toString(),
-        observedMicros: openingDailyLoss.success.incurredDailyLossMicros.toString(),
+        _tag: 'SessionDrawdownHalted',
+        limitBps: policy.hardHaltDrawdownBps,
+        observedBpsFloor: openingDailyLoss.success.observedLossBpsFloor,
       })
     }
   } else if (isV8PaperEntry) {

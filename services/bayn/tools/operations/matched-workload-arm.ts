@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Layer, Logger, ManagedRuntime, Option, Redacted, Result, Schema, Stream } from 'effect'
+import { Clock, Data, Effect, Layer, Logger, ManagedRuntime, Option, Redacted, Result, Schema, Stream } from 'effect'
 import type { Scope } from 'effect/Scope'
 import type { SqlClient } from 'effect/sql'
 import type { Connection } from 'effect/sql/SqlConnection'
@@ -416,15 +416,19 @@ const insertSubmittedIntent = (
         yield* sql`INSERT INTO intents(intent_id,schema_version,account_id,client_order_id,symbol,side,order_type,time_in_force,quantity_atoms,notional_limit_micros,limit_price_micros,state,created_at,updated_at,cycle_id,strategy_name,decision_hash,policy_hash,authority_generation_hash,protection) VALUES (${i.intentId},'bayn.execution-intent.v5',${i.accountId},${i.clientOrderId},${i.symbol},${i.side},${i.orderType},${i.timeInForce},${i.quantityAtoms},${i.notionalLimitMicros},${i.limitPriceMicros},'PLANNED',${p.createdAt},${p.createdAt},${p.cycleId},'jev',${i.decisionHash},${p.policyHash},${p.generationHash},${i.protection === undefined ? null : sql.json(i.protection)})`
         yield* sql`INSERT INTO risk_decisions(decision_id,schema_version,input_hash,intent_id,policy_hash,outcome,reason_codes,decided_at,expires_at) VALUES (${p.risk.decisionId},${p.risk.schemaVersion},${p.risk.inputHash},${i.intentId},${p.policyHash},'APPROVED',ARRAY[]::text[],${p.risk.decidedAt},${p.risk.expiresAt})`
         yield* sql`UPDATE intents SET state='APPROVED',risk_decision_id=${p.risk.decisionId},state_version=state_version+1,updated_at=${p.approvedAt} WHERE intent_id=${i.intentId}`
+        yield* sql`UPDATE intents SET state='IO_STARTED',state_version=state_version+1,updated_at=${p.ioStartedAt} WHERE intent_id=${i.intentId}`
+        yield* sql`INSERT INTO mutation_events(event_id,schema_version,mutation_id,intent_id,sequence,operation,event_type,request_hash,request_body,consistency_delay_ms,occurred_at) VALUES (${p.ids.start},'bayn.paper-mutation-event.v1',${p.ids.mutation},${i.intentId},1,'SUBMIT','SUBMIT_STARTED',${p.requestHash},${sql.json(p.requestBody)},1000,${p.ioStartedAt})`
+        yield* sql`INSERT INTO mutation_events(event_id,schema_version,mutation_id,intent_id,sequence,operation,event_type,request_hash,broker_order_id,request_id,response_status,response_content_hash,consistency_delay_ms,occurred_at) VALUES (${p.ids.accepted},'bayn.paper-mutation-event.v1',${p.ids.mutation},${i.intentId},2,'SUBMIT','SUBMIT_ACCEPTED',${p.requestHash},${p.brokerOrderId},${p.ids.req},200,${p.ids.resp},1000,${p.acceptedAt})`
+        yield* p.terminalAt !== undefined
+          ? sql`UPDATE intents SET state='TERMINAL',terminal_outcome='FILLED',state_version=state_version+1,updated_at=${p.terminalAt} WHERE intent_id=${i.intentId}`
+          : sql`UPDATE intents SET state='ACKNOWLEDGED',state_version=state_version+1,updated_at=${p.acceptedAt} WHERE intent_id=${i.intentId}`
       }),
     )
-    yield* sql`UPDATE intents SET state='IO_STARTED',state_version=state_version+1,updated_at=${p.ioStartedAt} WHERE intent_id=${i.intentId}`
-    yield* sql`INSERT INTO mutation_events(event_id,schema_version,mutation_id,intent_id,sequence,operation,event_type,request_hash,request_body,consistency_delay_ms,occurred_at) VALUES (${p.ids.start},'bayn.paper-mutation-event.v1',${p.ids.mutation},${i.intentId},1,'SUBMIT','SUBMIT_STARTED',${p.requestHash},${sql.json(p.requestBody)},1000,${p.ioStartedAt})`
-    yield* sql`INSERT INTO mutation_events(event_id,schema_version,mutation_id,intent_id,sequence,operation,event_type,request_hash,broker_order_id,request_id,response_status,response_content_hash,consistency_delay_ms,occurred_at) VALUES (${p.ids.accepted},'bayn.paper-mutation-event.v1',${p.ids.mutation},${i.intentId},2,'SUBMIT','SUBMIT_ACCEPTED',${p.requestHash},${p.brokerOrderId},${p.ids.req},200,${p.ids.resp},1000,${p.acceptedAt})`
-    yield* p.terminalAt !== undefined
-      ? sql`UPDATE intents SET state='TERMINAL',terminal_outcome='FILLED',state_version=state_version+1,updated_at=${p.terminalAt} WHERE intent_id=${i.intentId}`
-      : sql`UPDATE intents SET state='ACKNOWLEDGED',state_version=state_version+1,updated_at=${p.acceptedAt} WHERE intent_id=${i.intentId}`
   })
+
+class ReleasePreparedUnitError extends Data.TaggedError('ReleasePreparedUnitError')<{
+  readonly message: string
+}> {}
 
 interface ScheduledUnitOutcome {
   readonly ok: boolean
@@ -433,11 +437,20 @@ interface ScheduledUnitOutcome {
   readonly transferIdsVerifiedCount?: number
   readonly duplicatePaidCalls?: number
   readonly extraOrders?: number
+  readonly incompleteCycles?: number
   readonly financialMismatches?: number
   readonly observedStages?: ReadonlyMap<string, ExecutionStageTiming>
 }
 
-export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, E2 = never, R2 = never>(input: {
+export const runScheduledPhase = <
+  Prepared = undefined,
+  E1 = never,
+  R1 = never,
+  E2 = never,
+  R2 = never,
+  E3 = never,
+  R3 = never,
+>(input: {
   readonly scenario: MatchedWorkloadScenario
   readonly load: MatchedWorkloadLoad
   readonly phase: MatchedWorkloadPhase
@@ -449,9 +462,11 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
   readonly nowMs?: () => number
   readonly sleep?: (ms: number) => Effect.Effect<void>
   readonly prepareUnit?: (unitIdx: number) => Effect.Effect<Prepared, E1, R1>
+  readonly releasePreparedUnit?: (unitIdx: number, prepared: Prepared) => Effect.Effect<void, E3, R3>
+  readonly onBeforeWalStart?: (unitIdx: number, prepared: Prepared) => void
   readonly executeUnit: (unitIdx: number, prepared: Prepared) => Effect.Effect<ScheduledUnitOutcome, E2, R2>
   readonly finalize?: (base: MatchedArmPhaseReport) => MatchedArmPhaseReport
-}): Effect.Effect<{ readonly report: MatchedArmPhaseReport; readonly errorCount: number }, SqlError, R1 | R2> =>
+}): Effect.Effect<{ readonly report: MatchedArmPhaseReport; readonly errorCount: number }, SqlError, R1 | R2 | R3> =>
   Effect.gen(function* () {
     const profile = SCENARIO_PROFILES[input.scenario],
       spec = profile.arrival[input.load]
@@ -466,6 +481,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
     let completedUnits = 0,
       startedUnits = 0,
       missedBeforeStart = 0,
+      releasedPreparedUnits = 0,
       lateStarts = 0,
       maxQueueWaitMs = 0
     let deadlineMisses = 0,
@@ -475,6 +491,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
     let totalJevCalls = 0,
       duplicatePaidCalls = 0,
       extraOrders = 0,
+      incompleteCycles = 0,
       financialMismatches = 0
     let errorCount = 0,
       totalCpuMs = 0,
@@ -489,6 +506,19 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         deadlineMisses += 1
       }
     }
+
+    const releasePrepared = (unitIdx: number, prepared: Prepared) =>
+      Effect.gen(function* () {
+        if (input.releasePreparedUnit === undefined) return
+        input.counter.pause()
+        const relExit = yield* Effect.exit(input.releasePreparedUnit(unitIdx, prepared))
+        if (relExit._tag === 'Failure') {
+          errorCount += 1
+          console.error(`[${input.scenario}] release error on ${input.phase} unit ${unitIdx}: ${String(relExit.cause)}`)
+          return
+        }
+        releasedPreparedUnits += 1
+      })
 
     input.counter.reset()
     const phaseOriginMs = nowMs()
@@ -506,6 +536,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         continue
       }
       let prepared: Prepared = undefined as Prepared
+      let hasPrepared = false
       if (input.prepareUnit !== undefined) {
         const prepExit = yield* Effect.exit(input.prepareUnit(u))
         if (prepExit._tag === 'Failure') {
@@ -514,6 +545,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
           continue
         }
         prepared = prepExit.value
+        hasPrepared = true
       }
       const preWaitSlot = evaluateArrivalSlot({
         unitIndex: u,
@@ -532,8 +564,10 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
       })
       if (postWaitSlot.missedBeforeStart) {
         recordSlot(postWaitSlot)
+        if (hasPrepared) yield* releasePrepared(u, prepared)
         continue
       }
+      input.onBeforeWalStart?.(u, prepared)
       const walStart = yield* readWalLsn(input.baseSql),
         cpuStart = process.cpuUsage(),
         unitStart = nowMs()
@@ -544,7 +578,10 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         deadlineBudgetMs: profile.deadlineBudgetMs,
       })
       recordSlot(startSlot)
-      if (startSlot.missedBeforeStart) continue
+      if (startSlot.missedBeforeStart) {
+        if (hasPrepared) yield* releasePrepared(u, prepared)
+        continue
+      }
       startedUnits += 1
       input.counter.resume()
       const exit = yield* Effect.exit(input.executeUnit(u, prepared))
@@ -562,6 +599,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         transferIdsVerifiedCount += res.transferIdsVerifiedCount ?? 0
         duplicatePaidCalls += res.duplicatePaidCalls ?? 0
         extraOrders += res.extraOrders ?? 0
+        incompleteCycles += res.incompleteCycles ?? 0
         financialMismatches += res.financialMismatches ?? 0
         if (res.ok) {
           completedUnits += 1
@@ -592,6 +630,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         scheduledUnits: input.units,
         startedUnits,
         missedBeforeStart,
+        releasedPreparedUnits,
         lateStarts,
         maxQueueWaitMs,
         queueWaitMs: summarizeLatencySeries(queueWaitsMs, { totalEligible: input.units, tailFloor: input.tailFloor }),
@@ -613,6 +652,7 @@ export const runScheduledPhase = <Prepared = undefined, E1 = never, R1 = never, 
         missedUnits: input.units - completedUnits,
         missedBeforeStart,
         lostEligibleWork: input.units - completedUnits,
+        incompleteCycles,
         deadlineMisses,
         stalledUnits,
         duplicatePaidCalls,
@@ -1479,7 +1519,7 @@ interface CapturedPost {
   readonly startedPerf: number
   readonly finishedPerf: number
 }
-interface PreparedCloseUnit {
+export interface PreparedCloseUnit {
   readonly seq: number
   readonly cycleId: string
   readonly sessionDate: IsoDate
@@ -1498,11 +1538,30 @@ interface PreparedCloseUnit {
   readonly laterReconciledAt: string
 }
 
+export interface FillToConfirmationOptions {
+  readonly initialUnitIndex?: number
+  readonly scheduleClock?: {
+    readonly nowMs: () => number
+    readonly sleep: (ms: number) => Effect.Effect<void>
+  }
+  readonly onUnitPrepared?: (ctx: {
+    readonly phase: MatchedWorkloadPhase
+    readonly unitIndex: number
+    readonly prepared: PreparedCloseUnit
+  }) => void | Promise<void>
+  readonly onBeforeWalStart?: (ctx: {
+    readonly phase: MatchedWorkloadPhase
+    readonly unitIndex: number
+    readonly prepared: PreparedCloseUnit
+  }) => void
+}
+
 const FILL_UNIT_OFFSETS_MS = [0, 100, 500, 550, 700, 1_000, 1_700, 1_750, 2_700] as const
 const FILL_UNIT_DURATION_MS = 2_700
 const FILL_UNIT_STEP_MS = 10_000
 
-export const runFillToConfirmationScenario = async (args: ArmArgs, initialUnitIndex = 0) => {
+export const runFillToConfirmationScenario = async (args: ArmArgs, options?: FillToConfirmationOptions) => {
+  const initialUnitIndex = options?.initialUnitIndex ?? 0
   const load = makeLoader(args.baynRoot)
   const [common, exec, m] = await Promise.all([
     loadShared(load),
@@ -2255,6 +2314,272 @@ export const runFillToConfirmationScenario = async (args: ArmArgs, initialUnitIn
             } satisfies PreparedCloseUnit
           })
 
+        const settleCloseUnit = (unit: PreparedCloseUnit, settleOpts: { readonly recordMetrics: boolean }) =>
+          Effect.gen(function* () {
+            const sqlForOps = settleOpts.recordMetrics ? counter.sql : baseSql
+            const fillStart = performance.now()
+            if (settleOpts.recordMetrics) counter.setOp('order-and-fill-ingest')
+            const closeFillEv = yield* ingestOrderAndFill(
+              unit.closeIntent,
+              unit.closeAlpacaOrder,
+              {
+                requestId: `req-c-o-${unit.seq}`,
+                status: 200,
+                contentHash: sha256(`co-${unit.seq}`),
+                observedAt: unit.closeObservedAt,
+              },
+              `mw-cf-${unit.seq}`,
+              unit.closeObservedAt,
+            )
+            const orderAndFillIngestMs = performance.now() - fillStart
+            if (settleOpts.recordMetrics) stageRecRef.record('orderAndFillIngestMs', orderAndFillIngestMs)
+            unitPosts = []
+            const acctStart = performance.now()
+            if (settleOpts.recordMetrics) counter.setOp('accounting-accountMany')
+            const receipts = yield* accounting.accountMany([closeFillEv])
+            const acctEnd = performance.now()
+            const post = unitPosts.length === 1 ? unitPosts[0]! : undefined
+            const accountingPrepareMs = post !== undefined ? post.startedPerf - acctStart : null,
+              ledgerPostMs = post !== undefined ? post.finishedPerf - post.startedPerf : null,
+              receiptPersistMs = post !== undefined ? acctEnd - post.finishedPerf : null
+            if (settleOpts.recordMetrics) {
+              if (accountingPrepareMs !== null) stageRecRef.record('accountingPrepareMs', accountingPrepareMs)
+              if (ledgerPostMs !== null) stageRecRef.record('ledgerPostMs', ledgerPostMs)
+              if (receiptPersistMs !== null) stageRecRef.record('receiptPersistMs', receiptPersistMs)
+            }
+
+            const recStart = performance.now()
+            if (settleOpts.recordMetrics) counter.setOp('reconciliation-cut')
+            const initialRec = makeRec(unit.reconciledAt, [], [unit.entryOrder, unit.closeOrder], unit.sessionDate)
+            yield* insertReconciliationCut(sqlForOps, { ...initialRec.report.reconciliation })
+            yield* sqlForOps`UPDATE simulated_execution_clocks SET observed_at=${unit.closeRecoveredAt} WHERE account_id=${accountId}`
+            const baseBrokerRead: BrokerReadShape = {
+              ...makeSessionDecisionBrokerRead(unit.sessionCalendar, unit.closeRecoveredAt),
+              orderByClientId: () =>
+                Effect.succeed({
+                  value: unit.closeAlpacaOrder,
+                  evidence: {
+                    requestId: `req-c-r-${unit.seq}`,
+                    status: 200,
+                    contentHash: sha256(`cr-${unit.seq}`),
+                    observedAt: unit.closeRecoveredAt,
+                  },
+                }),
+            }
+            const brokerRead: BrokerReadShape = {
+              ...baseBrokerRead,
+              projection: {
+                fresh: baseBrokerRead,
+                invalidate: Effect.void,
+                withMutation: (e) => e,
+                submissionSnapshot: () => Effect.die('unused'),
+                reconciliationSnapshot: Effect.die('unused'),
+                healthSnapshot: Effect.succeed({ status: 'ok' } as unknown as ObservedBrokerState),
+              },
+            }
+            const cache = m.cacheMod.makeBrokerStateCache(accountId, generationHash)
+            yield* cache.record(initialRec)
+            const program = Result.getOrThrow(
+              exec.runtimeProgramMod.makeExecutionProgram(executionAuthority, {
+                brokerStateCache: cache,
+                verifyBrokerStateVersion: () => Effect.succeed(null),
+                brokerRead,
+                brokerMutation: {
+                  submit: () => Effect.die('unexpected submit'),
+                  cancel: () => Effect.die('unexpected cancel'),
+                },
+                intentStore,
+                mutationStore,
+                writerFence,
+                riskPolicy,
+                readFinalExecutionRiskContext: (now) =>
+                  m.recMod.readFinalExecutionRiskContext(sqlForOps, accountId, now),
+                persistedCapitalGrants: {
+                  lockForSubmit: () => Effect.die('unused'),
+                  read: () => Effect.die('unused'),
+                },
+                currentUtcInstant: Effect.succeed(unit.closeRecoveredAt),
+                isCloseOnlyIntent: () => Effect.succeed(true),
+              }),
+            )
+            let currentRec = initialRec,
+              passes = 0,
+              refreshes = 0,
+              waits = 0,
+              delayMs = 0,
+              complete = false,
+              clockMs = Date.parse(unit.closeRecoveredAt)
+            const refreshRec = Effect.gen(function* () {
+              refreshes += 1
+              const r = makeRec(
+                unit.laterReconciledAt,
+                [],
+                [
+                  { ...unit.entryOrder, observedAt: unit.laterReconciledAt },
+                  { ...unit.closeOrder, observedAt: unit.laterReconciledAt },
+                ],
+                unit.sessionDate,
+              )
+              yield* insertReconciliationCut(sqlForOps, { ...r.report.reconciliation })
+              yield* sqlForOps`UPDATE simulated_execution_clocks SET observed_at=${unit.laterReconciledAt} WHERE account_id=${accountId}`
+              yield* cache.record(r)
+              currentRec = r
+              clockMs = Date.parse(unit.laterReconciledAt)
+              return r
+            })
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const cc = yield* TestClock.make()
+                for (let pass = 0; pass < 4; pass++) {
+                  passes += 1
+                  yield* cc.setTime(clockMs)
+                  if (settleOpts.recordMetrics) counter.setOp('controller-close-recovery')
+                  const outcome = yield* m.boundExec
+                    .executeBoundExecutionCycle(
+                      { ...observeInputBase, executionCycleClosureStore: closureStore },
+                      preparation,
+                      riskPolicy,
+                      unit.boundCycle,
+                      unit.entryDocument,
+                      { read: Effect.succeed(currentRec), refresh: refreshRec.pipe(Effect.orDie) },
+                      { _tag: 'Mutation', executionProgram: program },
+                    )
+                    .pipe(Effect.provideService(Clock.Clock, cc), (e) => withDecisionTestServices(e, brokerRead))
+                  if (outcome._tag === 'Complete') {
+                    complete = true
+                    break
+                  }
+                  if (outcome._tag === 'PostMutationReconciliation') {
+                    waits += 1
+                    delayMs += outcome.delayMs
+                    if (outcome.brokerRefreshRequired !== false) yield* refreshRec
+                    continue
+                  }
+                  break
+                }
+              }),
+            )
+            const closeRecoveryAndReconcileMs = performance.now() - recStart
+            if (settleOpts.recordMetrics) stageRecRef.record('closeRecoveryAndReconcileMs', closeRecoveryAndReconcileMs)
+            const finishStart = performance.now()
+            let cycleCompleted = false
+            if (complete) {
+              if (settleOpts.recordMetrics) counter.setOp('cycle-finish')
+              const fx = yield* Effect.exit(
+                cycleStore.finish(
+                  unit.cycleId,
+                  m.cycleModel.CycleState.Completed,
+                  refreshes > 0 ? unit.laterReconciledAt : unit.completionObservedAt,
+                ),
+              )
+              cycleCompleted = fx._tag === 'Success' && fx.value.cycle.state === m.cycleModel.CycleState.Completed
+            }
+            const confirmEnd = performance.now(),
+              cycleFinishMs = confirmEnd - finishStart
+
+            if (!settleOpts.recordMetrics) {
+              const [intRow] = yield* baseSql<{
+                readonly state: string
+              }>`SELECT state FROM intents WHERE intent_id=${unit.closeIntent.intentId}`
+              const [cycRow] = yield* baseSql<{
+                readonly state: string
+              }>`SELECT state FROM autonomous_cycles WHERE cycle_id=${unit.cycleId}`
+              if (!complete || !cycleCompleted || cycRow?.state !== 'COMPLETED' || intRow?.state !== 'TERMINAL') {
+                return yield* new ReleasePreparedUnitError({
+                  message: `Failed to release prepared close unit ${unit.cycleId}: complete=${complete} cycleCompleted=${cycleCompleted} cycleState=${cycRow?.state ?? 'missing'} intentState=${intRow?.state ?? 'missing'}`,
+                })
+              }
+              return {
+                ok: true,
+                verifiedReceipts: 0,
+                transferIdsVerifiedCount: 0,
+                incompleteCycles: 0,
+                financialMismatches: 0,
+              } satisfies ScheduledUnitOutcome
+            }
+
+            stageRecRef.record('cycleFinishMs', cycleFinishMs)
+            closeRecoveryRef.totalControllerPasses += passes
+            closeRecoveryRef.totalReconciliationRefreshes += refreshes
+            closeRecoveryRef.totalPostMutationWaits += waits
+            closeRecoveryRef.totalScheduledPostMutationDelayMs += delayMs
+
+            const verifyStart = performance.now()
+            const [ordRow] = yield* baseSql<{
+              readonly status: string
+              readonly filled_quantity_atoms: string
+              readonly intent_id: string | null
+              readonly broker_order_id: string
+            }>`SELECT status, filled_quantity_atoms::text, intent_id, broker_order_id FROM orders WHERE broker_order_id=${unit.closeBrokerOrderId} LIMIT 1`
+            const [intRow] = yield* baseSql<{
+              readonly state: string
+              readonly terminal_outcome: string | null
+            }>`SELECT state, terminal_outcome FROM intents WHERE intent_id=${unit.closeIntent.intentId}`
+            const [mutRow] = yield* baseSql<{
+              readonly event_type: string
+              readonly broker_order_id: string | null
+            }>`SELECT event_type, broker_order_id FROM mutation_events WHERE intent_id=${unit.closeIntent.intentId} AND operation='SUBMIT' ORDER BY sequence DESC LIMIT 1`
+            const [rcpRow] = yield* baseSql<{
+              readonly transfer_ids: readonly string[]
+            }>`SELECT transfer_ids::text[] AS transfer_ids FROM accounting_receipts WHERE receipt_id=${receipts[0]?.receiptId ?? ''}`
+            const [cycRow] = yield* baseSql<{
+              readonly state: string
+              readonly terminal_at: string | null
+            }>`SELECT state, terminal_at::text FROM autonomous_cycles WHERE cycle_id=${unit.cycleId}`
+            stageRecRef.record('verifyReadbackMs', performance.now() - verifyStart)
+
+            const orderOk =
+              ordRow?.status === 'FILLED' &&
+              ordRow.filled_quantity_atoms === unit.closeIntent.quantityAtoms &&
+              ordRow.intent_id === unit.closeIntent.intentId &&
+              ordRow.broker_order_id === unit.closeBrokerOrderId
+            const intentOk = intRow?.state === 'TERMINAL' && intRow.terminal_outcome === 'FILLED'
+            const mutOk = mutRow?.event_type === 'RECOVERY_FOUND' && mutRow.broker_order_id === unit.closeBrokerOrderId
+            const cycleOk = cycleCompleted && cycRow?.state === 'COMPLETED' && cycRow.terminal_at !== null
+            const transfersOk =
+              receipts.length === 1 &&
+              post !== undefined &&
+              rcpRow !== undefined &&
+              verifyTransferIdMatch({
+                capturedJournalTransferIds: post.transferIds,
+                receiptTransferIds: receipts[0]!.transferIds,
+                persistedTransferIds: rcpRow.transfer_ids,
+              })
+            if (cycleOk) closeRecoveryRef.completedCyclesVerified += 1
+            const financialOk = orderOk && intentOk && mutOk && transfersOk
+            const ok = financialOk && cycleOk
+            fillBoundarySamplesRef.push({
+              fillToReceiptMs: acctEnd - fillStart,
+              finalFillToConfirmationMs: cycleOk ? confirmEnd - fillStart : null,
+              measuredStagesMs: {
+                orderAndFillIngest: orderAndFillIngestMs,
+                accountingPrepare: accountingPrepareMs,
+                ledgerPost: ledgerPostMs,
+                receiptPersist: receiptPersistMs,
+                closeRecoveryAndReconcile: closeRecoveryAndReconcileMs,
+                cycleFinish: cycleFinishMs,
+              },
+              transferIdsVerified: transfersOk,
+              invalidClock: acctEnd - fillStart < 0 || cycleFinishMs < 0,
+            })
+            return {
+              ok,
+              verifiedReceipts: rcpRow !== undefined ? 1 : 0,
+              transferIdsVerifiedCount: transfersOk ? 1 : 0,
+              incompleteCycles: cycleOk ? 0 : 1,
+              financialMismatches: financialOk ? 0 : 1,
+            } satisfies ScheduledUnitOutcome
+          })
+
+        let stageRecRef = makeStageRecorder()
+        let fillBoundarySamplesRef: FillBoundarySample[] = []
+        let closeRecoveryRef = {
+          totalControllerPasses: 0,
+          totalReconciliationRefreshes: 0,
+          totalPostMutationWaits: 0,
+          totalScheduledPostMutationDelayMs: 0,
+          completedCyclesVerified: 0,
+        }
         const runPhase = (phase: MatchedWorkloadPhase, units: number) =>
           Effect.gen(function* () {
             const stageRec = makeStageRecorder(),
@@ -2266,8 +2591,12 @@ export const runFillToConfirmationScenario = async (args: ArmArgs, initialUnitIn
               totalScheduledPostMutationDelayMs: 0,
               completedCyclesVerified: 0,
             }
+            stageRecRef = stageRec
+            fillBoundarySamplesRef = fillBoundarySamples
+            closeRecoveryRef = closeRecovery
+            const phaseStartUnitIndex = nextUnitIndex
             const fixtures: PrebuiltFillFixture[] = []
-            for (let u = 0; u < units; u++) fixtures.push(yield* buildUnitFixture(nextUnitIndex + u))
+            for (let u = 0; u < units; u++) fixtures.push(yield* buildUnitFixture(phaseStartUnitIndex + u))
             nextUnitIndex += units
             return yield* runScheduledPhase({
               scenario: args.scenario,
@@ -2278,242 +2607,27 @@ export const runFillToConfirmationScenario = async (args: ArmArgs, initialUnitIn
               counter,
               baseSql,
               stageRec,
-              prepareUnit: (u) => seedUnitInPostgres(fixtures[u]!),
-              executeUnit: (_u, unit: PreparedCloseUnit) =>
+              ...(options?.scheduleClock === undefined ? {} : options.scheduleClock),
+              prepareUnit: (u) =>
                 Effect.gen(function* () {
-                  const fillStart = performance.now()
-                  counter.setOp('order-and-fill-ingest')
-                  const closeFillEv = yield* ingestOrderAndFill(
-                    unit.closeIntent,
-                    unit.closeAlpacaOrder,
-                    {
-                      requestId: `req-c-o-${unit.seq}`,
-                      status: 200,
-                      contentHash: sha256(`co-${unit.seq}`),
-                      observedAt: unit.closeObservedAt,
-                    },
-                    `mw-cf-${unit.seq}`,
-                    unit.closeObservedAt,
-                  )
-                  const orderAndFillIngestMs = performance.now() - fillStart
-                  stageRec.record('orderAndFillIngestMs', orderAndFillIngestMs)
-                  unitPosts = []
-                  const acctStart = performance.now()
-                  counter.setOp('accounting-accountMany')
-                  const receipts = yield* accounting.accountMany([closeFillEv])
-                  const acctEnd = performance.now()
-                  const post = unitPosts.length === 1 ? unitPosts[0]! : undefined
-                  const accountingPrepareMs = post !== undefined ? post.startedPerf - acctStart : null,
-                    ledgerPostMs = post !== undefined ? post.finishedPerf - post.startedPerf : null,
-                    receiptPersistMs = post !== undefined ? acctEnd - post.finishedPerf : null
-                  if (accountingPrepareMs !== null) stageRec.record('accountingPrepareMs', accountingPrepareMs)
-                  if (ledgerPostMs !== null) stageRec.record('ledgerPostMs', ledgerPostMs)
-                  if (receiptPersistMs !== null) stageRec.record('receiptPersistMs', receiptPersistMs)
-
-                  const recStart = performance.now()
-                  counter.setOp('reconciliation-cut')
-                  const initialRec = makeRec(
-                    unit.reconciledAt,
-                    [],
-                    [unit.entryOrder, unit.closeOrder],
-                    unit.sessionDate,
-                  )
-                  yield* insertReconciliationCut(counter.sql, { ...initialRec.report.reconciliation })
-                  yield* counter.sql`UPDATE simulated_execution_clocks SET observed_at=${unit.closeRecoveredAt} WHERE account_id=${accountId}`
-                  const baseBrokerRead: BrokerReadShape = {
-                    ...makeSessionDecisionBrokerRead(unit.sessionCalendar, unit.closeRecoveredAt),
-                    orderByClientId: () =>
-                      Effect.succeed({
-                        value: unit.closeAlpacaOrder,
-                        evidence: {
-                          requestId: `req-c-r-${unit.seq}`,
-                          status: 200,
-                          contentHash: sha256(`cr-${unit.seq}`),
-                          observedAt: unit.closeRecoveredAt,
-                        },
-                      }),
-                  }
-                  const brokerRead: BrokerReadShape = {
-                    ...baseBrokerRead,
-                    projection: {
-                      fresh: baseBrokerRead,
-                      invalidate: Effect.void,
-                      withMutation: (e) => e,
-                      submissionSnapshot: () => Effect.die('unused'),
-                      reconciliationSnapshot: Effect.die('unused'),
-                      healthSnapshot: Effect.succeed({ status: 'ok' } as unknown as ObservedBrokerState),
-                    },
-                  }
-                  const cache = m.cacheMod.makeBrokerStateCache(accountId, generationHash)
-                  yield* cache.record(initialRec)
-                  const program = Result.getOrThrow(
-                    exec.runtimeProgramMod.makeExecutionProgram(executionAuthority, {
-                      brokerStateCache: cache,
-                      verifyBrokerStateVersion: () => Effect.succeed(null),
-                      brokerRead,
-                      brokerMutation: {
-                        submit: () => Effect.die('unexpected submit'),
-                        cancel: () => Effect.die('unexpected cancel'),
-                      },
-                      intentStore,
-                      mutationStore,
-                      writerFence,
-                      riskPolicy,
-                      readFinalExecutionRiskContext: (now) =>
-                        m.recMod.readFinalExecutionRiskContext(counter.sql, accountId, now),
-                      persistedCapitalGrants: {
-                        lockForSubmit: () => Effect.die('unused'),
-                        read: () => Effect.die('unused'),
-                      },
-                      currentUtcInstant: Effect.succeed(unit.closeRecoveredAt),
-                      isCloseOnlyIntent: () => Effect.succeed(true),
-                    }),
-                  )
-                  let currentRec = initialRec,
-                    passes = 0,
-                    refreshes = 0,
-                    waits = 0,
-                    delayMs = 0,
-                    complete = false,
-                    clockMs = Date.parse(unit.closeRecoveredAt)
-                  const refreshRec = Effect.gen(function* () {
-                    refreshes += 1
-                    const r = makeRec(
-                      unit.laterReconciledAt,
-                      [],
-                      [
-                        { ...unit.entryOrder, observedAt: unit.laterReconciledAt },
-                        { ...unit.closeOrder, observedAt: unit.laterReconciledAt },
-                      ],
-                      unit.sessionDate,
-                    )
-                    yield* insertReconciliationCut(counter.sql, { ...r.report.reconciliation })
-                    yield* counter.sql`UPDATE simulated_execution_clocks SET observed_at=${unit.laterReconciledAt} WHERE account_id=${accountId}`
-                    yield* cache.record(r)
-                    currentRec = r
-                    clockMs = Date.parse(unit.laterReconciledAt)
-                    return r
+                  const prepared = yield* seedUnitInPostgres(fixtures[u]!)
+                  const maybePromise = options?.onUnitPrepared?.({
+                    phase,
+                    unitIndex: phaseStartUnitIndex + u,
+                    prepared,
                   })
-                  yield* Effect.scoped(
-                    Effect.gen(function* () {
-                      const cc = yield* TestClock.make()
-                      for (let pass = 0; pass < 4; pass++) {
-                        passes += 1
-                        yield* cc.setTime(clockMs)
-                        counter.setOp('controller-close-recovery')
-                        const outcome = yield* m.boundExec
-                          .executeBoundExecutionCycle(
-                            { ...observeInputBase, executionCycleClosureStore: closureStore },
-                            preparation,
-                            riskPolicy,
-                            unit.boundCycle,
-                            unit.entryDocument,
-                            { read: Effect.succeed(currentRec), refresh: refreshRec.pipe(Effect.orDie) },
-                            { _tag: 'Mutation', executionProgram: program },
-                          )
-                          .pipe(Effect.provideService(Clock.Clock, cc), (e) => withDecisionTestServices(e, brokerRead))
-                        if (outcome._tag === 'Complete') {
-                          complete = true
-                          break
-                        }
-                        if (outcome._tag === 'PostMutationReconciliation') {
-                          waits += 1
-                          delayMs += outcome.delayMs
-                          if (outcome.brokerRefreshRequired !== false) yield* refreshRec
-                          continue
-                        }
-                        break
-                      }
-                    }),
-                  )
-                  const closeRecoveryAndReconcileMs = performance.now() - recStart
-                  stageRec.record('closeRecoveryAndReconcileMs', closeRecoveryAndReconcileMs)
-                  const finishStart = performance.now()
-                  let cycleCompleted = false
-                  if (complete) {
-                    counter.setOp('cycle-finish')
-                    const fx = yield* Effect.exit(
-                      cycleStore.finish(
-                        unit.cycleId,
-                        m.cycleModel.CycleState.Completed,
-                        refreshes > 0 ? unit.laterReconciledAt : unit.completionObservedAt,
-                      ),
-                    )
-                    cycleCompleted = fx._tag === 'Success' && fx.value.cycle.state === m.cycleModel.CycleState.Completed
-                  }
-                  const confirmEnd = performance.now(),
-                    cycleFinishMs = confirmEnd - finishStart
-                  stageRec.record('cycleFinishMs', cycleFinishMs)
-                  closeRecovery.totalControllerPasses += passes
-                  closeRecovery.totalReconciliationRefreshes += refreshes
-                  closeRecovery.totalPostMutationWaits += waits
-                  closeRecovery.totalScheduledPostMutationDelayMs += delayMs
-
-                  const verifyStart = performance.now()
-                  const [ordRow] = yield* baseSql<{
-                    readonly status: string
-                    readonly filled_quantity_atoms: string
-                    readonly intent_id: string | null
-                    readonly broker_order_id: string
-                  }>`SELECT status, filled_quantity_atoms::text, intent_id, broker_order_id FROM orders WHERE broker_order_id=${unit.closeBrokerOrderId} LIMIT 1`
-                  const [intRow] = yield* baseSql<{
-                    readonly state: string
-                    readonly terminal_outcome: string | null
-                  }>`SELECT state, terminal_outcome FROM intents WHERE intent_id=${unit.closeIntent.intentId}`
-                  const [mutRow] = yield* baseSql<{
-                    readonly event_type: string
-                    readonly broker_order_id: string | null
-                  }>`SELECT event_type, broker_order_id FROM mutation_events WHERE intent_id=${unit.closeIntent.intentId} AND operation='SUBMIT' ORDER BY sequence DESC LIMIT 1`
-                  const [rcpRow] = yield* baseSql<{
-                    readonly transfer_ids: readonly string[]
-                  }>`SELECT transfer_ids::text[] AS transfer_ids FROM accounting_receipts WHERE receipt_id=${receipts[0]?.receiptId ?? ''}`
-                  const [cycRow] = yield* baseSql<{
-                    readonly state: string
-                    readonly terminal_at: string | null
-                  }>`SELECT state, terminal_at::text FROM autonomous_cycles WHERE cycle_id=${unit.cycleId}`
-                  stageRec.record('verifyReadbackMs', performance.now() - verifyStart)
-
-                  const orderOk =
-                    ordRow?.status === 'FILLED' &&
-                    ordRow.filled_quantity_atoms === unit.closeIntent.quantityAtoms &&
-                    ordRow.intent_id === unit.closeIntent.intentId &&
-                    ordRow.broker_order_id === unit.closeBrokerOrderId
-                  const intentOk = intRow?.state === 'TERMINAL' && intRow.terminal_outcome === 'FILLED'
-                  const mutOk =
-                    mutRow?.event_type === 'RECOVERY_FOUND' && mutRow.broker_order_id === unit.closeBrokerOrderId
-                  const cycleOk = cycleCompleted && cycRow?.state === 'COMPLETED' && cycRow.terminal_at !== null
-                  const transfersOk =
-                    receipts.length === 1 &&
-                    post !== undefined &&
-                    rcpRow !== undefined &&
-                    verifyTransferIdMatch({
-                      capturedJournalTransferIds: post.transferIds,
-                      receiptTransferIds: receipts[0]!.transferIds,
-                      persistedTransferIds: rcpRow.transfer_ids,
-                    })
-                  if (cycleOk) closeRecovery.completedCyclesVerified += 1
-                  const ok = orderOk && intentOk && mutOk && cycleOk && transfersOk
-                  fillBoundarySamples.push({
-                    fillToReceiptMs: acctEnd - fillStart,
-                    finalFillToConfirmationMs: cycleOk ? confirmEnd - fillStart : null,
-                    measuredStagesMs: {
-                      orderAndFillIngest: orderAndFillIngestMs,
-                      accountingPrepare: accountingPrepareMs,
-                      ledgerPost: ledgerPostMs,
-                      receiptPersist: receiptPersistMs,
-                      closeRecoveryAndReconcile: closeRecoveryAndReconcileMs,
-                      cycleFinish: cycleFinishMs,
-                    },
-                    transferIdsVerified: transfersOk,
-                    invalidClock: acctEnd - fillStart < 0 || cycleFinishMs < 0,
-                  })
-                  return {
-                    ok,
-                    verifiedReceipts: rcpRow !== undefined ? 1 : 0,
-                    transferIdsVerifiedCount: transfersOk ? 1 : 0,
-                    financialMismatches: ok ? 0 : 1,
-                  }
+                  if (maybePromise !== undefined) yield* Effect.promise(() => maybePromise)
+                  return prepared
                 }),
+              releasePreparedUnit: (_u, unit: PreparedCloseUnit) =>
+                settleCloseUnit(unit, { recordMetrics: false }).pipe(Effect.asVoid),
+              ...(options?.onBeforeWalStart === undefined
+                ? {}
+                : {
+                    onBeforeWalStart: (u: number, prepared: PreparedCloseUnit) =>
+                      options.onBeforeWalStart?.({ phase, unitIndex: phaseStartUnitIndex + u, prepared }),
+                  }),
+              executeUnit: (_u, unit: PreparedCloseUnit) => settleCloseUnit(unit, { recordMetrics: true }),
               finalize: (report): MatchedArmPhaseReport => ({
                 ...report,
                 fillBoundaries: summarizeFillBoundaries(fillBoundarySamples, units, args.tailFloor),
