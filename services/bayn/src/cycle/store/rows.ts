@@ -107,6 +107,17 @@ const StoredDecisionDocumentRowsSchema = Schema.Array(
     execution_generation_is_superseded: Schema.NullOr(Schema.Boolean),
   }),
 )
+const StoredCompletionDecisionVerificationRowsSchema = Schema.Array(
+  Schema.Struct({
+    decision_hash: Schema.NullOr(Sha256Schema),
+    has_metadata: Schema.Boolean,
+    meta_schema_version: Schema.NullOr(Schema.String),
+    meta_mode: Schema.NullOr(Schema.String),
+    meta_target_plan_status: Schema.NullOr(Schema.String),
+    meta_has_risk_block: Schema.NullOr(Schema.Boolean),
+    execution_completion_evidence_matches: Schema.NullOr(Schema.Boolean),
+  }),
+)
 
 export const decodeCycleId = Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)
 
@@ -146,6 +157,11 @@ export const decodeDecisionEvidenceMismatch = Schema.decodeUnknownEffect(
 
 export const decodeStoredDecisionDocumentRows = Schema.decodeUnknownEffect(
   StoredDecisionDocumentRowsSchema,
+  strictParseOptions,
+)
+
+export const decodeStoredCompletionDecisionVerificationRows = Schema.decodeUnknownEffect(
+  StoredCompletionDecisionVerificationRowsSchema,
   strictParseOptions,
 )
 
