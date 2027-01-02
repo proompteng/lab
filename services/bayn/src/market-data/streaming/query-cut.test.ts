@@ -4,16 +4,32 @@ import { createRequire } from 'node:module'
 import { Result } from 'effect'
 
 import { canonicalCollectionHashesV1Result, canonicalHashV1Result, sha256 } from '../../hash'
+import { withProviderSessions } from '../../testing/market-calendar-fixture'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
-import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
+import { decodeRollingMarketFeature } from '../features/contract'
+import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
+import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
+import { decodeTechnicalMarketFeature } from '../features/technical-contract'
+import {
+  IntradayCandidateEvidencePolicy,
+  IntradaySnapshotPurpose,
+  type IntradayBar,
+  type IntradaySnapshotQuery,
+} from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
+import { KafkaBootstrapTimestampPolicy } from './bootstrap'
 import * as streamingInputs from './inputs'
 import { selectStreamingInputs } from './inputs'
 import type { KafkaProjectionCut } from './kafka'
-import { createLiveStreamingProjection, incorporateMarketRecord } from './projection'
+import {
+  createLiveStreamingProjection,
+  emptyStreamingProjection,
+  incorporateMarketRecord,
+  incorporateRecordedMarketValue,
+} from './projection'
 import { compactStreamingProjection } from './query-cut'
 import { reproduceStreamingSnapshot } from './replay'
-import { constructStreamingSnapshot, isOwnedMarketSnapshot } from './snapshot'
+import { constructStreamingSnapshot, isOwnedMarketSnapshot, preselectedStreamingInputsKey } from './snapshot'
 import { taSignalAvroSchema, taSignalSchemaId, taSignalsTopic, taSignalWireMagicByte } from './ta-signal'
 import { emptyWebullProjection } from './webull-projection'
 
@@ -399,10 +415,7 @@ test('constructStreamingSnapshot reuses worker-selected inputs across structured
     )
 
     // Existing-key value mutation in minimumQuoteObservationMs (same Map.size) must invalidate preselected cut.
-    const floorMutated = structuredClone(compact)
-    const floors = new Map(floorMutated.minimumQuoteObservationMs)
-    const targetSymbol = [...floors.keys()][0] ?? 'AAPL'
-    floors.set(targetSymbol, Date.parse(fixture.query.observedAt) + 1)
+    const targetSymbol = [...compact.minimumQuoteObservationMs.keys()][0] ?? 'AAPL'
     const withFloorBase = Result.getOrThrow(
       compactStreamingProjection(
         {
@@ -424,6 +437,95 @@ test('constructStreamingSnapshot reuses worker-selected inputs across structured
       Result.isFailure(constructStreamingSnapshot({ ...fixture.cut, projection: sameSizeFloorUpdate }, fixture.query)),
     ).toBe(true)
     expect(spy).toHaveBeenCalledTimes(1)
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+test('preselected cut fails closed on wrapper replacement and in-place metadata mutation while keeping IPC slim', () => {
+  const fixture = streamingFixture()
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const { candidateSymbols: _candidates, candidateEvidencePolicy: _policy, ...requiredQuery } = fixture.query
+  const spy = spyOn(streamingInputs, 'selectStreamingInputs')
+  try {
+    const compact = Result.getOrThrow(compactStreamingProjection(fixture.cut, requiredQuery))
+    expect(compact.webull.recentRecordHashes.size).toBe(0)
+    expect(compact.duplicateRecordHashes.size).toBe(0)
+    const preselected = Reflect.get(compact, preselectedStreamingInputsKey) as {
+      readonly stateIdentity: Record<string, unknown>
+    }
+    expect(preselected.stateIdentity['controlStateDigest']).toBe('')
+    expect('rejections' in preselected.stateIdentity).toBe(false)
+    expect('technicalRejections' in preselected.stateIdentity).toBe(false)
+    expect('minimumQuoteObservationMs' in preselected.stateIdentity).toBe(false)
+
+    // Unmutated structuredClone still hits the preselected cache cleanly.
+    spy.mockClear()
+    const clean = Result.getOrThrow(
+      constructStreamingSnapshot({ ...fixture.cut, projection: structuredClone(compact) }, requiredQuery),
+    )
+    expect(spy).toHaveBeenCalledTimes(0)
+    expect(isOwnedMarketSnapshot(clean)).toBe(true)
+
+    // 1. Wrapper replacement with unchanged entry.value fails closed (not-ready).
+    const wrapped = structuredClone(compact)
+    const origFeature = wrapped.features.get('AAPL')?.[0]
+    if (origFeature === undefined) throw new Error('Expected AAPL rolling feature')
+    const replacementFeature = { ...origFeature, availableAtMs: observedAtMs + 1 }
+    expect(replacementFeature.value).toBe(origFeature.value)
+    const replacedFeatures = new Map(wrapped.features)
+    replacedFeatures.set('AAPL', [replacementFeature])
+    spy.mockClear()
+    const replacedRes = constructStreamingSnapshot(
+      { ...fixture.cut, projection: { ...wrapped, features: replacedFeatures } },
+      requiredQuery,
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(Result.isFailure(replacedRes)).toBe(true)
+    if (Result.isFailure(replacedRes)) expect(replacedRes.failure.reason).toBe('not-ready')
+
+    // 2. In-place metadata mutation (same wrapper object reference, same value) also fails closed (not-ready).
+    const inPlace = structuredClone(compact)
+    const inPlaceFeature = inPlace.features.get('AAPL')?.[0]
+    if (inPlaceFeature === undefined) throw new Error('Expected AAPL rolling feature')
+    ;(inPlaceFeature as { availableAtMs: number }).availableAtMs = observedAtMs + 1
+    spy.mockClear()
+    const inPlaceRes = constructStreamingSnapshot({ ...fixture.cut, projection: inPlace }, requiredQuery)
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(Result.isFailure(inPlaceRes)).toBe(true)
+    if (Result.isFailure(inPlaceRes)) expect(inPlaceRes.failure.reason).toBe('not-ready')
+
+    // 3. Bar entry wrapper replacement with unchanged entry.value fails closed.
+    const barWrapped = structuredClone(compact)
+    const origBars = barWrapped.bars.get('AAPL')
+    if (origBars === undefined || origBars[0] === undefined) throw new Error('Expected AAPL bar')
+    const shiftedBar = { ...origBars[0], availableAtMs: observedAtMs + 1 }
+    expect(shiftedBar.value).toBe(origBars[0].value)
+    const replacedBars = new Map(barWrapped.bars)
+    replacedBars.set('AAPL', [shiftedBar, ...origBars.slice(1)])
+    spy.mockClear()
+    const barRes = constructStreamingSnapshot(
+      { ...fixture.cut, projection: { ...barWrapped, bars: replacedBars } },
+      requiredQuery,
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(Result.isFailure(barRes)).toBe(true)
+
+    // 4. Compaction retains only the metadata-matching feature wrapper when a stale duplicate shares entry.value.
+    const rawFeature = fixture.cut.projection.features.get('AAPL')?.[0]
+    if (rawFeature === undefined) throw new Error('Expected fixture AAPL feature')
+    const staleDuplicate = { ...rawFeature, availableAtMs: observedAtMs + 1 }
+    expect(staleDuplicate.value).toBe(rawFeature.value)
+    const dupFeatures = new Map(fixture.cut.projection.features)
+    dupFeatures.set('AAPL', [staleDuplicate, rawFeature])
+    const compactedDup = Result.getOrThrow(
+      compactStreamingProjection(
+        { ...fixture.cut, projection: { ...fixture.cut.projection, features: dupFeatures } },
+        requiredQuery,
+      ),
+    )
+    expect(compactedDup.features.get('AAPL')).toHaveLength(1)
+    expect(compactedDup.features.get('AAPL')?.[0]?.availableAtMs).toBeLessThanOrEqual(observedAtMs)
   } finally {
     spy.mockRestore()
   }
@@ -636,6 +738,264 @@ test('post-compaction TA conflict via incorporateMarketRecord and Webull discard
     )
     expect(spy).toHaveBeenCalledTimes(1)
     expect(discardedSnap.manifest.streaming.webull?.bars).toEqual([])
+
+    // 3. Wrapper replacement with unchanged entry.value on TA signal invalidates cache and drops TA signal.
+    const taWrapped = structuredClone(compact)
+    const taWindows = taWrapped.taSignals.symbols.get('AAPL')
+    if (taWindows === undefined || taWindows.pt1s[0] === undefined) throw new Error('Expected AAPL PT1S TA signal')
+    const shiftedTa = { ...taWindows.pt1s[0], availableAtMs: observedAtMs + 1 }
+    expect(shiftedTa.value).toBe(taWindows.pt1s[0].value)
+    const nextTaSymbols = new Map(taWrapped.taSignals.symbols)
+    nextTaSymbols.set('AAPL', { ...taWindows, pt1s: [shiftedTa] })
+    spy.mockClear()
+    const taShiftedSnap = Result.getOrThrow(
+      constructStreamingSnapshot(
+        { ...cut, projection: { ...taWrapped, taSignals: { ...taWrapped.taSignals, symbols: nextTaSymbols } } },
+        fixture.query,
+      ),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(taShiftedSnap.manifest.streaming.taSignals?.records).toEqual([])
+
+    // 4. In-place metadata mutation on TA signal also invalidates cache and drops TA signal.
+    const taInPlace = structuredClone(compact)
+    const taEntry = taInPlace.taSignals.symbols.get('AAPL')?.pt1s[0]
+    if (taEntry === undefined) throw new Error('Expected AAPL PT1S TA signal')
+    ;(taEntry as { availableAtMs: number }).availableAtMs = observedAtMs + 1
+    spy.mockClear()
+    const taInPlaceSnap = Result.getOrThrow(
+      constructStreamingSnapshot({ ...cut, projection: taInPlace }, fixture.query),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(taInPlaceSnap.manifest.streaming.taSignals?.records).toEqual([])
+
+    // 5. Wrapper replacement with unchanged entry.value on Webull bar invalidates cache and marks unavailable.
+    const wbWrapped = structuredClone(compact)
+    const wbBars = wbWrapped.webull.bars.get('AAPL')
+    if (wbBars === undefined || wbBars[0] === undefined) throw new Error('Expected AAPL Webull bar')
+    const shiftedWb = { ...wbBars[0], delivery: { ...wbBars[0].delivery, availableAtMs: observedAtMs + 1 } }
+    expect(shiftedWb.value).toBe(wbBars[0].value)
+    const nextWbBars = new Map(wbWrapped.webull.bars)
+    nextWbBars.set('AAPL', [shiftedWb])
+    spy.mockClear()
+    const wbShiftedSnap = Result.getOrThrow(
+      constructStreamingSnapshot(
+        { ...cut, projection: { ...wbWrapped, webull: { ...wbWrapped.webull, bars: nextWbBars } } },
+        fixture.query,
+      ),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(wbShiftedSnap.manifest.streaming.webull?.bars).toEqual([])
+    expect(wbShiftedSnap.manifest.streaming.webull?.unavailableSymbols).toContain('AAPL')
+
+    // 6. In-place metadata mutation on Webull bar delivery also invalidates cache and marks unavailable.
+    const wbInPlace = structuredClone(compact)
+    const wbEntry = wbInPlace.webull.bars.get('AAPL')?.[0]
+    if (wbEntry === undefined) throw new Error('Expected AAPL Webull bar')
+    ;(wbEntry.delivery as { availableAtMs: number }).availableAtMs = observedAtMs + 1
+    spy.mockClear()
+    const wbInPlaceSnap = Result.getOrThrow(
+      constructStreamingSnapshot({ ...cut, projection: wbInPlace }, fixture.query),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(wbInPlaceSnap.manifest.streaming.webull?.bars).toEqual([])
+    expect(wbInPlaceSnap.manifest.streaming.webull?.unavailableSymbols).toContain('AAPL')
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+test('technical feature wrapper replacement and in-place metadata mutation invalidate preselected cut', () => {
+  const feature = Result.getOrThrow(
+    decodeTechnicalMarketFeature({ ...technicalFixture, computedAtMs: technicalFixture.material.windowEndMs + 1000 }),
+  )
+  const end = feature.material.windowEndMs
+  const start = end - 30 * 60_000
+  const observed = end + 3000
+  const techTopic = 'torghut.technical-features.v1'
+  const universe = {
+    universeId: feature.material.universeId,
+    universeSymbolHash: feature.material.universeSymbolHash,
+    symbols: ['AAPL'],
+    topics: {
+      bars: 'torghut.bars.1m.v1',
+      quotes: 'torghut.quotes.v1',
+      trades: 'torghut.trades.v1',
+      features: 'torghut.market-features.v1',
+      technicalFeatures: techTopic,
+    },
+  }
+  const bars: IntradayBar[] = feature.material.inputs.slice(-30).map((input) => ({
+    provider: 'alpaca',
+    feed: 'iex',
+    delayClass: 'real_time_exchange_only',
+    marketSession: 'regular',
+    universeId: universe.universeId,
+    universeSymbolHash: universe.universeSymbolHash,
+    symbol: 'AAPL',
+    channel: 'bars',
+    final: true,
+    schemaVersion: 1,
+    eventAt: new Date(Number(BigInt(input.eventTimeNanos) / 1_000_000n)).toISOString(),
+    ingestedAt: new Date(Number(BigInt(input.ingestionTimeNanos) / 1_000_000n)).toISOString(),
+    sourceTopic: input.sourceTopic,
+    sourcePartition: input.sourcePartition,
+    sourceOffset: input.sourceOffset,
+    open: 100,
+    high: 101,
+    low: 99,
+    close: 100,
+    volume: 2,
+    vwap: 99.5,
+    tradeCount: '2',
+  }))
+  const rollingMaterial = {
+    ...rollingFixture.material,
+    windowStartMs: start,
+    windowEndMs: end,
+    inputs: feature.material.inputs.slice(-30),
+    values: {
+      referencePriceMicros: '100000000',
+      rangeHighPriceMicros: '101000000',
+      rangeLowPriceMicros: '99000000',
+      lastClosePriceMicros: '100000000',
+      totalVolumeMicros: '60000000',
+    },
+  }
+  const rolling = Result.getOrThrow(
+    decodeRollingMarketFeature({
+      ...rollingFixture,
+      material: rollingMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(rollingMaterial)),
+      computedAtMs: end + 1000,
+    }),
+  )
+  const calendar = withProviderSessions({
+    schemaVersion: 'bayn.alpaca-market-calendar-observation.v2' as const,
+    source: 'alpaca-v2-calendar' as const,
+    requestedRange: { start: '2026-09-11', end: '2026-09-11' },
+    timeZone: 'UTC' as const,
+    sessions: [{ date: '2026-09-11', openAt: '2026-09-11T13:30:00.000Z', closeAt: '2026-09-11T20:00:00.000Z' }],
+  })
+  const query: IntradaySnapshotQuery = {
+    sessionDate: '2026-09-11',
+    calendar: { ...calendar, normalizedResponseHash: Result.getOrThrow(canonicalHashV1Result(calendar)) },
+    rangeStartAt: new Date(start).toISOString(),
+    rangeEndAt: new Date(end).toISOString(),
+    observedAt: new Date(observed).toISOString(),
+    universeId: universe.universeId,
+    universeSymbolHash: universe.universeSymbolHash,
+    universe: universe.symbols,
+    symbols: universe.symbols,
+    feed: 'iex',
+    delayClass: 'real_time_exchange_only',
+    sourceTopics: { bars: universe.topics.bars, quotes: universe.topics.quotes, trades: universe.topics.trades },
+    maximumQuoteAgeMs: 2000,
+    minimumWatermarkLagMs: 2000,
+  }
+  let state = emptyStreamingProjection('technical-compact-test', techTopic)
+  for (const bar of bars) state = incorporateRecordedMarketValue(state, bar, universe, end + 2000)
+  for (const channel of ['quotes', 'trades'] as const) {
+    state = incorporateMarketRecord(
+      state,
+      {
+        topic: universe.topics[channel],
+        partition: 0,
+        offset: '0',
+        value: JSON.stringify({
+          provider: 'alpaca',
+          feed: 'iex',
+          delayClass: 'real_time_exchange_only',
+          marketSession: 'regular',
+          channel,
+          symbol: 'AAPL',
+          eventTs: new Date(end + 2000).toISOString(),
+          ingestTs: new Date(end + 2000).toISOString(),
+          version: 2,
+          payload: {
+            t: new Date(end + 2000).toISOString(),
+            ...(channel === 'quotes' ? { bp: 100, ap: 100.01, bs: 100, as: 100 } : { p: 100, s: 100 }),
+          },
+        }),
+      },
+      universe,
+      end + 2000,
+    )
+  }
+  state = incorporateMarketRecord(
+    state,
+    { topic: universe.topics.features, partition: 0, offset: '0', value: JSON.stringify(rolling) },
+    universe,
+    end + 2000,
+  )
+  state = incorporateMarketRecord(
+    state,
+    { topic: techTopic, partition: 0, offset: '0', timestampMs: feature.computedAtMs, value: JSON.stringify(feature) },
+    universe,
+    end + 2000,
+  )
+  const positions = Object.values(universe.topics)
+    .sort()
+    .map((topic) => ({
+      topic,
+      partition: 0,
+      offset: String(BigInt(state.offsets.get(`${topic}:0`) ?? '-1') + 1n),
+    }))
+  const cut: KafkaProjectionCut = {
+    projection: state,
+    positions,
+    bootstrap: {
+      schemaVersion: 'bayn.kafka-bootstrap.v1',
+      epoch: state.epoch,
+      observedAtMs: end + 1000,
+      lowerTimestampMs: start - 5000,
+      timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+      partitions: positions.map((position) => ({
+        topic: position.topic,
+        partition: position.partition,
+        logStartOffset: '0',
+        startOffset: '0',
+        endOffset: position.offset,
+      })),
+    },
+  }
+  const compact = Result.getOrThrow(compactStreamingProjection(cut, query))
+  expect(compact.technicalFeatures.get('AAPL')).toHaveLength(1)
+
+  const spy = spyOn(streamingInputs, 'selectStreamingInputs')
+  try {
+    // Unmutated clone hits cache and keeps AAPL technical feature.
+    const clean = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: structuredClone(compact) }, query))
+    expect(spy).toHaveBeenCalledTimes(0)
+    expect(clean.manifest.streaming.technical?.features).toHaveLength(1)
+    expect(clean.manifest.streaming.technical?.unavailableSymbols).toEqual([])
+
+    // Wrapper replacement with unchanged entry.value invalidates cache and marks AAPL unavailable.
+    const wrapped = structuredClone(compact)
+    const origTech = wrapped.technicalFeatures.get('AAPL')?.[0]
+    if (origTech === undefined) throw new Error('Expected AAPL technical feature')
+    const shiftedTech = { ...origTech, availableAtMs: observed + 1 }
+    expect(shiftedTech.value).toBe(origTech.value)
+    const nextTech = new Map(wrapped.technicalFeatures)
+    nextTech.set('AAPL', [shiftedTech])
+    spy.mockClear()
+    const afterWrap = Result.getOrThrow(
+      constructStreamingSnapshot({ ...cut, projection: { ...wrapped, technicalFeatures: nextTech } }, query),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(afterWrap.manifest.streaming.technical?.features).toEqual([])
+    expect(afterWrap.manifest.streaming.technical?.unavailableSymbols).toEqual(['AAPL'])
+
+    // In-place metadata mutation on the retained wrapper also invalidates cache and marks AAPL unavailable.
+    const inPlace = structuredClone(compact)
+    const techEntry = inPlace.technicalFeatures.get('AAPL')?.[0]
+    if (techEntry === undefined) throw new Error('Expected AAPL technical feature')
+    ;(techEntry as { availableAtMs: number }).availableAtMs = observed + 1
+    spy.mockClear()
+    const afterInPlace = Result.getOrThrow(constructStreamingSnapshot({ ...cut, projection: inPlace }, query))
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(afterInPlace.manifest.streaming.technical?.features).toEqual([])
+    expect(afterInPlace.manifest.streaming.technical?.unavailableSymbols).toEqual(['AAPL'])
   } finally {
     spy.mockRestore()
   }

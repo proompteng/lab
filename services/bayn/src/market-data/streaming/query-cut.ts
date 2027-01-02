@@ -10,7 +10,12 @@ import {
   type ObservedMarketValue,
   type StreamingProjection,
 } from './projection'
-import { attachPreselectedStreamingCut, prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
+import {
+  attachPreselectedStreamingCut,
+  observedFeatureMatchesReceipt,
+  prepareStreamingSnapshotCut,
+  type StreamingFeatureReceipt,
+} from './snapshot'
 import {
   emptyTaSignalsProjection,
   type ObservedTaSignal,
@@ -68,7 +73,11 @@ const compactTaSignals = (
   const keep = (entry: ObservedTaSignal) => {
     const record = selected.get(entry.sequence)
     return (
-      record?.partition === entry.partition && record.offset === entry.offset && record.symbol === entry.value.symbol
+      record?.partition === entry.partition &&
+      record.offset === entry.offset &&
+      record.symbol === entry.value.symbol &&
+      record.availableAtMs === entry.availableAtMs &&
+      record.value === entry.rawValue
     )
   }
   const symbols = new Map<string, SymbolTaSignalWindows>()
@@ -89,10 +98,11 @@ const selectedFeatures = <A>(
   receipts: readonly StreamingFeatureReceipt<A>[],
 ): ReadonlyMap<string, readonly ObservedFeature<A>[]> => {
   if (receipts.length === 0) return new Map()
-  const values = new Set(receipts.map((receipt) => receipt.value))
   return new Map(
     [...histories].flatMap(([symbol, history]) => {
-      const selected = history.filter((entry) => values.has(entry.value))
+      const selected = history.filter((entry) =>
+        receipts.some((receipt) => observedFeatureMatchesReceipt(entry, receipt)),
+      )
       return selected.length === 0 ? [] : [[symbol, selected] as const]
     }),
   )
