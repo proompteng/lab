@@ -46,8 +46,8 @@ import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-r
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 
+import { resolveExitControlsForExitPlanSource } from './setups/incumbent'
 import {
-  exitAdviceStillApplies,
   JevExitAdviceEvidenceSchema,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
   verifyJevExitAdviceTrigger,
@@ -696,11 +696,12 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const phase = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, evidence.sessionDate)
         const mandatoryAt = Math.min(Date.parse(exitAt), phase ?? Infinity)
         const price = short ? ask : bid
+        const exitControls = resolveExitControlsForExitPlanSource(entryPlan.levels.source)
         if (
           !validXenonPlanHoldForSession(protocol, entryPlan, calendar, evidence.sessionDate) ||
           mandatoryAt - Date.parse(advice.factsObservedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
           now >= mandatoryAt ||
-          !exitAdviceStillApplies(facts, quote) ||
+          !exitControls.management.stillApplies(facts, quote) ||
           jevProtectiveStopCrossed(price, entryPlan.levels, portfolio) ||
           (yield* jevProfitTargetCrossed(portfolio, price, position.symbol))
         )
@@ -715,6 +716,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           decisionDelaySeconds: protocol.decisionDelaySeconds,
           inferenceValidityMs,
           advice: trigger.advice,
+          exitRule: exitControls.exit,
         })
         const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
         const inferenceDeadlineMs = Date.parse(advice.factsObservedAt) + inferenceValidityMs

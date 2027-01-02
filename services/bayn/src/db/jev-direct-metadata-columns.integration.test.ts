@@ -42,6 +42,7 @@ import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { makeJevStrategyRuntime } from '../strategy'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
+  migratePostgresSchemaWhere,
   resetAndMigratePostgresSchema,
   resetAndMigratePostgresSchemaWhere,
 } from '../testing/postgres-schema.test-support'
@@ -528,7 +529,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
         for (const rows of before) expect(rows.length).toBeGreaterThan(0)
         const decision = sql`SELECT xmin::text, decision_hash, document::text FROM autonomous_cycle_shadow_decisions`
         const originalDecision = yield* decision
-        yield* postgresMigrations
+        yield* migratePostgresSchemaWhere((id) => id <= 295)
         expect(yield* originals).toEqual(before)
         expect(yield* decision).toEqual(originalDecision)
         for (const table of BASE_TABLES) {
@@ -541,6 +542,78 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
               cycle_decision_document(document)::text = ${sql.json(sharedBundle.doc)}::jsonb::text AS exact
             FROM autonomous_cycle_shadow_decisions`,
         ).toEqual([{ observation_hash: null, batch_id: null, batch: sharedBundle.batch.plan.batchId, exact: true }])
+      }),
+    )
+  }, 60_000)
+
+  test('0295 upgrade through latest migrations rejects synthetic PAPER at 0299 and preserves payloads under clear OBSERVE', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 290)
+        yield* recordDecision(sql)
+        const originals = Effect.forEach(
+          BASE_TABLES,
+          (table) => sql`SELECT xmin::text, payload::text FROM ${sql(table)} ORDER BY payload::text`,
+        )
+        const before = yield* originals
+        const decision = sql`SELECT xmin::text, decision_hash, document::text FROM autonomous_cycle_shadow_decisions`
+        const originalDecision = yield* decision
+
+        yield* migratePostgresSchemaWhere((id) => id <= 296)
+        const rejected = yield* Effect.result(postgresMigrations)
+        expect(Result.isFailure(rejected)).toBe(true)
+        if (Result.isFailure(rejected)) {
+          expect(readSqlState(rejected.failure)).toBe('55000')
+        }
+
+        const observeGenerationHash = 'c'.repeat(64)
+        const previousGenerationHash = sharedBundle.doc.bindings.authorityGenerationHash
+        const [nextVersionRow] = yield* sql<{ readonly next_version: string }>`
+          SELECT (greatest(
+            COALESCE((SELECT max(authority_version) FROM authority_generations), 0),
+            COALESCE((SELECT version FROM authority_state WHERE singleton), 0)
+          ) + 1)::text AS next_version
+        `
+        const nextVersion = Number(nextVersionRow!.next_version)
+        const observeAt = utcInstantFromEpochMillis(Date.parse(sharedBundle.doc.createdAt) + 1_000)
+        yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,previous_generation_hash,maximum,authority_version,activated_at)
+          VALUES (${observeGenerationHash},'bayn.authority-generation-history.v1',${previousGenerationHash},'OBSERVE',${nextVersion},${observeAt}::timestamptz)`
+        yield* sql`ALTER TABLE authority_state DISABLE TRIGGER USER`
+        yield* sql`UPDATE authority_state
+          SET generation_hash = ${observeGenerationHash},
+              maximum = 'OBSERVE',
+              effective = 'OBSERVE',
+              kill_state = 'CLEAR',
+              reason = NULL,
+              version = ${nextVersion},
+              updated_at = ${observeAt}::timestamptz
+          WHERE singleton`
+        yield* sql`ALTER TABLE authority_state ENABLE TRIGGER USER`
+
+        yield* postgresMigrations
+        expect(yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id = 299`).toEqual([
+          { migration_id: 299, name: 'v60_protocol_observe_settlement' },
+        ])
+        expect(yield* originals).toEqual(before)
+        expect(yield* decision).toEqual(originalDecision)
+        for (const table of BASE_TABLES) {
+          expect(
+            yield* sql`SELECT bool_and(inserted_xid IS NULL AND payload_sha256 IS NULL) AS unknown FROM ${sql(table)}`,
+          ).toEqual([{ unknown: true }])
+        }
+        expect(
+          yield* sql`SELECT cycle_decision_document(document)::text = ${sql.json(sharedBundle.doc)}::jsonb::text AS exact
+            FROM autonomous_cycle_shadow_decisions`,
+        ).toEqual([{ exact: true }])
+        const { doc, batch } = sharedBundle
+        const [checked] = yield* sql`WITH original AS (SELECT ${sql.json(doc)}::jsonb AS body)
+          SELECT decision_batch_matches(body) AS valid,
+            decision_batch_matches(jsonb_set(body,'{createdAt}',to_jsonb(${batch.plan.expiresAt}::text))) AS expired,
+            decision_batch_matches(jsonb_set(body,'{bindings,accountId}','"other"')) AS wrong_account,
+            decision_batch_matches(jsonb_set(body,'{bindings,authorityGenerationHash}','"other"')) AS wrong_generation
+          FROM original`
+        expect(checked).toEqual({ valid: true, expired: false, wrong_account: false, wrong_generation: false })
       }),
     )
   }, 60_000)
@@ -626,7 +699,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
         yield* seedAuthorityAndCycle(sql, sharedBundle)
         yield* insertAllSixV60Tables(sql, sharedBundle)
         yield* sql`ALTER TABLE jev_batch_plans ADD CONSTRAINT newer_schema CHECK(payload->>'schemaVersion' = 'future') NOT VALID`
-        yield* postgresMigrations
+        yield* migratePostgresSchemaWhere((id) => id <= 295)
         const { doc, batch } = sharedBundle
         const [checked] = yield* sql`WITH original AS (SELECT ${sql.json(doc)}::jsonb AS body)
         SELECT decision_batch_matches(body) AS valid,

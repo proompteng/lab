@@ -11,6 +11,7 @@ import type { IntradayMomentumTargetPortfolio } from '../strategy/intraday-momen
 import type { IntradayMomentumProtocol } from '../strategy/intraday-momentum/protocol'
 import type { makeJevObservation } from '../jev/observation'
 import type { JevPurpose } from '../jev/portfolio'
+import type { CompiledSessionSchedule } from '../jev/setups/types'
 import type { makeOwnedIntradayAlphaObservation } from '../strategy/intraday-alpha/observation'
 import type { IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import type { RepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
@@ -74,6 +75,7 @@ export interface XenonWindowRead {
   readonly session: MarketCalendarSession
   readonly protocol: JevProtocol
   readonly rangeEndAt: string
+  readonly setupSchedule?: CompiledSessionSchedule
 }
 
 export interface XenonWindowFill {

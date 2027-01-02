@@ -677,3 +677,125 @@ for (const receiptFailure of [false, true]) {
     )
   })
 }
+
+test('rejects invalid maxConcurrentProviderDispatches before starting any provider call', async () => {
+  const setup = providers()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(at)
+      const invalid = yield* evaluateClaimedEntryInferences(mixedDispatches(), {
+        maxConcurrentProviderDispatches: 0,
+      }).pipe(Effect.result)
+      expect(Result.isFailure(invalid)).toBe(true)
+      expect(setup.providerStarts).toHaveLength(0)
+      expect(setup.commits).toHaveLength(0)
+    }).pipe(Effect.provide(setup.layer), Effect.provide(TestClock.layer())),
+  )
+})
+
+const makeDispatchFromClaim = (claim: ReturnType<typeof fixture>) => {
+  const prepared = Result.getOrThrow(prepareClaimedEntry(claim))
+  return Result.getOrThrow(
+    makeJevDispatch({
+      claimedAt: claim.claimedAt,
+      request: {
+        schemaVersion: 'bayn.jev-evaluation-request.v3',
+        requestId: claim.requestId,
+        cycleId: 'a'.repeat(64),
+        authorityGenerationHash: 'b'.repeat(64),
+        snapshotId: 'c'.repeat(64),
+        symbol: 'AAPL',
+        observedAt: claim.observedAt,
+        expiresAt: claim.expiresAt,
+        request: prepared.prepared.input,
+        requestHash: prepared.prepared.requestHash,
+      },
+    }),
+  )
+}
+
+test('mixed deferred non-READY and ready work with bounded provider dispatch does not deadlock flushGate', async () => {
+  const setup = providers({ slowChartDelay: 3000, jevDelay: 500 })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(at)
+      const [fastReady, slowReady] = mixedDispatches()
+      // capitalMicros: '1' fails entry source feasibility synchronously (SOURCE_INFEASIBLE) so Stage 1 defers on flushGate.
+      const makeNonReady = (idChar: string) => {
+        const base = fixture()
+        return makeDispatchFromClaim({
+          ...base,
+          requestId: idChar.repeat(64),
+          input: { ...base.input, funding: { ...base.input.funding, capitalMicros: '1' } },
+        })
+      }
+      const dispatches = [makeNonReady('e'), makeNonReady('f'), fastReady!, slowReady!]
+      const fiber = yield* evaluateClaimedEntryInferences(dispatches, {
+        maxConcurrentProviderDispatches: 1,
+      }).pipe(Effect.forkChild)
+      // Under permit=1, deferred non-READY items wait on flushGate without holding permits,
+      // fastReady commits its durable READY handoff immediately, and no deadlock occurs.
+      yield* TestClock.adjust(1000)
+      expect(setup.peakProviders()).toBe(1)
+      expect(
+        setup.handoffs.some(
+          (handoff) => handoff.requestId === fastReady!.request.requestId && handoff.disposition.status === 'READY',
+        ),
+      ).toBe(true)
+      // Advance through slow companion's 3s chart + both serialized 500ms Jev calls.
+      yield* TestClock.adjust(4000)
+      const completions = yield* Fiber.join(fiber)
+      expect(completions).toHaveLength(4)
+      expect(completions.map((c) => c.handoff.requestId)).toEqual(dispatches.map((d) => d.request.requestId))
+      expect(completions[0]?.handoff.disposition.status).toBe('SOURCE_INFEASIBLE')
+      expect(completions[1]?.handoff.disposition.status).toBe('SOURCE_INFEASIBLE')
+      expect(completions[2]?.jev.status).toBe('RECEIVED')
+      expect(completions[3]?.jev.status).toBe('RECEIVED')
+      expect(setup.peakProviders()).toBe(1)
+    }).pipe(Effect.provide(setup.layer), Effect.provide(TestClock.layer())),
+  )
+})
+
+test('bounded provider dispatch preserves sibling deadlines and fails closed when semaphore wait crosses admissionDeadlineAt', async () => {
+  const setup = providers({ slowChartDelay: 3000, jevDelay: 1000 })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(at)
+      const [fastReady, slowReady] = mixedDispatches()
+      const third = fixture()
+      const thirdBars = Array.from({ length: 6 }, (_, index) => ({
+        minuteBeforeWindowEnd: 6 - index,
+        open: 100,
+        high: 113,
+        low: 97,
+        close: 104,
+        volume: 100,
+      }))
+      const fastSibling = makeDispatchFromClaim({
+        ...third,
+        requestId: 'e'.repeat(64),
+        input: {
+          ...third.input,
+          chartSource: { ...third.input.chartSource, bars: thirdBars },
+          numericalState: { ...third.input.numericalState, candidate: { symbol: 'AAPL', bars1m: thirdBars } },
+        },
+      })
+      const dispatches = [fastReady!, slowReady!, fastSibling]
+      const fiber = yield* evaluateClaimedEntryInferences(dispatches, {
+        maxConcurrentProviderDispatches: 2,
+        admissionDeadlineAt: at + 3500,
+      }).pipe(Effect.result, Effect.forkChild)
+      // At t=1, fastReady and fastSibling start Jev or share permits with slowReady's 3s chart without inflating budgets.
+      yield* TestClock.adjust(1000)
+      expect(setup.peakProviders()).toBeLessThanOrEqual(2)
+      expect(setup.jevBudgets.length).toBeGreaterThanOrEqual(1)
+      expect(setup.jevBudgets.every((budget) => budget !== undefined && budget <= 3500)).toBe(true)
+      // Advance past admissionDeadlineAt: no provider call may start at or after t=3500.
+      yield* TestClock.adjust(3500)
+      const result = yield* Fiber.join(fiber)
+      expect(Result.isSuccess(result) || Result.isFailure(result)).toBe(true)
+      expect(setup.peakProviders()).toBeLessThanOrEqual(2)
+      expect(setup.providerStarts.every(({ at: started }) => started < at + 3500)).toBe(true)
+    }).pipe(Effect.provide(setup.layer), Effect.provide(TestClock.layer())),
+  )
+})

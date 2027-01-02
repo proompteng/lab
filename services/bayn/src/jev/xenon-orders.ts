@@ -67,6 +67,7 @@ import {
   maxExecutableV60Shares,
   type ConservativeXenonEntryEconomics,
 } from './xenon-economics'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 import { originatingXenonDecisionMinute } from './xenon-signals'
 
 export type XenonExecutionParityMode = 'v58_legacy' | 'v59_bundle_l1_l2t10_l3_g2'
@@ -696,7 +697,8 @@ const sizeAndValidateV60XenonEntry = (input: {
       return null
 
     let displayedBidQuantityAtoms: bigint | undefined
-    const isF3W1aShort = short && order.tag === 'F3_W1A_S'
+    const shortTierRule = requireIncumbentLeg(order.tag).shortLiquidityTierRule
+    const isF3W1aShort = short && shortTierRule === 'F3_W1A_SHORT'
     const effectiveMaxSymbolWeightShares = short
       ? exposurePriceMicros > 0n
         ? (equity * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
@@ -704,7 +706,7 @@ const sizeAndValidateV60XenonEntry = (input: {
       : maxSymbolWeightShares
     let perOrderUpperShares =
       requestedShares < effectiveMaxSymbolWeightShares ? requestedShares : effectiveMaxSymbolWeightShares
-    if (short && order.tag.startsWith('P2_MID')) {
+    if (short && shortTierRule === 'P2_MID_SHORT') {
       let shortLiquidityMaxShares: bigint
       if (isMegaCapShortLiquidityTierSymbol(symbol, shortLiquidityGatePolicy)) {
         shortLiquidityMaxShares = maxShortSharesForMegaCapLiquidity({

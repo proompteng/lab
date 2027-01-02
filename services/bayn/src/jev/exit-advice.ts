@@ -1853,6 +1853,18 @@ export const verifyJevExitAdviceTrigger = (input: {
   readonly decisionDelaySeconds: number
   readonly inferenceValidityMs: number
   readonly advice: JevExitAdviceEvidence
+  readonly exitRule?: {
+    readonly present: typeof buildJevExitAdviceRequest
+    readonly interpret: (
+      answer: {
+        readonly request: JevRequest
+        readonly response: unknown
+        readonly requestHash?: string
+        readonly responseHash?: string
+      },
+      facts: JevExitAdviceFacts,
+    ) => JevExitAdviceDecision
+  }
 }): Result.Result<true, JevContractError> =>
   Result.gen(function* () {
     const { advice } = input
@@ -1901,7 +1913,9 @@ export const verifyJevExitAdviceTrigger = (input: {
         new JevContractError({ message: 'Exit advice causal timestamps are invalid or expired' }),
       )
     }
-    const rebuilt = yield* buildJevExitAdviceRequest(advice.facts)
+    const rebuilt = yield* input.exitRule !== undefined
+      ? input.exitRule.present(advice.facts)
+      : buildJevExitAdviceRequest(advice.facts)
     if (rebuilt.requestHash !== advice.requestHash || !canonicalJsonEqualV1(rebuilt.request, advice.request)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request does not reproduce from facts' }))
     }
@@ -1960,11 +1974,22 @@ export const verifyJevExitAdviceTrigger = (input: {
     if (expectedReceiptHash !== advice.receiptHash) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice receiptHash does not reproduce' }))
     }
-    const reevaluated = evaluateJevExitAdviceResponse({
-      facts: advice.facts,
-      request: advice.request,
-      rawResponse: advice.inference.response,
-    })
+    const reevaluated =
+      input.exitRule !== undefined
+        ? input.exitRule.interpret(
+            {
+              request: advice.request,
+              requestHash: advice.inference.requestHash,
+              responseHash: advice.inference.responseHash,
+              response: advice.inference.response,
+            },
+            advice.facts,
+          )
+        : evaluateJevExitAdviceResponse({
+            facts: advice.facts,
+            request: advice.request,
+            rawResponse: advice.inference.response,
+          })
     if (reevaluated.action !== 'EXIT' || !canonicalJsonEqualV1(reevaluated, advice.decision)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice decision does not reproduce as EXIT' }))
     }

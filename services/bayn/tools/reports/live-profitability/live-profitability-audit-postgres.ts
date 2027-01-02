@@ -59,6 +59,28 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
+import {
+  auditCandidateSelectionAttempt,
+  auditSavedJevBatchAttempt,
+  auditScheduledSessionExclusions,
+  type CandidateSelectionAttemptAudit,
+  type SavedJevBatchAuditInput,
+  type SessionExclusionAuditSummary,
+} from '@/src/jev/setups/exclusion-audit'
+import { incumbentXenonServingPolicy } from '@/src/jev/setups/incumbent'
+import { compileSetupSchedule } from '@/src/jev/setups/schedule'
+
+export {
+  auditCandidateSelectionAttempt,
+  auditSavedJevBatchAttempt,
+  auditScheduledSessionExclusions,
+  type CandidateSelectionAttemptAudit,
+  type SavedJevBatchAuditInput,
+  type SessionExclusionAuditSummary,
+}
+
+export const compileIncumbentAuditSchedule = (protocol: Parameters<typeof compileSetupSchedule>[1]) =>
+  compileSetupSchedule(incumbentXenonServingPolicy, protocol)
 import { isV60PaperXenonProtocol } from '@/src/jev/xenon-rolling-flags'
 import {
   effectiveXenonRiskMultiplier,

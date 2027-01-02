@@ -88,6 +88,46 @@ export type XenonObservedRankedCandidate = ObservedLeg &
       }
   )
 
+export type ObservedP2ExclusionCategory =
+  | 'MISSING_DATA'
+  | 'NO_SIGNAL'
+  | 'WEAK_ECONOMICS'
+  | 'EXECUTION_CONSTRAINT'
+  | 'OCCUPIED_SYMBOL'
+  | 'RANK_DISPLACED'
+  | 'FUNDING_REJECTION'
+
+export type ObservedP2ExclusionStage =
+  | 'UNIVERSE_BAR'
+  | 'WINDOW_STATS'
+  | 'QUOTE_VALIDATION'
+  | 'SPREAD_CAP'
+  | 'VOLATILITY'
+  | 'MICROSTRUCTURE'
+  | 'SIDE_LIQUIDITY'
+  | 'BENCHMARK_GATE'
+  | 'NET_SIGNAL'
+  | 'VOL_NORM_SIGNAL'
+  | 'RELATIVE_STRENGTH'
+  | 'SCORE'
+  | 'ELIGIBILITY_GATE'
+  | 'ORDER_FUNDING_GATE'
+  | 'CORE_CLUSTER_CAP'
+  | 'CORE_SLOT_CAP'
+  | 'ETF_SLOT_CAP'
+  | 'CONCENTRATION_PREFERENCE'
+
+export interface ObservedP2SelectionExclusion {
+  readonly symbol: string
+  readonly side: XenonOrderSide | null
+  readonly category: ObservedP2ExclusionCategory
+  readonly stage: ObservedP2ExclusionStage
+  readonly detail: string
+  readonly cluster?: XenonCluster
+  readonly selectedSymbol?: string
+  readonly displacedSymbol?: string
+}
+
 export interface XenonObservedP2Selection {
   readonly rqBps: number | null
   readonly rqBenchmarkAtr10Bps: number | null
@@ -98,6 +138,7 @@ export interface XenonObservedP2Selection {
   readonly rankedEtfCandidates: readonly XenonObservedRankedCandidate[]
   readonly shortEligibilitySymbols: readonly string[]
   readonly netSignalBpsBySymbol: ReadonlyMap<string, number>
+  readonly exclusions: readonly ObservedP2SelectionExclusion[]
 }
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x))
@@ -250,6 +291,7 @@ const emptySelection = (
   rqBps: number | null,
   rqBenchmarkAtr10Bps: number | null,
   shortEligibilitySymbols: readonly string[] = [],
+  exclusions: readonly ObservedP2SelectionExclusion[] = [],
 ): XenonObservedP2Selection => ({
   rqBps,
   rqBenchmarkAtr10Bps,
@@ -260,6 +302,7 @@ const emptySelection = (
   rankedEtfCandidates: [],
   shortEligibilitySymbols,
   netSignalBpsBySymbol: new Map(),
+  exclusions,
 })
 
 const relativeBps = (price: number, reference: number) => (price * 10_000) / reference - 10_000
@@ -372,21 +415,72 @@ export const selectObservedP2BasketLegs = (input: {
 }): {
   readonly coreLegs: readonly XenonObservedRankedCandidate[]
   readonly etfLegs: readonly XenonObservedRankedCandidate[]
+  readonly displacements: readonly ObservedP2SelectionExclusion[]
 } => {
   const config = OBSERVED_P2_RANKING_CONFIG
+  const orderSide: XenonOrderSide = input.side > 0 ? 'LONG' : 'SHORT'
   let selected: XenonObservedRankedCandidate[] = []
+  const selectedCoreByCluster = new Map<XenonCluster, XenonObservedRankedCandidate>()
   const clusterCounts = new Map<XenonCluster, number>()
+  const displacementBySymbol = new Map<string, ObservedP2SelectionExclusion>()
   for (const candidate of input.rankedCoreCandidates) {
-    if (selected.length >= config.maxCoreLegs) break
+    if (selected.length >= config.maxCoreLegs) {
+      const incumbent = selected[selected.length - 1]
+      if (incumbent !== undefined && !candidate.pinned) {
+        displacementBySymbol.set(candidate.sym, {
+          symbol: candidate.sym,
+          side: orderSide,
+          category: 'RANK_DISPLACED',
+          stage: 'CORE_SLOT_CAP',
+          detail: `Displaced by core slot cap (${config.maxCoreLegs})`,
+          cluster: candidate.cluster,
+          selectedSymbol: incumbent.sym,
+          displacedSymbol: candidate.sym,
+        })
+      }
+      continue
+    }
     const count = clusterCounts.get(candidate.cluster) ?? 0
-    if (count >= config.maxCoreLegsPerCluster) continue
+    if (count >= config.maxCoreLegsPerCluster) {
+      const leader = selectedCoreByCluster.get(candidate.cluster)
+      if (leader !== undefined && !candidate.pinned) {
+        displacementBySymbol.set(candidate.sym, {
+          symbol: candidate.sym,
+          side: orderSide,
+          category: 'RANK_DISPLACED',
+          stage: 'CORE_CLUSTER_CAP',
+          detail: `Displaced by core cluster cap (${config.maxCoreLegsPerCluster})`,
+          cluster: candidate.cluster,
+          selectedSymbol: leader.sym,
+          displacedSymbol: candidate.sym,
+        })
+      }
+      continue
+    }
     selected.push(candidate)
+    selectedCoreByCluster.set(candidate.cluster, candidate)
     clusterCounts.set(candidate.cluster, count + 1)
   }
 
-  selected.push(...input.rankedEtfCandidates.slice(0, config.maxEtfLegs))
+  const selectedEtfs = input.rankedEtfCandidates.slice(0, config.maxEtfLegs)
+  const etfLeader = selectedEtfs[0]
+  if (etfLeader !== undefined) {
+    for (const etf of input.rankedEtfCandidates.slice(config.maxEtfLegs)) {
+      if (etf.pinned) continue
+      displacementBySymbol.set(etf.sym, {
+        symbol: etf.sym,
+        side: orderSide,
+        category: 'RANK_DISPLACED',
+        stage: 'ETF_SLOT_CAP',
+        detail: `Displaced by ETF slot cap (${config.maxEtfLegs})`,
+        cluster: 'BROAD_INDEX',
+        selectedSymbol: etfLeader.sym,
+        displacedSymbol: etf.sym,
+      })
+    }
+  }
+  selected.push(...selectedEtfs)
   if (input.preferIndependent !== undefined) {
-    const orderSide: XenonOrderSide = input.side > 0 ? 'LONG' : 'SHORT'
     const pinned = selected.filter((leg) => leg.pinned)
     const held = pinned.map((leg) => ({ symbol: leg.sym, side: orderSide }))
     const slots = selected
@@ -396,11 +490,31 @@ export const selectObservedP2BasketLegs = (input: {
         const alternatives = pool.filter((leg) => leg.cluster === leader.cluster && !selected.includes(leg))
         return { leader, alternatives }
       })
-    selected = [...pinned, ...input.preferIndependent(slots, orderSide, held)]
+    const chosen = input.preferIndependent(slots, orderSide, held)
+    const chosenSymbols = new Set(chosen.map((leg) => leg.sym))
+    for (const slot of slots) {
+      if (!chosenSymbols.has(slot.leader.sym)) {
+        const replacement = chosen.find((leg) => leg.cluster === slot.leader.cluster && !selected.includes(leg))
+        if (replacement !== undefined) {
+          displacementBySymbol.delete(replacement.sym)
+          displacementBySymbol.set(slot.leader.sym, {
+            symbol: slot.leader.sym,
+            side: orderSide,
+            category: 'RANK_DISPLACED',
+            stage: 'CONCENTRATION_PREFERENCE',
+            detail: 'Displaced by independent exposure preference',
+            cluster: slot.leader.cluster,
+            selectedSymbol: replacement.sym,
+            displacedSymbol: slot.leader.sym,
+          })
+        }
+      }
+    }
+    selected = [...pinned, ...chosen]
   }
   const coreLegs = selected.filter((leg) => leg.cluster !== 'BROAD_INDEX').sort(compareObservedP2Priority)
   const etfLegs = selected.filter((leg) => leg.cluster === 'BROAD_INDEX').sort(compareObservedP2Priority)
-  return { coreLegs, etfLegs }
+  return { coreLegs, etfLegs, displacements: [...displacementBySymbol.values()] }
 }
 
 export const selectObservedP2Candidates = (input: {
@@ -415,6 +529,10 @@ export const selectObservedP2Candidates = (input: {
   readonly observed: XenonObservedP2Input
   readonly remainingHoldMinutes?: number
   readonly eligibleCandidate?: (symbol: string, side: XenonOrderSide) => boolean
+  readonly classifyIneligible?: (
+    symbol: string,
+    side: XenonOrderSide,
+  ) => { readonly category: ObservedP2ExclusionCategory; readonly detail: string } | undefined
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly preferIndependent?: XenonExposurePreference
 }): XenonObservedP2Selection => {
@@ -430,6 +548,7 @@ export const selectObservedP2Candidates = (input: {
     observed,
     remainingHoldMinutes,
     eligibleCandidate,
+    classifyIneligible,
     pinnedSymbols,
   } = input
   const nSym = symbols.length
@@ -452,18 +571,35 @@ export const selectObservedP2Candidates = (input: {
   const config = OBSERVED_P2_RANKING_CONFIG
   const approved = new Set(policy.candidateSymbols)
   const seen = new Set<string>()
+  const approvedSymbols: string[] = []
   const validReturns: number[] = []
   const benchmarks: ObservedOpportunity[] = []
   const opportunities: ObservedOpportunity[] = []
   const corePool: XenonObservedRankedCandidate[] = []
   const etfPool: XenonObservedRankedCandidate[] = []
+  const exclusionBySymbol = new Map<string, ObservedP2SelectionExclusion>()
+  const recordExclusion = (
+    symbol: string,
+    side: XenonOrderSide | null,
+    category: ObservedP2ExclusionCategory,
+    stage: ObservedP2ExclusionStage,
+    detail: string,
+  ) => {
+    if (!exclusionBySymbol.has(symbol)) {
+      exclusionBySymbol.set(symbol, { symbol, side, category, stage, detail })
+    }
+  }
 
   for (const [si, meta] of symbols.entries()) {
     if (meta.candidateSymbol === false || !approved.has(meta.symbol)) continue
     if (seen.has(meta.symbol)) return emptySelection(null, null)
     seen.add(meta.symbol)
+    approvedSymbols.push(meta.symbol)
     const px = cm[si]
-    if (valM[si] !== true || px === undefined || !Number.isFinite(px) || px <= 0) continue
+    if (valM[si] !== true || px === undefined || !Number.isFinite(px) || px <= 0) {
+      recordExclusion(meta.symbol, null, 'MISSING_DATA', 'UNIVERSE_BAR', 'Missing or invalid current minute bar close')
+      continue
+    }
 
     const leg = { si, sym: meta.symbol, cluster: meta.cluster, px }
     const pinned = pinnedSymbols?.has(meta.symbol) === true
@@ -473,34 +609,136 @@ export const selectObservedP2Candidates = (input: {
     }
 
     const prevPx = c150[si]
-    if (val150[si] !== true || prevPx === undefined || !Number.isFinite(prevPx) || prevPx <= 0) continue
+    if (val150[si] !== true || prevPx === undefined || !Number.isFinite(prevPx) || prevPx <= 0) {
+      if (!pinned) {
+        recordExclusion(meta.symbol, null, 'MISSING_DATA', 'UNIVERSE_BAR', 'Missing or invalid lookback bar close')
+      }
+      continue
+    }
     const stats = observed.windowStats[si]
-    if (!isValidObservedWindowStats(stats)) continue
+    if (!isValidObservedWindowStats(stats)) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          null,
+          'MISSING_DATA',
+          'WINDOW_STATS',
+          'Missing or invalid rolling window statistics',
+        )
+      }
+      continue
+    }
     const retBps = relativeBps(px, prevPx)
-    if (!Number.isFinite(retBps)) continue
+    if (!Number.isFinite(retBps)) {
+      if (!pinned) {
+        recordExclusion(meta.symbol, null, 'MISSING_DATA', 'UNIVERSE_BAR', 'Non-finite lookback return')
+      }
+      continue
+    }
 
     const quote = observed.quotes[si]
-    if (quote !== null && !isValidPositiveQuote(quote)) continue
+    if (quote !== null && !isValidPositiveQuote(quote)) {
+      if (!pinned) {
+        recordExclusion(meta.symbol, null, 'MISSING_DATA', 'QUOTE_VALIDATION', 'Invalid observed quote')
+      }
+      continue
+    }
     const driftBps = quote === null ? null : relativeBps(quote.midPrice, px)
-    if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) continue
+    if (driftBps !== null && (!Number.isFinite(driftBps) || Math.abs(driftBps) > config.maxQuoteToBarDriftBps)) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          null,
+          'EXECUTION_CONSTRAINT',
+          'QUOTE_VALIDATION',
+          `Quote-to-bar drift exceeds ${config.maxQuoteToBarDriftBps}bp`,
+        )
+      }
+      continue
+    }
 
     // Breadth is market evidence. Losing borrow or entering cooldown must not move the median.
     validReturns.push(retBps)
-    if (quote === null || driftBps === null) continue
-    if (exceedsObservedSpreadCap(quote)) continue
+    if (quote === null || driftBps === null) {
+      if (!pinned) {
+        recordExclusion(meta.symbol, null, 'MISSING_DATA', 'QUOTE_VALIDATION', 'Missing observed quote')
+      }
+      continue
+    }
+    if (exceedsObservedSpreadCap(quote)) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          null,
+          'EXECUTION_CONSTRAINT',
+          'SPREAD_CAP',
+          `Observed spread exceeds ${config.maxObservedSpreadBps}bp cap`,
+        )
+      }
+      continue
+    }
     const atrBps = atr[si]
-    if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) continue
+    if (atrBps === undefined || !Number.isFinite(atrBps) || atrBps <= 0) {
+      if (!pinned) {
+        recordExclusion(meta.symbol, null, 'MISSING_DATA', 'VOLATILITY', 'Missing or invalid ATR volatility evidence')
+      }
+      continue
+    }
 
     const direction = Math.sign(retBps)
-    if (direction * driftBps < -config.maxAdverseQuoteDriftBps) continue
-    const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
-    if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) continue
-    if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps)
+    const dirSide: XenonOrderSide | null = direction > 0 ? 'LONG' : direction < 0 ? 'SHORT' : null
+    if (direction * driftBps < -config.maxAdverseQuoteDriftBps) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          dirSide,
+          'EXECUTION_CONSTRAINT',
+          'MICROSTRUCTURE',
+          `Adverse quote drift exceeds ${config.maxAdverseQuoteDriftBps}bp`,
+        )
+      }
       continue
+    }
+    const reversalLimit = Math.max(config.maxRecentReversalAbsBps, config.maxRecentReversalFraction * Math.abs(retBps))
+    if (stats.retRecentBps !== null && direction * stats.retRecentBps < -reversalLimit) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          dirSide,
+          'WEAK_ECONOMICS',
+          'MICROSTRUCTURE',
+          'Adverse recent reversal exceeds microstructure limit',
+        )
+      }
+      continue
+    }
+    if (stats.windowVwap !== null && direction * relativeBps(px, stats.windowVwap) < -config.maxAdverseVwapOffsetBps) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          dirSide,
+          'WEAK_ECONOMICS',
+          'MICROSTRUCTURE',
+          `Close below adverse VWAP offset (${config.maxAdverseVwapOffsetBps}bp)`,
+        )
+      }
+      continue
+    }
     // Benchmark and universe direction depend only on validated market evidence, never own-account eligibility.
     const longDepth = direction >= 0 && quote.askNotionalUsd >= config.minObservedSideTobUsd
     const shortDepth = direction <= 0 && quote.bidNotionalUsd >= config.minObservedSideTobUsd
-    if (!longDepth && !shortDepth) continue
+    if (!longDepth && !shortDepth) {
+      if (!pinned) {
+        recordExclusion(
+          meta.symbol,
+          dirSide,
+          'EXECUTION_CONSTRAINT',
+          'SIDE_LIQUIDITY',
+          `Execution-side top-of-book liquidity below $${config.minObservedSideTobUsd}`,
+        )
+      }
+      continue
+    }
     const dv = dvol[si]
     const completeness = normalizeTechnicalCompleteness(observed.technicalCompleteness?.[si])
     const opportunity: ObservedOpportunity = {
@@ -519,20 +757,43 @@ export const selectObservedP2Candidates = (input: {
     if (!pinned) opportunities.push(opportunity)
   }
 
-  if (validReturns.length < config.minValidUniverseSymbols) return emptySelection(null, null)
+  const benchmarkExclusions = (detail: string, side: XenonOrderSide | null = null): ObservedP2SelectionExclusion[] => {
+    for (const symbol of approvedSymbols) {
+      if (pinnedSymbols?.has(symbol) === true) continue
+      recordExclusion(symbol, side, 'NO_SIGNAL', 'BENCHMARK_GATE', detail)
+    }
+    return [...exclusionBySymbol.values()]
+  }
+
+  if (validReturns.length < config.minValidUniverseSymbols) {
+    return emptySelection(
+      null,
+      null,
+      [],
+      benchmarkExclusions(
+        `Valid universe returns (${validReturns.length}) below minimum (${config.minValidUniverseSymbols})`,
+      ),
+    )
+  }
   const universeMedianRetBps = medianFinite(validReturns)
-  if (!Number.isFinite(universeMedianRetBps)) return emptySelection(null, null)
+  if (!Number.isFinite(universeMedianRetBps)) {
+    return emptySelection(null, null, [], benchmarkExclusions('Non-finite universe median return'))
+  }
   const benchmark = benchmarks.sort(compareBenchmarks)[0]
   const rqBps = benchmark?.retBps ?? universeMedianRetBps
   const rqBenchmarkAtr10Bps = benchmark?.atrBps ?? null
   const minBenchBps = Math.max(policy.p2MidMinReturnBps, config.minBenchmarkReturnBps)
   const side = rqBps > 0 ? 1 : -1
+  const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
   const admitted = Math.abs(rqBps) >= minBenchBps && universeMedianRetBps * side >= 0
   if (!admitted) {
-    return emptySelection(rqBps, rqBenchmarkAtr10Bps)
+    const detail =
+      Math.abs(rqBps) < minBenchBps
+        ? `Benchmark return below ${minBenchBps}bp threshold`
+        : 'Universe median return disagrees with benchmark direction'
+    return emptySelection(rqBps, rqBenchmarkAtr10Bps, [], benchmarkExclusions(detail, orderSide))
   }
 
-  const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
   const shortEligibilitySymbols: string[] = []
   const pinnedClusters = new Set(corePool.map((leg) => leg.cluster))
   const pinnedEtfCount = etfPool.length
@@ -558,19 +819,58 @@ export const selectObservedP2Candidates = (input: {
       atrBps,
       horizonScale,
     )
-    if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) continue
-    if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal)
+    if (!Number.isFinite(horizonScaledNetRet30Bps) || horizonScaledNetRet30Bps < config.minNetSignalBps) {
+      recordExclusion(
+        sym,
+        orderSide,
+        'WEAK_ECONOMICS',
+        'NET_SIGNAL',
+        `Horizon-scaled net return below ${config.minNetSignalBps}bp minimum`,
+      )
       continue
+    }
+    if (!Number.isFinite(horizonScaledVolNormNetSignal) || horizonScaledVolNormNetSignal < config.minVolNormNetSignal) {
+      recordExclusion(
+        sym,
+        orderSide,
+        'WEAK_ECONOMICS',
+        'VOL_NORM_SIGNAL',
+        `Volatility-normalized net signal below ${config.minVolNormNetSignal} floor`,
+      )
+      continue
+    }
 
     const etf = cluster === 'BROAD_INDEX'
     const relativeStrength = etf ? 0 : side * (retBps - universeMedianRetBps)
-    if (relativeStrength < 0) continue
+    if (relativeStrength < 0) {
+      recordExclusion(
+        sym,
+        orderSide,
+        'NO_SIGNAL',
+        'RELATIVE_STRENGTH',
+        'Lags universe median return in trade direction',
+      )
+      continue
+    }
     const effFactor = 0.5 + 0.5 * clip(pathEfficiency, 0, 1)
     const liqFactor = clip(Math.log1p(sideTobUsd / policy.minOrderNotionalUsd) / logDenom, 0.35, 1.0)
     const score =
       (horizonScaledVolNormNetSignal + 0.5 * ((relativeStrength * horizonScale) / volBps)) * effFactor * liqFactor
-    if (!Number.isFinite(score) || score <= 0) continue
-    if (eligibleCandidate !== undefined && eligibleCandidate(sym, orderSide) !== true) continue
+    if (!Number.isFinite(score) || score <= 0) {
+      recordExclusion(sym, orderSide, 'NO_SIGNAL', 'SCORE', 'Non-positive composite selection score')
+      continue
+    }
+    if (eligibleCandidate !== undefined && eligibleCandidate(sym, orderSide) !== true) {
+      const classified = classifyIneligible?.(sym, orderSide)
+      recordExclusion(
+        sym,
+        orderSide,
+        classified?.category ?? 'EXECUTION_CONSTRAINT',
+        'ELIGIBILITY_GATE',
+        classified?.detail ?? 'Excluded by account or quote eligibility gate',
+      )
+      continue
+    }
 
     if (side < 0 && (etf ? pinnedEtfCount < config.maxEtfLegs : !pinnedClusters.has(cluster))) {
       shortEligibilitySymbols.push(sym)
@@ -593,7 +893,7 @@ export const selectObservedP2Candidates = (input: {
   }
   const rankedCoreCandidates = corePool.sort(compareObservedP2Priority)
   const rankedEtfCandidates = etfPool.sort(compareObservedP2Priority)
-  const { coreLegs, etfLegs } = selectObservedP2BasketLegs({
+  const { coreLegs, etfLegs, displacements } = selectObservedP2BasketLegs({
     side,
     rankedCoreCandidates,
     rankedEtfCandidates,
@@ -614,6 +914,7 @@ export const selectObservedP2Candidates = (input: {
     rankedEtfCandidates,
     shortEligibilitySymbols,
     netSignalBpsBySymbol,
+    exclusions: [...exclusionBySymbol.values(), ...displacements],
   }
 }
 
