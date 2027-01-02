@@ -7,7 +7,7 @@ import { Result, Schema } from 'effect'
 
 import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
-import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeV7PaperExecutionRiskPolicy, makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeJevCycleDraft, nativeJevMarketInputs, xenonOpeningPortfolioAt } from '../jev/native.test-support'
@@ -15,6 +15,7 @@ import { makeJevObservation, ownJevObservation } from '../jev/observation'
 import { JevObservationSchema } from '../jev/observation-contract'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
 import {
+  candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV61Document,
@@ -70,6 +71,7 @@ const buildArmReg = (
   role: JevResearchPolicy,
   accountId: string,
   protocol:
+    | typeof candidateJevProtocolV59Document
     | typeof candidateJevProtocolV60Document
     | typeof candidateJevProtocolV60OrderFlowDocument
     | typeof candidateJevProtocolV61Document,
@@ -79,7 +81,11 @@ const buildArmReg = (
     makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
   )
   const material = Result.getOrThrow(exactStrategyPolicyMaterial(binding))
-  const riskPolicy = Result.getOrThrow(makeV8PaperExecutionRiskPolicy(accountId, protocol.universe))
+  const riskPolicy = Result.getOrThrow(
+    protocol.schemaVersion === 'bayn.jev.protocol.v59'
+      ? makeV7PaperExecutionRiskPolicy(accountId, protocol.universe)
+      : makeV8PaperExecutionRiskPolicy(accountId, protocol.universe),
+  )
   const baseRateCard = replayRateCardFixture(
     {
       jev: { inputMicrosPerMillionTokens: '42000', outputMicrosPerMillionTokens: '0' },
@@ -480,7 +486,7 @@ describe('rolling slot alternative wired into Xenon planning', () => {
 })
 
 describe('policy comparison runnable replay and public CLI', () => {
-  const buildReplayFixture = () => {
+  const createReplayFixture = () => {
     const dates = ['2026-12-29', '2026-12-30'] as const
     const servingDigest = sha256('serving-incumbent-digest-v1')
     const control = buildArmReg(
@@ -718,6 +724,55 @@ describe('policy comparison runnable replay and public CLI', () => {
     }
 
     return { registration, registrationHash, replayInput, artifacts }
+  }
+
+  let cachedReplayFixture: ReturnType<typeof createReplayFixture> | undefined
+  const buildReplayFixture = () => {
+    cachedReplayFixture ??= createReplayFixture()
+    return {
+      ...cachedReplayFixture,
+      artifacts: new Map(cachedReplayFixture.artifacts),
+    }
+  }
+
+  const singleWindowInput = (
+    base: ReturnType<typeof buildReplayFixture>,
+    options?: {
+      readonly extraCheckpoints?: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]
+      readonly exitAt?: string
+      readonly controlOnly?: boolean
+      readonly patchControl?: (
+        entry: PolicyComparisonReplayInput['retainedResponses'][number],
+      ) => PolicyComparisonReplayInput['retainedResponses'][number]
+    },
+  ): PolicyComparisonReplayInput => {
+    const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
+    return {
+      ...base.replayInput,
+      sessions: [
+        {
+          ...base.replayInput.sessions[0]!,
+          checkpoints: [
+            options?.exitAt === undefined ? cp0 : { ...cp0, exitAt: options.exitAt },
+            ...(options?.extraCheckpoints ?? []),
+          ],
+        },
+        {
+          ...base.replayInput.sessions[1]!,
+          checkpoints: [],
+        },
+      ],
+      retainedResponses: base.replayInput.retainedResponses
+        .filter(
+          (entry) =>
+            entry.sessionDate === '2026-12-29' &&
+            entry.opportunityKey === 'opp-180' &&
+            (options?.controlOnly !== true || entry.armId === 'CONTROL'),
+        )
+        .map((entry) =>
+          entry.armId === 'CONTROL' && options?.patchControl !== undefined ? options.patchControl(entry) : entry,
+        ),
+    }
   }
 
   test('executes isolated replay through compiled --system-compare-policies CLI with deterministic reportHash', async () => {
@@ -1792,135 +1847,135 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
   })
 
-  test('review fixes (PRRT_kwDOLkRLus7LRfgO, PRRT_kwDOLkRLus7LRfgR): delayed quote event ordering and exit slippage', () => {
-    const base = buildReplayFixture()
+  const makeLateQuoteReplayCase = (
+    base: ReturnType<typeof buildReplayFixture>,
+    secondQuote?: { readonly eventAt: string; readonly sourceOffset: string },
+  ): PolicyComparisonReplayInput => {
     const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
       Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-
-    // Finding 1 (PRRT_kwDOLkRLus7LRfgO): late-ingested older event_at quote does NOT overwrite newer quote or inflate drawdown.
-    const baseReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
-    )
-    const withMidCheckpoints = (
-      extra: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][],
-    ): PolicyComparisonReplayInput => ({
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx !== 0
-          ? session
-          : {
-              ...session,
-              checkpoints: [...session.checkpoints.slice(0, 1), ...extra, ...session.checkpoints.slice(1)],
-            },
-      ),
-    })
-    const cpMid1Obs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 189,
-      observedAtOffsetMs: 1_000,
-      protocol: candidateJevProtocolV60Document,
-      retFor: () => 0,
-      quoteOverride: (quotes) =>
-        quotes.map((q) =>
-          q.symbol === 'NVDA'
-            ? {
-                ...q,
-                eventAt: '2026-12-29T17:39:59.000Z',
-                ingestedAt: '2026-12-29T17:39:59.000Z',
-                bidPrice: 100.9,
-                askPrice: 100.92,
-                bidSize: 5_000,
-                askSize: 5_000,
-                sourceOffset: '999001',
-              }
-            : q,
-        ),
-    })
-    const cpMid2LateOldObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 189,
-      observedAtOffsetMs: 3_000,
-      protocol: candidateJevProtocolV60Document,
-      retFor: () => 0,
-      quoteOverride: (quotes) =>
-        quotes.map((q) =>
-          q.symbol === 'NVDA'
-            ? {
-                ...q,
-                eventAt: '2026-12-29T17:39:57.000Z',
-                ingestedAt: '2026-12-29T17:40:02.000Z',
-                bidPrice: 90.0,
-                askPrice: 90.02,
-                bidSize: 5_000,
-                askSize: 5_000,
-                sourceOffset: '999002',
-              }
-            : q,
-        ),
-    })
-    const cpMid2NewerDropObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 189,
-      observedAtOffsetMs: 3_000,
-      protocol: candidateJevProtocolV60Document,
-      retFor: () => 0,
-      quoteOverride: (quotes) =>
-        quotes.map((q) =>
-          q.symbol === 'NVDA'
-            ? {
-                ...q,
-                eventAt: '2026-12-29T17:39:59.500Z',
-                ingestedAt: '2026-12-29T17:40:02.000Z',
-                bidPrice: 90.0,
-                askPrice: 90.02,
-                bidSize: 5_000,
-                askSize: 5_000,
-                sourceOffset: '999003',
-              }
-            : q,
-        ),
-    })
     const cpMid1 = {
-      opportunityKey: 'opp-189-good',
-      observation: decodeObs(cpMid1Obs),
+      opportunityKey: 'opp-180-good',
+      observation: decodeObs(
+        makeRollingObservation({
+          sessionDate: '2026-12-29',
+          minute: 180,
+          observedAtOffsetMs: 9_000,
+          protocol: candidateJevProtocolV60Document,
+          retFor: () => 0,
+          quoteOverride: (quotes) =>
+            quotes.map((q) =>
+              q.symbol === 'NVDA'
+                ? {
+                    ...q,
+                    eventAt: '2026-12-29T17:31:09.000Z',
+                    ingestedAt: '2026-12-29T17:31:09.000Z',
+                    bidPrice: 100.9,
+                    askPrice: 100.92,
+                    bidSize: 5_000,
+                    askSize: 5_000,
+                    sourceOffset: '999001',
+                  }
+                : q,
+            ),
+        }),
+      ),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
-    const cpMid2LateOld = {
-      opportunityKey: 'opp-189-late',
-      observation: decodeObs(cpMid2LateOldObs),
-      exitPricesMicros: {},
-      exitAt: '2026-12-29T17:55:00.000Z',
-    }
-    const cpMid2NewerDrop = {
-      opportunityKey: 'opp-189-late',
-      observation: decodeObs(cpMid2NewerDropObs),
-      exitPricesMicros: {},
-      exitAt: '2026-12-29T17:55:00.000Z',
-    }
+    const extraCheckpoints =
+      secondQuote === undefined
+        ? [cpMid1]
+        : [
+            cpMid1,
+            {
+              opportunityKey: 'opp-180-late',
+              observation: decodeObs(
+                makeRollingObservation({
+                  sessionDate: '2026-12-29',
+                  minute: 180,
+                  observedAtOffsetMs: 11_000,
+                  protocol: candidateJevProtocolV60Document,
+                  retFor: () => 0,
+                  quoteOverride: (quotes) =>
+                    quotes.map((q) =>
+                      q.symbol === 'NVDA'
+                        ? {
+                            ...q,
+                            eventAt: secondQuote.eventAt,
+                            ingestedAt: '2026-12-29T17:31:11.000Z',
+                            bidPrice: 90.0,
+                            askPrice: 90.02,
+                            bidSize: 5_000,
+                            askSize: 5_000,
+                            sourceOffset: secondQuote.sourceOffset,
+                          }
+                        : q,
+                    ),
+                }),
+              ),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ]
+    return singleWindowInput(base, {
+      extraCheckpoints,
+      controlOnly: true,
+      patchControl: (entry) => ({
+        ...entry,
+        response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+      }),
+    })
+  }
+
+  test('review fix (PRRT_kwDOLkRLus7LRfgO): late-ingested older event_at quote does not overwrite newer quote or inflate drawdown', () => {
+    const base = buildReplayFixture()
     const mid1OnlyReport = Result.getOrThrow(
-      runPolicyComparisonReplay(withMidCheckpoints([cpMid1]), base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(makeLateQuoteReplayCase(base), base.registrationHash, base.artifacts),
     )
     const lateOldQuoteReport = Result.getOrThrow(
-      runPolicyComparisonReplay(withMidCheckpoints([cpMid1, cpMid2LateOld]), base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(
+        makeLateQuoteReplayCase(base, { eventAt: '2026-12-29T17:31:07.000Z', sourceOffset: '999002' }),
+        base.registrationHash,
+        base.artifacts,
+      ),
     )
     expect(lateOldQuoteReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(lateOldQuoteReport.arms.control.sessions[0]?.maxDrawdownMicros).toBe(
       mid1OnlyReport.arms.control.sessions[0]?.maxDrawdownMicros,
     )
+  })
 
-    // Sanity: a quote with a NEWER event_at (17:39:59.500Z ingested at 17:40:02Z) DOES update mark and drawdown.
+  test('review fix (PRRT_kwDOLkRLus7LRfgO): newer event_at quote ingested late updates mark and drawdown', () => {
+    const base = buildReplayFixture()
+    const mid1OnlyReport = Result.getOrThrow(
+      runPolicyComparisonReplay(makeLateQuoteReplayCase(base), base.registrationHash, base.artifacts),
+    )
+    // A quote with a NEWER event_at (17:31:09.500Z ingested at 17:31:11Z) DOES update mark and drawdown.
     const newerDropReport = Result.getOrThrow(
-      runPolicyComparisonReplay(withMidCheckpoints([cpMid1, cpMid2NewerDrop]), base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(
+        makeLateQuoteReplayCase(base, { eventAt: '2026-12-29T17:31:09.500Z', sourceOffset: '999003' }),
+        base.registrationHash,
+        base.artifacts,
+      ),
     )
+    expect(newerDropReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(BigInt(newerDropReport.arms.control.sessions[0]!.maxDrawdownMicros!)).toBeGreaterThan(
-      BigInt(lateOldQuoteReport.arms.control.sessions[0]!.maxDrawdownMicros!),
+      BigInt(mid1OnlyReport.arms.control.sessions[0]!.maxDrawdownMicros!),
     )
+  })
 
-    // Finding 2 (PRRT_kwDOLkRLus7LRfgR): nonzero slippageBps charges adverse slippage on BOTH entries and exits.
-    const slippageZero = baseReport
+  test('review fix (PRRT_kwDOLkRLus7LRfgR): nonzero slippageBps charges adverse slippage on both entries and exits', () => {
+    const base = buildReplayFixture()
+    const input = singleWindowInput(base, {
+      controlOnly: true,
+      patchControl: (entry) => ({
+        ...entry,
+        response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+      }),
+    })
+    const slippageZero = Result.getOrThrow(runPolicyComparisonReplay(input, base.registrationHash, base.artifacts))
     const slippageTen = Result.getOrThrow(
-      runPolicyComparisonReplay({ ...base.replayInput, slippageBps: 10 }, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay({ ...input, slippageBps: 10 }, base.registrationHash, base.artifacts),
     )
     expect(slippageTen.arms.control.sessions[0]?.complete).toBe(true)
     const zeroSlippageMicros = BigInt(slippageZero.arms.control.sessions[0]!.slippageMicros!)
@@ -4157,11 +4212,10 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(stoppedOtherPositionsReport.arms.control.sessions[0]?.executionCount).toBe(4)
   }, 60_000)
 
-  test('review fix (PRRT_kwDOLkRLus7LSkAZ): compares same-timestamp quote offsets numerically across decimal width boundary', () => {
+  test('review fix (PRRT_kwDOLkRLus7LSkAZ): applyExactQuoteSnapshotAt compares same-timestamp quote offsets numerically', () => {
     const base = buildReplayFixture()
     const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
       Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
 
     const makeNvdaQuoteObs = (options: {
       readonly observedAtOffsetMs: number
@@ -4201,67 +4255,55 @@ describe('policy comparison runnable replay and public CLI', () => {
 
     const withMidCheckpoints = (
       extra: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][],
-    ): PolicyComparisonReplayInput => ({
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [{ ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' }, ...extra],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses
-        .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-        .map((entry) =>
-          entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-            ? { ...entry, response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse() }
-            : entry,
-        ),
-    })
+    ): PolicyComparisonReplayInput =>
+      singleWindowInput(base, {
+        extraCheckpoints: extra,
+        exitAt: '2026-12-29T17:55:00.000Z',
+        controlOnly: true,
+        patchControl: (entry) => ({
+          ...entry,
+          response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+        }),
+      })
 
-    // 1a. Same event_at and same ingested_at: offset '10' (stop-crossing) must outrank offset '9' (non-crossing).
-    const q9Same = makeNvdaQuoteObs({
-      observedAtOffsetMs: 5_000,
-      eventAt: '2026-12-29T17:31:05.000Z',
-      ingestedAt: '2026-12-29T17:31:05.000Z',
-      bidPrice: 100.9,
-      askPrice: 100.92,
-      sourceOffset: '9',
-    })
-    const q10Same = makeNvdaQuoteObs({
-      observedAtOffsetMs: 5_000,
-      eventAt: '2026-12-29T17:31:05.000Z',
-      ingestedAt: '2026-12-29T17:31:05.000Z',
-      bidPrice: 95.0,
-      askPrice: 95.02,
-      sourceOffset: '10',
-    })
-    // 1b. Same event_at, offset '10' ingested slightly later after '9' is already lastAppliedMarkQuote.
-    const q10LaterIngest = makeNvdaQuoteObs({
-      observedAtOffsetMs: 6_000,
-      eventAt: '2026-12-29T17:31:05.000Z',
-      ingestedAt: '2026-12-29T17:31:06.000Z',
-      bidPrice: 95.0,
-      askPrice: 95.02,
-      sourceOffset: '10',
-    })
-
+    // Same event_at and same ingested_at: offset '10' (stop-crossing) must outrank offset '9' (non-crossing).
     const cp9 = {
       opportunityKey: 'opp-180-off9',
-      observation: q9Same,
+      observation: makeNvdaQuoteObs({
+        observedAtOffsetMs: 5_000,
+        eventAt: '2026-12-29T17:31:05.000Z',
+        ingestedAt: '2026-12-29T17:31:05.000Z',
+        bidPrice: 100.9,
+        askPrice: 100.92,
+        sourceOffset: '9',
+      }),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
     const cp10Same = {
       opportunityKey: 'opp-180-off10',
-      observation: q10Same,
+      observation: makeNvdaQuoteObs({
+        observedAtOffsetMs: 5_000,
+        eventAt: '2026-12-29T17:31:05.000Z',
+        ingestedAt: '2026-12-29T17:31:05.000Z',
+        bidPrice: 95.0,
+        askPrice: 95.02,
+        sourceOffset: '10',
+      }),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
+    // Same event_at, offset '10' ingested slightly later after '9' is already lastAppliedMarkQuote.
     const cp10Later = {
       opportunityKey: 'opp-180-off10-later',
-      observation: q10LaterIngest,
+      observation: makeNvdaQuoteObs({
+        observedAtOffsetMs: 6_000,
+        eventAt: '2026-12-29T17:31:05.000Z',
+        ingestedAt: '2026-12-29T17:31:06.000Z',
+        bidPrice: 95.0,
+        askPrice: 95.02,
+        sourceOffset: '10',
+      }),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
@@ -4292,60 +4334,72 @@ describe('policy comparison runnable replay and public CLI', () => {
       only10Report.arms.control.sessions[0]?.maxDrawdownMicros,
     )
     expect(bothLaterReport.arms.control.totalNetProfitMicros).toBe(only10Report.arms.control.totalNetProfitMicros)
+  })
 
-    // 2. Delayed entry causal quote selection (findFreshCausalQuote): offset '10' ask beats offset '9' ask.
-    const entryQ9 = makeNvdaQuoteObs({
-      observedAtOffsetMs: 4_000,
-      eventAt: '2026-12-29T17:31:04.000Z',
-      ingestedAt: '2026-12-29T17:31:04.000Z',
-      bidPrice: 100.88,
-      askPrice: 100.9,
-      sourceOffset: '9',
-    })
-    const entryQ10 = makeNvdaQuoteObs({
-      observedAtOffsetMs: 4_000,
-      eventAt: '2026-12-29T17:31:04.000Z',
-      ingestedAt: '2026-12-29T17:31:04.000Z',
-      bidPrice: 100.93,
-      askPrice: 100.95,
-      sourceOffset: '10',
-    })
+  test('review fix (PRRT_kwDOLkRLus7LSkAZ): findFreshCausalQuote selects higher numeric offset for delayed entry', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt
+
+    const makeNvdaQuoteObs = (options: {
+      readonly bidPrice: number
+      readonly askPrice: number
+      readonly sourceOffset: string
+    }) =>
+      decodeObs(
+        makeRollingObservation({
+          sessionDate: '2026-12-29',
+          minute: 180,
+          observedAtOffsetMs: 4_000,
+          protocol: candidateJevProtocolV60Document,
+          retFor: () => 0,
+          quoteOverride: (quotes) => {
+            const nvdaIndices = quotes.flatMap((q, idx) => (q.symbol === 'NVDA' ? [idx] : []))
+            const targetIdx = nvdaIndices.at(-1)
+            return quotes.map((q, idx) =>
+              idx === targetIdx
+                ? {
+                    ...q,
+                    eventAt: '2026-12-29T17:31:04.000Z',
+                    ingestedAt: '2026-12-29T17:31:04.000Z',
+                    bidPrice: options.bidPrice,
+                    askPrice: options.askPrice,
+                    bidSize: 5_000,
+                    askSize: 5_000,
+                    sourceOffset: options.sourceOffset,
+                  }
+                : { ...q, sourceOffset: String(1_000_000 + idx) },
+            )
+          },
+        }),
+      )
+
     const deferredWithQuotes = (
       extra: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][],
-    ): PolicyComparisonReplayInput => ({
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [{ ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' }, ...extra],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses
-        .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-        .map((entry) =>
-          entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-            ? {
-                ...entry,
-                response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
-                startedAt: cp1Cutoff,
-                completedAt: '2026-12-29T17:31:05.000Z',
-                executedAt: '2026-12-29T17:31:05.000Z',
-              }
-            : entry,
-        ),
-    })
+    ): PolicyComparisonReplayInput =>
+      singleWindowInput(base, {
+        extraCheckpoints: extra,
+        exitAt: '2026-12-29T17:55:00.000Z',
+        controlOnly: true,
+        patchControl: (entry) => ({
+          ...entry,
+          response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+          startedAt: cp1Cutoff,
+          completedAt: '2026-12-29T17:31:05.000Z',
+          executedAt: '2026-12-29T17:31:05.000Z',
+        }),
+      })
 
     const ecp9 = {
       opportunityKey: 'opp-180-eq9',
-      observation: entryQ9,
+      observation: makeNvdaQuoteObs({ bidPrice: 100.88, askPrice: 100.9, sourceOffset: '9' }),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
     const ecp10 = {
       opportunityKey: 'opp-180-eq10',
-      observation: entryQ10,
+      observation: makeNvdaQuoteObs({ bidPrice: 100.93, askPrice: 100.95, sourceOffset: '10' }),
       exitPricesMicros: {},
       exitAt: '2026-12-29T17:55:00.000Z',
     }
@@ -4368,12 +4422,10 @@ describe('policy comparison runnable replay and public CLI', () => {
       entry10Report.arms.control.sessions[0]?.turnoverNotionalMicros,
     )
     expect(entryBothReport.arms.control.totalNetProfitMicros).toBe(entry10Report.arms.control.totalNetProfitMicros)
-  }, 60_000)
+  })
 
   test('review fix (PRRT_kwDOLkRLus7LSkAb): derives daily loss and drawdown caps from registered arm riskPolicy', () => {
     const base = buildReplayFixture()
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt
     const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes
     const obsAskMicrosBySymbol = (symbol: string): bigint => {
@@ -4390,15 +4442,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       return BigInt(Math.round(Number(best.ask_price) * 1_000_000))
     }
 
-    const mutateCheckpoints = (
-      input: PolicyComparisonReplayInput,
-      mutatePortfolio: (
-        portfolio: Extract<
-          PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number]['observation']['portfolio'],
-          { readonly purpose: JevPurpose.Entry }
-        >,
-      ) => Record<string, unknown>,
-    ): PolicyComparisonReplayInput => ({
+    const withTinySourceCaps = (input: PolicyComparisonReplayInput): PolicyComparisonReplayInput => ({
       ...input,
       sessions: input.sessions.map((session) => ({
         ...session,
@@ -4409,27 +4453,27 @@ describe('policy comparison runnable replay and public CLI', () => {
                 ...cp,
                 observation: Schema.decodeUnknownSync(JevObservationSchema)({
                   ...cp.observation,
-                  portfolio: mutatePortfolio(cp.observation.portfolio),
+                  portfolio: {
+                    ...cp.observation.portfolio,
+                    entryRiskBudget: {
+                      ...cp.observation.portfolio.entryRiskBudget!,
+                      maxDailyLossMicros: '1',
+                      maxDrawdownMicros: '1',
+                    },
+                  },
                 }),
               },
         ),
       })),
     })
 
-    // Case 1: Tiny source-account maxDailyLossMicros / maxDrawdownMicros are ignored for immediate entries.
+    // Immediate entries ignore tiny source maxDailyLossMicros / maxDrawdownMicros.
+    const immBaseInput = singleWindowInput(base, { controlOnly: true })
     const baselineReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(immBaseInput, base.registrationHash, base.artifacts),
     )
-    const tinyCapsInput = mutateCheckpoints(base.replayInput, (portfolio) => ({
-      ...portfolio,
-      entryRiskBudget: {
-        ...portfolio.entryRiskBudget!,
-        maxDailyLossMicros: '1',
-        maxDrawdownMicros: '1',
-      },
-    }))
     const tinyCapsReport = Result.getOrThrow(
-      runPolicyComparisonReplay(tinyCapsInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(withTinySourceCaps(immBaseInput), base.registrationHash, base.artifacts),
     )
     expect(tinyCapsReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(tinyCapsReport.arms.control.sessions[0]?.executionCount).toBe(
@@ -4440,42 +4484,24 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
     expect(tinyCapsReport.arms.control.totalNetProfitMicros).toBe(baselineReport.arms.control.totalNetProfitMicros)
 
-    // Case 2: Tiny source-account caps are also ignored for deferred execution-time entries.
-    const deferredBaseInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? { ...session, checkpoints: [{ ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' }] }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses
-        .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-        .map((entry) =>
-          entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-            ? {
-                ...entry,
-                startedAt: cp1Cutoff,
-                completedAt: '2026-12-29T17:31:08.000Z',
-                executedAt: '2026-12-29T17:31:08.000Z',
-                executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
-                executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
-              }
-            : entry,
-        ),
-    }
+    // Deferred execution-time entries also ignore tiny source caps.
+    const deferredBaseInput = singleWindowInput(base, {
+      exitAt: '2026-12-29T17:55:00.000Z',
+      controlOnly: true,
+      patchControl: (entry) => ({
+        ...entry,
+        startedAt: cp1Cutoff,
+        completedAt: '2026-12-29T17:31:08.000Z',
+        executedAt: '2026-12-29T17:31:08.000Z',
+        executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
+        executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
+      }),
+    })
     const deferredBaselineReport = Result.getOrThrow(
       runPolicyComparisonReplay(deferredBaseInput, base.registrationHash, base.artifacts),
     )
-    const deferredTinyCapsInput = mutateCheckpoints(deferredBaseInput, (portfolio) => ({
-      ...portfolio,
-      entryRiskBudget: {
-        ...portfolio.entryRiskBudget!,
-        maxDailyLossMicros: '1',
-        maxDrawdownMicros: '1',
-      },
-    }))
     const deferredTinyCapsReport = Result.getOrThrow(
-      runPolicyComparisonReplay(deferredTinyCapsInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(withTinySourceCaps(deferredBaseInput), base.registrationHash, base.artifacts),
     )
     expect(deferredTinyCapsReport.arms.control.sessions[0]?.executionCount).toBe(
       deferredBaselineReport.arms.control.sessions[0]!.executionCount,
@@ -4486,8 +4512,12 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(deferredTinyCapsReport.arms.control.totalNetProfitMicros).toBe(
       deferredBaselineReport.arms.control.totalNetProfitMicros,
     )
+  })
 
-    // Case 3: Omitting entryRiskBudget from source observations on a V60+V8 arm still binds riskPolicy caps and halts after >=400bp session drawdown.
+  test('review fix (PRRT_kwDOLkRLus7LSkAb): synthesizes V60+V8 entryRiskBudget when source observation omits it', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const s2SignalObs = makeRollingObservation({
       sessionDate: '2026-12-30',
       minute: 180,
@@ -4517,83 +4547,477 @@ describe('policy comparison runnable replay and public CLI', () => {
         rollingSlotAlternative: {
           servingAccountId: base.registration.arms.control.accountId,
           researchAccountId: base.registration.arms.treatment.accountId,
-          questionPolicyHash: candidateJevProtocolV60Document.entryQuestionPolicyHash,
+          questionPolicyHash: base.registration.arms.treatment.policyMaterialHashes.promptsHash,
           maxPaidRequestsPerOpportunity: 3,
         },
       }),
     )
-    const s1HaltedNoSourceBudgetInput: PolicyComparisonReplayInput = mutateCheckpoints(
-      {
-        ...base.replayInput,
-        sessions: [
-          {
-            ...base.replayInput.sessions[0]!,
-            delayedFees: {
-              control: [
-                {
-                  feeEventId: 'fee-s1-no-source-budget-halt',
-                  armId: 'CONTROL',
-                  accountId: base.registration.arms.control.accountId,
-                  amountMicros: '5000000000',
-                  verified: true,
-                  incurredAt: '2026-12-29T17:45:00.000Z',
-                },
-              ],
-              treatment: [],
-            },
-          },
-          {
-            ...base.replayInput.sessions[1]!,
-            checkpoints: [
+    const rawInput: PolicyComparisonReplayInput = {
+      ...base.replayInput,
+      sessions: [
+        {
+          ...base.replayInput.sessions[0]!,
+          delayedFees: {
+            control: [
               {
-                opportunityKey: 's2-opp-180',
-                observation: decodeObs(s2SignalObs),
-                exitPricesMicros: Object.fromEntries(
-                  candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, '101500000']),
-                ),
-                exitAt: '2026-12-30T17:55:00.000Z',
+                feeEventId: 'fee-s1-no-source-budget-halt',
+                armId: 'CONTROL',
+                accountId: base.registration.arms.control.accountId,
+                amountMicros: '5000000000',
+                verified: true,
+                incurredAt: '2026-12-29T17:45:00.000Z',
               },
             ],
+            treatment: [],
           },
-        ],
-        retainedResponses: [
-          ...base.replayInput.retainedResponses,
-          ...s2CtrlPlan.featureContexts.map((ctx) => ({
-            armId: 'CONTROL' as const,
-            sessionDate: '2026-12-30' as const,
-            opportunityKey: 's2-opp-180',
-            symbol: ctx.order.symbol,
-            side: ctx.order.side,
-            protocolHash: base.registration.arms.control.policyMaterialHashes.protocolHash,
-            response: makeAdmittedResponse(),
-            startedAt: s2SignalObs.observedAt,
-            completedAt: s2SignalObs.observedAt,
-          })),
-          ...s2TreatPlan.featureContexts.map((ctx) => ({
-            armId: 'TREATMENT' as const,
-            sessionDate: '2026-12-30' as const,
-            opportunityKey: 's2-opp-180',
-            symbol: ctx.order.symbol,
-            side: ctx.order.side,
-            protocolHash: base.registration.arms.treatment.policyMaterialHashes.protocolHash,
-            response: makeAdmittedResponse(),
-            startedAt: s2SignalObs.observedAt,
-            completedAt: s2SignalObs.observedAt,
-          })),
-        ],
-      },
-      (portfolio) => {
-        const { entryRiskBudget: _omitted, ...withoutBudget } = portfolio
-        return withoutBudget
-      },
-    )
+        },
+        {
+          ...base.replayInput.sessions[1]!,
+          checkpoints: [
+            {
+              opportunityKey: 's2-opp-180',
+              observation: decodeObs(s2SignalObs),
+              exitPricesMicros: Object.fromEntries(
+                candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, '101500000']),
+              ),
+              exitAt: '2026-12-30T17:55:00.000Z',
+            },
+          ],
+        },
+      ],
+      retainedResponses: [
+        ...base.replayInput.retainedResponses.filter((entry) => entry.sessionDate === '2026-12-29'),
+        ...s2CtrlPlan.featureContexts.map((ctx) => ({
+          armId: 'CONTROL' as const,
+          sessionDate: '2026-12-30' as const,
+          opportunityKey: 's2-opp-180',
+          symbol: ctx.order.symbol,
+          side: ctx.order.side,
+          protocolHash: base.registration.arms.control.policyMaterialHashes.protocolHash,
+          response: makeAdmittedResponse(),
+          startedAt: s2SignalObs.observedAt,
+          completedAt: s2SignalObs.observedAt,
+        })),
+        ...s2TreatPlan.featureContexts.map((ctx) => ({
+          armId: 'TREATMENT' as const,
+          sessionDate: '2026-12-30' as const,
+          opportunityKey: 's2-opp-180',
+          symbol: ctx.order.symbol,
+          side: ctx.order.side,
+          protocolHash: base.registration.arms.treatment.policyMaterialHashes.protocolHash,
+          response: makeAdmittedResponse(),
+          startedAt: s2SignalObs.observedAt,
+          completedAt: s2SignalObs.observedAt,
+        })),
+      ],
+    }
+    const strippedInput: PolicyComparisonReplayInput = {
+      ...rawInput,
+      sessions: rawInput.sessions.map((session) => ({
+        ...session,
+        checkpoints: session.checkpoints.map((cp) => {
+          if (cp.observation.portfolio.purpose !== JevPurpose.Entry) return cp
+          const { entryRiskBudget: _omitted, ...withoutBudget } = cp.observation.portfolio
+          return {
+            ...cp,
+            observation: Schema.decodeUnknownSync(JevObservationSchema)({
+              ...cp.observation,
+              portfolio: withoutBudget,
+            }),
+          }
+        }),
+      })),
+    }
     const s1HaltedReport = Result.getOrThrow(
-      runPolicyComparisonReplay(s1HaltedNoSourceBudgetInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(strippedInput, base.registrationHash, base.artifacts),
     )
     expect(s1HaltedReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(s1HaltedReport.arms.control.sessions[0]?.executionCount).toBe(6)
     expect(s1HaltedReport.arms.treatment.sessions[0]?.executionCount).toBe(12)
     expect(s1HaltedReport.arms.control.sessions[1]?.complete).toBe(true)
     expect(s1HaltedReport.arms.control.sessions[1]?.executionCount).toBeGreaterThan(0)
-  }, 60_000)
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LSoct): executes W1B rebalance F3_W1B_DROP exit before successor ETF entry and marks missing exit quote incomplete', () => {
+    const base = buildReplayFixture()
+    const protocol = candidateJevProtocolV59Document
+    const sessionDate = '2026-12-29' as const
+    const calendar = makeCalendarForDates([sessionDate])
+    const regularSession = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
+    const openMs = Date.parse(regularSession.openAt)
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(protocol.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+
+    const makeV59Obs = (options: {
+      readonly minute: number
+      readonly barAt: (
+        symbol: string,
+        barMinute: number,
+      ) => {
+        readonly open: number
+        readonly close: number
+        readonly high: number
+        readonly low: number
+      }
+      readonly quoteAt?: (symbol: string) =>
+        | {
+            readonly bidPrice: number
+            readonly askPrice: number
+            readonly bidSize: number
+            readonly askSize: number
+          }
+        | undefined
+      readonly tradePrice?: number
+      readonly sourceOffsetBase?: number
+      readonly positions?: readonly {
+        readonly symbol: string
+        readonly side: 'LONG' | 'SHORT'
+      }[]
+    }) => {
+      const observedAt = new Date(openMs + (options.minute + 1) * 60_000 + 1_000).toISOString()
+      const basePortfolio = xenonOpeningPortfolioAt(observedAt)
+      const accountId = basePortfolio.brokerState.account.accountId
+      const heldPositions = (options.positions ?? []).map((pos) => {
+        const signedQty = pos.side === 'LONG' ? 100_000_000_000n : -100_000_000_000n
+        const signedBasis = pos.side === 'LONG' ? 10_000_000_000n : -10_000_000_000n
+        return {
+          schemaVersion: 'bayn.position.v2' as const,
+          accountId,
+          symbol: pos.symbol,
+          quantityAtoms: signedQty.toString(),
+          averageEntryPriceMicros: '100000000',
+          costBasisMicros: signedBasis.toString(),
+          marketPriceMicros: '100000000',
+          marketValueMicros: signedBasis.toString(),
+          unrealizedPnlMicros: '0',
+          observedAt,
+        }
+      })
+      const brokerStateBase = {
+        ...basePortfolio.brokerState,
+        account: {
+          ...basePortfolio.brokerState.account,
+          equityMicros: EQUITY_MICROS,
+          cashMicros: EQUITY_MICROS,
+          buyingPowerMicros: BP_MICROS,
+          observedAt,
+        },
+        positions: heldPositions,
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+        unknownOrderCount: 0,
+      }
+      const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          concurrentDisjointPositions: true,
+          brokerState: {
+            ...brokerStateBase,
+            reconciliation: {
+              ...brokerStateBase.reconciliation,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: observedAt,
+            },
+          },
+        }),
+      )
+      const { query: baseQuery } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, protocol)
+      const query = {
+        ...baseQuery,
+        calendar,
+        sessionDate,
+        rangeStartAt: regularSession.openAt,
+        rangeEndAt: new Date(openMs + (options.minute + 1) * 60_000).toISOString(),
+      }
+      const raw = makeIntradayMomentumTestSnapshot(
+        protocol,
+        query,
+        perSymbol(() => 0),
+        100,
+        perSymbol(() => 10_000),
+      )
+      const rawBars = raw.bars.map((bar) => {
+        const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        const b = options.barAt(bar.symbol, barMinute)
+        return {
+          ...bar,
+          open: b.open,
+          close: b.close,
+          high: b.high,
+          low: b.low,
+          vwap: Number(((b.high + b.low) / 2).toFixed(4)),
+          volume: 50_000,
+        }
+      })
+      const offsetBase = options.sourceOffsetBase ?? 0
+      const rawQuotes = raw.quotes.map((q, idx) => {
+        const override = options.quoteAt?.(q.symbol)
+        return {
+          ...q,
+          bidPrice: override?.bidPrice ?? 99.99,
+          askPrice: override?.askPrice ?? 100.01,
+          bidSize: override?.bidSize ?? 5_000,
+          askSize: override?.askSize ?? 5_000,
+          sourceOffset: String(offsetBase + idx + 1),
+        }
+      })
+      const rawTrades = raw.trades.map((t) => ({ ...t, price: options.tradePrice ?? 100 }))
+      const { snapshot } = streamingFixtureFromRaw(
+        { ...raw, bars: rawBars, quotes: rawQuotes, trades: rawTrades },
+        query,
+      )
+      const baseSession = v59SessionFixture(query.candidateSymbols, accountId, observedAt, openMs, true, false)
+      const xenonHistory = baseSession.xenonHistory.map((day, i) => ({
+        ...day,
+        symbols: perSymbol(() => ({
+          close: 100,
+          volume: 100_000,
+          rangeBps: 180,
+          ...(i === 9
+            ? { closingBars: Array.from({ length: 30 }, (_, j) => [30 - j, 100, 101, 99, 100, 1000] as const) }
+            : {}),
+        })),
+      }))
+      const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+      const observation = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          portfolio,
+          protocol,
+          snapshot,
+          xenonHistory,
+          equityShortEligibility: baseSession.equityShortEligibility,
+        }),
+      )
+      return { observation, owned: Result.getOrThrow(ownJevObservation(observation.payload)), observedAt }
+    }
+
+    const w1aBarAt = (symbol: string, barMinute: number) => {
+      const idx = (protocol.candidateSymbols as readonly string[]).indexOf(symbol)
+      const rel = (idx - 8) * 0.0005
+      const close = barMinute === 0 ? Number((100 * (1 + rel)).toFixed(4)) : 100
+      return { open: 100, close, high: Math.max(100, close) + 0.05, low: Math.min(100, close) - 0.05 }
+    }
+    const w1bBarAt = (_symbol: string, barMinute: number) => {
+      const close = Number((100 - (barMinute + 1) * 0.05).toFixed(4))
+      const open = barMinute === 0 ? 100 : Number((100 - barMinute * 0.05).toFixed(4))
+      return { open, close, high: Math.max(open, close) + 0.05, low: Math.min(open, close) - 0.05 }
+    }
+
+    const w1aObs = makeV59Obs({ minute: 1, barAt: w1aBarAt, sourceOffsetBase: 10_000 })
+    const w1aOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(w1aObs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
+    )
+    const w1aPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(w1aObs.owned.verified, { ...w1aOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const w1aPositions = w1aPlan.featureContexts.map((ctx) => ({ symbol: ctx.order.symbol, side: ctx.order.side }))
+    expect(w1aPositions.filter((p) => p.side === 'LONG')).toHaveLength(2)
+    expect(w1aPositions.filter((p) => p.side === 'SHORT')).toHaveLength(2)
+
+    // Probe minute 29 with the 4 held W1A positions to discover the exact F3_W1B_DROP leg and post-drop F3_W1B_ETF leg.
+    const w1bObsFor = (options?: {
+      readonly dropExitQuote?: {
+        readonly bidPrice: number
+        readonly askPrice: number
+        readonly bidSize: number
+        readonly askSize: number
+      }
+      readonly positions?: readonly {
+        readonly symbol: string
+        readonly side: 'LONG' | 'SHORT'
+      }[]
+    }) =>
+      makeV59Obs({
+        minute: 29,
+        barAt: w1bBarAt,
+        tradePrice: 98.5,
+        sourceOffsetBase: 50_000,
+        ...(options?.positions === undefined ? {} : { positions: options.positions }),
+        quoteAt: (symbol) =>
+          options?.dropExitQuote !== undefined && symbol === dropSym
+            ? options.dropExitQuote
+            : { bidPrice: 98.49, askPrice: 98.51, bidSize: 5_000, askSize: 5_000 },
+      })
+
+    const w1bProbe = makeV59Obs({
+      minute: 29,
+      barAt: w1bBarAt,
+      tradePrice: 98.5,
+      sourceOffsetBase: 50_000,
+      positions: w1aPositions,
+      quoteAt: () => ({ bidPrice: 98.49, askPrice: 98.51, bidSize: 5_000, askSize: 5_000 }),
+    })
+    const w1bProbeOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(
+        w1bProbe.owned.verified,
+        undefined,
+        { featureFlags: OBSERVED_FLAGS },
+        'verified',
+      ),
+    )
+    const w1bProbePlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(w1bProbe.owned.verified, { ...w1bProbeOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const dropOrder = w1bProbePlan.fullOriginatingOrders.find((o) => o.action === 'EXIT' && o.tag === 'F3_W1B_DROP')
+    expect(dropOrder).toBeDefined()
+    const dropSym = dropOrder!.symbol
+    const dropSide = w1aPositions.find((p) => p.symbol === dropSym)!.side
+
+    const postDropProbe = w1bObsFor({ positions: w1aPositions.filter((p) => p.symbol !== dropSym) })
+    const postDropOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(
+        postDropProbe.owned.verified,
+        undefined,
+        { featureFlags: OBSERVED_FLAGS },
+        'verified',
+      ),
+    )
+    const postDropPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(postDropProbe.owned.verified, { ...postDropOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const etfCtx = postDropPlan.featureContexts.find((ctx) => ctx.order.tag === 'F3_W1B_ETF')
+    expect(etfCtx).toBeDefined()
+
+    const ctrlArm = buildArmReg(
+      'CONTROL',
+      JevResearchPolicy.Incumbent,
+      'paper-w1b-ctrl-01',
+      protocol,
+      sha256('w1b-srv'),
+    )
+    const treatArm = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-w1b-treat-01', protocol)
+    const w1bReg: PolicyComparisonRegistration = {
+      ...base.replayInput.registration,
+      calendar,
+      arms: { control: ctrlArm, treatment: treatArm },
+      comparisonRule: {
+        ...base.replayInput.registration.comparisonRule,
+        maxPaidRequestsPerOpportunity: 4,
+        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
+      },
+    }
+    const w1bRegHash = hash(w1bReg)
+    const decodeObs = (o: ReturnType<typeof makeV59Obs>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const admit = makeAdmittedResponse()
+    const buildW1bInput = (options: {
+      readonly dropExitPriceMicros: string
+      readonly withdrawDropQuote: boolean
+    }): PolicyComparisonReplayInput => {
+      const w1bObs = w1bObsFor({
+        dropExitQuote: options.withdrawDropQuote
+          ? dropSide === 'SHORT'
+            ? { bidPrice: 98.9, askPrice: 0, bidSize: 5_000, askSize: 0 }
+            : { bidPrice: 0, askPrice: 99.1, bidSize: 0, askSize: 5_000 }
+          : { bidPrice: 98.99, askPrice: 99.01, bidSize: 5_000, askSize: 5_000 },
+      })
+      const exitPricesMicros = Object.fromEntries(
+        protocol.candidateSymbols.map((sym) => [sym, sym === dropSym ? options.dropExitPriceMicros : '100500000']),
+      )
+      return {
+        schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
+        registration: w1bReg,
+        asOf: '2026-12-29T23:00:00.000Z',
+        openingCashMicros: EQUITY_MICROS,
+        incumbentServingDigestAfter: sha256('w1b-srv'),
+        sessions: [
+          {
+            sessionDate,
+            checkpoints: [
+              {
+                opportunityKey: 'w1a-opp',
+                observation: decodeObs(w1aObs),
+                exitPricesMicros,
+                exitAt: '2026-12-29T15:30:00.000Z',
+              },
+              {
+                opportunityKey: 'w1b-opp',
+                observation: decodeObs(w1bObs),
+                exitPricesMicros,
+                exitAt: '2026-12-29T15:30:00.000Z',
+              },
+            ],
+            operatingCosts: {
+              control: makeOperatingCosts(
+                ctrlArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
+              ),
+              treatment: makeOperatingCosts(
+                treatArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
+              ),
+            },
+          },
+        ],
+        retainedResponses: [
+          ...w1aPlan.featureContexts.map((ctx) => ({
+            armId: 'CONTROL' as const,
+            sessionDate,
+            opportunityKey: 'w1a-opp',
+            symbol: ctx.order.symbol,
+            side: ctx.order.side,
+            protocolHash: ctrlArm.policyMaterialHashes.protocolHash,
+            response: admit,
+            startedAt: w1aObs.observedAt,
+            completedAt: w1aObs.observedAt,
+          })),
+          {
+            armId: 'CONTROL' as const,
+            sessionDate,
+            opportunityKey: 'w1b-opp',
+            symbol: etfCtx!.order.symbol,
+            side: etfCtx!.order.side,
+            protocolHash: ctrlArm.policyMaterialHashes.protocolHash,
+            response: admit,
+            startedAt: w1bObs.observedAt,
+            completedAt: w1bObs.observedAt,
+          },
+        ],
+      }
+    }
+
+    // Case 1: executable minute-29 closing quote exits dropSym immediately and admits successor F3_W1B_ETF.
+    const reportHighExit = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildW1bInput({ dropExitPriceMicros: '105000000', withdrawDropQuote: false }),
+        w1bRegHash,
+        base.artifacts,
+      ),
+    )
+    const reportLowExit = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildW1bInput({ dropExitPriceMicros: '95000000', withdrawDropQuote: false }),
+        w1bRegHash,
+        base.artifacts,
+      ),
+    )
+    const sHigh = reportHighExit.arms.control.sessions[0]!
+    expect(sHigh.complete).toBe(true)
+    expect(sHigh.executionCount).toBe(10)
+    expect(sHigh.concentration.distinctTradedSymbols).toBe(5)
+    // Varying dropSym's later exitAt price must not change PnL because dropSym already exited on F3_W1B_DROP.
+    expect(reportHighExit.arms.control.totalNetProfitMicros).toBe(reportLowExit.arms.control.totalNetProfitMicros)
+
+    // Case 2: withdrawn closing quote marks the arm incomplete and blocks successor F3_W1B_ETF admission.
+    const withdrawnReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildW1bInput({ dropExitPriceMicros: '105000000', withdrawDropQuote: true }),
+        w1bRegHash,
+        base.artifacts,
+      ),
+    )
+    const sWithdrawn = withdrawnReport.arms.control.sessions[0]!
+    expect(sWithdrawn.complete).toBe(false)
+    expect(sWithdrawn.incompleteReasons.some((r) => r.code === 'MISSING_MARK' || r.code === 'ABSENT_PRICE')).toBe(true)
+    expect(sWithdrawn.concentration.distinctTradedSymbols).toBe(4)
+  })
 })

@@ -1395,7 +1395,7 @@ export const runPolicyComparisonReplay = (
           refExitPriceMicros: bigint | null,
           orders: ComparisonArmEvidence['sessions'][number]['orders'][number][],
           executions: ComparisonArmEvidence['sessions'][number]['executions'][number][],
-          exitTag: 'exit' | 'stop' | 'target' = 'exit',
+          exitTag: 'exit' | 'stop' | 'target' | 'rebalance' = 'exit',
         ) =>
           Result.gen(function* () {
             const exitOrderId = `${armReg.armId}-${trade.sessionDate}-${trade.legOpportunityKey}-${exitTag}`
@@ -1995,7 +1995,7 @@ export const runPolicyComparisonReplay = (
             }
 
             const currentSessionStoppedSides = [...sessionStoppedSidesByKey.values()]
-            const rebound: RebindObservationResult = yield* rebindObservationToArm(
+            let rebound: RebindObservationResult = yield* rebindObservationToArm(
               checkpoint.observation,
               armReg,
               openTrades,
@@ -2012,7 +2012,7 @@ export const runPolicyComparisonReplay = (
             sessionHighWaterEquityMicros = rebound.nextSessionHighWater
             sessionMaxDrawdownBpsFloor = rebound.nextSessionMaxDrawdownBpsFloor
             sessionDrawdownPriorDenial = rebound.nextSessionDrawdownPriorDenial
-            const verified = rebound.verified
+            let verified = rebound.verified
             marks.push({
               markId: `${armReg.armId}-${sessionDate}-${checkpoint.opportunityKey}-checkpoint`,
               at: decisionCutoffAt,
@@ -2021,57 +2021,156 @@ export const runPolicyComparisonReplay = (
             lastQuoteMarkCursor = decisionCutoffAt
             lastQuoteMarkInclusive = true
 
-            const priorClosedRoundTrips = sessionClosedRoundTrips.filter(
-              (trip) => trip.closedAt !== undefined && trip.closedAt < decisionCutoffAt,
-            )
-            const sameClockClosedSymbols = sessionClosedRoundTrips
-              .filter((trip) => trip.closedAt !== undefined && trip.closedAt >= decisionCutoffAt)
-              .map((trip) => trip.symbol)
-            const sessionIncompleteSymbols = [
-              ...new Set([...sessionUnpricedClosedSymbols, ...sameClockClosedSymbols]),
-            ].toSorted(compareCodePoint)
-            const sessionReentryOptions = {
-              sessionClosedRoundTrips: priorClosedRoundTrips,
-              ...(sessionIncompleteSymbols.length > 0 ? { sessionIncompleteSymbols } : {}),
+            const buildSessionReentryOptions = () => {
+              const priorClosedRoundTrips = sessionClosedRoundTrips.filter(
+                (trip) => trip.closedAt !== undefined && trip.closedAt < decisionCutoffAt,
+              )
+              const sameClockClosedSymbols = sessionClosedRoundTrips
+                .filter((trip) => trip.closedAt !== undefined && trip.closedAt >= decisionCutoffAt)
+                .map((trip) => trip.symbol)
+              const sessionIncompleteSymbols = [
+                ...new Set([...sessionUnpricedClosedSymbols, ...sameClockClosedSymbols]),
+              ].toSorted(compareCodePoint)
+              return {
+                sessionClosedRoundTrips: priorClosedRoundTrips,
+                ...(sessionIncompleteSymbols.length > 0 ? { sessionIncompleteSymbols } : {}),
+              }
             }
 
-            const signalOptions = yield* resolveXenonV59LiveSignalOptions(
-              verified,
-              undefined,
-              { featureFlags: OBSERVED_RANKING_FLAGS, ...sessionReentryOptions },
-              'verified',
-            ).pipe(
-              Result.mapError(
-                (cause) =>
-                  new SystemAssessmentError({
-                    message: `Failed to resolve Xenon signal options for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}`,
-                    cause,
-                  }),
-              ),
-            )
-            const planResult = yield* evaluateXenonPlanWithFullBasket(verified, {
-              ...signalOptions,
-              ...sessionReentryOptions,
-              featureFlags: OBSERVED_RANKING_FLAGS,
-              ...(isTreatmentSelectionArm
-                ? {
-                    rollingSlotAlternative: {
-                      servingAccountId,
-                      researchAccountId: armReg.accountId,
-                      questionPolicyHash: armReg.policyMaterialHashes.promptsHash,
-                      maxPaidRequestsPerOpportunity: frozenMaxPaid,
-                    },
-                  }
-                : {}),
-            }).pipe(
-              Result.mapError(
-                (cause) =>
-                  new SystemAssessmentError({
-                    message: `Xenon planning failed for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}`,
-                    cause,
-                  }),
-              ),
-            )
+            const evaluateCheckpointPlan = (obs: VerifiedReboundObservation) =>
+              Result.gen(function* () {
+                const sessionReentryOptions = buildSessionReentryOptions()
+                const signalOptions = yield* resolveXenonV59LiveSignalOptions(
+                  obs,
+                  undefined,
+                  { featureFlags: OBSERVED_RANKING_FLAGS, ...sessionReentryOptions },
+                  'verified',
+                ).pipe(
+                  Result.mapError(
+                    (cause) =>
+                      new SystemAssessmentError({
+                        message: `Failed to resolve Xenon signal options for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}`,
+                        cause,
+                      }),
+                  ),
+                )
+                return yield* evaluateXenonPlanWithFullBasket(obs, {
+                  ...signalOptions,
+                  ...sessionReentryOptions,
+                  featureFlags: OBSERVED_RANKING_FLAGS,
+                  ...(isTreatmentSelectionArm
+                    ? {
+                        rollingSlotAlternative: {
+                          servingAccountId,
+                          researchAccountId: armReg.accountId,
+                          questionPolicyHash: armReg.policyMaterialHashes.promptsHash,
+                          maxPaidRequestsPerOpportunity: frozenMaxPaid,
+                        },
+                      }
+                    : {}),
+                }).pipe(
+                  Result.mapError(
+                    (cause) =>
+                      new SystemAssessmentError({
+                        message: `Xenon planning failed for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}`,
+                        cause,
+                      }),
+                  ),
+                )
+              })
+
+            let planResult = yield* evaluateCheckpointPlan(verified)
+            let rebalanceIncomplete = false
+            const maxRebalancePasses = openTrades.length + 1
+            for (let rebalancePass = 0; rebalancePass < maxRebalancePasses; rebalancePass++) {
+              const rebalanceDrops = planResult.fullOriginatingOrders
+                .filter((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
+                .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol))
+              if (rebalanceDrops.length === 0) break
+              if (rebalancePass === maxRebalancePasses - 1) {
+                return yield* fail(
+                  `Arm ${armReg.armId} did not converge after executing W1B rebalance exits on ${sessionDate}/${checkpoint.opportunityKey}`,
+                )
+              }
+              for (const dropOrder of rebalanceDrops) {
+                const dropTrade = openTrades.find((trade) => trade.symbol === dropOrder.symbol)
+                if (dropTrade === undefined) {
+                  return yield* fail(
+                    `Arm ${armReg.armId} planned W1B rebalance exit for non-open symbol ${dropOrder.symbol} on ${sessionDate}/${checkpoint.opportunityKey}`,
+                  )
+                }
+                const rebalanceQuote = findFreshCausalQuote(
+                  sessionQuotesBySymbol.get(dropTrade.symbol),
+                  decisionCutoffAt,
+                  armProtocol.maximumQuoteAgeMs,
+                )
+                const rebalancePriceNumber =
+                  rebalanceQuote === undefined ? null : quoteMarkPriceNumber(rebalanceQuote, dropTrade.side)
+                if (rebalancePriceNumber === null) {
+                  yield* closeOpenTradeAt(dropTrade, decisionCutoffAt, null, orders, executions, 'rebalance')
+                  rebalanceIncomplete = true
+                  continue
+                }
+                const rebalancePriceMicros = yield* numberToMicros(
+                  rebalancePriceNumber,
+                  `rebalance quote for ${dropTrade.symbol}`,
+                ).pipe(
+                  Result.mapError(
+                    (cause) =>
+                      new SystemAssessmentError({ message: 'Failed to convert W1B rebalance exit quote', cause }),
+                  ),
+                )
+                if (rebalancePriceMicros <= 0n) {
+                  yield* closeOpenTradeAt(dropTrade, decisionCutoffAt, null, orders, executions, 'rebalance')
+                  rebalanceIncomplete = true
+                  continue
+                }
+                yield* closeOpenTradeAt(
+                  dropTrade,
+                  decisionCutoffAt,
+                  rebalancePriceMicros,
+                  orders,
+                  executions,
+                  'rebalance',
+                )
+              }
+              if (rebalanceIncomplete) {
+                pushEquityMark(
+                  marks,
+                  `${armReg.armId}-${sessionDate}-${checkpoint.opportunityKey}-post-rebalance`,
+                  decisionCutoffAt,
+                  true,
+                )
+                break
+              }
+              rebound = yield* rebindObservationToArm(
+                checkpoint.observation,
+                armReg,
+                openTrades,
+                effectiveCashMicros(),
+                sessionOpeningEquityMicros,
+                cumulativePeakEquityMicros,
+                sessionHighWaterEquityMicros,
+                sessionMaxDrawdownBpsFloor,
+                sessionDrawdownPriorDenial,
+                sessionHardHaltDrawdownBps,
+                currentSessionStoppedSides,
+              )
+              cumulativePeakEquityMicros = rebound.nextCumulativePeak
+              sessionHighWaterEquityMicros = rebound.nextSessionHighWater
+              sessionMaxDrawdownBpsFloor = rebound.nextSessionMaxDrawdownBpsFloor
+              sessionDrawdownPriorDenial = rebound.nextSessionDrawdownPriorDenial
+              verified = rebound.verified
+              marks.push({
+                markId: `${armReg.armId}-${sessionDate}-${checkpoint.opportunityKey}-post-rebalance-${rebalancePass}`,
+                at: decisionCutoffAt,
+                equityMicros: rebound.isolatedEquity.toString(),
+              })
+              planResult = yield* evaluateCheckpointPlan(verified)
+            }
+            if (rebalanceIncomplete) {
+              continue
+            }
 
             if (planResult.featureContexts.length > frozenMaxPaid) {
               return yield* fail(
