@@ -20,13 +20,16 @@ import {
 } from '../intraday-replay/ledger'
 import { jevMaximumHoldDueAt, jevProtectiveStopCrossed } from '../jev/exit'
 import { entryCapacity } from '../jev/entry-capacity'
+import { jevExitLimitValue } from '../jev/liquidation-economics'
 import { reproduceJevCandidateObservation } from '../jev/observation'
 import { JevObservationSchema } from '../jev/observation-contract'
 import { JevPurpose } from '../jev/portfolio'
 import { portfolioRiskClusterForSymbol } from '../jev/portfolio-risk-allocator'
+import type { JevProtocolMaterial } from '../jev/protocol'
 import { usesXenonExecutionParityV2 } from '../jev/protocol-features'
 import { resolveXenonRiskScaleSelection } from '../jev/protocol-schema'
 import type { SessionClosedRoundTrip } from '../jev/session-reentry-policy'
+import { shortCoverCostMicros } from '../jev/short-entry'
 import {
   isSideInPostStopCooldown,
   postStopCooldownWindowForProtocol,
@@ -878,6 +881,64 @@ const applyAdverseSlippage = (priceMicros: bigint, side: 'LONG' | 'SHORT', slipp
   return adjusted > 0n ? adjusted : 1n
 }
 
+const isValidExecutedEntryPricing = (input: {
+  readonly side: 'LONG' | 'SHORT'
+  readonly protocol: JevProtocolMaterial
+  readonly refEntryMicros: bigint
+  readonly entryPriceMicros: bigint
+  readonly observationRefEntryMicros: bigint
+  readonly stopPriceMicros: bigint
+  readonly stopLimitPriceMicros: bigint
+  readonly profitLimitPriceMicros: bigint
+  readonly quoteBidMicros?: bigint
+  readonly quoteAskMicros?: bigint
+}): boolean => {
+  const {
+    side,
+    protocol,
+    refEntryMicros,
+    entryPriceMicros,
+    observationRefEntryMicros,
+    stopPriceMicros,
+    stopLimitPriceMicros,
+    profitLimitPriceMicros,
+    quoteBidMicros,
+    quoteAskMicros,
+  } = input
+  if (refEntryMicros <= 0n || entryPriceMicros <= 0n) return false
+  const validBracket =
+    side === 'LONG'
+      ? stopLimitPriceMicros > 0n &&
+        stopLimitPriceMicros <= stopPriceMicros &&
+        refEntryMicros > stopPriceMicros &&
+        entryPriceMicros > stopPriceMicros &&
+        refEntryMicros < profitLimitPriceMicros &&
+        entryPriceMicros < profitLimitPriceMicros &&
+        (quoteBidMicros === undefined || (quoteBidMicros > stopPriceMicros && quoteBidMicros < profitLimitPriceMicros))
+      : profitLimitPriceMicros > 0n &&
+        stopPriceMicros <= stopLimitPriceMicros &&
+        refEntryMicros < stopPriceMicros &&
+        entryPriceMicros < stopPriceMicros &&
+        refEntryMicros > profitLimitPriceMicros &&
+        entryPriceMicros > profitLimitPriceMicros &&
+        (quoteAskMicros === undefined || (quoteAskMicros < stopPriceMicros && quoteAskMicros > profitLimitPriceMicros))
+  if (!validBracket) return false
+  if (isPaperXenonV60OrNewerProtocol(protocol)) {
+    const minStopBps = BigInt(tradeAnchoredEntryPolicyForProtocol(protocol).minimumEffectiveStopDistanceBps)
+    for (const price of [refEntryMicros, entryPriceMicros]) {
+      const stopDistance = side === 'SHORT' ? stopPriceMicros - price : price - stopPriceMicros
+      if (stopDistance <= 0n || stopDistance * 10_000n < minStopBps * price) return false
+    }
+  }
+  if (usesXenonExecutionParityV2(protocol)) {
+    // Check quote drift on pre-slippage refEntryMicros only; slippageBps models fill slippage rather than drift.
+    const adverseDrift =
+      side === 'SHORT' ? observationRefEntryMicros - refEntryMicros : refEntryMicros - observationRefEntryMicros
+    if (adverseDrift * 10_000n > observationRefEntryMicros * BigInt(protocol.maximumEntryQuoteDriftBps)) return false
+  }
+  return true
+}
+
 /**
  * Execute an isolated offline policy comparison replay across registered arms using the real
  * Xenon rolling planner (`evaluateXenonPlanWithFullBasket` wired to `selectRollingSlotAlternative`),
@@ -1043,7 +1104,7 @@ export const runPolicyComparisonReplay = (
           withdrawnOpenMark = false,
         ) =>
           Result.gen(function* () {
-            const isDeferred = entry.executedAt > entry.decisionCutoffAt
+            const isDeferred = compareIntradayInstants(entry.executedAt, entry.decisionCutoffAt) > 0
             const recordNoTrade = () => {
               decisions.push({
                 decisionId: entry.decisionId,
@@ -1066,13 +1127,13 @@ export const runPolicyComparisonReplay = (
               protocol: armProtocol,
               calendarSession,
             })
-            if (entry.executedAt >= nativeExitDeadlineAt) {
+            if (compareIntradayInstants(entry.executedAt, nativeExitDeadlineAt) >= 0) {
               if (isDeferred) return recordNoTrade()
               return yield* fail(
                 `Entry for ${entry.symbol} at ${entry.executedAt} exceeds native exit deadline ${nativeExitDeadlineAt} in arm ${armReg.armId}`,
               )
             }
-            if (entry.exitAt > nativeExitDeadlineAt) {
+            if (compareIntradayInstants(entry.exitAt, nativeExitDeadlineAt) > 0) {
               return yield* fail(
                 `Checkpoint ${entry.checkpointKey} exitAt ${entry.exitAt} exceeds native exit deadline ${nativeExitDeadlineAt} for ${entry.symbol} (${entry.orderTag}, maxHoldMinutes=${entry.maxHoldMinutes}) in arm ${armReg.armId}`,
               )
@@ -1086,11 +1147,13 @@ export const runPolicyComparisonReplay = (
               }
               return recordNoTrade()
             }
-            if (isDeferred && openTrades.length >= armProtocol.maximumPositions) {
+            if (openTrades.length >= armProtocol.maximumPositions) {
               return recordNoTrade()
             }
 
             let causalQuote: IntradayQuoteRow | undefined
+            let causalBidMicros: bigint | undefined
+            let causalAskMicros: bigint | undefined
             let refEntryMicros: bigint
             if (entry.explicitRefEntryMicros !== undefined) {
               refEntryMicros = entry.explicitRefEntryMicros
@@ -1102,7 +1165,7 @@ export const runPolicyComparisonReplay = (
                 entry.decisionCutoffAt,
               )
               const entryPriceNumber = causalQuote === undefined ? null : quoteEntryPriceNumber(causalQuote, entry.side)
-              if (entryPriceNumber === null) {
+              if (causalQuote === undefined || entryPriceNumber === null) {
                 return yield* fail(
                   `Delayed entry for ${entry.symbol} at ${entry.executedAt} in arm ${armReg.armId} lacks causal executable quote evidence after ${entry.decisionCutoffAt}`,
                 )
@@ -1118,258 +1181,244 @@ export const runPolicyComparisonReplay = (
                   `Non-positive executable quote price for ${entry.symbol} at ${entry.executedAt} in arm ${armReg.armId}`,
                 )
               }
+              if (!(Number(causalQuote.bid_size) > 0 && Number(causalQuote.ask_size) > 0)) {
+                return recordNoTrade()
+              }
+              causalBidMicros = yield* numberToMicros(
+                Number(causalQuote.bid_price),
+                `delayed bid quote for ${entry.symbol}`,
+              ).pipe(
+                Result.mapError(
+                  (cause) => new SystemAssessmentError({ message: 'Failed to convert delayed entry bid price', cause }),
+                ),
+              )
+              causalAskMicros = yield* numberToMicros(
+                Number(causalQuote.ask_price),
+                `delayed ask quote for ${entry.symbol}`,
+              ).pipe(
+                Result.mapError(
+                  (cause) => new SystemAssessmentError({ message: 'Failed to convert delayed entry ask price', cause }),
+                ),
+              )
+              if (causalBidMicros <= 0n || causalAskMicros < causalBidMicros) {
+                return recordNoTrade()
+              }
             }
 
             const entryPriceMicros = applyAdverseSlippage(refEntryMicros, entry.side, slippageBps)
-
-            let deferredRiskMaxShares: bigint | undefined
-            if (isDeferred) {
-              let causalBidMicros: bigint | undefined
-              let causalAskMicros: bigint | undefined
-              if (causalQuote !== undefined) {
-                if (!(Number(causalQuote.bid_size) > 0 && Number(causalQuote.ask_size) > 0)) {
-                  return recordNoTrade()
-                }
-                causalBidMicros = yield* numberToMicros(
-                  Number(causalQuote.bid_price),
-                  `delayed bid quote for ${entry.symbol}`,
-                ).pipe(
-                  Result.mapError(
-                    (cause) =>
-                      new SystemAssessmentError({ message: 'Failed to convert delayed entry bid price', cause }),
-                  ),
-                )
-                causalAskMicros = yield* numberToMicros(
-                  Number(causalQuote.ask_price),
-                  `delayed ask quote for ${entry.symbol}`,
-                ).pipe(
-                  Result.mapError(
-                    (cause) =>
-                      new SystemAssessmentError({ message: 'Failed to convert delayed entry ask price', cause }),
-                  ),
-                )
-                if (causalBidMicros <= 0n || causalAskMicros < causalBidMicros) {
-                  return recordNoTrade()
-                }
-              }
-              const stopCrossed =
-                entry.side === 'LONG'
-                  ? refEntryMicros <= entry.stopPriceMicros ||
-                    entryPriceMicros <= entry.stopPriceMicros ||
-                    (causalBidMicros !== undefined && causalBidMicros <= entry.stopPriceMicros)
-                  : refEntryMicros >= entry.stopPriceMicros ||
-                    entryPriceMicros >= entry.stopPriceMicros ||
-                    (causalAskMicros !== undefined && causalAskMicros >= entry.stopPriceMicros)
-              if (stopCrossed) {
-                return recordNoTrade()
-              }
-              const targetCrossed =
-                entry.side === 'LONG'
-                  ? refEntryMicros >= entry.profitLimitPriceMicros ||
-                    entryPriceMicros >= entry.profitLimitPriceMicros ||
-                    (causalBidMicros !== undefined && causalBidMicros >= entry.profitLimitPriceMicros)
-                  : refEntryMicros <= entry.profitLimitPriceMicros ||
-                    entryPriceMicros <= entry.profitLimitPriceMicros ||
-                    (causalAskMicros !== undefined && causalAskMicros <= entry.profitLimitPriceMicros)
-              if (targetCrossed) {
-                return recordNoTrade()
-              }
-              if (isPaperXenonV60OrNewerProtocol(armProtocol)) {
-                const minStopBps = BigInt(
-                  tradeAnchoredEntryPolicyForProtocol(armProtocol).minimumEffectiveStopDistanceBps,
-                )
-                const effectiveStopDistance =
-                  entry.side === 'SHORT'
-                    ? entry.stopPriceMicros - refEntryMicros
-                    : refEntryMicros - entry.stopPriceMicros
-                if (effectiveStopDistance <= 0n || effectiveStopDistance * 10_000n < minStopBps * refEntryMicros) {
-                  return recordNoTrade()
-                }
-              }
-              if (usesXenonExecutionParityV2(armProtocol)) {
-                const adverseDrift =
-                  entry.side === 'SHORT'
-                    ? entry.observationRefEntryMicros - refEntryMicros
-                    : refEntryMicros - entry.observationRefEntryMicros
-                if (
-                  adverseDrift * 10_000n >
-                  entry.observationRefEntryMicros * BigInt(armProtocol.maximumEntryQuoteDriftBps)
-                ) {
-                  return recordNoTrade()
-                }
-              }
-
-              // Recheck execution-time post-stop cooldown, arm drawdown halt, capacity, and sizing.
-              const activeStoppedSides = [...sessionStoppedSidesByKey.values()].filter(
-                (stopped) =>
-                  stopped.stoppedAt === undefined || compareIntradayInstants(stopped.stoppedAt, entry.executedAt) <= 0,
-              )
-              if (
-                isSideInPostStopCooldown(
-                  activeStoppedSides,
-                  entry.symbol,
-                  entry.side,
-                  postStopCooldownWindowForProtocol(armProtocol, entry.executedAt),
-                )
-              ) {
-                return recordNoTrade()
-              }
-              const liveEquityMicros = effectiveCashMicros() + sumOpenMarketValueMicros(openTrades)
-              if (liveEquityMicros <= 0n) {
-                updateHighWater(liveEquityMicros)
-                return recordNoTrade()
-              }
-              const executionBuilt: IsolatedEntryPortfolioResult = buildIsolatedEntryPortfolio({
-                basePortfolio: entry.basePortfolio,
-                accountId: armReg.accountId,
-                riskPolicy: armReg.riskPolicy,
-                isV60Paper: isPaperXenonV60OrNewerProtocol(armProtocol),
-                cutoffAt: entry.executedAt,
-                observedAtOverride: entry.executedAt,
-                openTrades,
-                effectiveCashMicros: effectiveCashMicros(),
-                sessionOpeningEquityMicros,
-                cumulativePeakEquityMicros,
-                sessionHighWaterEquityMicros,
-                sessionMaxDrawdownBpsFloor,
-                sessionDrawdownPriorDenial,
-                sessionHardHaltDrawdownBps,
-                sessionStoppedSides: activeStoppedSides,
-              })
-              cumulativePeakEquityMicros = executionBuilt.nextCumulativePeak
-              sessionHighWaterEquityMicros = executionBuilt.nextSessionHighWater
-              sessionMaxDrawdownBpsFloor = executionBuilt.nextSessionMaxDrawdownBpsFloor
-              sessionDrawdownPriorDenial = executionBuilt.nextSessionDrawdownPriorDenial
-              const executionPortfolio: EntryObservationPortfolio = {
-                ...executionBuilt.portfolioWithoutReconciledHash,
-                brokerState: {
-                  ...executionBuilt.reboundBrokerStateBase,
-                  reconciliation: {
-                    ...executionBuilt.baseReconciliation,
-                    accountId: armReg.accountId,
-                  },
-                },
-              }
-              const execCapacity = entryCapacity(
-                { protocol: armProtocol, portfolio: executionPortfolio },
-                { featureFlags: OBSERVED_RANKING_FLAGS },
-              )
-              if (execCapacity === null) {
-                return recordNoTrade()
-              }
-              const cluster = portfolioRiskClusterForSymbol(entry.symbol)
-              if (
-                cluster !== undefined &&
-                (execCapacity.heldClusterDirectionCounts.get(`${cluster}:${entry.side}`) ?? 0) >=
-                  execCapacity.portfolioRiskPolicy.maxSameDirectionPerCluster
-              ) {
-                return recordNoTrade()
-              }
-              let exposurePriceMicros = refEntryMicros > entryPriceMicros ? refEntryMicros : entryPriceMicros
-              if (entry.side === 'SHORT' && causalBidMicros !== undefined && causalBidMicros > exposurePriceMicros) {
-                exposurePriceMicros = causalBidMicros
-              } else if (
-                entry.side === 'LONG' &&
-                causalAskMicros !== undefined &&
-                causalAskMicros > exposurePriceMicros
-              ) {
-                exposurePriceMicros = causalAskMicros
-              }
-              const capacityShares = execCapacity.availableSharesFor(
-                entry.side,
+            if (
+              !isValidExecutedEntryPricing({
+                side: entry.side,
+                protocol: armProtocol,
+                refEntryMicros,
                 entryPriceMicros,
-                entry.stopLimitPriceMicros,
-                exposurePriceMicros,
+                observationRefEntryMicros: entry.observationRefEntryMicros,
+                stopPriceMicros: entry.stopPriceMicros,
+                stopLimitPriceMicros: entry.stopLimitPriceMicros,
+                profitLimitPriceMicros: entry.profitLimitPriceMicros,
+                ...(causalBidMicros === undefined ? {} : { quoteBidMicros: causalBidMicros }),
+                ...(causalAskMicros === undefined ? {} : { quoteAskMicros: causalAskMicros }),
+              })
+            ) {
+              return recordNoTrade()
+            }
+
+            // Enforce execution-time post-stop cooldown, arm drawdown halt, capacity, bracket economics, and sizing for every fill.
+            const activeStoppedSides = [...sessionStoppedSidesByKey.values()].filter(
+              (stopped) =>
+                stopped.stoppedAt === undefined || compareIntradayInstants(stopped.stoppedAt, entry.executedAt) <= 0,
+            )
+            if (
+              isSideInPostStopCooldown(
+                activeStoppedSides,
+                entry.symbol,
+                entry.side,
+                postStopCooldownWindowForProtocol(armProtocol, entry.executedAt),
               )
-              const maxSymbolWeightBps = BigInt(Math.round(armProtocol.maximumSymbolWeight * 10_000))
-              const maxSymbolWeightShares = (liveEquityMicros * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
-              let riskShares = capacityShares < maxSymbolWeightShares ? capacityShares : maxSymbolWeightShares
-              if (riskShares < 1n) {
+            ) {
+              return recordNoTrade()
+            }
+            const cashNow = effectiveCashMicros()
+            const liveEquityMicros = cashNow + sumOpenMarketValueMicros(openTrades)
+            if (liveEquityMicros <= 0n) {
+              updateHighWater(liveEquityMicros)
+              return recordNoTrade()
+            }
+            const isV60Paper = isPaperXenonV60OrNewerProtocol(armProtocol)
+            const executionBuilt: IsolatedEntryPortfolioResult = buildIsolatedEntryPortfolio({
+              basePortfolio: entry.basePortfolio,
+              accountId: armReg.accountId,
+              riskPolicy: armReg.riskPolicy,
+              isV60Paper,
+              cutoffAt: entry.executedAt,
+              observedAtOverride: entry.executedAt,
+              openTrades,
+              effectiveCashMicros: cashNow,
+              sessionOpeningEquityMicros,
+              cumulativePeakEquityMicros,
+              sessionHighWaterEquityMicros,
+              sessionMaxDrawdownBpsFloor,
+              sessionDrawdownPriorDenial,
+              sessionHardHaltDrawdownBps,
+              sessionStoppedSides: activeStoppedSides,
+            })
+            cumulativePeakEquityMicros = executionBuilt.nextCumulativePeak
+            sessionHighWaterEquityMicros = executionBuilt.nextSessionHighWater
+            sessionMaxDrawdownBpsFloor = executionBuilt.nextSessionMaxDrawdownBpsFloor
+            sessionDrawdownPriorDenial = executionBuilt.nextSessionDrawdownPriorDenial
+            const executionPortfolio: EntryObservationPortfolio = {
+              ...executionBuilt.portfolioWithoutReconciledHash,
+              brokerState: {
+                ...executionBuilt.reboundBrokerStateBase,
+                reconciliation: {
+                  ...executionBuilt.baseReconciliation,
+                  accountId: armReg.accountId,
+                },
+              },
+            }
+            const execCapacity = entryCapacity(
+              { protocol: armProtocol, portfolio: executionPortfolio },
+              { featureFlags: OBSERVED_RANKING_FLAGS },
+            )
+            if (execCapacity === null) {
+              return recordNoTrade()
+            }
+            const cluster = portfolioRiskClusterForSymbol(entry.symbol)
+            if (
+              cluster !== undefined &&
+              (execCapacity.heldClusterDirectionCounts.get(`${cluster}:${entry.side}`) ?? 0) >=
+                execCapacity.portfolioRiskPolicy.maxSameDirectionPerCluster
+            ) {
+              return recordNoTrade()
+            }
+            let exposurePriceMicros = refEntryMicros > entryPriceMicros ? refEntryMicros : entryPriceMicros
+            if (entry.side === 'SHORT' && causalBidMicros !== undefined && causalBidMicros > exposurePriceMicros) {
+              exposurePriceMicros = causalBidMicros
+            } else if (
+              entry.side === 'LONG' &&
+              causalAskMicros !== undefined &&
+              causalAskMicros > exposurePriceMicros
+            ) {
+              exposurePriceMicros = causalAskMicros
+            }
+            const freeCapital = execCapacity.buyingPowerMicros
+            const capacityShares = execCapacity.availableSharesFor(
+              entry.side,
+              entryPriceMicros,
+              entry.stopLimitPriceMicros,
+              exposurePriceMicros,
+            )
+            const maxSymbolWeightBps = BigInt(Math.round(armProtocol.maximumSymbolWeight * 10_000))
+            const maxSymbolWeightShares = (liveEquityMicros * maxSymbolWeightBps) / (10_000n * exposurePriceMicros)
+            const plannedShares = entry.plannedNotionalMicros / entryPriceMicros
+            let upperShares = capacityShares < maxSymbolWeightShares ? capacityShares : maxSymbolWeightShares
+            if (plannedShares < upperShares) upperShares = plannedShares
+            if (entry.fundedMaxShares !== undefined && entry.fundedMaxShares < upperShares) {
+              upperShares = entry.fundedMaxShares
+            }
+            if (upperShares < 1n) {
+              return recordNoTrade()
+            }
+            const minimumBuyNotionalMicros = BigInt(armProtocol.executionModel.precision.minimumBuyNotionalMicros)
+            let shares = upperShares
+            if (isV60Paper) {
+              const effectiveRemainingOpenRiskMicros = execCapacity.isTripleRisk
+                ? execCapacity.remainingOpenRiskMicros < execCapacity.remainingSessionRiskMicros
+                  ? execCapacity.remainingOpenRiskMicros
+                  : execCapacity.remainingSessionRiskMicros
+                : execCapacity.remainingOpenRiskMicros
+              const riskBudgetMicros =
+                execCapacity.perOrderRiskBudgetMicros < effectiveRemainingOpenRiskMicros
+                  ? execCapacity.perOrderRiskBudgetMicros
+                  : effectiveRemainingOpenRiskMicros
+              const maxSymbolExposureMicros =
+                execCapacity.maxSymbolExposureMicros ?? execCapacity.maxPortfolioGrossMicros
+              const netHeadroomMicros =
+                entry.side === 'LONG'
+                  ? execCapacity.maxPortfolioNetMicros > execCapacity.heldNetMicros
+                    ? execCapacity.maxPortfolioNetMicros - execCapacity.heldNetMicros
+                    : 0n
+                  : execCapacity.maxPortfolioNetMicros + execCapacity.heldNetMicros > 0n
+                    ? execCapacity.maxPortfolioNetMicros + execCapacity.heldNetMicros
+                    : 0n
+              let effectiveExposureCapMicros = maxSymbolExposureMicros
+              if (execCapacity.remainingGrossMicros < effectiveExposureCapMicros) {
+                effectiveExposureCapMicros = execCapacity.remainingGrossMicros
+              }
+              if (netHeadroomMicros < effectiveExposureCapMicros) {
+                effectiveExposureCapMicros = netHeadroomMicros
+              }
+              const v60Sized = yield* maxExecutableV60Shares({
+                protocol: armProtocol,
+                symbol: entry.symbol,
+                side: entry.side,
+                feeAt: entry.executedAt,
+                entryPriceMicros,
+                exposurePriceMicros,
+                stopLimitPriceMicros: entry.stopLimitPriceMicros,
+                upperShares,
+                maxSymbolExposureMicros: effectiveExposureCapMicros,
+                riskBudgetMicros,
+                buyingPowerMicros: freeCapital,
+                minimumBuyNotionalMicros,
+              }).pipe(
+                Result.mapError(
+                  (cause) =>
+                    new SystemAssessmentError({
+                      message: `Failed to size entry for ${entry.symbol} in arm ${armReg.armId}`,
+                      cause,
+                    }),
+                ),
+              )
+              if (v60Sized.shares < 1n || v60Sized.econ === undefined) {
                 return recordNoTrade()
               }
-              if (isPaperXenonV60OrNewerProtocol(armProtocol)) {
-                const effectiveRemainingOpenRiskMicros = execCapacity.isTripleRisk
-                  ? execCapacity.remainingOpenRiskMicros < execCapacity.remainingSessionRiskMicros
-                    ? execCapacity.remainingOpenRiskMicros
-                    : execCapacity.remainingSessionRiskMicros
-                  : execCapacity.remainingOpenRiskMicros
-                const riskBudgetMicros =
-                  execCapacity.perOrderRiskBudgetMicros < effectiveRemainingOpenRiskMicros
-                    ? execCapacity.perOrderRiskBudgetMicros
-                    : effectiveRemainingOpenRiskMicros
-                const maxSymbolExposureMicros =
-                  execCapacity.maxSymbolExposureMicros ?? execCapacity.maxPortfolioGrossMicros
-                const netHeadroomMicros =
-                  entry.side === 'LONG'
-                    ? execCapacity.maxPortfolioNetMicros > execCapacity.heldNetMicros
-                      ? execCapacity.maxPortfolioNetMicros - execCapacity.heldNetMicros
-                      : 0n
-                    : execCapacity.maxPortfolioNetMicros + execCapacity.heldNetMicros > 0n
-                      ? execCapacity.maxPortfolioNetMicros + execCapacity.heldNetMicros
-                      : 0n
-                let effectiveExposureCapMicros = maxSymbolExposureMicros
-                if (execCapacity.remainingGrossMicros < effectiveExposureCapMicros) {
-                  effectiveExposureCapMicros = execCapacity.remainingGrossMicros
-                }
-                if (netHeadroomMicros < effectiveExposureCapMicros) {
-                  effectiveExposureCapMicros = netHeadroomMicros
-                }
-                const v60Sized = yield* maxExecutableV60Shares({
+              if (v60Sized.econ.side === 'SHORT') {
+                const profitCostMicros = yield* shortCoverCostMicros({
                   protocol: armProtocol,
                   symbol: entry.symbol,
-                  side: entry.side,
                   feeAt: entry.executedAt,
-                  entryPriceMicros,
-                  exposurePriceMicros,
-                  stopLimitPriceMicros: entry.stopLimitPriceMicros,
-                  upperShares: riskShares,
-                  maxSymbolExposureMicros: effectiveExposureCapMicros,
-                  riskBudgetMicros,
-                  buyingPowerMicros: execCapacity.buyingPowerMicros,
-                  minimumBuyNotionalMicros: BigInt(armProtocol.executionModel.precision.minimumBuyNotionalMicros),
+                  quantityAtoms: v60Sized.econ.quantityAtoms,
+                  priceMicros: entry.profitLimitPriceMicros,
                 }).pipe(
                   Result.mapError(
                     (cause) =>
                       new SystemAssessmentError({
-                        message: `Failed to size deferred entry for ${entry.symbol} in arm ${armReg.armId}`,
+                        message: `Failed to price SHORT target economics for ${entry.symbol} in arm ${armReg.armId}`,
                         cause,
                       }),
                   ),
                 )
-                if (v60Sized.shares < 1n) {
+                if (
+                  v60Sized.econ.saleNetProceedsMicros >= v60Sized.econ.stopCoverCostMicros ||
+                  v60Sized.econ.saleNetProceedsMicros <= profitCostMicros
+                ) {
                   return recordNoTrade()
                 }
-                riskShares = v60Sized.shares
-              }
-              deferredRiskMaxShares = riskShares
-            } else {
-              const immediateStopCrossed =
-                entry.side === 'LONG'
-                  ? refEntryMicros <= entry.stopPriceMicros
-                  : refEntryMicros >= entry.stopPriceMicros
-              if (immediateStopCrossed) {
-                return yield* fail(
-                  `Immediate entry price ${refEntryMicros} for ${entry.symbol} crosses protective stop ${entry.stopPriceMicros} in arm ${armReg.armId}`,
+              } else {
+                const profitExit = yield* jevExitLimitValue({
+                  protocol: armProtocol,
+                  symbol: entry.symbol,
+                  feeAt: entry.executedAt,
+                  quantityAtoms: v60Sized.econ.quantityAtoms,
+                  limitPriceMicros: entry.profitLimitPriceMicros,
+                }).pipe(
+                  Result.mapError(
+                    (cause) =>
+                      new SystemAssessmentError({
+                        message: `Failed to price LONG target economics for ${entry.symbol} in arm ${armReg.armId}`,
+                        cause,
+                      }),
+                  ),
                 )
+                if (
+                  v60Sized.econ.stopExit.conservativeNetMicros >= v60Sized.econ.acquisitionCostMicros ||
+                  profitExit.conservativeNetMicros <= v60Sized.econ.acquisitionCostMicros
+                ) {
+                  return recordNoTrade()
+                }
               }
-            }
-            const cashNow = effectiveCashMicros()
-            const freeCapital = computeIsolatedBuyingPowerMicros(
-              cashNow,
-              openTrades,
-              cashNow + sumOpenMarketValueMicros(openTrades),
-            )
-            const perShareBuyingPower = entry.side === 'SHORT' ? (entryPriceMicros * 3n + 1n) / 2n : entryPriceMicros
-            if (freeCapital < perShareBuyingPower) return recordNoTrade()
-            const plannedShares = entry.plannedNotionalMicros / entryPriceMicros
-            const cashShares =
-              entry.side === 'SHORT' ? (freeCapital * 2n) / (3n * entryPriceMicros) : freeCapital / entryPriceMicros
-            let shares = plannedShares < cashShares ? plannedShares : cashShares
-            if (entry.fundedMaxShares !== undefined && entry.fundedMaxShares < shares) {
-              shares = entry.fundedMaxShares
-            }
-            if (deferredRiskMaxShares !== undefined && deferredRiskMaxShares < shares) {
-              shares = deferredRiskMaxShares
+              shares = v60Sized.shares
             }
             if (shares < 1n) return recordNoTrade()
 
@@ -1425,6 +1474,14 @@ export const runPolicyComparisonReplay = (
               }
               const ledgerAfterEntry = ledgerAttempt.success
               const entryFeeDelta = BigInt(ledgerAfterEntry.executionFeesMicros) - BigInt(ledger.executionFeesMicros)
+              if (isV60Paper) {
+                if (entry.side === 'LONG' && entryNotional < minimumBuyNotionalMicros) {
+                  break
+                }
+                if (entry.side === 'SHORT' && entryNotional <= entryFeeDelta) {
+                  break
+                }
+              }
               const requiredBuyingPower =
                 (entry.side === 'SHORT' ? (entryNotional * 3n + 1n) / 2n : entryNotional) + entryFeeDelta
               if (requiredBuyingPower > freeCapital) {

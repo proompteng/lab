@@ -24,6 +24,7 @@ import {
 import { resolveXenonV59LiveSignalOptions, xenonV59RequestFromObservation } from '../jev/trading-signals'
 import { buildV59XenonJevRequestFromEntryInput } from '../jev/v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from '../jev/v59-xenon-cutover.test-support'
+import { conservativeXenonEntryEconomics } from '../jev/xenon-economics'
 import { evaluateXenonPlanWithFullBasket, originatingXenonDecisionMinute } from '../jev/xenon-signals'
 import { regularEquitySessions } from '../market-hours'
 import { OperatingCostCategory, OperatingCostCoverage } from '../operating-costs'
@@ -6126,4 +6127,443 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(p2Report.arms.control.sessions[0]?.complete).toBe(true)
     expect(p2Report.arms.control.sessions[0]?.executionCount).toBe(2)
   })
+
+  test('review fix (PRRT_kwDOLkRLus7LTRvN): enforces execution-time risk, halt, sizing, and bracket bounds on immediate LONG/SHORT fills under nonzero slippage', () => {
+    const base = buildReplayFixture()
+    const protocol = candidateJevProtocolV60Document
+    const sessionDate = '2026-12-29' as const
+    const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
+    const cp0Cutoff = cp0.observation.observedAt
+    const applySlip = (priceMicros: bigint, side: 'LONG' | 'SHORT', bps: number): bigint => {
+      if (bps === 0) return priceMicros
+      const factor = side === 'LONG' ? 10_000n + BigInt(bps) : 10_000n - BigInt(bps)
+      const adjusted = (priceMicros * factor) / 10_000n
+      return adjusted > 0n ? adjusted : 1n
+    }
+    const quoteMicrosFor = (obs: typeof JevObservationSchema.Type, symbol: string, side: 'LONG' | 'SHORT'): bigint => {
+      let best: { readonly event_at: string; readonly bid_price: string; readonly ask_price: string } | undefined
+      for (const q of obs.rows.quotes as readonly {
+        readonly symbol: string
+        readonly event_at: string
+        readonly bid_price: string
+        readonly ask_price: string
+      }[]) {
+        if (q.symbol !== symbol) continue
+        if (best === undefined || q.event_at >= best.event_at) best = q
+      }
+      if (best === undefined) throw new Error(`Missing quote for ${symbol}`)
+      return BigInt(Math.round(Number(side === 'LONG' ? best.ask_price : best.bid_price) * 1_000_000))
+    }
+
+    const cp0Obs = makeRollingObservation({
+      sessionDate,
+      minute: 180,
+      protocol,
+      retFor: (symbol) => {
+        if (symbol === 'NVDA') return 90
+        if (symbol === 'AMD') return 65
+        if (symbol === 'MSFT') return 80
+        if (symbol === 'QQQ') return 45
+        return 40
+      },
+    })
+    const cp0Opts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(cp0Obs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
+    )
+    const cp0Plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(cp0Obs.owned.verified, { ...cp0Opts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const nvdaCtx = cp0Plan.featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
+    expect(nvdaCtx.order.side).toBe('LONG')
+    const nvdaRefEntry = quoteMicrosFor(cp0.observation, 'NVDA', 'LONG')
+    const nvdaRefExit = BigInt(cp0.exitPricesMicros['NVDA']!)
+    const perOrderRiskBudgetMicros = (BigInt(EQUITY_MICROS) * 70n) / 10_000n // 70bp on $100k = $700
+
+    const singleLongInput = (options?: {
+      readonly slippageBps?: number
+      readonly delayedFeeMicros?: string
+      readonly patchNvda?: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>
+    }): PolicyComparisonReplayInput => {
+      const delayedFeeMicros = options?.delayedFeeMicros
+      const baseSingle = singleWindowInput(base, {
+        controlOnly: true,
+        patchControl: (entry) =>
+          entry.symbol === 'NVDA'
+            ? { ...entry, response: makeAdmittedResponse(), ...options?.patchNvda }
+            : { ...entry, response: makeVetoResponse() },
+      })
+      return {
+        ...baseSingle,
+        ...(options?.slippageBps === undefined ? {} : { slippageBps: options.slippageBps }),
+        ...(delayedFeeMicros === undefined
+          ? {}
+          : {
+              sessions: baseSingle.sessions.map((session, sIdx) =>
+                sIdx !== 0
+                  ? session
+                  : {
+                      ...session,
+                      delayedFees: {
+                        control: [
+                          {
+                            feeEventId: `fee-imm-long-${delayedFeeMicros}`,
+                            armId: 'CONTROL',
+                            accountId: base.registration.arms.control.accountId,
+                            amountMicros: delayedFeeMicros,
+                            verified: true,
+                            incurredAt: '2026-12-29T17:30:00.000Z',
+                          },
+                        ],
+                        treatment: [],
+                      },
+                    },
+              ),
+            }),
+      }
+    }
+
+    // 1. Immediate LONG nonzero slippage resizes shares by stop-loss risk budget, not just ~1% notional.
+    const longZero = Result.getOrThrow(
+      runPolicyComparisonReplay(singleLongInput({ slippageBps: 0 }), base.registrationHash, base.artifacts),
+    )
+    const longSlip100 = Result.getOrThrow(
+      runPolicyComparisonReplay(singleLongInput({ slippageBps: 100 }), base.registrationHash, base.artifacts),
+    )
+    expect(longZero.arms.control.sessions[0]?.complete).toBe(true)
+    expect(longSlip100.arms.control.sessions[0]?.complete).toBe(true)
+    expect(longZero.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(longSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+    const longZeroTurnover = BigInt(longZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    const longSlip100Turnover = BigInt(longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    const longZeroUnit = nvdaRefEntry + nvdaRefExit
+    const longSlip100Entry = applySlip(nvdaRefEntry, 'LONG', 100)
+    const longSlip100Exit = applySlip(nvdaRefExit, 'SHORT', 100)
+    const longSlip100Unit = longSlip100Entry + longSlip100Exit
+    expect(longZeroTurnover % longZeroUnit).toBe(0n)
+    expect(longSlip100Turnover % longSlip100Unit).toBe(0n)
+    const longZeroShares = longZeroTurnover / longZeroUnit
+    const longSlip100Shares = longSlip100Turnover / longSlip100Unit
+    const notionalOnlyShares = (longZeroShares * nvdaRefEntry) / longSlip100Entry
+    expect(longSlip100Shares).toBeGreaterThan(0n)
+    expect(longSlip100Shares).toBeLessThan(notionalOnlyShares)
+    const longSlip100Econ = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol,
+        symbol: 'NVDA',
+        side: 'LONG',
+        feeAt: cp0Cutoff,
+        entryPriceMicros: longSlip100Entry,
+        exposurePriceMicros: longSlip100Entry,
+        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+        shares: longSlip100Shares,
+      }),
+    )
+    expect(longSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+
+    // 2. Immediate SHORT nonzero slippage resizes shares against slipped short fill and higher bid exposure price.
+    const shortObs = makeRollingObservation({
+      sessionDate,
+      minute: 180,
+      protocol,
+      retFor: (symbol) => {
+        if (symbol === 'NVDA') return -90
+        if (symbol === 'AMD') return -65
+        if (symbol === 'MSFT') return -80
+        if (symbol === 'QQQ') return -45
+        return -40
+      },
+    })
+    const shortOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(
+        shortObs.owned.verified,
+        undefined,
+        { featureFlags: OBSERVED_FLAGS },
+        'verified',
+      ),
+    )
+    const shortPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
+    const shortCtrl = buildArmReg(
+      'CONTROL',
+      JevResearchPolicy.Incumbent,
+      'paper-imm-short-ctrl-01',
+      protocol,
+      sha256('imm-short-srv'),
+    )
+    const shortTreat = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-imm-short-treat-01', protocol)
+    const shortReg: PolicyComparisonRegistration = {
+      ...base.replayInput.registration,
+      calendar: makeCalendarForDates([sessionDate]),
+      arms: { control: shortCtrl, treatment: shortTreat },
+      comparisonRule: {
+        ...base.replayInput.registration.comparisonRule,
+        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
+      },
+    }
+    const shortRegHash = hash(shortReg)
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const shortPayload = decodeObs(shortObs)
+    const shortRefEntry = quoteMicrosFor(shortPayload, shortCtx.order.symbol, 'SHORT')
+    const shortRefExit = 99_000_000n
+    const shortReplayInput = (slippageBps: number): PolicyComparisonReplayInput => ({
+      schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
+      registration: shortReg,
+      asOf: '2026-12-29T23:00:00.000Z',
+      openingCashMicros: EQUITY_MICROS,
+      slippageBps,
+      incumbentServingDigestAfter: sha256('imm-short-srv'),
+      sessions: [
+        {
+          sessionDate,
+          checkpoints: [
+            {
+              opportunityKey: 'imm-short-opp-180',
+              observation: shortPayload,
+              exitPricesMicros: Object.fromEntries(protocol.candidateSymbols.map((sym) => [sym, '99000000'])),
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+          operatingCosts: {
+            control: makeOperatingCosts(
+              shortCtrl.accountBindingHash,
+              sessionDate,
+              '2026-12-29T23:00:00.000Z',
+              base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
+            ),
+            treatment: makeOperatingCosts(
+              shortTreat.accountBindingHash,
+              sessionDate,
+              '2026-12-29T23:00:00.000Z',
+              base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
+            ),
+          },
+        },
+      ],
+      retainedResponses: shortPlan.featureContexts.map((ctx) => ({
+        armId: 'CONTROL' as const,
+        sessionDate,
+        opportunityKey: 'imm-short-opp-180',
+        symbol: ctx.order.symbol,
+        side: ctx.order.side,
+        protocolHash: shortCtrl.policyMaterialHashes.protocolHash,
+        response: ctx.order.symbol === shortCtx.order.symbol ? makeAdmittedResponse() : makeVetoResponse(),
+        startedAt: shortObs.observedAt,
+        completedAt: shortObs.observedAt,
+      })),
+    })
+
+    const shortZero = Result.getOrThrow(runPolicyComparisonReplay(shortReplayInput(0), shortRegHash, base.artifacts))
+    const shortSlip100 = Result.getOrThrow(
+      runPolicyComparisonReplay(shortReplayInput(100), shortRegHash, base.artifacts),
+    )
+    expect(shortZero.arms.control.sessions[0]?.complete).toBe(true)
+    expect(shortSlip100.arms.control.sessions[0]?.complete).toBe(true)
+    expect(shortZero.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(shortSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+    const shortZeroTurnover = BigInt(shortZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    const shortSlip100Turnover = BigInt(shortSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    const shortZeroUnit = shortRefEntry + shortRefExit
+    const shortSlip100Entry = applySlip(shortRefEntry, 'SHORT', 100)
+    const shortSlip100Exit = applySlip(shortRefExit, 'LONG', 100)
+    const shortSlip100Unit = shortSlip100Entry + shortSlip100Exit
+    expect(shortZeroTurnover % shortZeroUnit).toBe(0n)
+    expect(shortSlip100Turnover % shortSlip100Unit).toBe(0n)
+    const shortZeroShares = shortZeroTurnover / shortZeroUnit
+    const shortSlip100Shares = shortSlip100Turnover / shortSlip100Unit
+    expect(shortSlip100Shares).toBeGreaterThan(0n)
+    expect(shortSlip100Shares).toBeLessThan(shortZeroShares)
+    const shortSlip100Econ = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol,
+        symbol: shortCtx.order.symbol,
+        side: 'SHORT',
+        feeAt: shortObs.observedAt,
+        entryPriceMicros: shortSlip100Entry,
+        exposurePriceMicros: shortRefEntry,
+        stopLimitPriceMicros: shortCtx.order.bracketMicros.stopLimitPriceMicros,
+        shares: shortSlip100Shares,
+      }),
+    )
+    expect(shortSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+
+    // 3. Immediate multi-leg basket with partial session headroom ($3,500 delayed fee) and nonzero slippage.
+    const basketSingle = singleWindowInput(base, { controlOnly: true })
+    const withPartialFee = (slippageBps: number): PolicyComparisonReplayInput => ({
+      ...basketSingle,
+      slippageBps,
+      sessions: basketSingle.sessions.map((session, sIdx) =>
+        sIdx !== 0
+          ? session
+          : {
+              ...session,
+              delayedFees: {
+                control: [
+                  {
+                    feeEventId: `fee-imm-basket-${slippageBps}`,
+                    armId: 'CONTROL',
+                    accountId: base.registration.arms.control.accountId,
+                    amountMicros: '3500000000',
+                    verified: true,
+                    incurredAt: '2026-12-29T17:30:00.000Z',
+                  },
+                ],
+                treatment: [],
+              },
+            },
+      ),
+    })
+    const basketZero = Result.getOrThrow(
+      runPolicyComparisonReplay(withPartialFee(0), base.registrationHash, base.artifacts),
+    )
+    const basketSlip100 = Result.getOrThrow(
+      runPolicyComparisonReplay(withPartialFee(100), base.registrationHash, base.artifacts),
+    )
+    expect(basketZero.arms.control.sessions[0]?.complete).toBe(true)
+    expect(basketSlip100.arms.control.sessions[0]?.complete).toBe(true)
+    expect(basketZero.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
+    expect(basketSlip100.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
+    const basketZeroTurnover = BigInt(basketZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    const basketSlip100Turnover = BigInt(basketSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+    // Notional-only resizing at +100bp would barely reduce turnover (~0%); stop-risk resizing shrinks it substantially.
+    expect(basketSlip100Turnover).toBeLessThan((basketZeroTurnover * 90n) / 100n)
+
+    // 4. Immediate tight-headroom boundary (1 share fits at 0bp, 0 shares fit at 150bp) and hard halt (400bp fee).
+    const oneShareZero = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol,
+        symbol: 'NVDA',
+        side: 'LONG',
+        feeAt: cp0Cutoff,
+        entryPriceMicros: nvdaRefEntry,
+        exposurePriceMicros: nvdaRefEntry,
+        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+        shares: 1n,
+      }),
+    )
+    const nvdaSlip150Entry = applySlip(nvdaRefEntry, 'LONG', 150)
+    const oneShareSlip150 = Result.getOrThrow(
+      conservativeXenonEntryEconomics({
+        protocol,
+        symbol: 'NVDA',
+        side: 'LONG',
+        feeAt: cp0Cutoff,
+        entryPriceMicros: nvdaSlip150Entry,
+        exposurePriceMicros: nvdaSlip150Entry,
+        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+        shares: 1n,
+      }),
+    )
+    const boundaryHeadroom = oneShareZero.conservativeStopLossMicros + 100_000n
+    expect(oneShareSlip150.conservativeStopLossMicros).toBeGreaterThan(boundaryHeadroom)
+    const boundaryFee = (4_000_000_000n - boundaryHeadroom).toString()
+    const boundaryZero = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        singleLongInput({ slippageBps: 0, delayedFeeMicros: boundaryFee }),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    const boundarySlip150 = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        singleLongInput({ slippageBps: 150, delayedFeeMicros: boundaryFee }),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    const hardHalted = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        singleLongInput({ slippageBps: 0, delayedFeeMicros: '4000000000' }),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    expect(boundaryZero.arms.control.sessions[0]?.complete).toBe(true)
+    expect(boundaryZero.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(boundarySlip150.arms.control.sessions[0]?.complete).toBe(true)
+    expect(boundarySlip150.arms.control.sessions[0]?.executionCount).toBe(0)
+    expect(hardHalted.arms.control.sessions[0]?.complete).toBe(true)
+    expect(hardHalted.arms.control.sessions[0]?.executionCount).toBe(0)
+
+    // 5. Immediate LONG/SHORT bracket boundaries reject crossed target, crossed stop, min stop distance, and drift cleanly.
+    for (const [label, bad] of [
+      [
+        'long-slip-1520',
+        runPolicyComparisonReplay(singleLongInput({ slippageBps: 1520 }), base.registrationHash, base.artifacts),
+      ],
+      ['short-slip-1520', runPolicyComparisonReplay(shortReplayInput(1520), shortRegHash, base.artifacts)],
+      ['short-slip-10000', runPolicyComparisonReplay(shortReplayInput(10_000), shortRegHash, base.artifacts)],
+      [
+        'long-crossed-stop',
+        runPolicyComparisonReplay(
+          singleLongInput({
+            patchNvda: {
+              executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros - 10_000n).toString(),
+              executionPriceObservedAt: cp0Cutoff,
+            },
+          }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      ],
+      [
+        'long-min-stop-distance',
+        runPolicyComparisonReplay(
+          singleLongInput({
+            patchNvda: {
+              executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros + 50_000n).toString(),
+              executionPriceObservedAt: cp0Cutoff,
+            },
+          }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      ],
+      [
+        'long-drift-exceeded',
+        runPolicyComparisonReplay(
+          singleLongInput({
+            patchNvda: {
+              executionPriceMicros: '101500000',
+              executionPriceObservedAt: cp0Cutoff,
+            },
+          }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      ],
+    ] as const) {
+      const report = Result.getOrThrow(bad)
+      expect({ label, complete: report.arms.control.sessions[0]?.complete }).toEqual({ label, complete: true })
+      expect({ label, executionCount: report.arms.control.sessions[0]?.executionCount }).toEqual({
+        label,
+        executionCount: 0,
+      })
+    }
+
+    // 6. Deferred LONG fill with nonzero slippage matches immediate LONG sizing at the same ref price.
+    const deferredSlip100 = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        singleLongInput({
+          slippageBps: 100,
+          patchNvda: {
+            startedAt: cp0Cutoff,
+            completedAt: '2026-12-29T17:31:05.000Z',
+            executedAt: '2026-12-29T17:31:05.000Z',
+            executionPriceMicros: nvdaRefEntry.toString(),
+            executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
+          },
+        }),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    expect(deferredSlip100.arms.control.sessions[0]?.complete).toBe(true)
+    expect(deferredSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+    expect(deferredSlip100.arms.control.sessions[0]?.turnoverNotionalMicros).toBe(
+      longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros,
+    )
+  }, 60_000)
 })
