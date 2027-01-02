@@ -22,6 +22,7 @@ import { isQuoteBoundExecutionModel } from '../../execution-model-contract'
 import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
 import { isJevProtocolV60 } from '../../jev/protocol-features'
+import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
 import { quantityScale } from '../../quantity'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
@@ -628,7 +629,8 @@ export function buildCompiledCycleDecision<R>(
       if (
         selectedPlan !== undefined &&
         'tag' in selectedPlan.levels.source &&
-        selectedPlan.levels.source.tag === 'F1_MEGA_HEDGE' &&
+        typeof selectedPlan.levels.source.tag === 'string' &&
+        incumbentLegByTag.get(selectedPlan.levels.source.tag)?.isHedgeLeg === true &&
         filledDirSymbols !== undefined &&
         filledDirSymbols.length > 0
       ) {

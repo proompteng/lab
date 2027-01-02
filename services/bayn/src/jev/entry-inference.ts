@@ -44,6 +44,8 @@ import {
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { lookupSetupByTag } from './setups/registry'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
@@ -195,7 +197,28 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           }),
         )
       }
-      const xenonPrepared = yield* buildV59XenonJevRequestFromEntryInput(prepared.input)
+      const rawXenonCandidate = prepared.input.numericalState['xenonCandidate']
+      const xenonPrepared = yield* (() => {
+        if (
+          typeof rawXenonCandidate === 'object' &&
+          rawXenonCandidate !== null &&
+          'tag' in rawXenonCandidate &&
+          typeof rawXenonCandidate['tag'] === 'string'
+        ) {
+          const resolvedSetup = lookupSetupByTag(incumbentXenonServingPolicy, rawXenonCandidate['tag'])
+          if (Result.isFailure(resolvedSetup)) {
+            return Result.fail(
+              new EntryInferenceError({
+                category: 'INPUT',
+                message: resolvedSetup.failure.message,
+                cause: resolvedSetup.failure,
+              }),
+            )
+          }
+          return resolvedSetup.success.entry.present(prepared.input)
+        }
+        return buildV59XenonJevRequestFromEntryInput(prepared.input)
+      })()
       return {
         claim,
         prepared,

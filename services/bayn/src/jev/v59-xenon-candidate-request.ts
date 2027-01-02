@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { isRollingXenonMinute } from '../strategy/xenon-intraday-core/policy'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { strictParseOptions } from '../schemas'
 import {
@@ -198,7 +199,8 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
       )
     }
-    if (context.tag === 'P2_MID_MEGA' && context.featureInputs.observedMarket === undefined) {
+    const candidateLeg = requireIncumbentLeg(context.tag)
+    if (candidateLeg.requiresObservedFacts && context.featureInputs.observedMarket === undefined) {
       return yield* Result.fail(new JevContractError({ message: 'Midday megacaps require observed market facts' }))
     }
     if (
@@ -212,9 +214,10 @@ const extractXenonChartParameters = (
         return yield* Result.fail(
           new JevContractError({ message: 'Market context requires an observed V60 PAPER entry' }),
         )
-      const expectedMinute = context.tag.startsWith('P2_MID')
-        ? isRollingXenonMinute(context.originatingMinute)
-        : context.originatingMinute === (context.tag === 'F3_W1B_ETF' ? 29 : 1)
+      const expectedMinute =
+        candidateLeg.requiresOpeningWindowMinute === 'ROLLING'
+          ? isRollingXenonMinute(context.originatingMinute)
+          : context.originatingMinute === candidateLeg.requiresOpeningWindowMinute
       if (!expectedMinute)
         return yield* Result.fail(
           new JevContractError({ message: 'Supplemental facts require the matching observed Xenon window' }),

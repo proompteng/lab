@@ -4,7 +4,8 @@ import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { createInternalSlot } from '../internal-brand'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
-import { JevEvidenceError, type JevEvaluationReceipt, type JevEvaluationRequest } from './evidence'
+import type { JevEvaluationReceipt, JevEvaluationRequest } from './evidence'
+import { JevEvidenceError } from './evidence-error'
 
 export enum JevResolutionStatus {
   Recorded = 'RECORDED',

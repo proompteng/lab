@@ -16,13 +16,12 @@ import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import { readBaynFeatureFlagsSnapshot } from '../../feature-flags/service'
 import { jevSignalDueAtMs, jevSignalWindowEndMs } from '../../jev/observation-query'
-import { isXenonProtocol, usesRollingXenon, usesXenonExecutionParityV2 } from '../../jev/protocol-features'
+import { isXenonProtocol, usesXenonExecutionParityV2 } from '../../jev/protocol-features'
 import { jevAbstentionFeatureFlagsKey } from '../../jev/runtime'
-import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
-import { originatingXenonDecisionMinute } from '../../jev/xenon-signals'
-import { xenonEntryWindow } from '../../jev/xenon-window'
+import { incumbentXenonServingPolicy } from '../../jev/setups/incumbent'
+import { compileSetupSchedule } from '../../jev/setups/schedule'
+import type { CompiledSessionSchedule } from '../../jev/setups/types'
 import { isContinuousMarket, regularEquitySessions } from '../../market-hours'
-import { isRollingXenonMinute } from '../../strategy/xenon-intraday-core/policy'
 import { maximumConcurrentCycles, strategyTradingProtocol, supportsConcurrentDisjointPositions } from '../../strategy'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { protectedAccountAdmission } from '../account-admission'
@@ -325,27 +324,13 @@ interface ConcurrentXenonAdmission {
 const boundCycleAllowsXenonWindow = (input: {
   readonly session: ReturnType<typeof regularEquitySessions>[number]
   readonly protocol: ReturnType<typeof strategyTradingProtocol>
-  readonly openMs: number
-  readonly totalMinutes: number
-  readonly window: NonNullable<ReturnType<typeof xenonEntryWindow>>
+  readonly window: NonNullable<ReturnType<CompiledSessionSchedule['entryWindowFor']>>
   readonly entryRangeEndAt: string
+  readonly schedule: CompiledSessionSchedule
 }): boolean => {
-  const { session, protocol, openMs, totalMinutes, window, entryRangeEndAt } = input
-  const currentOriginMinute = (Date.parse(window.startAt) - openMs) / 60_000 - 1
-  if (
-    isV60PaperXenonProtocol(protocol) &&
-    usesRollingXenon(protocol) &&
-    isRollingXenonMinute(currentOriginMinute, totalMinutes)
-  ) {
-    return true
-  }
-  if (currentOriginMinute === 29) {
-    const entryWindow = xenonEntryWindow(session, protocol, entryRangeEndAt)
-    if (entryWindow === null) return false
-    const entryOriginMinute = (Date.parse(entryWindow.startAt) - openMs) / 60_000 - 1
-    return entryOriginMinute === 1
-  }
-  return entryRangeEndAt >= window.startAt && entryRangeEndAt <= window.lastRangeEndAt
+  const { session, protocol, window, entryRangeEndAt, schedule } = input
+  const grace = usesXenonExecutionParityV2(protocol) ? 2 : 0
+  return schedule.allowsConcurrentWindow(session, window, entryRangeEndAt, grace)
 }
 
 const nextConcurrentXenonAdmissionWakeAt = (input: {
@@ -353,6 +338,7 @@ const nextConcurrentXenonAdmissionWakeAt = (input: {
   readonly protocol: ReturnType<typeof strategyTradingProtocol>
   readonly entryRangeEnds: readonly string[]
   readonly observedAtMs: number
+  readonly schedule?: CompiledSessionSchedule
 }): string | undefined => {
   const { session, protocol, entryRangeEnds, observedAtMs } = input
   if (
@@ -366,21 +352,22 @@ const nextConcurrentXenonAdmissionWakeAt = (input: {
   const closeMs = Date.parse(session.closeAt)
   const totalMinutes = (closeMs - openMs) / 60_000
   if (!Number.isInteger(totalMinutes) || totalMinutes <= 0) return undefined
+  const schedule = input.schedule ?? compileSetupSchedule(incumbentXenonServingPolicy, protocol)
   const closeCutoffMs = closeMs - protocol.entryCutoffMinutesBeforeClose * 60_000
   const grace = usesXenonExecutionParityV2(protocol) ? 2 : 0
   const completedEndMs = jevSignalWindowEndMs(observedAtMs, protocol)
   const startMinute = Math.max(0, Math.floor((completedEndMs - openMs) / 60_000) - 1)
   for (let minute = startMinute; minute < totalMinutes; minute += 1) {
-    if (originatingXenonDecisionMinute(minute, grace, protocol, totalMinutes) === null) continue
+    if (schedule.originatingMinuteFor(minute, totalMinutes, grace) === null) continue
     const rangeEndMs = openMs + (minute + 1) * 60_000
     const dueMs = jevSignalDueAtMs(rangeEndMs, protocol)
     if (dueMs <= observedAtMs) continue
     if (dueMs >= closeCutoffMs) return undefined
-    const window = xenonEntryWindow(session, protocol, utcInstantFromEpochMillis(rangeEndMs))
+    const window = schedule.entryWindowFor(session, utcInstantFromEpochMillis(rangeEndMs), grace)
     if (window === null) continue
     if (
       entryRangeEnds.every((entryRangeEndAt) =>
-        boundCycleAllowsXenonWindow({ session, protocol, openMs, totalMinutes, window, entryRangeEndAt }),
+        boundCycleAllowsXenonWindow({ session, protocol, window, entryRangeEndAt, schedule }),
       )
     ) {
       return utcInstantFromEpochMillis(dueMs)
@@ -426,22 +413,21 @@ const evaluateConcurrentXenonAdmission = (
     }
     if (boundEntries.length === 0) return { admitted: true }
     let admitted = true
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const grace = usesXenonExecutionParityV2(protocol) ? 2 : 0
     for (const { session, entryRangeEndAt } of boundEntries) {
-      const currentWindow = xenonEntryWindow(session, protocol, currentRangeEndAt)
+      const currentWindow = schedule.entryWindowFor(session, currentRangeEndAt, grace)
       if (currentWindow === null) {
         admitted = false
         break
       }
-      const openMs = Date.parse(session.openAt)
-      const totalMinutes = (Date.parse(session.closeAt) - openMs) / 60_000
       if (
         !boundCycleAllowsXenonWindow({
           session,
           protocol,
-          openMs,
-          totalMinutes,
           window: currentWindow,
           entryRangeEndAt,
+          schedule,
         })
       ) {
         admitted = false

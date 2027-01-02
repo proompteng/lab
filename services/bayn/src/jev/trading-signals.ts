@@ -27,12 +27,20 @@ import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
+  evaluateXenonPlanWithFullBasket,
   originatingXenonDecisionMinute,
   xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
   type XenonCandidateFeatureContext,
   type XenonSignalOptions,
 } from './xenon-signals'
+import type {
+  ObservedP2ExclusionCategory,
+  ObservedP2SelectionExclusion,
+} from '../strategy/xenon-intraday-core/observed-ranking'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { boundAdmittedSetupGroups, requireSetupByTag } from './setups/registry'
+import type { ProposalBatch } from './setups/types'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import {
   defaultXenonIntradayCorePolicy,
@@ -1371,6 +1379,66 @@ export const resolveXenonV59LiveSignalOptions = (
       }
     })()
 
+    const classifySymbolSideIneligible = (
+      symbol: string,
+      side: XenonOrderSide,
+    ): { readonly category: ObservedP2ExclusionCategory; readonly detail: string } | undefined => {
+      if (filledSet.has(symbol)) return undefined
+      if (concurrentCapacityReached) {
+        return { category: 'OCCUPIED_SYMBOL', detail: 'Concurrent position capacity is already filled' }
+      }
+      if (heldSymbols?.has(symbol) === true) {
+        return { category: 'OCCUPIED_SYMBOL', detail: 'Symbol is already held in an open concurrent position' }
+      }
+      if (index.exclusionsBySymbol.has(symbol)) {
+        return { category: 'EXECUTION_CONSTRAINT', detail: 'Symbol excluded by snapshot candidate exclusions' }
+      }
+      if (snapshot.latestQuotes[symbol] === undefined) {
+        return { category: 'MISSING_DATA', detail: 'Missing latest quote at cutoff' }
+      }
+      if (marketEligible.get(symbol)?.has(side) !== true) {
+        return {
+          category: structuralSymbols.has(symbol) ? 'EXECUTION_CONSTRAINT' : 'MISSING_DATA',
+          detail: structuralSymbols.has(symbol)
+            ? 'Quote or observed bar eligibility rejected this candidate'
+            : 'Missing required opening history',
+        }
+      }
+      if (isV60) {
+        if (
+          cooldownWindow !== undefined &&
+          isSideInPostStopCooldown(sessionStoppedSides, symbol, side, cooldownWindow)
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: `Post-stop cooldown active for ${side}` }
+        }
+        if (
+          history !== undefined &&
+          !evaluateResolvedSessionReentryGate({
+            history,
+            symbol,
+            side,
+            evaluatedAt: manifest.observedAt,
+            evaluatedMinute: signalMinute,
+            policy: defaultSessionReentryPolicy,
+          }).admitted
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: `Session reentry gate blocked ${side}` }
+        }
+      }
+      if (side === 'SHORT') {
+        if (!isRegularSession) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: 'Short entry unavailable outside regular session' }
+        }
+        if (
+          (shortEligibility !== undefined || (isV60 && stage === 'verified')) &&
+          !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: 'Short borrow eligibility unavailable' }
+        }
+      }
+      return undefined
+    }
+
     return {
       graceMinutes: 2 as const,
       ...history,
@@ -1387,6 +1455,7 @@ export const resolveXenonV59LiveSignalOptions = (
           : side === undefined
             ? !observedP2 && marketEligible.has(symbol)
             : isSymbolSideEligible(symbol, side),
+      classifyIneligible: classifySymbolSideIneligible,
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
       ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
@@ -2119,14 +2188,64 @@ const batchFromObservation = (
       xenonJevFilter && xenonMode !== 'legacy'
         ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
         : undefined
-    const xenonV59Contexts = xenonJevFilter
-      ? new Map(
-          (yield* xenonEntryOrdersWithFeatures(
-            observation,
-            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
-          )).map((ctx) => [ctx.order.symbol, ctx]),
+    const evaluatedXenonPlan = xenonJevFilter
+      ? yield* evaluateXenonPlanWithFullBasket(
+          observation,
+          resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
         )
       : undefined
+    const xenonV59Contexts =
+      evaluatedXenonPlan === undefined
+        ? undefined
+        : (() => {
+            // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
+            const grouped = new Map<string, ProposalBatch['legs'][number][]>()
+            const metaByGroup = new Map<
+              string,
+              {
+                readonly setup: ReturnType<
+                  typeof requireSetupByTag<(typeof incumbentXenonServingPolicy)['setups'][number]>
+                >
+                readonly requiresCompletePair: boolean
+              }
+            >()
+            for (const ctx of evaluatedXenonPlan.featureContexts) {
+              const setup = requireSetupByTag(incumbentXenonServingPolicy, ctx.order.tag)
+              const groupKey = setup.requiresCompletePair
+                ? setup.ref.setupId
+                : `${setup.ref.setupId}:${ctx.order.symbol}`
+              const existing = grouped.get(groupKey)
+              const proposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
+              if (existing === undefined) {
+                grouped.set(groupKey, [proposalLeg])
+                metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
+              } else {
+                existing.push(proposalLeg)
+              }
+            }
+            const proposalGroups: ProposalBatch[] = [...grouped.entries()].map(([groupKey, legs]) => {
+              const meta = metaByGroup.get(groupKey)!
+              return {
+                kind: 'PROPOSAL',
+                setupRef: meta.setup.ref,
+                groupKey,
+                priority: meta.setup.priority,
+                requiresCompletePair: meta.requiresCompletePair,
+                legs,
+              }
+            })
+            const bounded = boundAdmittedSetupGroups(proposalGroups, incumbentXenonServingPolicy)
+            const admittedSymbols = new Set<string>()
+            for (const group of bounded.admitted) {
+              for (const leg of group.legs) admittedSymbols.add(leg.symbol)
+            }
+            return new Map(
+              evaluatedXenonPlan.featureContexts
+                .filter((ctx) => admittedSymbols.has(ctx.order.symbol))
+                .map((ctx) => [ctx.order.symbol, ctx]),
+            )
+          })()
+    const xenonSelectionExclusions = evaluatedXenonPlan?.selectionExclusions
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -2344,6 +2463,9 @@ const batchFromObservation = (
     if (resolvedLiveOptions !== undefined) {
       preparedBatchXenonLiveOptions.set(prepared, resolvedLiveOptions)
     }
+    if (xenonSelectionExclusions !== undefined && xenonSelectionExclusions.length > 0) {
+      preparedBatchSelectionExclusions.set(prepared, xenonSelectionExclusions)
+    }
     return prepared
   })
 
@@ -2373,9 +2495,21 @@ export interface PreparedJevBatch {
 // on a retry. Keep their original binding private to the in-memory preparation.
 const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
 const preparedBatchXenonLiveOptions = new WeakMap<PreparedJevBatchPlan, XenonSignalOptions>()
+const preparedBatchSelectionExclusions = new WeakMap<PreparedJevBatchPlan, readonly ObservedP2SelectionExclusion[]>()
 
 export const xenonLiveSignalOptionsForPreparedBatch = (batch: PreparedJevBatch): XenonSignalOptions | undefined =>
   preparedBatchXenonLiveOptions.get(batch.preparedPlan)
+
+/**
+ * Returns in-memory first-decisive selection exclusions emitted during batch preparation
+ * without mutating `JevBatchPlan` bytes/hashes or issuing extra DB writes.
+ */
+export const selectionExclusionsForPreparedBatch = (
+  batch: PreparedJevBatch | PreparedJevBatchPlan,
+): readonly ObservedP2SelectionExclusion[] => {
+  const plan = 'preparedPlan' in batch ? batch.preparedPlan : batch
+  return preparedBatchSelectionExclusions.get(plan) ?? []
+}
 
 export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 

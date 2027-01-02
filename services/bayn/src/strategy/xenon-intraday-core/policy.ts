@@ -130,8 +130,27 @@ export const xenonFlattenMinute = (totalMinutes: number): number =>
 export const xenonP2ExitMinute = (totalMinutes: number): number =>
   Math.min(commonRules.p2MidExitMinute, xenonFlattenMinute(totalMinutes) - 5)
 
-export const xenonWaveBaseHoldMinutes = (tag: string): number =>
-  tag === 'F3_W1B_ETF' ? 90 : tag.startsWith('P2_') ? commonRules.p2MidHoldMinutes : commonRules.preNoonHoldMinutes
+const XENON_WAVE_BASE_HOLD_BY_TAG: Readonly<Record<string, number>> = Object.freeze({
+  F1_DIR_SEMI: commonRules.preNoonHoldMinutes,
+  F1_DIR_ETF: commonRules.preNoonHoldMinutes,
+  F1_MEGA_HEDGE: commonRules.preNoonHoldMinutes,
+  F3_W1A_L: commonRules.preNoonHoldMinutes,
+  F3_W1A_S: commonRules.preNoonHoldMinutes,
+  F3_W1B_ETF: 90,
+  P2_MID_SEMI: commonRules.p2MidHoldMinutes,
+  P2_MID_MEGA: commonRules.p2MidHoldMinutes,
+  P2_MID_ETF: commonRules.p2MidHoldMinutes,
+})
+
+const XENON_ROLLING_HOLD_TAGS: ReadonlySet<string> = new Set(['P2_MID_SEMI', 'P2_MID_MEGA', 'P2_MID_ETF'])
+
+export const xenonWaveBaseHoldMinutes = (tag: string): number => {
+  const hold = XENON_WAVE_BASE_HOLD_BY_TAG[tag]
+  if (hold === undefined) {
+    throw new RangeError(`Unknown Xenon order tag: ${tag}`)
+  }
+  return hold
+}
 
 export const effectiveXenonHoldMinutes = (input: {
   readonly tag: string
@@ -142,7 +161,7 @@ export const effectiveXenonHoldMinutes = (input: {
   if (!Number.isInteger(input.effectiveMinute) || !Number.isInteger(input.totalMinutes) || input.totalMinutes <= 0) {
     return 0
   }
-  const exitMinute = input.tag.startsWith('P2_')
+  const exitMinute = XENON_ROLLING_HOLD_TAGS.has(input.tag)
     ? xenonP2ExitMinute(input.totalMinutes)
     : xenonFlattenMinute(input.totalMinutes) - 1
   return Math.max(0, Math.min(baseHold, exitMinute - input.effectiveMinute))

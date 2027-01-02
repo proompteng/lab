@@ -383,7 +383,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       ),
     readXenonWindow: (input: XenonWindowRead) =>
       Effect.gen(function* () {
-        const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
+        const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt, input.setupSchedule)
         if (window === null) return null
         const protocolHash = qualifyingJevProtocolHash(input.protocol)
         if (protocolHash === null) return null

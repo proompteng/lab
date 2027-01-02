@@ -38,7 +38,17 @@ import {
   recordedJevBatchPlanSignalOptions,
   reproduceJevTradingSignalBatch,
   reproduceJevTradingSignalBatchEvidence,
+  selectionExclusionsForPreparedBatch,
 } from '../jev/trading-signals'
+export {
+  auditCandidateSelectionAttempt,
+  auditSavedJevBatchAttempt,
+  auditScheduledSessionExclusions,
+  type CandidateSelectionAttemptAudit,
+  type SavedJevBatchAuditInput,
+  type SessionExclusionAuditSummary,
+} from '../jev/setups/exclusion-audit'
+export { selectionExclusionsForPreparedBatch }
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
 import { Sha256Schema, SymbolSchema, strictParseOptions } from '../schemas'
 import { utcInstantFromEpochMillis } from '../time'

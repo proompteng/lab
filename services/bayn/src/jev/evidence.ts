@@ -1,4 +1,4 @@
-import { Data, Result, Schema } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
@@ -6,6 +6,7 @@ import { createInternalFlag, createInternalSlot } from '../internal-brand'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { parseUtcMillis } from '../time'
 import { JevFailure } from './contract'
+import { JevAvailabilityReason, JevEvidenceError } from './evidence-error'
 import {
   EntryInferenceInputSchema,
   isPreparedEntryInferenceInput,
@@ -69,26 +70,10 @@ const ReceiptMaterialSchema = Schema.Struct({
 export const JevEvaluationReceiptSchema = Schema.Struct({ ...ReceiptMaterialSchema.fields, receiptHash: Sha256Schema })
 export type JevEvaluationReceipt = typeof JevEvaluationReceiptSchema.Type
 
-// Diagnostic-only categories; never persisted into evidence or used to authorize entry.
-export enum JevAvailabilityReason {
-  InvalidEvidence = 'INVALID_EVIDENCE',
-  PolicyMismatch = 'POLICY_MISMATCH',
-  OutsideValidityWindow = 'OUTSIDE_VALIDITY_WINDOW',
-  IncompleteBatch = 'INCOMPLETE_BATCH',
-  InferenceIncomplete = 'INFERENCE_INCOMPLETE',
-  InferenceFailed = 'INFERENCE_FAILED',
-  NoUsableCandidates = 'NO_USABLE_CANDIDATES',
-  NotCommitted = 'NOT_COMMITTED',
-}
-export class JevEvidenceError extends Data.TaggedError('JevEvidenceError')<{
-  readonly message: string
-  readonly availabilityReason?: JevAvailabilityReason
-}> {}
+export { JevAvailabilityReason, JevEvidenceError, jevAvailabilityMessage } from './evidence-error'
+
 const invalid = (message: string, availabilityReason?: JevAvailabilityReason) =>
   Result.fail(new JevEvidenceError({ message, ...(availabilityReason === undefined ? {} : { availabilityReason }) }))
-
-// Only a closed category is exposed: decoder messages may contain untrusted evidence.
-export const jevAvailabilityMessage = (reason: JevAvailabilityReason) => `Jev batch unavailable: ${reason}`
 const entrySource = (request: JevEvaluationRequest) => ({
   requestId: request.requestId,
   input: request.request,
