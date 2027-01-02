@@ -119,6 +119,7 @@ export interface ArrivalScheduleSummary {
   readonly scheduledUnits: number
   readonly startedUnits: number
   readonly missedBeforeStart: number
+  readonly releasedPreparedUnits: number
   readonly lateStarts: number
   readonly maxQueueWaitMs: number
   readonly queueWaitMs: LatencySeriesSummary
@@ -131,6 +132,7 @@ export interface ArmCompletenessSummary {
   readonly missedUnits: number
   readonly missedBeforeStart: number
   readonly lostEligibleWork: number
+  readonly incompleteCycles: number
   readonly deadlineMisses: number
   readonly stalledUnits: number
   readonly duplicatePaidCalls: number
@@ -693,6 +695,7 @@ const COMPLETENESS_KEYS = [
   'missedUnits',
   'missedBeforeStart',
   'lostEligibleWork',
+  'incompleteCycles',
   'deadlineMisses',
   'stalledUnits',
   'duplicatePaidCalls',
