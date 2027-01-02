@@ -784,20 +784,16 @@ export const readPartitionRowStats = (
     const validName = yield* validatePartitionName(partition.partitionName)
     // Query the validated child partition directly so PostgreSQL never scans unpruned DEFAULT
     // while holding ACCESS EXCLUSIVE during --apply-drop.
-    const [row] = yield* sql
-      .unsafe(
-        `SELECT
-          count(*)::text AS "rowCount",
-          min(observation_id)::text AS "minObservationId",
-          max(observation_id)::text AS "maxObservationId"
-        FROM public.${validName}`,
-      )
-      .pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(PartitionAggregateRowSchema, strictParseOptions)),
-        Effect.mapError((cause) =>
-          archiveFailure('Failed to compute live partition row count and observation_id bounds', validName, cause),
-        ),
-      )
+    const [row] = yield* sql`SELECT
+        count(*)::text AS "rowCount",
+        min(observation_id)::text AS "minObservationId",
+        max(observation_id)::text AS "maxObservationId"
+      FROM public.${sql(validName)}`.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(PartitionAggregateRowSchema, strictParseOptions)),
+      Effect.mapError((cause) =>
+        archiveFailure('Failed to compute live partition row count and observation_id bounds', validName, cause),
+      ),
+    )
     const rowCount = yield* decodeSafeNonNegativeInteger(row.rowCount, 'rowCount', validName)
     return {
       rowCount,
@@ -1695,10 +1691,8 @@ export const dropArchivedControllerObservationPartition = (
           )
 
           // Safe identifier: validated against ^execution_controller_observations_[a-z0-9_]+$ and catalog membership.
-          yield* sql.unsafe(
-            `ALTER TABLE public.execution_controller_observations DETACH PARTITION public.${partitionName}`,
-          )
-          yield* sql.unsafe(`DROP TABLE public.${partitionName}`)
+          yield* sql`ALTER TABLE public.execution_controller_observations DETACH PARTITION public.${sql(partitionName)}`
+          yield* sql`DROP TABLE public.${sql(partitionName)}`
 
           return {
             receipt: lockedReceipt,
