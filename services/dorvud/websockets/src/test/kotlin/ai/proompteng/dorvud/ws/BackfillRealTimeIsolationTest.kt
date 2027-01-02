@@ -40,17 +40,20 @@ import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.clients.producer.RecordMetadata
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.TimeoutException
+import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.zip.CRC32
 import kotlin.concurrent.withLock
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1061,6 +1064,201 @@ class BackfillRealTimeIsolationTest {
         app.stop()
         withTimeout(5_000) { job.join() }
         producer.mock.close()
+        server.stop(0, 1000)
+      }
+    }
+
+  @Test
+  fun `sharded static IEX supplemental subscriptions stay within shard ownership without cross-shard duplicates`() =
+    runBlocking {
+      val allSymbols = listOf("AAPL", "AMD", "COHR", "CRDO", "GOOGL", "INTC", "META", "NVDA")
+
+      fun shardBucket(symbol: String): Int {
+        val crc = CRC32()
+        crc.update(symbol.toByteArray(StandardCharsets.UTF_8))
+        return (crc.value % 2L).toInt()
+      }
+
+      val shard0Owned = allSymbols.filter { shardBucket(it) == 0 }.toSet()
+      val shard1Owned = allSymbols.filter { shardBucket(it) == 1 }.toSet()
+      assertTrue(shard0Owned.isNotEmpty(), "expected shard 0 to own at least one symbol")
+      assertTrue(shard1Owned.isNotEmpty(), "expected shard 1 to own at least one symbol")
+      assertTrue((shard0Owned intersect shard1Owned).isEmpty(), "shard ownership sets must be disjoint")
+      assertEquals(allSymbols.toSet(), shard0Owned + shard1Owned)
+
+      val ownedByShard = mapOf(0 to shard0Owned, 1 to shard1Owned)
+      val requestedByShard =
+        mapOf(
+          0 to ConcurrentHashMap<String, MutableSet<String>>(),
+          1 to ConcurrentHashMap<String, MutableSet<String>>(),
+        )
+      val ts = Instant.parse("2026-12-30T15:00:00Z").toString()
+
+      val server =
+        embeddedServer(CIO, port = 0) {
+          install(WebSockets)
+          routing {
+            webSocket("/v2/iex") {
+              incoming.receive()
+              send(Frame.Text("""[{"T":"success","msg":"authenticated"}]"""))
+              val admitted =
+                mutableMapOf(
+                  "bars" to mutableSetOf<String>(),
+                  "quotes" to mutableSetOf<String>(),
+                  "trades" to mutableSetOf<String>(),
+                )
+              var shardId: Int? = null
+              var testFrameSent = false
+              for (frame in incoming) {
+                val req = Json.parseToJsonElement((frame as Frame.Text).readText()).jsonObject
+                if (req["action"] != JsonPrimitive("subscribe")) continue
+                val bars = (req["bars"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                val quotes = (req["quotes"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                val trades = (req["trades"] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+                if (shardId == null && bars.isNotEmpty()) {
+                  shardId =
+                    when {
+                      bars.all { it in shard0Owned } -> 0
+                      bars.all { it in shard1Owned } -> 1
+                      else -> error("primary bars subscribe crossed shard boundary: $bars")
+                    }
+                }
+                shardId?.let { id ->
+                  val recorded = requestedByShard.getValue(id)
+                  recorded.computeIfAbsent("bars") { ConcurrentHashMap.newKeySet() }.addAll(bars)
+                  recorded.computeIfAbsent("quotes") { ConcurrentHashMap.newKeySet() }.addAll(quotes)
+                  recorded.computeIfAbsent("trades") { ConcurrentHashMap.newKeySet() }.addAll(trades)
+                }
+                admitted.getValue("bars").addAll(bars)
+                admitted.getValue("quotes").addAll(quotes)
+                admitted.getValue("trades").addAll(trades)
+                val ack =
+                  JsonObject(
+                    mapOf(
+                      "T" to JsonPrimitive("subscription"),
+                      "bars" to JsonArray(admitted.getValue("bars").sorted().map(::JsonPrimitive)),
+                      "quotes" to JsonArray(admitted.getValue("quotes").sorted().map(::JsonPrimitive)),
+                      "trades" to JsonArray(admitted.getValue("trades").sorted().map(::JsonPrimitive)),
+                    ),
+                  )
+                send(Frame.Text(JsonArray(listOf(ack)).toString()))
+                val id = shardId
+                if (id != null && !testFrameSent) {
+                  val expectedOwned = ownedByShard.getValue(id)
+                  if (admitted.getValue("quotes").containsAll(expectedOwned) &&
+                    admitted.getValue("trades").containsAll(expectedOwned)
+                  ) {
+                    testFrameSent = true
+                    // Put non-owned symbols first and owned symbols last so observing owned deliveries proves
+                    // every cross-shard event in the same frame was already filtered out.
+                    val nonOwned = allSymbols.filterNot { it in expectedOwned }
+                    val orderedSymbols = nonOwned + expectedOwned.sorted()
+                    val events =
+                      orderedSymbols.flatMap { sym ->
+                        listOf(
+                          """{"T":"q","S":"$sym","t":"$ts","bp":100.0,"bs":100,"ap":100.1,"as":100}""",
+                          """{"T":"t","S":"$sym","t":"$ts","p":100.05,"s":10,"i":${100 + allSymbols.indexOf(sym)}}""",
+                        )
+                      }
+                    // Keep the receive loop active briefly to record/ACK any unexpected supplemental subscribes first.
+                    launch {
+                      delay(150)
+                      send(Frame.Text("[${events.joinToString(",")}]"))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+
+      fun shardConfig(shardIndex: Int) =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_STREAM_URL" to "ws://127.0.0.1:$port",
+            "ALPACA_BASE_URL" to "http://127.0.0.1:$port",
+            "SYMBOLS" to allSymbols.joinToString(","),
+            "SYMBOLS_ALLOWLIST" to allSymbols.joinToString(","),
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "ARANZAL_IEX_RELAY" to "false",
+            "SHARD_COUNT" to "2",
+            "SHARD_INDEX" to shardIndex.toString(),
+            "RECONNECT_BASE_MS" to "20",
+            "RECONNECT_MAX_MS" to "40",
+          ),
+        )
+
+      val config0 = shardConfig(0)
+      val config1 = shardConfig(1)
+      val producer0 = BoundedBufferKafkaProducer("dorvud-ws-shard-0", 256_000L, 0L)
+      val producer1 = BoundedBufferKafkaProducer("dorvud-ws-shard-1", 256_000L, 0L)
+      val app0 = ForwarderApp(config = config0, producerFactory = { producer0.mock })
+      val app1 = ForwarderApp(config = config1, producerFactory = { producer1.mock })
+      val job0 = app0.start()
+      val job1 = app1.start()
+      try {
+        fun publishedSymbols(
+          producer: BoundedBufferKafkaProducer,
+          topic: String,
+        ): List<String> =
+          producer.deliveredRecords
+            .filter { (rec, _) -> rec.topic() == topic }
+            .map { (rec, _) -> rec.key() }
+
+        withTimeout(10_000) {
+          while (true) {
+            val q0 = publishedSymbols(producer0, config0.topics.quotes).toSet()
+            val t0 = publishedSymbols(producer0, config0.topics.trades).toSet()
+            val q1 = publishedSymbols(producer1, config1.topics.quotes).toSet()
+            val t1 = publishedSymbols(producer1, config1.topics.trades).toSet()
+            if (q0.containsAll(shard0Owned) && t0.containsAll(shard0Owned) &&
+              q1.containsAll(shard1Owned) && t1.containsAll(shard1Owned)
+            ) {
+              break
+            }
+            delay(25)
+          }
+        }
+
+        for (channel in listOf("bars", "quotes", "trades")) {
+          assertEquals(
+            shard0Owned,
+            requestedByShard.getValue(0)[channel]?.toSet().orEmpty(),
+            "shard 0 $channel subscriptions must stay within shard 0 ownership",
+          )
+          assertEquals(
+            shard1Owned,
+            requestedByShard.getValue(1)[channel]?.toSet().orEmpty(),
+            "shard 1 $channel subscriptions must stay within shard 1 ownership",
+          )
+        }
+
+        val shard0PublishedQuotes = publishedSymbols(producer0, config0.topics.quotes)
+        val shard0PublishedTrades = publishedSymbols(producer0, config0.topics.trades)
+        val shard1PublishedQuotes = publishedSymbols(producer1, config1.topics.quotes)
+        val shard1PublishedTrades = publishedSymbols(producer1, config1.topics.trades)
+
+        assertEquals(shard0Owned, shard0PublishedQuotes.toSet())
+        assertEquals(shard0Owned, shard0PublishedTrades.toSet())
+        assertEquals(shard1Owned, shard1PublishedQuotes.toSet())
+        assertEquals(shard1Owned, shard1PublishedTrades.toSet())
+        assertTrue((shard0PublishedQuotes.toSet() intersect shard1PublishedQuotes.toSet()).isEmpty())
+        assertTrue((shard0PublishedTrades.toSet() intersect shard1PublishedTrades.toSet()).isEmpty())
+        assertEquals(allSymbols.size, shard0PublishedQuotes.size + shard1PublishedQuotes.size)
+        assertEquals(allSymbols.size, shard0PublishedTrades.size + shard1PublishedTrades.size)
+      } finally {
+        app0.stop()
+        app1.stop()
+        withTimeout(5_000) {
+          job0.join()
+          job1.join()
+        }
+        producer0.mock.close()
+        producer1.mock.close()
         server.stop(0, 1000)
       }
     }

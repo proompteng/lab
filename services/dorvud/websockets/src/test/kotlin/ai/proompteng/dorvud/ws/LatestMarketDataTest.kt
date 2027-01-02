@@ -550,16 +550,22 @@ class LatestMarketDataTest {
   fun `latest requests and historical pages share pacing and provider backoff`() =
     runBlocking {
       var now = 10_000L
+      val sleeps = mutableListOf<Long>()
       val requests = mutableListOf<Long>()
       val client =
         HttpClient(
           MockEngine {
             requests += now
-            if (requests.size == 1) now += 200L
-            if (requests.size == 2) {
-              respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "3"))
-            } else {
-              respond("{}")
+            when (requests.size) {
+              1 -> {
+                now += 200L
+                respond("{}")
+              }
+              2 -> {
+                now += 150L
+                respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "3"))
+              }
+              else -> respond("{}")
             }
           },
         )
@@ -569,7 +575,10 @@ class LatestMarketDataTest {
             config,
             client,
             nowMs = { now },
-            sleep = { ms -> now += ms },
+            sleep = { ms ->
+              sleeps += ms
+              now += ms
+            },
           )
         rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") { parameter("feed", "iex") }
         assertFailsWith<io.ktor.client.plugins.ClientRequestException> { rest.get("https://data.alpaca.markets/v2/stocks/bars") {} }
@@ -577,6 +586,59 @@ class LatestMarketDataTest {
         assertEquals(3, requests.size)
         assertTrue(requests[1] - requests[0] >= 500, "provider request spacing was ${requests[1] - requests[0]} ms")
         assertTrue(requests[2] - requests[1] >= 3000, "provider backoff was ${requests[2] - requests[1]} ms")
+        assertEquals(listOf(10_000L, 10_500L, 13_650L), requests)
+        assertEquals(listOf(300L, 3_000L), sleeps)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `realtime and backfill lanes share global pacing and 3s provider backoff deterministically with slow HTTP`() =
+    runBlocking {
+      var now = 10_000L
+      val sleeps = mutableListOf<Long>()
+      val requests = mutableListOf<Long>()
+      val client =
+        HttpClient(
+          MockEngine {
+            requests += now
+            when (requests.size) {
+              1 -> {
+                now += 200L
+                respond("{}")
+              }
+              2 -> {
+                now += 150L
+                respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "3"))
+              }
+              else -> respond("{}")
+            }
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              now += ms
+            },
+          )
+        rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest", priority = RestRequestPriority.REALTIME) {
+          parameter("feed", "iex")
+        }
+        assertFailsWith<io.ktor.client.plugins.ClientRequestException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/bars", priority = RestRequestPriority.BACKFILL) {}
+        }
+        rest.get("https://data.alpaca.markets/v2/stocks/trades/latest", priority = RestRequestPriority.REALTIME) {}
+        assertEquals(3, requests.size)
+        assertTrue(requests[1] - requests[0] >= 320, "global request spacing was ${requests[1] - requests[0]} ms")
+        assertTrue(requests[2] - requests[1] >= 3000, "provider backoff was ${requests[2] - requests[1]} ms")
+        assertEquals(listOf(10_000L, 10_320L, 13_470L), requests)
+        assertEquals(listOf(120L, 3_000L), sleeps)
       } finally {
         client.close()
       }

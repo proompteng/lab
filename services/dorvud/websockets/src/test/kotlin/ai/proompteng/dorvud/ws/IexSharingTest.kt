@@ -437,4 +437,58 @@ class IexSharingTest {
     val afterRecoveryStale = assertNotNull(tracker.staleResubscribeRequest(recoveredAt.plusSeconds(60), holidays))
     assertEquals(mapOf("quotes" to listOf("COHR", "CRDO")), afterRecoveryStale)
   }
+
+  @Test
+  fun shardOwnedSupplementalUniverseExcludesOtherShardsWithAndWithoutRelay() {
+    val shard0Owned = listOf("AAPL", "COHR", "INTC", "NVDA")
+    val shard1Owned = listOf("AMD", "CRDO", "GOOGL", "META")
+    val shard0Plan = mapOf("bars" to shard0Owned, "quotes" to listOf("NVDA"), "trades" to listOf("NVDA"))
+    val shard0Primary = AlpacaSubscription(bars1m = shard0Owned, quotes = listOf("NVDA"), trades = listOf("NVDA"))
+
+    // Without relay: supplemental probing only requests and admits remaining shard-0 symbols.
+    val withoutRelay = IexSharing(shard0Plan, shard0Owned, includeRelay = false)
+    assertEquals(shard0Primary, withoutRelay.forPrimary(shard0Primary))
+    assertNull(withoutRelay.afterPrimaryAck())
+    var noRelayAck = shard0Primary
+    while (true) {
+      val next = withoutRelay.nextSupplementalRequest() ?: break
+      val channel = next.keys.single()
+      val requested = next.getValue(channel)
+      assertTrue(shard0Owned.containsAll(requested), "unexpected cross-shard $channel request: $requested")
+      noRelayAck =
+        when (channel) {
+          "quotes" -> noRelayAck.copy(quotes = (noRelayAck.quotes + requested).distinct())
+          "trades" -> noRelayAck.copy(trades = (noRelayAck.trades + requested).distinct())
+          else -> error("unexpected channel $channel")
+        }
+      assertEquals(shard0Primary, withoutRelay.forPrimary(noRelayAck))
+    }
+    assertEquals(setOf("AAPL", "COHR", "INTC"), withoutRelay.admittedSupplementalByChannel().getValue("quotes"))
+    assertEquals(setOf("AAPL", "COHR", "INTC"), withoutRelay.admittedSupplementalByChannel().getValue("trades"))
+    for (other in shard1Owned) {
+      assertFalse(withoutRelay.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"$other"}""")))
+      assertFalse(withoutRelay.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"$other"}""")))
+    }
+
+    // With relay: even when IexRelay ACKs shard-1 symbols and non-universe relay symbols,
+    // admitted supplemental coverage and forSupplemental stay strictly within shard-0 ownership.
+    val withRelay = IexSharing(shard0Plan, shard0Owned, includeRelay = true)
+    assertEquals(shard0Primary, withRelay.forPrimary(shard0Primary))
+    assertNotNull(withRelay.afterPrimaryAck())
+    val relayAck =
+      shard0Primary.copy(
+        trades = (shard0Primary.trades + IexRelay.symbols).distinct(),
+        quotes = (shard0Primary.quotes + IexRelay.symbols).distinct(),
+        statuses = IexRelay.symbols.toList(),
+      )
+    assertEquals(shard0Primary, withRelay.forPrimary(relayAck))
+    assertEquals(setOf("AAPL", "INTC"), withRelay.admittedSupplementalByChannel().getValue("quotes"))
+    assertEquals(setOf("AAPL", "INTC"), withRelay.admittedSupplementalByChannel().getValue("trades"))
+    assertTrue(withRelay.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"AAPL"}""")))
+    assertTrue(withRelay.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"INTC"}""")))
+    for (excluded in shard1Owned + listOf("CSCO", "JPM", "BAC", "CVX")) {
+      assertFalse(withRelay.forSupplemental(Json.parseToJsonElement("""{"T":"q","S":"$excluded"}""")))
+      assertFalse(withRelay.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"$excluded"}""")))
+    }
+  }
 }

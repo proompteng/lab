@@ -289,23 +289,15 @@ internal fun createIexSharingForSession(
   if (!feedConfig.core || feedConfig.equityFeed != EquityFeed.Iex || config.jangarSymbolsUrl != null) return null
   val primaryPlan =
     feedConfig.desiredSymbolsByChannel(primarySymbols).mapValues { (_, symbols) ->
-      if (relay != null) {
-        symbols
-      } else {
-        symbols.filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
-      }
+      symbols.filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
     }
   val primaryUniverse =
-    if (relay != null) {
-      feedConfig.symbols
-    } else {
-      feedConfig.symbols
-        .map { it.trim().uppercase() }
-        .filter { it.isNotEmpty() }
-        .filter { feedConfig.symbolAllowlist.isEmpty() || it in feedConfig.symbolAllowlist }
-        .filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
-        .distinct()
-    }
+    feedConfig.symbols
+      .map { it.trim().uppercase() }
+      .filter { it.isNotEmpty() }
+      .filter { feedConfig.symbolAllowlist.isEmpty() || it in feedConfig.symbolAllowlist }
+      .filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
+      .distinct()
   return IexSharing(
     primary = primaryPlan,
     primaryUniverse = primaryUniverse,
