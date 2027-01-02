@@ -1036,7 +1036,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 )
           const matchedOrder = matchingOrders.length === 1 ? matchingOrders[0] : undefined
           const reconciledTerminalRecoveryConfirmed =
-            mutationPhase === 'ENTRY' &&
             disposition === 'FILLED' &&
             record.intent.state === IntentState.Terminal &&
             record.intent.terminalOutcome === TerminalOutcome.Filled &&
@@ -1364,7 +1363,6 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             reconciledAt >= latest.occurredAt
           const reconciledFullFillAt =
             reconciledTerminalObservation &&
-            mutationPhase === 'ENTRY' &&
             observation.order !== undefined &&
             observation.order.status === OrderStatus.Filled &&
             observation.order.quantityAtoms !== undefined &&
