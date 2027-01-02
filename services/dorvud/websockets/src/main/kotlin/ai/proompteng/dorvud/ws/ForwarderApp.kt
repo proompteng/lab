@@ -279,6 +279,20 @@ internal fun shardOwnsSymbol(
   return bucket == shardIndex
 }
 
+internal fun shardScopedDesiredSymbolsByChannel(
+  config: ForwarderConfig,
+  feedConfig: FeedRuntimeConfig,
+  symbols: Collection<String>,
+): Map<String, List<String>> =
+  feedConfig.desiredSymbolsByChannel(symbols).mapValues { (_, channelSymbols) ->
+    channelSymbols
+      .map { it.trim().uppercase() }
+      .filter { it.isNotEmpty() }
+      .filter { feedConfig.symbolAllowlist.isEmpty() || it in feedConfig.symbolAllowlist }
+      .filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
+      .distinct()
+  }
+
 internal fun createIexSharingForSession(
   config: ForwarderConfig,
   feedConfig: FeedRuntimeConfig,
@@ -287,10 +301,7 @@ internal fun createIexSharingForSession(
   nowMs: () -> Long,
 ): IexSharing? {
   if (!feedConfig.core || feedConfig.equityFeed != EquityFeed.Iex || config.jangarSymbolsUrl != null) return null
-  val primaryPlan =
-    feedConfig.desiredSymbolsByChannel(primarySymbols).mapValues { (_, symbols) ->
-      symbols.filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
-    }
+  val primaryPlan = shardScopedDesiredSymbolsByChannel(config, feedConfig, primarySymbols)
   val primaryUniverse =
     feedConfig.symbols
       .map { it.trim().uppercase() }
@@ -581,10 +592,11 @@ class ForwarderApp(
                         try {
                           backfillMutex.withLock {
                             val symbols =
-                              normalizeSymbols(
-                                feed.config.desiredSymbolsByChannel(symbolsTracker.refresh().symbols)["bars"].orEmpty(),
-                                feed.config.symbolAllowlist,
-                              )
+                              shardScopedDesiredSymbolsByChannel(
+                                config,
+                                feed.config,
+                                symbolsTracker.refresh().symbols,
+                              )["bars"].orEmpty()
                             val timeoutMs =
                               if (barRecovery.isFullScanDue(Instant.ofEpochMilli(nowMs()), symbols.toSet())) {
                                 BAR_FULL_RECOVERY_TIMEOUT_MS
@@ -769,8 +781,7 @@ class ForwarderApp(
         metrics.recordMarketDataWsConnectError(feed.config.feed, e.errorClass)
         recordFeedError(feed, e.errorClass)
         val requested =
-          feed.config
-            .desiredSymbolsByChannel(symbolsTracker.current())
+          shardScopedDesiredSymbolsByChannel(config, feed.config, symbolsTracker.current())
             .values
             .sumOf { it.size }
         logger.error {
@@ -1122,7 +1133,7 @@ class ForwarderApp(
       suspend fun applySubscribe(symbols: List<String>) =
         applySubscription(
           "subscribe",
-          feed.config.desiredSymbolsByChannel(symbols),
+          shardScopedDesiredSymbolsByChannel(config, feed.config, symbols),
         )
 
       suspend fun applySubscribeByChannel(symbolsByChannel: Map<String, Collection<String>>) =
@@ -1155,7 +1166,7 @@ class ForwarderApp(
       }
 
       awaitAuthOrThrow()
-      val initialSymbolsByChannel = feed.config.desiredSymbolsByChannel(initial)
+      val initialSymbolsByChannel = shardScopedDesiredSymbolsByChannel(config, feed.config, initial)
       applySubscribeByChannel(initialSymbolsByChannel)
       val initialTradeSymbols =
         tradeBackfillSymbols(
@@ -1304,7 +1315,7 @@ class ForwarderApp(
                   supplementalWsFreshness.updateAdmitted(share.admittedSupplementalByChannel(), nowMs())
                 }
                 val actualSubscribedByChannel = primaryAck.subscribedSymbolsByChannel(feed.config.channels)
-                val desiredSymbolsByChannel = feed.config.desiredSymbolsByChannel(symbolsTracker.current())
+                val desiredSymbolsByChannel = shardScopedDesiredSymbolsByChannel(config, feed.config, symbolsTracker.current())
                 if (consolidatedSip) {
                   check(
                     actualSubscribedByChannel.all { (channel, symbols) ->

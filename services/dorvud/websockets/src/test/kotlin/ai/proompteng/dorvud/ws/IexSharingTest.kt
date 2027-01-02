@@ -1,8 +1,32 @@
 package ai.proompteng.dorvud.ws
 
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import org.apache.kafka.clients.producer.Callback
+import org.apache.kafka.clients.producer.KafkaProducer
+import org.apache.kafka.clients.producer.ProducerRecord
+import org.apache.kafka.clients.producer.RecordMetadata
+import org.apache.kafka.common.TopicPartition
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -491,4 +515,122 @@ class IexSharingTest {
       assertFalse(withRelay.forSupplemental(Json.parseToJsonElement("""{"T":"t","S":"$excluded"}""")))
     }
   }
+
+  @Test
+  fun shardedCrossShardChannelOverridesAlignSubscriptionReadinessWithoutResubscribeLoops() =
+    runBlocking {
+      val universe = listOf("AAPL", "AMD", "AMZN", "COHR", "GOOGL", "META", "MSFT", "NVDA", "QQQ", "SPY")
+      val shard0Owned = universe.filter { shardOwnsSymbol(it, shardCount = 2, shardIndex = 0) }
+      val shard1Owned = universe.filter { shardOwnsSymbol(it, shardCount = 2, shardIndex = 1) }
+      assertTrue(shard0Owned.size >= 2 && shard1Owned.size >= 2)
+
+      // Overrides intentionally span both shards (one symbol from shard 0 + one from shard 1).
+      val crossShardOverrides = listOf(shard0Owned.first(), shard1Owned.first())
+      val subscribeRequests = ConcurrentLinkedQueue<JsonObject>()
+      val server =
+        embeddedServer(CIO, port = 0) {
+          install(WebSockets)
+          routing {
+            webSocket("/v2/iex") {
+              incoming.receive()
+              send(Frame.Text("""[{"T":"success","msg":"authenticated"}]"""))
+              val admitted =
+                mutableMapOf(
+                  "bars" to mutableSetOf<String>(),
+                  "quotes" to mutableSetOf<String>(),
+                  "trades" to mutableSetOf<String>(),
+                )
+              for (frame in incoming) {
+                val req = Json.parseToJsonElement((frame as Frame.Text).readText()).jsonObject
+                if (req["action"] != JsonPrimitive("subscribe")) continue
+                subscribeRequests += req
+                for (channel in listOf("bars", "quotes", "trades")) {
+                  (req[channel] as? JsonArray)?.forEach { admitted.getValue(channel) += (it as JsonPrimitive).content }
+                }
+                val ack =
+                  JsonObject(
+                    mapOf(
+                      "T" to JsonPrimitive("subscription"),
+                      "bars" to JsonArray(admitted.getValue("bars").sorted().map(::JsonPrimitive)),
+                      "quotes" to JsonArray(admitted.getValue("quotes").sorted().map(::JsonPrimitive)),
+                      "trades" to JsonArray(admitted.getValue("trades").sorted().map(::JsonPrimitive)),
+                    ),
+                  )
+                send(Frame.Text(JsonArray(listOf(ack)).toString()))
+              }
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+      val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
+      every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
+        val record = firstArg<ProducerRecord<String, String>>()
+        val metadata = RecordMetadata(TopicPartition(record.topic(), 0), 1L, 0, 0L, 0, 0)
+        secondArg<Callback>().onCompletion(metadata, null)
+        CompletableFuture.completedFuture(metadata)
+      }
+
+      val config0 =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_FEED" to "iex",
+            "ALPACA_STREAM_URL" to "ws://127.0.0.1:$port",
+            "ALPACA_BASE_URL" to "http://127.0.0.1:$port",
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to crossShardOverrides.joinToString(","),
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to crossShardOverrides.joinToString(","),
+            "ALPACA_MARKET_DATA_BARS_SYMBOLS" to universe.joinToString(","),
+            "SYMBOLS" to universe.joinToString(","),
+            "SYMBOLS_ALLOWLIST" to universe.joinToString(","),
+            "ARANZAL_IEX_RELAY" to "false",
+            "SHARD_COUNT" to "2",
+            "SHARD_INDEX" to "0",
+            "RECONNECT_BASE_MS" to "20",
+            "RECONNECT_MAX_MS" to "40",
+          ),
+        )
+      val feed0 = config0.marketDataFeedConfigs().single { it.core }
+      val expectedPlan0 = shardScopedDesiredSymbolsByChannel(config0, feed0, shard0Owned)
+      assertEquals(listOf(shard0Owned.first()), expectedPlan0["quotes"])
+      assertEquals(listOf(shard0Owned.first()), expectedPlan0["trades"])
+      assertEquals(shard0Owned, expectedPlan0["bars"])
+
+      val app = ForwarderApp(config = config0, producerFactory = { producer })
+      val job = app.start()
+      try {
+        withTimeout(10_000) {
+          while (!app.readinessInfo().alpacaMarketDataWs.subscriptionOk) {
+            delay(25)
+          }
+        }
+        // Let any supplemental subscribes settle and ensure no missing-symbol resubscribe storm occurs.
+        delay(300)
+        val status = app.readinessInfo().alpacaMarketDataWs
+        assertTrue(status.subscriptionOk, "expected subscriptionOk=true on shard 0, got $status")
+        assertEquals(emptyMap(), status.missingSubscriptionSymbolsByChannel)
+        assertEquals(
+          mapOf(
+            "bars" to shard0Owned.sorted(),
+            "quotes" to listOf(shard0Owned.first()),
+            "trades" to listOf(shard0Owned.first()),
+          ),
+          status.subscribedSymbolsByChannel,
+        )
+        // Every subscribe frame sent by shard 0 must contain only shard-0-owned symbols and settle cleanly (no loop).
+        assertTrue(subscribeRequests.size in 1..4, "unexpected resubscribe loop count=${subscribeRequests.size}")
+        for (req in subscribeRequests) {
+          for (channel in listOf("bars", "quotes", "trades")) {
+            val symbols = (req[channel] as? JsonArray)?.map { (it as JsonPrimitive).content }.orEmpty()
+            assertTrue(symbols.none { it in shard1Owned }, "shard 0 subscribed foreign $channel symbols: $symbols")
+          }
+        }
+      } finally {
+        app.stop()
+        withTimeout(5_000) { job.join() }
+        server.stop(0, 1000)
+      }
+    }
 }
