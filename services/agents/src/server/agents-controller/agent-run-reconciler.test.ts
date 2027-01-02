@@ -2363,7 +2363,7 @@ describe('agents controller agent-run reconciler', () => {
     }
   })
 
-  it('classifies FailureTarget=True + Suspended=True with exit-143 terminated pod on standalone durable and non-durable Jobs', async () => {
+  it.each([true, false])('settles a suspended exit-143 policy failure with pod present = %s', async (podPresent) => {
     const runUid = '11111111-2222-4333-8444-555555555590'
     const durableRun: Record<string, unknown> = {
       apiVersion: 'agents.proompteng.ai/v1alpha1',
@@ -2446,7 +2446,7 @@ describe('agents controller agent-run reconciler', () => {
       durableReconciler,
       {
         get: vi.fn(async (kind: string) => (kind === 'job' ? allocedgeJob : null)),
-        list: vi.fn(async () => ({ items: [allocedgePod] })),
+        list: vi.fn(async () => ({ items: podPresent ? [allocedgePod] : [] })),
         logs: vi.fn(async () => ''),
       },
       durableRun,
@@ -2530,474 +2530,80 @@ describe('agents controller agent-run reconciler', () => {
       },
     }
     const patchSpy = vi.fn(async () => ({}))
-    const fallbackSpy = vi.fn(async () => 5000)
     const suspendedSetStatus = vi.fn(async () => undefined)
     const suspendedReconciler = createAgentRunReconciler(
       createBaseDependencies({
         setStatus: suspendedSetStatus,
         isJobFailed: () => false,
-        reconcileDurableExecution: fallbackSpy,
       }),
     )
     const suspendedResult = await reconcileRun(
       suspendedReconciler,
       {
         get: vi.fn(async (kind: string) => (kind === 'job' ? suspendedOnlyJob : null)),
-        list: vi.fn(async () => ({ items: [allocedgePod] })),
+        list: vi.fn(async () => ({ items: podPresent ? [allocedgePod] : [] })),
         patch: patchSpy,
       },
       durableRun,
     )
     expect(suspendedResult).toBeUndefined()
     expect(suspendedSetStatus).not.toHaveBeenCalled()
-    expect(fallbackSpy).not.toHaveBeenCalled()
     expect(patchSpy).not.toHaveBeenCalled()
   })
 
-  it('converges standalone durable recovery, dispatch fallback, JobDeleted, JobMissing, and transient errors when pinned Restate worker is paused', async () => {
-    vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc.cluster.local:8080')
-    const runUid = '11111111-2222-4333-8444-555555555592'
-    const claimName = runWorkspaceClaimName(runUid)
-    const invocationId = 'inv_paused_pinned'
-    const resultDigest = 'e'.repeat(64)
-    const resultRef = `artifact://agents/${runUid}/checkpoints/cp-1`
-    let nowMs = Date.parse('2026-12-28T23:44:00.000Z')
-    const nowIso = () => new Date(nowMs).toISOString()
-
-    const fetchMock = vi.fn(
-      async () => new Response(JSON.stringify({ invocationId, status: 'Accepted' }), { status: 202 }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-
-    let rvSeq = 1
-    let run: Record<string, unknown> = {
-      apiVersion: 'agents.proompteng.ai/v1alpha1',
-      kind: 'AgentRun',
-      metadata: {
-        name: 'durable-paused',
+  it.each(['missing', 'undispatched'])(
+    'surfaces a stalled %s Job without authorizing a dispatch or replay',
+    async (scenario) => {
+      const runtimeRef = {
+        type: 'job',
+        name: 'stalled-job',
         namespace: 'agents',
-        uid: runUid,
-        generation: 1,
-        resourceVersion: String(rvSeq),
-        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
-      },
-      spec: {
-        agentRef: { name: 'codex-agent' },
-        runtime: { type: 'job', config: { execution: 'restate', maxRecoveryAttempts: 2 } },
-        implementation: { inline: { text: 'Paused invocation recovery' } },
-      },
-      status: { phase: 'Pending' },
-    }
-    const jobs = new Map<string, Record<string, unknown>>()
-    const pvcs = new Map<string, Record<string, unknown>>()
-    const pods: Record<string, unknown>[] = []
-    let jobUidSeq = 0
-
-    const kube = {
-      get: vi.fn(async (kind: string, name: string) => {
-        if (kind === RESOURCE_MAP.AgentRun && name === 'durable-paused') return structuredClone(run)
-        if (kind === RESOURCE_MAP.Agent && name === 'codex-agent') {
-          return {
-            metadata: { name: 'codex-agent', namespace: 'agents' },
-            spec: { providerRef: { name: 'codex-runner' }, defaults: { systemPrompt: 'default system prompt' } },
-          }
-        }
-        if (kind === RESOURCE_MAP.AgentProvider && name === 'codex-runner') {
-          return {
-            metadata: { name: 'codex-runner', namespace: 'agents' },
-            spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'codex-app-server' } },
-            status: { conditions: [{ type: 'Ready', status: 'True' }] },
-          }
-        }
-        if (kind === 'job') return jobs.has(name) ? structuredClone(jobs.get(name)!) : null
-        if (kind === RESOURCE_MAP.PersistentVolumeClaim) return pvcs.has(name) ? structuredClone(pvcs.get(name)!) : null
-        return null
-      }),
-      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
-      createManifest: vi.fn(async (manifestText: string) => {
-        const parsed = JSON.parse(manifestText) as Record<string, unknown>
-        const meta = parsed.metadata as Record<string, unknown>
-        if (parsed.kind === 'PersistentVolumeClaim') {
-          const created = {
-            ...parsed,
-            metadata: { ...meta, uid: 'pvc-uid-paused', resourceVersion: '10' },
-            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
-            status: { phase: 'Bound' },
-          }
-          pvcs.set(String(meta.name), created)
-          return structuredClone(created)
-        }
-        jobUidSeq += 1
-        rvSeq += 1
-        const created = {
-          ...parsed,
-          metadata: {
-            ...meta,
-            uid: `job-uid-${jobUidSeq}`,
-            resourceVersion: String(rvSeq),
-            creationTimestamp: nowIso(),
-          },
-          status: {},
-        }
-        jobs.set(String(meta.name), created)
-        return structuredClone(created)
-      }),
-      patch: vi.fn(async (kind: string, name: string, _ns: string, body: Record<string, unknown>) => {
-        if (kind === 'job') {
-          const existing = jobs.get(name)
-          if (!existing) throw new Error(`missing job ${name}`)
-          const existingMeta = existing.metadata as Record<string, unknown>
-          const patchMeta = (body.metadata ?? {}) as Record<string, unknown>
-          existingMeta.annotations = {
-            ...(existingMeta.annotations as Record<string, unknown> | undefined),
-            ...(patchMeta.annotations as Record<string, unknown> | undefined),
-          }
-          if (body.spec) {
-            existing.spec = {
-              ...(existing.spec as Record<string, unknown> | undefined),
-              ...(body.spec as Record<string, unknown>),
-            }
-          }
-          rvSeq += 1
-          existingMeta.resourceVersion = String(rvSeq)
-          return structuredClone(existing)
-        }
-        return structuredClone(run)
-      }),
-      applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
-        const meta = resource.metadata as Record<string, unknown>
-        const runMeta = run.metadata as Record<string, unknown>
-        if (meta.resourceVersion !== runMeta.resourceVersion) {
-          throw Object.assign(new Error('conflict'), { code: 409 })
-        }
-        const nextStatus = structuredClone(resource.status as Record<string, unknown>)
-        const nextRef = nextStatus.runtimeRef as Record<string, unknown> | undefined
-        if (nextRef) {
-          if (nextRef.recovery === null) delete nextRef.recovery
-          if (nextRef.jobObservedAt === null) delete nextRef.jobObservedAt
-        }
-        run = { ...run, status: nextStatus }
-        rvSeq += 1
-        ;(run.metadata as Record<string, unknown>).resourceVersion = String(rvSeq)
-        return structuredClone(run)
-      }),
-      list: vi.fn(async (kind: string) => (kind === 'pods' ? { items: structuredClone(pods) } : { items: [] })),
-      logs: vi.fn(async () => ''),
-      delete: vi.fn(async () => null),
-    }
-
-    let failInspectOnce = true
-    const checkpointStore: DurableCheckpointStore = {
-      inspectRecovery: vi.fn<DurableCheckpointStore['inspectRecovery']>(async ({ inputDigest }) => {
-        if (failInspectOnce) {
-          failInspectOnce = false
-          throw new Error('postgres temporarily unavailable')
-        }
-        return {
-          kind: 'resumable',
-          checkpoint: {
-            checkpointId: 'cp-1',
-            replayIdentity: { agentRunUid: runUid, operationId: defaultDurableOperationId(runUid) },
-            inputDigest,
-            fence: { agentRunUid: runUid, workspaceUid: 'pvc-uid-paused', attemptGeneration: 1 },
-            result: { ref: resultRef, digest: resultDigest, bodyAvailable: true },
-            committedAt: '2026-12-28T23:44:00.000Z',
-          },
-          nextOperationId: 'op-step-2',
-          nextInputDigest: inputDigest,
-        }
-      }),
-      verifyResultBody: vi.fn(async () => true),
-      fenceAttempt: vi.fn<DurableCheckpointStore['fenceAttempt']>(async (req) => ({
-        ok: true,
-        fence: {
-          agentRunUid: req.agentRunUid,
-          workspaceUid: req.workspaceUid,
-          attemptGeneration: req.nextAttemptGeneration,
-        },
-      })),
-    }
-
-    const reconciler = createAgentRunReconciler(
-      createBaseDependencies({
-        nowIso,
-        buildConditions: (resource) => readConditions(resource),
-        setStatus: async (_k, resource, nextStatus) => {
-          await kube.applyStatus({
-            apiVersion: 'agents.proompteng.ai/v1alpha1',
-            kind: 'AgentRun',
-            metadata: {
-              name: (resource.metadata as Record<string, unknown>).name,
-              namespace: (resource.metadata as Record<string, unknown>).namespace,
-              resourceVersion: (resource.metadata as Record<string, unknown>).resourceVersion,
-            },
-            status: nextStatus,
-          })
-        },
-        submitJobRun: submitJobRun as never,
-        isJobComplete: (job) => Number((job.status as Record<string, unknown> | undefined)?.succeeded ?? 0) > 0,
-        isJobFailed: (job) =>
-          Array.isArray((job.status as Record<string, unknown> | undefined)?.conditions) &&
-          ((job.status as Record<string, unknown>).conditions as Array<Record<string, unknown>>).some(
-            (c) => c.type === 'Failed' && c.status === 'True',
-          ),
-        durableDispatchFallbackMs: 15_000,
-        durableRecoveryFallbackMs: 45_000,
-        reconcileDurableExecution: async (client, agentRun, runtimeRef) =>
-          reconcileExecution(
-            client as never,
-            ['agents'],
-            {
-              namespace: 'agents',
-              name: 'durable-paused',
-              uid: String((agentRun.metadata as Record<string, unknown>).uid),
-            },
-            String(runtimeRef.restateInvocationId),
-            { checkpointStore, nowIso },
-          ),
-      }),
-    )
-
-    // 1. Controller submits attempt 1 (suspended Job); pinned Restate invocation never answers.
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(pvcs.has(claimName)).toBe(true)
-
-    // Advance past jobObservedAt + dispatch fallback grace -> controller fallback unsuspends attempt 1 once.
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    nowMs += 16_000
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(jobs.get('durable-paused-job')?.spec).toMatchObject({ suspend: false })
-    expect(kube.patch).toHaveBeenCalledTimes(1)
-
-    // 2. Attempt 1 evicted -> controller sets RecoveryPending; before grace elapses, fallback does not fire.
-    const job1 = jobs.get('durable-paused-job')!
-    job1.status = {
-      failed: 1,
-      active: 0,
-      conditions: [{ type: 'Failed', status: 'True', reason: 'PodFailurePolicy', message: 'DisruptionTarget' }],
-    }
-    pods.push({
-      metadata: {
-        name: 'durable-paused-job-pod-1',
-        uid: 'pod-paused-1',
-        labels: {
-          'job-name': 'durable-paused-job',
-          'agents.proompteng.ai/run-uid': runUid,
-          [ATTEMPT_GENERATION_LABEL]: '1',
-        },
-        ownerReferences: [{ kind: 'Job', name: 'durable-paused-job', uid: 'job-uid-1' }],
-      },
-      status: {
-        phase: 'Failed',
-        reason: 'Evicted',
-        conditions: [{ type: 'DisruptionTarget', status: 'True' }],
-        containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143 } } }],
-      },
-    })
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(checkpointStore.inspectRecovery).not.toHaveBeenCalled()
-
-    // 3. Past recovery grace: first fallback hits transient DB error and returns 5s retry without failing the run.
-    nowMs += 46_000
-    const transientRetry = await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(typeof transientRetry).toBe('number')
-    expect(checkpointStore.inspectRecovery).toHaveBeenCalledTimes(1)
-    expect((run.status as Record<string, unknown>).phase).toBe('Running')
-
-    // 4. Next fallback fences Attempt 2 and commits runtimeRef.recovery -> controller creates suspended Attempt 2 Job.
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(((run.status as Record<string, unknown>).runtimeRef as Record<string, unknown>).recovery).toMatchObject({
-      fromAttemptGeneration: 1,
-      targetAttemptGeneration: 2,
-      checkpointId: 'cp-1',
-    })
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(jobs.get('durable-paused-job-a2')?.spec).toMatchObject({ suspend: true })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    // 5. Pinned Restate still paused -> dispatch fallback records jobObservedAt, then unsuspends Attempt 2 once.
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    nowMs += 16_000
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect(jobs.get('durable-paused-job-a2')?.spec).toMatchObject({ suspend: false })
-    expect(kube.patch).toHaveBeenCalledTimes(2)
-
-    // 6. Attempt 2 succeeds -> controller commits Succeeded; zero duplicate Jobs or Restate re-sends.
-    jobs.get('durable-paused-job-a2')!.status = { succeeded: 1 }
-    await reconcileRun(reconciler, kube, structuredClone(run))
-    expect((run.status as Record<string, unknown>).phase).toBe('Succeeded')
-    expect(
-      kube.createManifest.mock.calls.filter(([manifest]) => JSON.parse(String(manifest)).kind === 'Job'),
-    ).toHaveLength(2)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-
-    // 7. JobDeleted and JobMissing converge via recovery fallback when no checkpoint is available.
-    for (const scenario of ['JobDeleted', 'JobMissing'] as const) {
-      let sRv = 1
-      let sRun: Record<string, unknown> = {
+        uid: 'job-uid',
+        restateInvocationId: 'inv_stalled',
+        ...(scenario === 'undispatched' ? { jobObservedAt: NOW } : {}),
+      }
+      const run = {
         apiVersion: 'agents.proompteng.ai/v1alpha1',
         kind: 'AgentRun',
         metadata: {
-          name: `paused-${scenario.toLowerCase()}`,
+          name: 'stalled',
           namespace: 'agents',
-          uid:
-            scenario === 'JobDeleted' ? '11111111-2222-4333-8444-555555555593' : '11111111-2222-4333-8444-555555555594',
+          uid: '11111111-2222-4333-8444-555555555593',
+          resourceVersion: '23',
           generation: 1,
-          resourceVersion: String(sRv),
           finalizers: ['agents.proompteng.ai/runtime-cleanup'],
         },
-        spec: {
-          agentRef: { name: 'codex-agent' },
-          runtime: { type: 'job', config: { execution: 'restate' } },
-          implementation: { inline: { text: scenario } },
-        },
-        status: {
-          phase: 'Running',
-          specHash: '',
-          runtimeRef: {
-            type: 'job',
-            name: `paused-${scenario.toLowerCase()}-job`,
-            namespace: 'agents',
-            uid: `job-${scenario}`,
-            restateInvocationId: `inv_${scenario}`,
-            workspaceUid: `pvc-${scenario}`,
-            attemptGeneration: 1,
-            operationId: defaultDurableOperationId(
-              scenario === 'JobDeleted'
-                ? '11111111-2222-4333-8444-555555555593'
-                : '11111111-2222-4333-8444-555555555594',
-            ),
-            jobObservedAt: '2026-12-28T23:00:00.000Z',
-          },
-        },
+        spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job', config: { execution: 'restate' } } },
+        status: { phase: 'Running', runtimeRef, specHash: '' },
       }
-      ;(sRun.status as Record<string, unknown>).specHash = hashAgentRunImmutableSpec(sRun)
-      const deletingJob = {
-        metadata: {
-          name: `paused-${scenario.toLowerCase()}-job`,
-          namespace: 'agents',
-          uid: `job-${scenario}`,
-          deletionTimestamp: '2026-12-28T23:01:00.000Z',
-          ownerReferences: [
-            {
-              apiVersion: 'agents.proompteng.ai/v1alpha1',
-              kind: 'AgentRun',
-              name: (sRun.metadata as Record<string, unknown>).name,
-              uid: (sRun.metadata as Record<string, unknown>).uid,
-            },
-          ],
-          labels: {
-            'agents.proompteng.ai/agent-run': (sRun.metadata as Record<string, unknown>).name,
-            'agents.proompteng.ai/run-uid': (sRun.metadata as Record<string, unknown>).uid,
-          },
-          annotations: {
-            'agents.proompteng.ai/spec-hash': (sRun.status as Record<string, unknown>).specHash,
-            'agents.proompteng.ai/workspace-uid': `pvc-${scenario}`,
-            'agents.proompteng.ai/restate-invocation': `inv_${scenario}`,
-            [DISPATCHED_BY]: `inv_${scenario}`,
-          },
-        },
-        status: {},
-      }
-      const sClaimName = runWorkspaceClaimName(String((sRun.metadata as Record<string, unknown>).uid))
-      const sPvc = {
-        apiVersion: 'v1',
-        kind: 'PersistentVolumeClaim',
-        metadata: {
-          name: sClaimName,
-          namespace: 'agents',
-          uid: `pvc-${scenario}`,
-          labels: {
-            'agents.proompteng.ai/agent-run': (sRun.metadata as Record<string, unknown>).name,
-            'agents.proompteng.ai/run-uid': (sRun.metadata as Record<string, unknown>).uid,
-            'agents.proompteng.ai/workspace-purpose': 'durable-checkout',
-          },
-          ownerReferences: [
-            {
-              apiVersion: 'agents.proompteng.ai/v1alpha1',
-              kind: 'AgentRun',
-              name: (sRun.metadata as Record<string, unknown>).name,
-              uid: (sRun.metadata as Record<string, unknown>).uid,
-              controller: true,
-            },
-          ],
-        },
-        spec: {
-          accessModes: ['ReadWriteOncePod'],
-          volumeMode: 'Filesystem',
-          storageClassName: 'rook-ceph-block',
-          resources: { requests: { storage: '16Gi' } },
-        },
-        status: { phase: 'Bound' },
-      }
-      const sKube = {
-        get: vi.fn(async (kind: string, name: string) => {
-          if (kind === RESOURCE_MAP.AgentRun && name === (sRun.metadata as Record<string, unknown>).name) {
-            return structuredClone(sRun)
-          }
-          if (kind === 'job') return scenario === 'JobDeleted' ? structuredClone(deletingJob) : null
-          if (kind === RESOURCE_MAP.PersistentVolumeClaim && name === sClaimName) return structuredClone(sPvc)
-          return null
-        }),
+      run.status.specHash = hashAgentRunImmutableSpec(run)
+      const job = { metadata: { name: runtimeRef.name, uid: runtimeRef.uid }, spec: { suspend: true }, status: {} }
+      const kube = {
+        get: vi.fn(async (kind: string) => (kind === 'job' && scenario === 'undispatched' ? job : null)),
+        patch: vi.fn(),
+        createManifest: vi.fn(),
         list: vi.fn(async () => ({ items: [] })),
-        logs: vi.fn(async () => ''),
-        applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
-          sRun = { ...sRun, status: structuredClone(resource.status as Record<string, unknown>) }
-          sRv += 1
-          ;(sRun.metadata as Record<string, unknown>).resourceVersion = String(sRv)
-          return structuredClone(sRun)
-        }),
       }
-      const sReconciler = createAgentRunReconciler(
-        createBaseDependencies({
-          nowIso,
-          buildConditions: (resource) => readConditions(resource),
-          setStatus: async (_k, resource, nextStatus) => {
-            await sKube.applyStatus({
-              apiVersion: 'agents.proompteng.ai/v1alpha1',
-              kind: 'AgentRun',
-              metadata: {
-                name: (resource.metadata as Record<string, unknown>).name,
-                namespace: (resource.metadata as Record<string, unknown>).namespace,
-                resourceVersion: (resource.metadata as Record<string, unknown>).resourceVersion,
-              },
-              status: nextStatus,
-            })
-          },
-          durableRecoveryFallbackMs: 45_000,
-          reconcileDurableExecution: async (client, agentRun, runtimeRef) =>
-            reconcileExecution(
-              client as never,
-              ['agents'],
-              {
-                namespace: 'agents',
-                name: String((agentRun.metadata as Record<string, unknown>).name),
-                uid: String((agentRun.metadata as Record<string, unknown>).uid),
-              },
-              String(runtimeRef.restateInvocationId),
-              {
-                checkpointStore: { inspectRecovery: async () => ({ kind: 'none' }), fenceAttempt: vi.fn() },
-                nowIso,
-              },
-            ),
-        }),
-      )
-      await reconcileRun(sReconciler, sKube, structuredClone(sRun))
-      expect(readConditions(sRun)).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: 'RecoveryPending', status: 'True', reason: scenario }),
-        ]),
-      )
-      nowMs += 46_000
-      await reconcileRun(sReconciler, sKube, structuredClone(sRun))
-      if (scenario === 'JobMissing') {
-        expect((sRun.status as Record<string, unknown>).phase).toBe(DURABLE_NEEDS_RECONCILIATION_PHASE)
-        expect((sRun.status as Record<string, unknown>).reason).toBe('NoCommittedCheckpoint')
-      } else {
-        // JobDeleted still has deletionTimestamp on the Job, so stop proof honestly stays pending (JobStillDeleting).
-        expect((sRun.status as Record<string, unknown>).phase).toBe('Running')
-      }
-    }
-  })
+      let now = Date.parse(NOW)
+      const setStatus = vi.fn(async (_k: unknown, _r: unknown, patch: Record<string, unknown>) => {
+        Object.assign(run.status, patch)
+      })
+      const controller = () =>
+        createAgentRunReconciler(
+          createBaseDependencies({
+            setStatus,
+            buildConditions: readConditions,
+            nowIso: () => new Date(now).toISOString(),
+            isJobFailed: () => false,
+          }),
+        )
+      expect(typeof (await reconcileRun(controller(), kube, run))).toBe('number')
+      expect(run.status.phase).toBe('Running')
+      now += 6 * 60_000
+      await reconcileRun(controller(), kube, run)
+      expect(run.status).toMatchObject({ phase: 'NeedsReconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+      expect(kube.patch).not.toHaveBeenCalled()
+      expect(kube.createManifest).not.toHaveBeenCalled()
+    },
+  )
 })

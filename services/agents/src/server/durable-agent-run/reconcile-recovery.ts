@@ -512,11 +512,21 @@ export const verifyAttemptStopProof = async (
   }
 
   const podsByKey = new Map<string, Record<string, unknown>>()
-  const selectors = [`job-name=${jobName}`, `agents.proompteng.ai/run-uid=${runUid}`]
+  const selectors = [
+    `job-name=${jobName}`,
+    `batch.kubernetes.io/job-name=${jobName}`,
+    `agents.proompteng.ai/run-uid=${runUid}`,
+  ]
   for (const selector of selectors) {
     const listed = await kube.list('pods', namespace, selector)
-    const items = Array.isArray(listed.items) ? listed.items : []
-    for (const raw of items) {
+    if (!Array.isArray(listed.items) || readNested(listed, ['metadata', 'continue'])) {
+      return {
+        status: 'unproven',
+        reason: 'StopProofUnavailable',
+        message: 'Incomplete pod listing for previous attempt',
+      }
+    }
+    for (const raw of listed.items) {
       const pod = asRecord(raw)
       if (!pod || !podAppliesToStopProof(pod, runUid, jobName, jobUid, attemptGeneration)) continue
       const key = asString(readNested(pod, ['metadata', 'uid'])) ?? podNameOf(pod)

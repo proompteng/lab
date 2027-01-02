@@ -16,7 +16,6 @@ import { asRecord, asString, readNested } from '../primitives'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { __test, configureAgentsControllerRuntime, stopAgentsController } from './index'
 import { createControllerState } from './namespace-state'
-import { runWorkspaceClaimName } from '../durable-agent-run/workspace'
 
 const defaultConcurrency = {
   perNamespace: 10,
@@ -1194,10 +1193,7 @@ describe('agents controller startup resync', () => {
     vi.useFakeTimers()
     const runUid = '22222222-3333-4444-8555-666666666601'
     const suspendedRunUid = '22222222-3333-4444-8555-666666666602'
-    const claimName = runWorkspaceClaimName(runUid)
     const invocationId = 'inv_wired_resync'
-    const resultDigest = 'a'.repeat(64)
-    const resultRef = `artifact://agents/${runUid}/checkpoints/cp-1`
     let rv = 10
 
     let run: Record<string, unknown> = {
@@ -1355,36 +1351,6 @@ describe('agents controller startup resync', () => {
         },
       ],
     ])
-    const pvc = {
-      apiVersion: 'v1',
-      kind: 'PersistentVolumeClaim',
-      metadata: {
-        name: claimName,
-        namespace: 'agents',
-        uid: 'pvc-uid-r1',
-        labels: {
-          'agents.proompteng.ai/agent-run': 'durable-resync',
-          'agents.proompteng.ai/run-uid': runUid,
-          'agents.proompteng.ai/workspace-purpose': 'durable-checkout',
-        },
-        ownerReferences: [
-          {
-            apiVersion: 'agents.proompteng.ai/v1alpha1',
-            kind: 'AgentRun',
-            name: 'durable-resync',
-            uid: runUid,
-            controller: true,
-          },
-        ],
-      },
-      spec: {
-        accessModes: ['ReadWriteOncePod'],
-        volumeMode: 'Filesystem',
-        storageClassName: 'rook-ceph-block',
-        resources: { requests: { storage: '16Gi' } },
-      },
-      status: { phase: 'Bound' },
-    }
     const pods = [
       {
         metadata: {
@@ -1406,52 +1372,13 @@ describe('agents controller startup resync', () => {
       },
     ]
 
-    configureAgentsControllerRuntime({
-      durableDispatchFallbackMs: 0,
-      durableRecoveryFallbackMs: 0,
-      createDurableCheckpointStore: () => ({
-        inspectRecovery: async ({ inputDigest }) => ({
-          kind: 'resumable',
-          checkpoint: {
-            checkpointId: 'cp-1',
-            replayIdentity: { agentRunUid: runUid, operationId: `run:${runUid}:execute` },
-            inputDigest,
-            fence: { agentRunUid: runUid, workspaceUid: 'pvc-uid-r1', attemptGeneration: 1 },
-            result: { ref: resultRef, digest: resultDigest, bodyAvailable: true },
-            committedAt: '2026-12-28T23:00:00.000Z',
-          },
-          nextOperationId: 'op-step-2',
-          nextInputDigest: inputDigest,
-        }),
-        verifyResultBody: async () => true,
-        fenceAttempt: async (req) => ({
-          ok: true,
-          fence: {
-            agentRunUid: req.agentRunUid,
-            workspaceUid: req.workspaceUid,
-            attemptGeneration: req.nextAttemptGeneration,
-          },
-        }),
-      }),
-    })
-
+    const createManifest = vi.fn()
     const state = createControllerState()
     const kube = buildKube({
       get: vi.fn(async (kind: string, name: string) => {
         if (kind === RESOURCE_MAP.AgentRun && name === 'durable-resync') return structuredClone(run)
         if (kind === RESOURCE_MAP.AgentRun && name === 'durable-suspended') return structuredClone(suspendedRun)
-        if (kind === RESOURCE_MAP.Agent) {
-          return {
-            metadata: { name },
-            spec: { providerRef: { name: 'provider' }, defaults: { systemPrompt: 'fixture' } },
-          }
-        }
-        if (kind === RESOURCE_MAP.AgentProvider) {
-          return { metadata: { name }, spec: { workload: { image: 'registry.example/runner:test' } } }
-        }
-        if (kind === 'configmap') return { metadata: { name } }
         if (kind === 'job') return jobs.has(name) ? structuredClone(jobs.get(name)!) : null
-        if (kind === RESOURCE_MAP.PersistentVolumeClaim && name === claimName) return structuredClone(pvc)
         return null
       }),
       list: vi.fn(async (kind: string) => {
@@ -1464,31 +1391,8 @@ describe('agents controller startup resync', () => {
         if (kind === 'pods') return { items: structuredClone(pods) }
         return { items: [] }
       }),
-      createManifest: vi.fn(async (manifestText: string) => {
-        const parsed = JSON.parse(manifestText) as Record<string, unknown>
-        const meta = parsed.metadata as Record<string, unknown>
-        rv += 1
-        const created = { ...parsed, metadata: { ...meta, uid: 'job-uid-r2', resourceVersion: String(rv) }, status: {} }
-        jobs.set(String(meta.name), created)
-        return structuredClone(created)
-      }),
-      patch: vi.fn(async (kind: string, name: string, _ns: string, body: Record<string, unknown>) => {
-        if (kind === 'job') {
-          const existing = jobs.get(name)!
-          const existingMeta = existing.metadata as Record<string, unknown>
-          const patchMeta = (body.metadata ?? {}) as Record<string, unknown>
-          existingMeta.annotations = {
-            ...(existingMeta.annotations as Record<string, unknown> | undefined),
-            ...(patchMeta.annotations as Record<string, unknown> | undefined),
-          }
-          if (body.spec)
-            existing.spec = { ...(existing.spec as Record<string, unknown>), ...(body.spec as Record<string, unknown>) }
-          rv += 1
-          existingMeta.resourceVersion = String(rv)
-          return structuredClone(existing)
-        }
-        return {}
-      }),
+      createManifest,
+      patch: vi.fn(),
       applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
         const nextStatus = structuredClone(resource.status as Record<string, unknown>)
         const nextRef = nextStatus.runtimeRef as Record<string, unknown> | undefined
@@ -1505,39 +1409,15 @@ describe('agents controller startup resync', () => {
       }),
     })
 
-    try {
-      await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles, {
-        agentRunResourceVersion: String(rv),
-      })
-      await awaitNamespaceIdle('agents')
-      // Trigger periodic resync -> fences Attempt 2 and creates suspended Attempt 2 Job.
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'periodic')
-      await vi.advanceTimersByTimeAsync(2_000)
-      await awaitNamespaceIdle('agents')
-      await vi.advanceTimersByTimeAsync(2_000)
-      await awaitNamespaceIdle('agents')
-
-      expect(jobs.get('durable-resync-job-a2')?.spec).toMatchObject({ suspend: false })
-      expect(jobs.get('durable-suspended-job')?.spec).toMatchObject({ suspend: true })
-      expect(kube.patch).toHaveBeenCalledTimes(1)
-      expect(kube.patch).toHaveBeenCalledWith(
-        'job',
-        'durable-resync-job-a2',
-        'agents',
-        expect.objectContaining({ spec: { suspend: false } }),
-      )
-
-      // Complete Attempt 2 -> converges to Succeeded.
-      jobs.get('durable-resync-job-a2')!.status = { succeeded: 1 }
-      await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'periodic')
-      await awaitNamespaceIdle('agents')
-      expect((run.status as Record<string, unknown>).phase).toBe('Succeeded')
-    } finally {
-      configureAgentsControllerRuntime({
-        createDurableCheckpointStore: undefined,
-        durableDispatchFallbackMs: undefined,
-        durableRecoveryFallbackMs: undefined,
-      })
-    }
+    await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles, {
+      agentRunResourceVersion: String(rv),
+    })
+    await awaitNamespaceIdle('agents')
+    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'periodic')
+    await awaitNamespaceIdle('agents')
+    expect(run.status).toMatchObject({ phase: 'NeedsReconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+    expect(jobs.get('durable-suspended-job')?.spec).toMatchObject({ suspend: true })
+    expect(kube.patch).not.toHaveBeenCalled()
+    expect(createManifest).not.toHaveBeenCalled()
   })
 })

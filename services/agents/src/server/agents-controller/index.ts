@@ -5,19 +5,13 @@ import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-b
 import { createPostgresDeploymentReceiptStore } from '../../deployment-mcp/receipts'
 import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
-import { createDurableCheckpointStore } from '../durable-agent-run/checkpoints'
-import { executionIdentity, isStandaloneRestateRun } from '../durable-agent-run/launch'
+import { isStandaloneRestateRun } from '../durable-agent-run/launch'
 import {
   createManagedWorkflowControlClient,
   isManagedExecutionEnabled,
   launchManagedAgentRun,
   type ManagedInterruptReasonCode,
 } from '../durable-agent-run/managed'
-import {
-  createCheckpointRecoveryBridge,
-  reconcileExecution,
-  type DurableCheckpointStore,
-} from '../durable-agent-run/reconcile'
 import { DURABLE_NEEDS_RECONCILIATION_PHASE } from '../durable-agent-run/reconcile-recovery'
 import { createWorkflowDurableExecutionHooks } from '../durable-agent-run/workflow-hooks'
 import { resolveBooleanFeatureToggle, type BooleanFeatureToggleRequest } from '../feature-flags'
@@ -207,9 +201,6 @@ export type AgentsControllerTerminalStatusHookInput = {
 
 export type AgentsControllerRuntimeDependencies = {
   createPrimitivesStore?: () => AgentsPrimitivesStoreRef
-  createDurableCheckpointStore?: (kube: ReturnType<typeof createKubernetesClient>) => DurableCheckpointStore | undefined
-  durableDispatchFallbackMs?: number
-  durableRecoveryFallbackMs?: number
   onAgentRunTerminalStatus?: (input: AgentsControllerTerminalStatusHookInput) => Promise<void> | void
   resolveBooleanFeatureToggle?: (request: BooleanFeatureToggleRequest) => Promise<boolean>
 }
@@ -1482,13 +1473,6 @@ const { reconcileWorkflowRun } = createWorkflowReconciler({
   },
 })
 
-const resolveDurableFallbackMs = (envName: string, override: number | undefined, fallback: number): number => {
-  if (override !== undefined && Number.isFinite(override) && override >= 0) return Math.floor(override)
-  const parsed = parseOptionalNumber(process.env[envName])
-  if (parsed !== undefined && Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed)
-  return fallback
-}
-
 const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconciler({
   setStatus,
   nowIso,
@@ -1520,42 +1504,6 @@ const { reconcileAgentRun, recordTerminalIdempotency } = createAgentRunReconcile
   workflowDurableEnabled: isWorkflowDurableExecutionConfigured,
   swarmDurableEnabled: isSwarmDurableExecutionConfigured,
   managedDurableEnabled: isManagedDurableExecutionConfigured,
-  durableDispatchFallbackMs: () =>
-    resolveDurableFallbackMs(
-      'AGENTS_DURABLE_DISPATCH_FALLBACK_MS',
-      runtimeDependencies.durableDispatchFallbackMs,
-      15_000,
-    ),
-  durableRecoveryFallbackMs: () =>
-    resolveDurableFallbackMs(
-      'AGENTS_DURABLE_RECOVERY_FALLBACK_MS',
-      runtimeDependencies.durableRecoveryFallbackMs,
-      45_000,
-    ),
-  reconcileDurableExecution: async (kube, agentRun, runtimeRef) => {
-    const invocationId = asString(runtimeRef.restateInvocationId)
-    if (!invocationId) return 'Superseded'
-    let identity: ReturnType<typeof executionIdentity>
-    try {
-      identity = executionIdentity(agentRun)
-    } catch {
-      return 'Superseded'
-    }
-    const db = getDb()
-    const checkpointStore = runtimeDependencies.createDurableCheckpointStore
-      ? runtimeDependencies.createDurableCheckpointStore(kube)
-      : db
-        ? createCheckpointRecoveryBridge({
-            store: createDurableCheckpointStore(db),
-            kube,
-            env: process.env,
-          })
-        : undefined
-    return reconcileExecution(kube, [identity.namespace], identity, invocationId, {
-      checkpointStore,
-      nowIso,
-    })
-  },
   submitManagedRun: async (input) => {
     const db = getDb()
     if (!db) {

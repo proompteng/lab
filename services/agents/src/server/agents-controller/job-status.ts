@@ -70,7 +70,8 @@ export const isJobTerminallyFailedWithPods = (
   if (!hasJobCondition(job, 'FailureTarget')) return false
 
   const status = asRecord(job.status) ?? {}
-  if (Number(status.active ?? 0) > 0 || Number(status.terminating ?? 0) > 0) return false
+  if (Number(status.active ?? 0) > 0 || Number(status.terminating ?? 0) > 0 || Number(status.ready ?? 0) > 0)
+    return false
 
   const uncounted = asRecord(status.uncountedTerminatedPods)
   if (Array.isArray(uncounted?.succeeded) && uncounted.succeeded.length > 0) return false
@@ -81,7 +82,24 @@ export const isJobTerminallyFailedWithPods = (
   const jobName = asString(readNested(job, ['metadata', 'name'])) ?? ''
   const jobUid = asString(readNested(job, ['metadata', 'uid']))
   const jobPods = pods.filter((pod) => podBelongsToJob(pod, jobName, jobUid))
-  if (jobPods.length === 0) return false
+  if (jobPods.length === 0) {
+    // Suspension can remove the failed Pod before the Job controller publishes Failed.
+    // A policy failure is recorded on the Job itself and survives Pod garbage collection.
+    return Boolean(
+      jobUid &&
+      jobName &&
+      readNested(job, ['spec', 'suspend']) === true &&
+      hasJobCondition(job, 'Suspended') &&
+      uncountedFailedUids.length === 0 &&
+      Array.isArray(status.conditions) &&
+      status.conditions.some((raw) => {
+        const condition = asRecord(raw)
+        return (
+          condition?.type === 'FailureTarget' && condition.status === 'True' && condition.reason === 'PodFailurePolicy'
+        )
+      }),
+    )
+  }
 
   if (uncountedFailedUids.length > 0) {
     const observedUids = new Set(
@@ -103,15 +121,16 @@ export const listPodsForJob = async (
   const byKey = new Map<string, Record<string, unknown>>()
   for (const selector of [`job-name=${jobName}`, `batch.kubernetes.io/job-name=${jobName}`]) {
     const listed = await kube.list('pods', namespace, selector)
-    const items = Array.isArray(listed.items) ? listed.items : []
-    for (const raw of items) {
+    if (!Array.isArray(listed.items) || readNested(listed, ['metadata', 'continue'])) {
+      throw new Error('Incomplete pod listing for Job failure classification')
+    }
+    for (const raw of listed.items) {
       const pod = asRecord(raw)
       if (!pod || !podBelongsToJob(pod, jobName, jobUid)) continue
       const key =
         asString(readNested(pod, ['metadata', 'uid'])) ?? asString(readNested(pod, ['metadata', 'name'])) ?? 'unknown'
       byKey.set(key, pod)
     }
-    if (byKey.size > 0) break
   }
   return Array.from(byKey.values())
 }
@@ -126,7 +145,8 @@ export const isJobTerminallyFailed = async (
   if (!hasJobCondition(job, 'FailureTarget')) return false
 
   const status = asRecord(job.status) ?? {}
-  if (Number(status.active ?? 0) > 0 || Number(status.terminating ?? 0) > 0) return false
+  if (Number(status.active ?? 0) > 0 || Number(status.terminating ?? 0) > 0 || Number(status.ready ?? 0) > 0)
+    return false
 
   const jobName = asString(readNested(job, ['metadata', 'name']))
   if (!kube?.list || !jobName) return false

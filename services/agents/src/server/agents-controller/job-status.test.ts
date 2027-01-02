@@ -111,7 +111,43 @@ describe('job-status FailureTarget classification', () => {
 
     expect(isJobTerminallyFailedWithPods(job, [pod])).toBe(true)
     expect(await isJobTerminallyFailed({ list }, 'agents', job)).toBe(true)
-    expect(list).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it('uses a suspended policy failure after Pod GC only with complete, empty observations', async () => {
+    const job = makeJob({
+      conditions: [
+        { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+        {
+          type: 'FailureTarget',
+          status: 'True',
+          reason: 'PodFailurePolicy',
+          message: 'agent-runner failed with exit code 143 matching FailJob rule at index 1',
+        },
+      ],
+      uncountedTerminatedPods: {},
+    })
+    const empty = vi.fn(async () => ({ items: [] }))
+    expect(await isJobTerminallyFailed({ list: empty }, 'agents', job)).toBe(true)
+    expect(await isJobTerminallyFailed(undefined, 'agents', job)).toBe(false)
+    expect(isJobTerminallyFailedWithPods({ ...job, spec: { suspend: false } }, [])).toBe(false)
+    for (const counters of [
+      { ready: 1 },
+      { active: 1 },
+      { terminating: 1 },
+      { uncountedTerminatedPods: { failed: ['unseen'] } },
+    ]) {
+      expect(isJobTerminallyFailedWithPods({ ...job, status: { ...(job.status as object), ...counters } }, [])).toBe(
+        false,
+      )
+    }
+    const partial = vi.fn(async () => ({ items: [], metadata: { continue: 'more' } }))
+    await expect(isJobTerminallyFailed({ list: partial }, 'agents', job)).rejects.toThrow('Incomplete pod listing')
+    const split = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [makePod({ phase: 'Failed', uid: 'gone' })] })
+      .mockResolvedValueOnce({ items: [makePod({ phase: 'Running', uid: 'live' })] })
+    expect(await isJobTerminallyFailed({ list: split }, 'agents', job)).toBe(false)
   })
 
   it('never treats suspension alone or Complete Jobs as terminally failed', async () => {

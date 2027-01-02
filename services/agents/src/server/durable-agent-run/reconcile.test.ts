@@ -1347,6 +1347,17 @@ describe('durable AgentRun recovery orchestration', () => {
     })
     expect(store.inspectRecovery).not.toHaveBeenCalled()
 
+    // The suspended worker may already have been garbage-collected before a new controller observes it.
+    const afterGc = makeRecoveryFixture()
+    afterGc.jobs.set('example-job', structuredClone(terminalJob))
+    afterGc.setPods([])
+    expect(await reconcileExecution(afterGc.kube, ['agents'], id, invocationId, { checkpointStore: store })).toBe(
+      'Failed',
+    )
+    expect(afterGc.run.status).toMatchObject({ phase: 'Failed', reason: 'PodFailurePolicy' })
+    expect(afterGc.patch).not.toHaveBeenCalled()
+    expect(store.inspectRecovery).not.toHaveBeenCalled()
+
     // 2. FailureTarget=True + DisruptionTarget terminated pod -> stop proof passes and authorizes Attempt 2.
     const fxRecover = makeRecoveryFixture({ maxRecoveryAttempts: 2 })
     const recoverJob = fxRecover.makeJob({
