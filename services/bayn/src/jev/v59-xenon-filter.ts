@@ -35,7 +35,7 @@ import {
   type V59XenonJevRequest,
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { requireIncumbentLeg } from './setups/incumbent-metadata'
@@ -165,7 +165,7 @@ export const evaluateV59XenonJevFilter = (input: {
     return failClosed()
   }
 
-  const v60 = isV60PaperXenonProtocol(input.protocol)
+  const v60 = isPaperXenonV60OrNewerProtocol(input.protocol)
   const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
   if (
     input.protocol !== undefined &&

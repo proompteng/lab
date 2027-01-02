@@ -71,7 +71,7 @@ import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
 import { protectiveStopLimitSlippageBps } from '../jev/v47-equity-policy'
 import { evaluateJevPositionManagement, jevPricingQuery, JevAwaitingEvidence } from '../jev/runtime'
-import { isV60PaperXenonProtocol } from '../jev/xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from '../jev/xenon-rolling-flags'
 import {
   decideJevExit,
   jevMaximumHoldSchedule,
@@ -1510,7 +1510,7 @@ export const advancePositionProtection = (request: {
           input.brokerEnvironment === BrokerEnvironment.Sandbox &&
           reconciliation.riskContext.authority?.effective === Authority.Execution &&
           reconciliation.riskContext.authority.kill === KillState.Clear &&
-          isV60PaperXenonProtocol(protocol) &&
+          isPaperXenonV60OrNewerProtocol(protocol) &&
           capability._tag === 'Mutation' &&
           action.reason === 'PROTECTED' &&
           protection._tag === 'Armed' &&
@@ -1773,7 +1773,7 @@ export const advancePositionProtection = (request: {
             Date.parse(observedAt) < sharedOptionalCutoffMs &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             !request.closeDue &&
-            isV60PaperXenonProtocol(protocol) &&
+            isPaperXenonV60OrNewerProtocol(protocol) &&
             capability._tag === 'Mutation' &&
             marketData !== undefined &&
             calendar !== undefined

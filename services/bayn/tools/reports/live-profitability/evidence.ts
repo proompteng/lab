@@ -56,12 +56,13 @@ const jevSleeves = {
   'bayn.jev.protocol.v58': 'JEV_V58',
   'bayn.jev.protocol.v59': 'JEV_V59',
   'bayn.jev.protocol.v60': 'JEV_V60',
+  'bayn.jev.protocol.v61': 'JEV_V61',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
-export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60' | 'JEV_V61'
 const xenonAuditSleeveSet = new Set<string>(
   jevProtocolVersionsWithCapability('xenon').flatMap((version) => {
     const sleeve = jevAuditSleeve(version)

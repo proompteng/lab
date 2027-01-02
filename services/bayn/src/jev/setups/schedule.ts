@@ -1,7 +1,7 @@
 import type { MarketCalendarSession } from '../../broker/alpaca/model'
 import { utcInstantFromEpochMillis } from '../../time'
 import { usesRollingXenon, usesXenonExecutionParityV2 } from '../protocol-features'
-import { isV60PaperXenonProtocol } from '../xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from '../xenon-rolling-flags'
 import type {
   AnySetupDefinition,
   CompiledServingPolicy,
@@ -229,7 +229,7 @@ const protocolVariantIndex = (protocol: SetupProtocolIdentity | undefined): numb
   if (protocol === undefined) return 0
   return (
     (usesRollingXenon(protocol) ? 4 : 0) |
-    (isV60PaperXenonProtocol(protocol) ? 2 : 0) |
+    (isPaperXenonV60OrNewerProtocol(protocol) ? 2 : 0) |
     (usesXenonExecutionParityV2(protocol) ? 1 : 0)
   )
 }

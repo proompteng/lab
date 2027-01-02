@@ -816,7 +816,7 @@ test('supports future JEV_V59 Xenon+Jev scorecards while rejecting bogus cohorts
         ...v59Scorecard,
         intraday: {
           ...v59Scorecard.intraday,
-          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V61', strategyProtocol: 'f'.repeat(64) },
+          slippage: { ...v59Scorecard.intraday.slippage, cohort: 'JEV_V99', strategyProtocol: 'f'.repeat(64) },
         },
       }),
     ),

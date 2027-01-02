@@ -53,7 +53,14 @@ export const JevCompilerDependencyReceiptV5Schema = Schema.Struct({
     Schema.isMaxLength(6),
   ),
 })
+export const JevCompilerDependencyReceiptV6Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-compiler-dependencies.v6'),
+  ...compilerDependencyFields,
+  applicationStrategyBinding: ResearchStrategyBindingSchema,
+  compiledReplayStrategies: Schema.Array(ResearchStrategyBindingSchema).check(Schema.isMinLength(2)),
+})
 export const JevCompilerDependencyReceiptSchema = Schema.Union([
   JevCompilerDependencyReceiptV4Schema,
   JevCompilerDependencyReceiptV5Schema,
+  JevCompilerDependencyReceiptV6Schema,
 ])

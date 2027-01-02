@@ -14,7 +14,7 @@ import { heldStopRisk } from './held-stop-risk'
 import { isTerminalJevOrder, JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV60, isJevProtocolV52OrNewer } from './protocol-features'
+import { isJevProtocolV60OrNewer, isJevProtocolV52OrNewer } from './protocol-features'
 import { portfolioRiskPolicyForProtocol } from './v47-equity-policy'
 
 export const entryCapacity = (
@@ -25,7 +25,7 @@ export const entryCapacity = (
   options?: { readonly featureFlags?: BaynFeatureFlags },
 ) => {
   const v52Concurrent = isJevProtocolV52OrNewer(observation.protocol)
-  const isV60 = isJevProtocolV60(observation.protocol)
+  const isV60 = isJevProtocolV60OrNewer(observation.protocol)
   const tripleRisk = resolveXenonRiskScaleSelection(
     observation.protocol,
     options?.featureFlags?.xenonTripleRisk,

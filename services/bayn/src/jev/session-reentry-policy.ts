@@ -21,7 +21,7 @@ import { sessionFeeBounds, type SessionEquityFee, type SessionFeeLeg } from './s
 import { intradayExecutionModel } from '../strategy/intraday-market'
 import { accountTradingDate, newYorkDateFromEpochMillis, parseUtcMillis } from '../time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 
 export type SessionReentryFeeModel = Pick<ExecutionModel, 'fees'>
 
@@ -115,7 +115,7 @@ export const SessionClosedRoundTripSchema = Schema.Struct({
 export type SessionClosedRoundTrip = typeof SessionClosedRoundTripSchema.Type
 
 export const isXenonSessionReentryGateProtocol = (protocol: { readonly schemaVersion: string } | undefined): boolean =>
-  isV60PaperXenonProtocol(protocol)
+  isPaperXenonV60OrNewerProtocol(protocol)
 
 export const compareSessionClosedRoundTrips = (left: SessionClosedRoundTrip, right: SessionClosedRoundTrip): number => {
   const bySymbol = compareCodePoint(left.symbol, right.symbol)

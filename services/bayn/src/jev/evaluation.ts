@@ -3,7 +3,7 @@ import { Clock, Context, Effect, Result } from 'effect'
 import type { OperationalError } from '../errors'
 import { createInternalFlag } from '../internal-brand'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../time'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { prepareClaimedEntry } from './entry-inference'
 import { matchesEntryObservation, prepareEntryInferenceInput } from './entry-inference-input'
 import {
@@ -39,7 +39,8 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
   Result.gen(function* () {
     const { claimedAt } = input
     const request =
-      isV60PaperXenonProtocol(input.request.request.protocol) && !isPreparedJevEvaluationRequestObject(input.request)
+      isPaperXenonV60OrNewerProtocol(input.request.request.protocol) &&
+      !isPreparedJevEvaluationRequestObject(input.request)
         ? yield* decodeJevEvaluationRequest(input.request)
         : input.request
     const entry = yield* prepareClaimedEntry({
@@ -86,7 +87,8 @@ export const verifyDeferredXenonDispatch = (input: {
   Result.gen(function* () {
     const { claimedAt } = input
     const request =
-      isV60PaperXenonProtocol(input.request.request.protocol) && !isPreparedJevEvaluationRequestObject(input.request)
+      isPaperXenonV60OrNewerProtocol(input.request.request.protocol) &&
+      !isPreparedJevEvaluationRequestObject(input.request)
         ? yield* decodeJevEvaluationRequest(input.request)
         : input.request
     const prepared = yield* prepareEntryInferenceInput(request.request)
@@ -115,7 +117,10 @@ export const verifyDeferredXenonDispatch = (input: {
         new JevEvidenceError({ message: 'Entry inference claim is outside its original evidence window' }),
       )
     }
-    if (isV60PaperXenonProtocol(prepared.input.protocol) && classifyV60EntrySemantics(prepared.input) !== 'active') {
+    if (
+      isPaperXenonV60OrNewerProtocol(prepared.input.protocol) &&
+      classifyV60EntrySemantics(prepared.input) !== 'active'
+    ) {
       return yield* Result.fail(
         new JevEvidenceError({ message: 'Live V60 entry inference requires active V60 entry economics semantics' }),
       )

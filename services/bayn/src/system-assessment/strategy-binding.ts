@@ -11,7 +11,7 @@ import { decisionsModel } from '../jev/decisions'
 import { EntryAblationPolicySchema, entryAblationStrategyIdentity } from '../jev/entry-ablation-policy'
 import { entryJudgmentPolicy } from '../jev/entry-questions'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
-import { JevProtocolSchema, jevBehaviorHash, usesJevOnlyInference, type JevProtocol } from '../jev/protocol'
+import { JevProtocolSchema, jevBehaviorHashForProtocol, usesJevOnlyInference, type JevProtocol } from '../jev/protocol'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import {
   IntradayAlphaV2PolicySchema,
@@ -173,7 +173,7 @@ const strategyIdentity = (material: ResearchStrategyMaterial) =>
       case ResearchStrategyEngine.Jev: {
         const strategy = {
           name: 'jev' as const,
-          behaviorHash: jevBehaviorHash,
+          behaviorHash: jevBehaviorHashForProtocol(material.parameters),
           parameterHash: yield* canonicalHashV1Result(material.parameters),
           parameterSchemaVersion: material.parameters.schemaVersion,
         }

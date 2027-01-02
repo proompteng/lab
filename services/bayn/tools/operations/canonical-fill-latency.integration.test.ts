@@ -7,7 +7,7 @@ import { Effect, Layer, ManagedRuntime, Redacted } from 'effect'
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { sha256 } from '@/src/hash'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
-import { resetAndMigratePostgresSchema } from '@/src/testing/postgres-schema.test-support'
+import { resetAndMigratePostgresSchemaWhere } from '@/src/testing/postgres-schema.test-support'
 import { utcInstantFromEpochMillis } from '@/src/time'
 import { runTraceFillsPayload } from '@/tools/operations/execution-performance'
 
@@ -432,7 +432,7 @@ describePostgres('canonical-fill-latency.sql PostgreSQL accuracy and indexing', 
   )
 
   beforeEach(async () => {
-    await runtime.runPromise(resetAndMigratePostgresSchema)
+    await runtime.runPromise(resetAndMigratePostgresSchemaWhere((id) => id <= 299))
   })
 
   afterAll(async () => {

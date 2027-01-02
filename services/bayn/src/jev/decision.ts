@@ -5,8 +5,10 @@ import {
   isJevProtocolV58,
   usesTimedAlphaFilter,
   usesRetainedObstructionNoul,
+  usesSetupPolicyBinding,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { bindSetupProposalToBatchRequest, type JevSetupProposalBinding } from './setup-binding'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { incumbentFamilyForTag, requireIncumbentLeg } from './setups/incumbent-metadata'
 import { selectFundedXenonBasket } from './xenon-basket'
@@ -28,7 +30,7 @@ import {
   resolveCausalSessionReentry,
   SessionClosedRoundTripsSchema,
 } from './session-reentry-policy'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import {
@@ -908,7 +910,7 @@ export const selectJevEntryCandidates = (
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       // The sealed batch can exclude a planned side after candidate selection
       // (for example, a stop cooldown). There is no answer for that leg.
-      const requestedPlan = isV60PaperXenonProtocol(observation.protocol)
+      const requestedPlan = isPaperXenonV60OrNewerProtocol(observation.protocol)
         ? {
             ...plan,
             featureContexts: plan.featureContexts.filter(({ order }) =>
@@ -925,7 +927,7 @@ export const selectJevEntryCandidates = (
               ...(plannedF1DirNotionalMicros === undefined ? {} : { plannedF1DirNotionalMicros }),
               ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
             }
-      return yield* selectFundedXenonBasket(
+      const selectedBasket = yield* selectFundedXenonBasket(
         observation,
         capacity,
         requestedPlan,
@@ -933,6 +935,14 @@ export const selectJevEntryCandidates = (
           const inf = inferenceBySymbol.get(symbol)
           if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED')
             return undefined
+          if (usesSetupPolicyBinding(observation.protocol)) {
+            const plannedRequest = requests.find(
+              (request) => request.symbol === symbol && request.status === JevCandidatePlanStatus.Requested,
+            )
+            if (plannedRequest === undefined || plannedRequest.status !== JevCandidatePlanStatus.Requested) {
+              return undefined
+            }
+          }
           return {
             request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
             rawResponse: inf.jev.inference.response,
@@ -942,6 +952,7 @@ export const selectJevEntryCandidates = (
         },
         basketOptions,
       )
+      return selectedBasket
     }
     if (xenon) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
@@ -1284,7 +1295,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
     if (source.observation.portfolio.purpose !== JevPurpose.Entry)
       return yield* unavailable('An entry decision requires a flat entry observation')
     const activeFlags =
-      isV60PaperXenonProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
+      isPaperXenonV60OrNewerProtocol(source.observation.protocol) && hasEnabledBaynFeatureFlag(options?.featureFlags)
         ? options.featureFlags
         : undefined
     if (source.plan.featureFlags !== undefined) {
@@ -1315,7 +1326,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
       ...history,
     }
-    const selection = yield* selectJevEntryCandidates(
+    const rawSelection = yield* selectJevEntryCandidates(
       source.observation,
       source.inferences,
       source.evidence.batchPlan.candidates.filter(
@@ -1325,6 +1336,47 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       ),
       selectionOptions,
     )
+    const selection = usesSetupPolicyBinding(source.observation.protocol)
+      ? {
+          ...rawSelection,
+          selected: yield* Result.all(
+            rawSelection.selected.map((entry) =>
+              Result.gen(function* () {
+                const candidate = source.evidence.batchPlan.candidates.find(
+                  (item) => item.status === JevCandidatePlanStatus.Requested && item.symbol === entry.symbol,
+                )
+                if (candidate === undefined || candidate.status !== JevCandidatePlanStatus.Requested) {
+                  return yield* unavailable('Selected setup-policy-bound symbol has no matching sealed request')
+                }
+                const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
+                const requestBinding =
+                  typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
+                    ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
+                    : undefined
+                if (requestBinding === undefined) {
+                  return yield* unavailable('Selected setup-policy-bound request is missing setupBinding')
+                }
+                const inference = source.inferences.find(
+                  (item) => item.symbol === entry.symbol && item.requestId === candidate.request.requestId,
+                )
+                if (inference === undefined) {
+                  return yield* unavailable('Selected setup-policy-bound answer does not match the planned requestId')
+                }
+                return {
+                  ...entry,
+                  exitPlan: {
+                    ...entry.exitPlan,
+                    setupBinding: bindSetupProposalToBatchRequest(requestBinding, {
+                      batchId: source.evidence.batchPlan.batchId,
+                      requestId: candidate.request.requestId,
+                    }),
+                  },
+                }
+              }),
+            ),
+          ),
+        }
+      : rawSelection
     const target = {
       schemaVersion: 'bayn.jev-entry-target.v7' as const,
       strategy: 'jev' as const,

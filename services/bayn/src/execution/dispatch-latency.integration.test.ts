@@ -24,6 +24,7 @@ import { postgresMigrations } from '../db/postgres-migrations'
 import { readFinalExecutionRiskContext } from '../db/reconciliation/risk-context'
 import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { candidateJevProtocolV61Identity } from '../jev/protocol'
 import { v60EquityPolicyHashes } from '../jev/protocol-schema'
 import { BrokerMode, type Policy } from '../risk'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
@@ -239,8 +240,8 @@ const seedLargeShadowDecisionFixture = (
         ${genHash}, 'bayn.authority-generation-history.v1',
         'bayn.paper-authority-generation.v3', ${parentGenHash}, 'PAPER', 2,
         ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
-        ${strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-        ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${accountId},
+        ${strategyName}, ${candidateJevProtocolV61Identity.behaviorHash},
+        ${'6'.repeat(64)}, 'bayn.jev.protocol.v61', ${'c'.repeat(64)}, ${accountId},
         'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${policyHash},
         ${'9'.repeat(64)}, ${recId}, ${recHash}, ${'b'.repeat(64)},
         ${new Date(nowMs - 59_000).toISOString()}
@@ -843,8 +844,8 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
             ${successorGenHash}, 'bayn.authority-generation-history.v1',
             'bayn.paper-authority-generation.v3', ${fixture.genHash}, 'PAPER', 3,
             ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
-            ${fixture.strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-            ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${fixture.accountId},
+            ${fixture.strategyName}, ${candidateJevProtocolV61Identity.behaviorHash},
+            ${'6'.repeat(64)}, 'bayn.jev.protocol.v61', ${'c'.repeat(64)}, ${fixture.accountId},
             'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${fixture.policyHash},
             ${'9'.repeat(64)}, ${rec2Id}, ${rec2Hash}, ${'b'.repeat(64)},
             ${t4}
