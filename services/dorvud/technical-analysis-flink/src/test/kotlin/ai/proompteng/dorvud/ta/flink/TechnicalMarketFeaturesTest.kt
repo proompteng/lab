@@ -860,6 +860,7 @@ class TechnicalMarketFeaturesTest {
     assertEquals(1, v4Feature.material.inputs.size)
     assertEquals(v3Feature.material.inputs.last(), v4Feature.material.inputs.single())
     assertEquals(61, v4Feature.material.inputCount)
+    assertEquals(technicalInputRevisionSum(v3Feature.material.inputs), v4Feature.material.inputRevisionSum)
     assertEquals(61, v4Feature.material.suffixCount)
     assertEquals(true, v4Feature.material.openAnchored)
     assertEquals(0, v4Feature.material.maxGap)
@@ -872,6 +873,7 @@ class TechnicalMarketFeaturesTest {
     val v3Json = archiveJson.encodeToString(TechnicalMarketFeature.serializer(), v3Feature)
     assertTrue("inputsDigest" !in v3Json)
     assertTrue("inputCount" !in v3Json)
+    assertTrue("inputRevisionSum" !in v3Json)
     assertTrue("vwapCarried" !in v3Json)
 
     val fixture = java.io.File("../../bayn/src/market-data/features/fixtures/technical-indicators-v4.json")
@@ -892,7 +894,7 @@ class TechnicalMarketFeaturesTest {
     val fullV4Feature = assertNotNull(calculateV4(fullSession).feature)
     val fullV4Bytes = archiveJson.encodeToString(TechnicalMarketFeature.serializer(), fullV4Feature).toByteArray().size
     assertTrue(fullV3Bytes > 80_000, "expected v3 390-bar payload > 80 KB, got $fullV3Bytes")
-    assertTrue(fullV4Bytes < 2_048, "expected v4 390-bar payload < 2 KB, got $fullV4Bytes")
+    assertTrue(fullV4Bytes < 2_200, "expected v4 390-bar payload < 2.2 KB, got $fullV4Bytes")
     assertTrue(fullV3Bytes / fullV4Bytes >= 40, "expected >= 40x payload reduction, got ${fullV3Bytes / fullV4Bytes}x")
     assertArchivedTechnicalFeatureValid(fullV4Feature, "AAPL", fullV4Feature.computedAtMs + 100)
   }
@@ -1017,6 +1019,12 @@ class TechnicalMarketFeaturesTest {
       listOf(
         // Single-input digest forgery
         rehash(singleV4, singleV4.material.copy(inputsDigest = "0".repeat(64))),
+        // Single-input revision sum forgery
+        rehash(singleV4, singleV4.material.copy(inputRevisionSum = "0:0:0")),
+        // Revision sum format forgery
+        rehash(gappedV4, gappedV4.material.copy(inputRevisionSum = "12345")),
+        // Revision sum below minimum possible ingestion sum
+        rehash(gappedV4, gappedV4.material.copy(inputRevisionSum = "1:0:0")),
         // More than 1 input in v4 inputs array
         rehash(gappedV4, gappedV4.material.copy(inputs = listOf(computeMarketFeatureInput(bar(0)), gappedV4.material.inputs.single()))),
         // Algebraic violation: complete session claiming openAnchored=false

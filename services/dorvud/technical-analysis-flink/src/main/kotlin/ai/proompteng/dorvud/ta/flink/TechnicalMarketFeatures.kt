@@ -6,6 +6,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import java.math.BigInteger
 import java.time.DateTimeException
 import java.time.Duration
 import java.time.ZoneId
@@ -85,6 +86,8 @@ data class TechnicalMarketFeatureMaterial(
   val inputsDigest: String? = null,
   @EncodeDefault(EncodeDefault.Mode.NEVER)
   val inputCount: Int? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val inputRevisionSum: String? = null,
   @EncodeDefault(EncodeDefault.Mode.NEVER)
   val suffixCount: Int? = null,
   @EncodeDefault(EncodeDefault.Mode.NEVER)
@@ -176,7 +179,7 @@ internal val TECHNICAL_FEATURE_DEFINITION_HASH_V4: String =
         "weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable",
         "volatility:60-log-returns;population-standard-deviation;not-annualized",
         "recursive:reset-after-gap;session:anchored-carry-forward-max-gap-$TECHNICAL_V4_MAX_ISOLATED_GAP_MINUTES-max-missing-$TECHNICAL_V4_MAX_ISOLATED_GAPS_PER_SESSION;rolling:contiguous-tail",
-        "provenance:latest-input-plus-sha256-chain-digest",
+        "provenance:latest-input-plus-sha256-chain-digest-and-revision-sum",
         "binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string",
         "RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros",
         "bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1",
@@ -202,6 +205,18 @@ internal fun technicalInputsDigest(inputs: List<MarketFeatureInput>): String =
       ),
     )
   }
+
+internal fun technicalInputRevisionSum(inputs: List<MarketFeatureInput>): String {
+  var ingestionSum = BigInteger.ZERO
+  var partitionSum = BigInteger.ZERO
+  var offsetSum = BigInteger.ZERO
+  for (input in inputs) {
+    ingestionSum += input.ingestionTimeNanos.toBigInteger()
+    partitionSum += input.sourcePartition.toBigInteger()
+    offsetSum += input.sourceOffset.toBigInteger()
+  }
+  return "$ingestionSum:$partitionSum:$offsetSum"
+}
 
 internal fun technicalMicros(value: Double): String {
   require(value.isFinite()) { "technical value must be finite" }
@@ -422,6 +437,7 @@ internal fun advanceTechnicalFeature(
           inputs = listOf(allInputs.last()),
           inputsDigest = technicalInputsDigest(allInputs),
           inputCount = allInputs.size,
+          inputRevisionSum = technicalInputRevisionSum(allInputs),
           suffixCount = coverage.contiguousSuffixCount,
           openAnchored = coverage.openingAnchored,
           maxGap = coverage.maxConsecutiveGapMinutes,

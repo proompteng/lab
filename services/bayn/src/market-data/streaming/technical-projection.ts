@@ -5,6 +5,7 @@ import {
   decodeTechnicalMarketFeature,
   isTechnicalFeatureV4,
   technicalFeatureInputCount,
+  technicalFeatureRevisionTuple,
   type TechnicalMarketFeature,
 } from '../features/technical-contract'
 import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
@@ -52,6 +53,18 @@ const compareTechnicalInputRevision = (left: TechnicalInput, right: TechnicalInp
   left.sourcePartition - right.sourcePartition ||
   compareBigInt(BigInt(left.sourceOffset), BigInt(right.sourceOffset))
 
+const compareTechnicalRevisionTuple = (
+  left: readonly [bigint, bigint, bigint],
+  right: readonly [bigint, bigint, bigint],
+): number => compareBigInt(left[0], right[0]) || compareBigInt(left[1], right[1]) || compareBigInt(left[2], right[2])
+
+const compareTechnicalFeatureRevisions = (left: TechnicalMarketFeature, right: TechnicalMarketFeature): number => {
+  const leftTuple = technicalFeatureRevisionTuple(left)
+  const rightTuple = technicalFeatureRevisionTuple(right)
+  if (leftTuple === null || rightTuple === null) return 0
+  return compareTechnicalRevisionTuple(leftTuple, rightTuple)
+}
+
 const technicalInputsDominate = (dominant: TechnicalMarketFeature, dominated: TechnicalMarketFeature): boolean => {
   if (isTechnicalFeatureV4(dominant) || isTechnicalFeatureV4(dominated)) {
     const leftLast = dominant.material.inputs.at(-1)
@@ -63,7 +76,13 @@ const technicalInputsDominate = (dominant: TechnicalMarketFeature, dominated: Te
     if (leftCount < rightCount) return false
     const latestCmp = compareTechnicalInputRevision(leftLast, rightLast)
     if (latestCmp < 0) return false
-    return leftCount > rightCount || latestCmp > 0
+    if (leftCount > rightCount) return true
+    const leftRev = technicalFeatureRevisionTuple(dominant)
+    const rightRev = technicalFeatureRevisionTuple(dominated)
+    if (leftRev === null || rightRev === null) return latestCmp > 0
+    const revCmp = compareTechnicalRevisionTuple(leftRev, rightRev)
+    if (revCmp < 0) return false
+    return latestCmp > 0 || revCmp > 0
   }
   const left = dominant.material.inputs
   const right = dominated.material.inputs
@@ -107,6 +126,7 @@ const retainTechnicalFeatures = (
     (left, right) =>
       right.value.material.windowEndMs - left.value.material.windowEndMs ||
       technicalFeatureInputCount(right.value) - technicalFeatureInputCount(left.value) ||
+      compareTechnicalFeatureRevisions(right.value, left.value) ||
       right.sequence - left.sequence,
   )
   const perWindow = new Map<string, number>()

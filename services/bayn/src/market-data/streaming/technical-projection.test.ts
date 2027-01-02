@@ -9,6 +9,7 @@ import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
 import {
   decodeTechnicalMarketFeature,
   TechnicalFeatureDefinition,
+  technicalInputRevisionSum,
   technicalInputsDigest,
   TechnicalReadiness,
 } from '../features/technical-contract'
@@ -949,6 +950,7 @@ test('accepts v4 compact receipts alongside v3 during rolling deploy and preserv
     ...v4Feature.material,
     inputsDigest: Result.getOrThrow(technicalInputsDigest(gappedInputs)),
     inputCount: 60,
+    inputRevisionSum: technicalInputRevisionSum(gappedInputs),
     suffixCount: 55,
     openAnchored: true,
     maxGap: 1,
@@ -981,4 +983,95 @@ test('accepts v4 compact receipts alongside v3 during rolling deploy and preserv
   live.incorporate(r1, universe, end + 2200)
   expect(live.snapshot().technicalFeatures.get('AAPL')?.[0]?.value.featureId).toBe(v4Feature.featureId)
   expect(pure.technicalFeatures.get('AAPL')?.[0]?.value.featureId).toBe(v4Feature.featureId)
+})
+
+test('v4 earlier-bar same-count repair strictly dominates stale receipts arriving at higher sequence', () => {
+  const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
+  const v4Stale = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV4, computedAtMs: end + 1000 }))
+
+  // Repair earlier bar index 5 (outside trailing 30m window, same inputCount=61, unchanged latest bar index 60).
+  const repairedInputsByIngestion = v3Feature.material.inputs.map((input, idx) =>
+    idx === 5
+      ? {
+          ...input,
+          ingestionTimeNanos: String(BigInt(input.ingestionTimeNanos) + 5_000_000_000n),
+          sourceOffset: '9005',
+          contentHash: sha256('repaired-bar-5-ingestion'),
+        }
+      : input,
+  )
+  const repairedByIngestionMaterial = {
+    ...v4Stale.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(repairedInputsByIngestion)),
+    inputRevisionSum: technicalInputRevisionSum(repairedInputsByIngestion),
+    values: {
+      ...v4Stale.material.values,
+      vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '99600000' },
+    },
+  }
+  const v4Repaired = Result.getOrThrow(
+    decodeTechnicalMarketFeature({
+      ...v4Stale,
+      material: repairedByIngestionMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(repairedByIngestionMaterial)),
+    }),
+  )
+
+  // Also test tie on ingestionTimeNanos broken solely by earlier-bar sourceOffset.
+  const repairedInputsByOffset = v3Feature.material.inputs.map((input, idx) =>
+    idx === 5 ? { ...input, sourceOffset: '9006', contentHash: sha256('repaired-bar-5-offset') } : input,
+  )
+  const repairedByOffsetMaterial = {
+    ...v4Stale.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(repairedInputsByOffset)),
+    inputRevisionSum: technicalInputRevisionSum(repairedInputsByOffset),
+    values: {
+      ...v4Stale.material.values,
+      vwapSessionPriceMicros: { status: TechnicalReadiness.Ready, value: '99700000' },
+    },
+  }
+  const v4RepairedByOffset = Result.getOrThrow(
+    decodeTechnicalMarketFeature({
+      ...v4Stale,
+      material: repairedByOffsetMaterial,
+      featureId: Result.getOrThrow(canonicalHashV1Result(repairedByOffsetMaterial)),
+    }),
+  )
+
+  for (const repaired of [v4Repaired, v4RepairedByOffset]) {
+    // 1. Repaired v4 incorporated first, then stale v4 arrives later at a higher Kafka offset/sequence.
+    const withRepaired = incorporateMarketRecord(initial(), record('0', repaired), universe, end + 2100)
+    const afterLateStale = incorporateMarketRecord(withRepaired, record('1', v4Stale), universe, end + 2200)
+    expect(afterLateStale.technicalRejections).toHaveLength(0)
+    expect(select(afterLateStale).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
+
+    // 2. Pre-constructed state where stale v4 sits at a strictly higher sequence alongside repaired v4.
+    const retained = withRepaired.technicalFeatures.get('AAPL') ?? []
+    const repairedEntry = retained[0]!
+    const staleEntry = {
+      ...repairedEntry,
+      value: v4Stale,
+      sequence: withRepaired.sequence + 10,
+      availableAtMs: end + 2100,
+      offset: '99',
+    }
+    const reordered: StreamingProjection = {
+      ...withRepaired,
+      sequence: withRepaired.sequence + 10,
+      technicalFeatures: new Map(withRepaired.technicalFeatures).set('AAPL', [staleEntry, repairedEntry]),
+    }
+    expect(select(reordered).technical?.features[0]?.value.featureId).toBe(repaired.featureId)
+
+    // 3. Mutable LiveStreamingProjection preserves identical dominance against late stale v4 and stale v3.
+    const live = createLiveStreamingProjection('live-v4-earlier-repair', topic)
+    live.incorporate(record('0', repaired), universe, end + 2100)
+    live.incorporate(record('1', v4Stale), universe, end + 2200)
+    live.incorporate(record('2', v3Feature), universe, end + 2300)
+    expect(
+      live
+        .snapshot()
+        .technicalFeatures.get('AAPL')
+        ?.map((entry) => entry.value.featureId),
+    ).toEqual([repaired.featureId])
+  }
 })

@@ -5,6 +5,7 @@ import { canonicalHashV1Result } from '../hash'
 import type { IntradayBar } from '../market-data/intraday/model'
 import {
   decodeTechnicalMarketFeature,
+  technicalInputRevisionSum,
   technicalInputsDigest,
   TechnicalReadiness,
   TechnicalMarketValuesSchema,
@@ -1027,6 +1028,7 @@ describe('xenon observed market features', () => {
       ...v4Base.material,
       inputsDigest: Result.getOrThrow(technicalInputsDigest(isolatedInputs)),
       inputCount: isolatedInputs.length,
+      inputRevisionSum: technicalInputRevisionSum(isolatedInputs),
       suffixCount: 55,
       openAnchored: true,
       maxGap: 1,

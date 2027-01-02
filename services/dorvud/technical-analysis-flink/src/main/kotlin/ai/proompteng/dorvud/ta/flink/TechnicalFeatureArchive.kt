@@ -8,12 +8,15 @@ private val v4TechnicalMaterialFields =
   listOf(
     "inputsDigest",
     "inputCount",
+    "inputRevisionSum",
     "suffixCount",
     "openAnchored",
     "maxGap",
     "vwapCarried",
     "barTraded",
   )
+
+private val revisionSumPattern = Regex("(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*)")
 
 internal fun decodeArchivedTechnicalFeature(
   record: ArchiveKafkaRecord,
@@ -130,15 +133,35 @@ internal fun decodeArchivedTechnicalFeature(
   if (isV4) {
     val inputsDigest = requireNotNull(material.inputsDigest) { "missing v4 inputsDigest" }
     val inputCount = requireNotNull(material.inputCount) { "missing v4 inputCount" }
+    val inputRevisionSum = requireNotNull(material.inputRevisionSum) { "missing v4 inputRevisionSum" }
     val suffixCount = requireNotNull(material.suffixCount) { "missing v4 suffixCount" }
     val openingAnchored = requireNotNull(material.openAnchored) { "missing v4 openAnchored" }
     val maxGap = requireNotNull(material.maxGap) { "missing v4 maxGap" }
     val carriedForward = requireNotNull(material.vwapCarried) { "missing v4 vwapCarried" }
     val currentTraded = requireNotNull(material.barTraded) { "missing v4 barTraded" }
     require(inputsDigest.matches(Regex("[0-9a-f]{64}"))) { "invalid v4 inputsDigest" }
+    require(revisionSumPattern.matches(inputRevisionSum)) { "invalid v4 inputRevisionSum" }
     require(inputCount in 1..elapsedMinutes.toInt() && suffixCount in 1..inputCount && maxGap >= 0) {
       "invalid v4 coverage counts"
     }
+    val revParts = inputRevisionSum.split(':')
+    val sumIng = revParts[0].toBigInteger()
+    val sumPart = revParts[1].toBigInteger()
+    val sumOff = revParts[2].toBigInteger()
+    val latestInput = material.inputs.single()
+    val latestIng = latestInput.ingestionTimeNanos.toBigInteger()
+    val latestPart = latestInput.sourcePartition.toBigInteger()
+    val latestOff = latestInput.sourceOffset.toBigInteger()
+    val priorCount = (inputCount - 1).toBigInteger()
+    val minPriorIng = (material.windowStartMs + 60_000L - FEATURE_MAX_CLOCK_SKEW_MS).toBigInteger() * 1_000_000L.toBigInteger()
+    require(
+      sumIng >= latestIng + priorCount * minPriorIng &&
+        sumIng <= latestIng + priorCount * latestIngestion &&
+        sumPart >= latestPart &&
+        sumPart <= latestPart + priorCount * Int.MAX_VALUE.toBigInteger() &&
+        sumOff >= latestOff &&
+        sumOff <= latestOff + priorCount * Long.MAX_VALUE.toBigInteger(),
+    ) { "invalid v4 inputRevisionSum bounds" }
     val missingMinutes = elapsedMinutes.toInt() - inputCount
     if (missingMinutes == 0) {
       require(openingAnchored && suffixCount == inputCount && maxGap == 0) {
@@ -156,6 +179,7 @@ internal fun decodeArchivedTechnicalFeature(
     }
     if (inputCount == 1) {
       require(inputsDigest == technicalInputsDigest(material.inputs)) { "v4 single-input digest mismatch" }
+      require(inputRevisionSum == technicalInputRevisionSum(material.inputs)) { "v4 single-input revision sum mismatch" }
     }
     contiguousSuffixLength = suffixCount
     complete = missingMinutes == 0 && openingAnchored

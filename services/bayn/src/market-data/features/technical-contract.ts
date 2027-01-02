@@ -44,6 +44,9 @@ export const TechnicalMarketValuesSchema = Schema.Struct({
   vwapSessionPriceMicros: TechnicalFeatureValueSchema,
   realizedVolatility60ReturnsPpm: TechnicalFeatureValueSchema,
 })
+export const TechnicalInputRevisionSumSchema = Schema.String.check(
+  Schema.isPattern(/^(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*)$/),
+)
 export const TechnicalMarketFeatureMaterialSchema = Schema.Struct({
   ...RollingMarketFeatureMaterialSchema.fields,
   schemaVersion: Schema.Enum(TechnicalFeatureContract),
@@ -51,6 +54,7 @@ export const TechnicalMarketFeatureMaterialSchema = Schema.Struct({
   inputs: Schema.Array(MarketFeatureInputSchema).check(Schema.isMinLength(1), Schema.isMaxLength(390)),
   inputsDigest: Schema.optionalKey(FeatureHashSchema),
   inputCount: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
+  inputRevisionSum: Schema.optionalKey(TechnicalInputRevisionSumSchema),
   suffixCount: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 390 }))),
   openAnchored: Schema.optionalKey(Schema.Boolean),
   maxGap: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 388 }))),
@@ -107,7 +111,7 @@ export const technicalFeatureDefinitionMaterialV4 = [
   'weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable',
   'volatility:60-log-returns;population-standard-deviation;not-annualized',
   `recursive:reset-after-gap;session:anchored-carry-forward-max-gap-${TECHNICAL_V4_MAX_ISOLATED_GAP_MINUTES}-max-missing-${TECHNICAL_V4_MAX_ISOLATED_GAPS_PER_SESSION};rolling:contiguous-tail`,
-  'provenance:latest-input-plus-sha256-chain-digest',
+  'provenance:latest-input-plus-sha256-chain-digest-and-revision-sum',
   'binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string',
   'RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros',
   'bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1',
@@ -124,10 +128,41 @@ export const technicalInputsDigest = (
     }
     return acc
   })
+export const technicalInputRevisionTuple = (
+  inputs: readonly (typeof MarketFeatureInputSchema.Type)[],
+): readonly [bigint, bigint, bigint] => {
+  let ingestionSum = 0n
+  let partitionSum = 0n
+  let offsetSum = 0n
+  for (const item of inputs) {
+    ingestionSum += BigInt(item.ingestionTimeNanos)
+    partitionSum += BigInt(item.sourcePartition)
+    offsetSum += BigInt(item.sourceOffset)
+  }
+  return [ingestionSum, partitionSum, offsetSum]
+}
+export const technicalInputRevisionSum = (inputs: readonly (typeof MarketFeatureInputSchema.Type)[]): string => {
+  const [ingestionSum, partitionSum, offsetSum] = technicalInputRevisionTuple(inputs)
+  return `${ingestionSum}:${partitionSum}:${offsetSum}`
+}
+export const parseTechnicalInputRevisionSum = (value: string): readonly [bigint, bigint, bigint] | null => {
+  if (!/^(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*):(?:0|[1-9][0-9]*)$/.test(value)) return null
+  const [ing, part, off] = value.split(':')
+  if (ing === undefined || part === undefined || off === undefined) return null
+  return [BigInt(ing), BigInt(part), BigInt(off)]
+}
 export const isTechnicalFeatureV4 = (feature: TechnicalMarketFeature): boolean =>
   feature.material.definitionId === TechnicalFeatureDefinition.Indicators1mV4
 export const technicalFeatureInputCount = (feature: TechnicalMarketFeature): number =>
   feature.material.inputCount ?? feature.material.inputs.length
+export const technicalFeatureRevisionTuple = (
+  feature: TechnicalMarketFeature,
+): readonly [bigint, bigint, bigint] | null =>
+  isTechnicalFeatureV4(feature)
+    ? feature.material.inputRevisionSum === undefined
+      ? null
+      : parseTechnicalInputRevisionSum(feature.material.inputRevisionSum)
+    : technicalInputRevisionTuple(feature.material.inputs)
 
 const expectedDefinitionHash = marketFeatureHash(technicalFeatureDefinitionMaterial)
 const expectedDefinitionHashV3 = marketFeatureHash(technicalFeatureDefinitionMaterialV3)
@@ -186,6 +221,7 @@ export const decodeTechnicalMarketFeature = (
     const hasAnyV4Field =
       material.inputsDigest !== undefined ||
       material.inputCount !== undefined ||
+      material.inputRevisionSum !== undefined ||
       material.suffixCount !== undefined ||
       material.openAnchored !== undefined ||
       material.maxGap !== undefined ||
@@ -197,6 +233,7 @@ export const decodeTechnicalMarketFeature = (
       if (
         material.inputsDigest === undefined ||
         material.inputCount === undefined ||
+        material.inputRevisionSum === undefined ||
         material.suffixCount === undefined ||
         material.openAnchored === undefined ||
         material.maxGap === undefined ||
@@ -259,6 +296,7 @@ export const decodeTechnicalMarketFeature = (
     if (isV4) {
       const inputsDigest = material.inputsDigest!
       const inputCount = material.inputCount!
+      const inputRevisionSum = material.inputRevisionSum!
       const suffixCount = material.suffixCount!
       const openingAnchored = material.openAnchored!
       const maxGap = material.maxGap!
@@ -266,6 +304,25 @@ export const decodeTechnicalMarketFeature = (
       const currentTraded = material.barTraded!
       if (inputCount < 1 || inputCount > elapsedMinutes || suffixCount < 1 || suffixCount > inputCount || maxGap < 0)
         return yield* Result.fail(fail('input', 'Invalid v4 technical session coverage bounds'))
+      const parsedRevSum = parseTechnicalInputRevisionSum(inputRevisionSum)
+      const latestInput = material.inputs[0]!
+      if (parsedRevSum === null) return yield* Result.fail(fail('input', 'Invalid v4 inputRevisionSum'))
+      const [sumIng, sumPart, sumOff] = parsedRevSum
+      const latestIng = BigInt(latestInput.ingestionTimeNanos)
+      const latestPart = BigInt(latestInput.sourcePartition)
+      const latestOff = BigInt(latestInput.sourceOffset)
+      const priorCount = BigInt(inputCount - 1)
+      const minPriorIng = BigInt(material.windowStartMs + 60_000 - marketFeatureClockSkewAllowanceMs) * 1_000_000n
+      const maxPriorIng = BigInt(feature.computedAtMs + marketFeatureClockSkewAllowanceMs) * 1_000_000n + 999_999n
+      if (
+        sumIng < latestIng + priorCount * minPriorIng ||
+        sumIng > latestIng + priorCount * maxPriorIng ||
+        sumPart < latestPart ||
+        sumPart > latestPart + priorCount * 2_147_483_647n ||
+        sumOff < latestOff ||
+        sumOff > latestOff + priorCount * 9_223_372_036_854_775_807n
+      )
+        return yield* Result.fail(fail('input', 'Invalid v4 inputRevisionSum bounds'))
       const missingMinutes = elapsedMinutes - inputCount
       if (missingMinutes === 0) {
         if (!openingAnchored || suffixCount !== inputCount || maxGap !== 0)
@@ -277,8 +334,12 @@ export const decodeTechnicalMarketFeature = (
         if (maxGap > missingMinutes - 1 || !(maxGap === 0 ? suffixCount === inputCount : suffixCount <= inputCount - 1))
           return yield* Result.fail(fail('input', 'Inconsistent v4 unanchored session coverage'))
       }
-      if (inputCount === 1 && inputsDigest !== (yield* technicalInputsDigest(material.inputs)))
-        return yield* Result.fail(fail('hash', 'v4 single-input digest mismatch'))
+      if (inputCount === 1) {
+        if (inputsDigest !== (yield* technicalInputsDigest(material.inputs)))
+          return yield* Result.fail(fail('hash', 'v4 single-input digest mismatch'))
+        if (inputRevisionSum !== technicalInputRevisionSum(material.inputs))
+          return yield* Result.fail(fail('input', 'v4 single-input revision sum mismatch'))
+      }
       contiguousSuffixLength = suffixCount
       complete = missingMinutes === 0 && openingAnchored
       v4SessionContinuous =
@@ -383,11 +444,14 @@ export const technicalFeatureMatchesBars = (
     const ordered = bars.toSorted((left, right) => compareIntradayInstants(left.eventAt, right.eventAt))
     if (isTechnicalFeatureV4(feature)) {
       const latestInput = material.inputs[0]
-      const { inputCount, inputsDigest, suffixCount, openAnchored, maxGap, barTraded } = material
+      const { inputCount, inputRevisionSum, inputsDigest, suffixCount, openAnchored, maxGap, barTraded } = material
+      const parsedRevSum = inputRevisionSum === undefined ? null : parseTechnicalInputRevisionSum(inputRevisionSum)
       if (
         latestInput === undefined ||
         material.inputs.length !== 1 ||
         inputCount === undefined ||
+        inputRevisionSum === undefined ||
+        parsedRevSum === null ||
         inputsDigest === undefined ||
         suffixCount === undefined ||
         openAnchored === undefined ||
@@ -410,6 +474,10 @@ export const technicalFeatureMatchesBars = (
       const windowEndNanos = BigInt(material.windowEndMs) * 1_000_000n
       const orderedTimes: bigint[] = []
       let previousEvent = effectiveStartNanos - 60_000_000_000n
+      let observedMaxGap = 0
+      let windowSumIng = 0n
+      let windowSumPart = 0n
+      let windowSumOff = 0n
       for (const bar of ordered) {
         if (!barMatchesMaterialIdentity(bar, material, latestInput.sourceTopic)) return false
         const eventNanos = intradayInstantNanos(bar.eventAt)
@@ -423,7 +491,11 @@ export const technicalFeatureMatchesBars = (
         if (orderedTimes.length > 0) {
           const gapMinutes = Number((eventNanos - previousEvent) / 60_000_000_000n) - 1
           if (gapMinutes > maxGap) return false
+          if (gapMinutes > observedMaxGap) observedMaxGap = gapMinutes
         }
+        windowSumIng += intradayInstantNanos(bar.ingestedAt)
+        windowSumPart += BigInt(bar.sourcePartition)
+        windowSumOff += BigInt(bar.sourceOffset)
         orderedTimes.push(eventNanos)
         previousEvent = eventNanos
       }
@@ -447,6 +519,7 @@ export const technicalFeatureMatchesBars = (
         if (windowStartMs === material.windowStartMs) {
           if (ordered.length !== inputCount) return false
           if (openAnchored !== (orderedTimes[0] === effectiveStartNanos)) return false
+          if (observedMaxGap !== maxGap) return false
         }
       } else {
         const firstBarMs = Number(orderedTimes[0]! / 1_000_000n)
@@ -455,7 +528,11 @@ export const technicalFeatureMatchesBars = (
         if (inputCount - ordered.length > priorMinutes) return false
         if (barsSuffix !== Math.min(suffixCount, spanMinutes)) return false
       }
+      const [sumIng, sumPart, sumOff] = parsedRevSum
       if (ordered.length === inputCount) {
+        if (observedMaxGap !== maxGap) return false
+        if (openAnchored !== (orderedTimes[0] === BigInt(material.windowStartMs) * 1_000_000n)) return false
+        if (windowSumIng !== sumIng || windowSumPart !== sumPart || windowSumOff !== sumOff) return false
         const sessionInputs: (typeof MarketFeatureInputSchema.Type)[] = []
         for (const bar of ordered) {
           sessionInputs.push({
@@ -468,6 +545,17 @@ export const technicalFeatureMatchesBars = (
           })
         }
         if ((yield* technicalInputsDigest(sessionInputs)) !== inputsDigest) return false
+      } else {
+        const priorCount = BigInt(inputCount - ordered.length)
+        const minPriorIng = BigInt(material.windowStartMs + 60_000 - marketFeatureClockSkewAllowanceMs) * 1_000_000n
+        const maxPriorIng = BigInt(feature.computedAtMs + marketFeatureClockSkewAllowanceMs) * 1_000_000n + 999_999n
+        if (
+          sumIng < windowSumIng + priorCount * minPriorIng ||
+          sumIng > windowSumIng + priorCount * maxPriorIng ||
+          sumPart < windowSumPart ||
+          sumOff < windowSumOff
+        )
+          return false
       }
       return true
     }
