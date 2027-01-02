@@ -11,7 +11,9 @@ import {
 import type { XenonSymbolMeta } from '../../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol } from '../portfolio-risk-allocator'
 import { JevCandidatePlanStatus, JevCandidateResultStatus, JevEntryExclusion, JevSourceExclusion } from '../batch'
+import { JevOutcome } from '../evidence'
 import { candidateJevProtocolV60OrderFlowDocument } from '../protocol'
+import { JevResolutionStatus } from '../resolution'
 import {
   auditCandidateSelectionAttempt,
   auditSavedJevBatchAttempt,
@@ -730,5 +732,92 @@ describe('candidate selection exclusion audit & reconciliation', () => {
         stage: 'MAX_OPEN_RISK',
       },
     ])
+  })
+
+  test('classifies failed inference receipt ahead of generic entry-plan rejections while preserving JEV_FILTER for non-failed outcomes', () => {
+    const protocol = candidateJevProtocolV60OrderFlowDocument
+    const schedule = compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+    const rangeEndAt = '2026-12-31T15:16:00.000Z'
+
+    // Direct attempt check across both UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS and NO_FUNDED_CANDIDATES.
+    const direct = auditCandidateSelectionAttempt({
+      cycleId: 'c11',
+      rangeEndAt,
+      originatingMinute: 45,
+      signalMinute: 45,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: true,
+      targetPlanStatus: 'NO_TRADE',
+      entryPlanRejections: {
+        NVDA: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+        AMD: 'NO_FUNDED_CANDIDATES',
+        MSFT: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+      },
+      candidates: [
+        { status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'AMD' },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'MSFT' },
+      ],
+      results: [
+        { status: JevCandidateResultStatus.Resolved, symbol: 'NVDA', inferenceFailed: true },
+        { status: JevCandidateResultStatus.Resolved, symbol: 'AMD', inferenceFailed: true },
+        { status: JevCandidateResultStatus.Resolved, symbol: 'MSFT', inferenceFailed: false },
+      ],
+    })
+    const directBySymbol = new Map(direct.exclusions.map((entry) => [entry.symbol, entry]))
+    expect(directBySymbol.get('NVDA')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_INFERENCE_FAILED' })
+    expect(directBySymbol.get('AMD')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_INFERENCE_FAILED' })
+    expect(directBySymbol.get('MSFT')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_FILTER' })
+
+    // End-to-end saved batch attempt path with Resolved receipt.outcome.status === JevOutcome.Failed.
+    const plan = {
+      cycleId: 'c12',
+      observedAt: '2026-12-31T15:16:02.000Z',
+      candidates: [
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'NVDA',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+        {
+          status: JevCandidatePlanStatus.Requested as const,
+          symbol: 'MSFT',
+          request: { request: { numericalState: { session: { completedBarWindowEndsAt: rangeEndAt } } } },
+        },
+      ],
+    } as unknown as Parameters<typeof auditSavedJevBatchAttempt>[0]['plan']
+    const result = {
+      candidates: [
+        {
+          status: JevCandidateResultStatus.Resolved as const,
+          symbol: 'NVDA',
+          resolution: { status: JevResolutionStatus.Recorded },
+          receipt: { outcome: { status: JevOutcome.Failed } },
+        },
+        {
+          status: JevCandidateResultStatus.Resolved as const,
+          symbol: 'MSFT',
+          resolution: { status: JevResolutionStatus.Recorded },
+          receipt: { outcome: { status: JevOutcome.Completed } },
+        },
+      ],
+    } as unknown as NonNullable<Parameters<typeof auditSavedJevBatchAttempt>[0]['result']>
+
+    const saved = auditSavedJevBatchAttempt({
+      plan,
+      result,
+      session,
+      schedule,
+      setupFamily: 'ROLLING',
+      targetPlanStatus: 'NO_TRADE',
+      entryPlanRejections: {
+        NVDA: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+        MSFT: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
+      },
+      verifiedInputsAvailable: true,
+    })
+    const savedBySymbol = new Map(saved.exclusions.map((entry) => [entry.symbol, entry]))
+    expect(savedBySymbol.get('NVDA')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_INFERENCE_FAILED' })
+    expect(savedBySymbol.get('MSFT')).toMatchObject({ category: 'JEV_REJECTION', stage: 'JEV_FILTER' })
   })
 })

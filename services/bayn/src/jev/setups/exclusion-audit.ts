@@ -258,6 +258,22 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
+    if (res?.inferenceFailed === true) {
+      exclusions.push(
+        compactExclusion({
+          symbol,
+          side: planned?.side ?? null,
+          setupFamily,
+          originatingMinute: input.originatingMinute,
+          signalMinute: input.signalMinute,
+          category: 'JEV_REJECTION',
+          stage: 'JEV_INFERENCE_FAILED',
+          detail: 'Jev inference failed before returning a usable decision',
+        }),
+      )
+      continue
+    }
+
     const rejection = input.entryPlanRejections?.[symbol]
     if (rejection === 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS') {
       exclusions.push(
@@ -309,22 +325,6 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
           category: 'FUNDING_REJECTION',
           stage: input.targetPlanReason ?? fallbackStage,
           detail: input.targetPlanReason ?? 'Candidate could not be funded inside portfolio limits',
-        }),
-      )
-      continue
-    }
-
-    if (res?.inferenceFailed === true) {
-      exclusions.push(
-        compactExclusion({
-          symbol,
-          side: planned?.side ?? null,
-          setupFamily,
-          originatingMinute: input.originatingMinute,
-          signalMinute: input.signalMinute,
-          category: 'JEV_REJECTION',
-          stage: 'JEV_INFERENCE_FAILED',
-          detail: 'Jev inference failed before returning a usable decision',
         }),
       )
       continue
