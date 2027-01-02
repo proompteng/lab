@@ -9,6 +9,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
   'tools/jev/receipt-observability-export.integration.test.ts',
   'tools/operations/canonical-fill-latency.integration.test.ts',
+  'tools/operations/execution-performance.integration.test.ts',
   'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'tools/reports/live-profitability/overnight.integration.test.ts',
   'tools/reports/scorecard/execution-quality-postgres.integration.test.ts',
