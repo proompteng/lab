@@ -8,9 +8,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import kotlin.test.Test
@@ -477,4 +479,93 @@ class WebullBarPollingTest {
     // Weekend at 11:00 ET is not RTH.
     assertFalse(isWebullRegularTradingHours(Instant.parse("2026-11-07T16:00:00Z")))
   }
+
+  @Test
+  fun `split INVALID_SYMBOL batch scopes failure gap only to failed subrequest and retries unresolved symbols`() =
+    runBlocking {
+      val cutoff = Instant.parse("2026-11-05T14:32:00Z")
+      val priority = listOf("AAPL", "BAD", "NVDA", "SPY")
+      val invalidBarSymbols = mutableSetOf<String>()
+      val emittedGaps = mutableListOf<JsonObject>()
+      val fetchAttempts = mutableListOf<Pair<List<String>, Instant>>()
+      val pauses = mutableListOf<Long>()
+      val reachedNextMinute = CompletableDeferred<Unit>()
+      var now = Instant.parse("2026-11-05T14:32:01.000Z")
+      var rightHalfFailedOnce = false
+
+      fun validBarResponse(symbols: List<String>): JsonObject {
+        val groups =
+          symbols.joinToString(",") { symbol ->
+            """{"symbol":"$symbol","delay_minutes":"0","result":[{"time":"2026-11-05T14:31:00.000+0000",""" +
+              """"trading_session":"RTH","open":"100","high":"101","low":"99","close":"100.5","volume":"1000"}]}"""
+          }
+        return Json.parseToJsonElement("""{"result":[$groups]}""").jsonObject
+      }
+
+      val polling =
+        launch {
+          pollWebullBars(
+            priority,
+            priority,
+            collect = { candidates, pollCutoff ->
+              if (pollCutoff > cutoff) {
+                reachedNextMinute.complete(Unit)
+                awaitCancellation()
+              }
+              collectWebullBarBatchWithGap(
+                candidates = candidates,
+                cutoff = pollCutoff,
+                invalidBarSymbols = invalidBarSymbols,
+                onRequested = { fetchAttempts += it to pollCutoff },
+                fetchBars = { subBatch, _ ->
+                  when {
+                    "BAD" in subBatch -> throw WebullApiFailure(400, "INVALID_SYMBOL", null)
+                    subBatch == listOf("NVDA", "SPY") && !rightHalfFailedOnce -> {
+                      rightHalfFailedOnce = true
+                      throw IOException("transient disconnect")
+                    }
+                    else -> validBarResponse(subBatch)
+                  }
+                },
+                emitGap = { gap -> emittedGaps += gap },
+              )
+            },
+            sweepStarted = { _, _ -> },
+            sweepCompleted = { awaitCancellation() },
+            pause = { millis ->
+              pauses += millis
+              now = now.plusMillis(millis)
+            },
+            clock = { now },
+          )
+        }
+      try {
+        withTimeout(1_000) { reachedNextMinute.await() }
+        // Attempt 1 (:01.0s): [AAPL, BAD, NVDA, SPY] -> INVALID_SYMBOL -> split:
+        //   left [AAPL, BAD] -> INVALID_SYMBOL -> [AAPL] succeeds, [BAD] marked invalid
+        //   right [NVDA, SPY] -> throws IOException -> gap scoped ONLY to [NVDA, SPY] (AAPL stays valid!)
+        // Retry 1 (:02.5s): polls ONLY [NVDA, SPY] -> succeeds -> sleeps 58.5s to next minute!
+        assertEquals(setOf("BAD"), invalidBarSymbols)
+        assertEquals(1, emittedGaps.size)
+        assertEquals("bars", emittedGaps.single()["channel"]?.jsonPrimitive?.content)
+        assertEquals(
+          listOf("NVDA", "SPY"),
+          emittedGaps.single()["symbols"]?.jsonArray?.map { it.jsonPrimitive.content },
+        )
+        assertEquals(
+          listOf(
+            listOf("AAPL", "BAD", "NVDA", "SPY"),
+            listOf("AAPL", "BAD"),
+            listOf("AAPL"),
+            listOf("BAD"),
+            listOf("NVDA", "SPY"),
+            listOf("NVDA", "SPY"),
+          ),
+          fetchAttempts.map { it.first },
+        )
+        assertEquals(listOf(1_500L, 58_500L), pauses)
+      } finally {
+        polling.cancelAndJoin()
+      }
+    }
 }

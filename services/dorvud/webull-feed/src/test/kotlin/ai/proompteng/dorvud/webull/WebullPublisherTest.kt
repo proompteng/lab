@@ -279,13 +279,21 @@ class WebullPublisherTest {
         val priorityRecords = producer.history().filter { it.topic() == priorityTopic }
         assertEquals(10, rawRecords.size)
         assertEquals(10L, progress.acknowledged.get())
-        assertEquals(4, priorityRecords.size)
-        assertEquals(listOf("AAPL", "bars", "control", "bars"), priorityRecords.map { it.key() })
-        // Native payload JSON matches raw archive byte-for-byte.
+        // Ordinary collector MQTT gap fans out per priority symbol; bars and bar gap use key "bars".
+        assertEquals(5, priorityRecords.size)
+        assertEquals(listOf("AAPL", "bars", "AAPL", "SPY", "bars"), priorityRecords.map { it.key() })
+        // Native payload JSON matches raw archive byte-for-byte for ticks, bars, and bar gaps.
         assertEquals(rawRecords[0].value(), priorityRecords[0].value())
         assertEquals(rawRecords[2].value(), priorityRecords[1].value())
-        assertEquals(rawRecords[6].value(), priorityRecords[2].value())
-        assertEquals(rawRecords[7].value(), priorityRecords[3].value())
+        assertEquals(rawRecords[7].value(), priorityRecords[4].value())
+        val aaplMqttGap = parseGapJson(priorityRecords[2])
+        val spyMqttGap = parseGapJson(priorityRecords[3])
+        assertEquals("mqtt", aaplMqttGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("connection_closed", aaplMqttGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(listOf("AAPL"), aaplMqttGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("mqtt", spyMqttGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("connection_closed", spyMqttGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(listOf("SPY"), spyMqttGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
       } finally {
         input.close()
         publisher.cancelAndJoin()
@@ -606,10 +614,16 @@ class WebullPublisherTest {
         input.close()
         withTimeout(5_000) { publisher.join() }
 
+        assertEquals(4, priorityProducer.history().size)
         assertEquals(
-          listOf(tick1.captureId, tick1.captureId, tick2.captureId, gap.captureId),
-          priorityProducer.history().map { decodeWebullCapture(it.value()).captureId },
+          listOf(tick1.captureId, tick1.captureId, tick2.captureId),
+          priorityProducer.history().take(3).map { decodeWebullCapture(it.value()).captureId },
         )
+        assertEquals("AAPL", priorityProducer.history()[3].key())
+        val emittedGap = parseGapJson(priorityProducer.history()[3])
+        assertEquals("mqtt", emittedGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("reset", emittedGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(listOf("AAPL"), emittedGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals(3L, progress.priorityAcknowledged.get())
         assertEquals(1L, progress.priorityKafkaFailures.get())
       } finally {
@@ -661,6 +675,7 @@ class WebullPublisherTest {
         val rawRecords = producer.history().filter { it.topic() == rawTopic }
         val priorityRecords = producer.history().filter { it.topic() == priorityTopic }
         assertEquals(all.size, rawRecords.size)
+        assertEquals(11, priorityRecords.size)
         assertEquals(
           listOf(
             malformedPriorityTick.captureId to "AAPL",
@@ -668,11 +683,28 @@ class WebullPublisherTest {
             corruptMqttTick.captureId to "control",
             malformedPriorityBars.captureId to "bars",
             malformedEmptyBars.captureId to "bars",
-            malformedGapNoChannel.captureId to "control",
-            malformedGapBadSymbols.captureId to "control",
           ),
-          priorityRecords.map { decodeWebullCapture(it.value()).captureId to it.key() },
+          priorityRecords.take(5).map { decodeWebullCapture(it.value()).captureId to it.key() },
         )
+        // Each malformed collector gap (PriorityLossScope.BOTH) emits a "bars" gap + per-symbol "mqtt" gaps.
+        assertEquals(
+          listOf("bars", "AAPL", "SPY", "bars", "AAPL", "SPY"),
+          priorityRecords.drop(5).map { it.key() },
+        )
+        for (offset in listOf(5, 8)) {
+          val barsGap = parseGapJson(priorityRecords[offset])
+          assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
+          assertEquals("malformed_collector_gap", barsGap["reason"]?.jsonPrimitive?.content)
+          assertEquals(listOf("AAPL", "SPY"), barsGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+          val aaplGap = parseGapJson(priorityRecords[offset + 1])
+          assertEquals("mqtt", aaplGap["channel"]?.jsonPrimitive?.content)
+          assertEquals("malformed_collector_gap", aaplGap["reason"]?.jsonPrimitive?.content)
+          assertEquals(listOf("AAPL"), aaplGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+          val spyGap = parseGapJson(priorityRecords[offset + 2])
+          assertEquals("mqtt", spyGap["channel"]?.jsonPrimitive?.content)
+          assertEquals("malformed_collector_gap", spyGap["reason"]?.jsonPrimitive?.content)
+          assertEquals(listOf("SPY"), spyGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        }
       } finally {
         input.close()
         publisher.cancelAndJoin()
@@ -904,6 +936,63 @@ class WebullPublisherTest {
         assertEquals(1L, barGap["droppedCaptures"]?.jsonPrimitive?.long)
         assertEquals(symbols22.sorted(), barGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals(recoveredBar.captureId, decodeWebullCapture(history[3].value()).captureId)
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `ordinary collector MQTT gaps route through affected symbol keys and preserve raw archive`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = setOf("AAPL", "SPY"),
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 2,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        val processStartGap =
+          webullCapture(
+            WebullSource.Collector("gap"),
+            """{"channel":"mqtt","reason":"process_start_unknown_stream_gap","barRecoveryMinutes":5}""".toByteArray(),
+          )
+        val scopedMqttGap =
+          webullCapture(
+            WebullSource.Collector("gap"),
+            """{"channel":"mqtt","symbols":["SPY","ZZZZ"],"reason":"symbol_reset"}""".toByteArray(),
+          )
+        input.enqueue(processStartGap)
+        input.enqueue(scopedMqttGap)
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        assertEquals(2, rawProducer.history().size)
+        assertEquals(listOf("control", "control"), rawProducer.history().map { it.key() })
+
+        val priorityRecords = priorityProducer.history()
+        assertEquals(3, priorityRecords.size)
+        assertEquals(listOf("AAPL", "SPY", "SPY"), priorityRecords.map { it.key() })
+        val startAapl = parseGapJson(priorityRecords[0])
+        val startSpy = parseGapJson(priorityRecords[1])
+        val scopedSpy = parseGapJson(priorityRecords[2])
+        assertEquals(listOf("AAPL"), startAapl["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("process_start_unknown_stream_gap", startAapl["reason"]?.jsonPrimitive?.content)
+        assertEquals(listOf("SPY"), startSpy["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("process_start_unknown_stream_gap", startSpy["reason"]?.jsonPrimitive?.content)
+        assertEquals(listOf("SPY"), scopedSpy["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("symbol_reset", scopedSpy["reason"]?.jsonPrimitive?.content)
+        assertEquals(0L, progress.priorityDropped.get())
       } finally {
         input.close()
         publisher.cancelAndJoin()

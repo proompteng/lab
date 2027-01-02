@@ -4,6 +4,7 @@ import ai.proompteng.dorvud.platform.WEBULL_BARS_PATH
 import ai.proompteng.dorvud.platform.WebullSource
 import ai.proompteng.dorvud.platform.inspectWebullCapture
 import ai.proompteng.dorvud.platform.webullCapture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -54,6 +55,53 @@ internal fun observedClosedBarSymbols(
     .filter { it.startMillis == targetBarStartMs }
     .map { it.symbol }
     .toSet()
+}
+
+internal suspend fun collectWebullBarBatchWithGap(
+  candidates: List<String>,
+  cutoff: Instant,
+  invalidBarSymbols: MutableSet<String>,
+  onRequested: (List<String>) -> Unit,
+  fetchBars: suspend (List<String>, Instant) -> JsonObject,
+  emitGap: suspend (JsonObject) -> Unit,
+): Set<String> {
+  val batch = candidates.filter { it !in invalidBarSymbols }
+  val resolved = candidates.filter { it in invalidBarSymbols }.toMutableSet()
+  if (batch.isEmpty()) return resolved
+  val completed = mutableSetOf<String>()
+  try {
+    collectWebullBarBatch(
+      batch,
+      fetch = { subBatch ->
+        onRequested(subBatch)
+        val response = fetchBars(subBatch, cutoff)
+        completed += subBatch
+        resolved += observedClosedBarSymbols(subBatch, response, cutoff)
+      },
+      invalid = { symbol ->
+        invalidBarSymbols.add(symbol)
+        completed += symbol
+        resolved += symbol
+      },
+    )
+  } catch (cancelled: CancellationException) {
+    throw cancelled
+  } catch (failure: Exception) {
+    val failedSymbols =
+      batch
+        .filterNot { it in completed }
+        .ifEmpty { batch.filterNot { it in resolved }.ifEmpty { batch } }
+    emitGap(
+      buildJsonObject {
+        put("channel", "bars")
+        put("cutoff", cutoff.toString())
+        put("symbols", buildJsonArray { failedSymbols.forEach { add(JsonPrimitive(it)) } })
+        put("errorClass", failure.javaClass.simpleName)
+        if (failure is WebullApiFailure) put("providerCode", failure.code)
+      },
+    )
+  }
+  return resolved
 }
 
 internal fun webullCatalogSweepGap(

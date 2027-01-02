@@ -34,6 +34,7 @@ import kotlinx.serialization.json.put
 import org.apache.kafka.clients.producer.Producer
 import org.apache.kafka.clients.producer.ProducerRecord
 import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.TimeoutException
 
 internal const val DEFAULT_PRIORITY_QUEUE_CAPACITY = 64
@@ -139,6 +140,13 @@ internal class WebullPublisher(
       val work: PriorityWork,
     ) : PriorityQueueEntry
 
+    data class Fanout(
+      val items: ArrayDeque<PriorityWork>,
+      val lossScope: PriorityLossScope,
+      val metricChannel: String,
+      val captureId: String,
+    ) : PriorityQueueEntry
+
     data class OverflowBarrier(
       var barsDropped: Long = 0L,
       var mqttDropped: Long = 0L,
@@ -173,55 +181,182 @@ internal class WebullPublisher(
     val syntheticOverflowCount: Long = 0L,
   )
 
-  private fun priorityWorkFor(
+  private fun scopedMqttGapWork(
+    targetTopic: String,
+    originalCapture: WebullCapture,
+    originalBody: JsonObject,
+    symbol: String,
+  ): PriorityWork {
+    val scopedBody =
+      buildJsonObject {
+        for ((fieldKey, fieldValue) in originalBody) {
+          if (fieldKey != "symbols") put(fieldKey, fieldValue)
+        }
+        put("symbols", JsonArray(listOf(JsonPrimitive(symbol))))
+      }.toString().toByteArray()
+    val receivedAt = runCatching { Instant.parse(originalCapture.receivedAt) }.getOrElse { Instant.now() }
+    val scopedCapture = webullCapture(WebullSource.Collector("gap"), scopedBody, receivedAt)
+    return PriorityWork(
+      capture = scopedCapture,
+      record = ProducerRecord(targetTopic, symbol, encodeWebullCapture(scopedCapture)),
+      metricChannel = "gap",
+      lossScope = PriorityLossScope.MQTT,
+    )
+  }
+
+  private fun malformedCollectorGapWorks(
+    targetTopic: String,
+    originalCapture: WebullCapture,
+    encodedOriginal: String,
+  ): List<PriorityWork> {
+    if (prioritySymbols.isEmpty()) {
+      return listOf(
+        PriorityWork(
+          capture = originalCapture,
+          record = ProducerRecord(targetTopic, "control", encodedOriginal),
+          metricChannel = "malformed",
+          lossScope = PriorityLossScope.BOTH,
+        ),
+      )
+    }
+    val receivedAt = runCatching { Instant.parse(originalCapture.receivedAt) }.getOrElse { Instant.now() }
+    val sortedSymbols = prioritySymbols.sorted()
+    val works = mutableListOf<PriorityWork>()
+    val barsBody =
+      buildJsonObject {
+        put("channel", "bars")
+        put("reason", "malformed_collector_gap")
+        put("scope", "priority_topic")
+        put("symbols", JsonArray(sortedSymbols.map(::JsonPrimitive)))
+      }.toString().toByteArray()
+    val barsCapture = webullCapture(WebullSource.Collector("gap"), barsBody, receivedAt)
+    works +=
+      PriorityWork(
+        capture = barsCapture,
+        record = ProducerRecord(targetTopic, "bars", encodeWebullCapture(barsCapture)),
+        metricChannel = "gap",
+        lossScope = PriorityLossScope.BARS,
+      )
+    for (symbol in sortedSymbols) {
+      val mqttBody =
+        buildJsonObject {
+          put("channel", "mqtt")
+          put("reason", "malformed_collector_gap")
+          put("scope", "priority_topic")
+          put("symbols", JsonArray(listOf(JsonPrimitive(symbol))))
+        }.toString().toByteArray()
+      val mqttCapture = webullCapture(WebullSource.Collector("gap"), mqttBody, receivedAt)
+      works +=
+        PriorityWork(
+          capture = mqttCapture,
+          record = ProducerRecord(targetTopic, symbol, encodeWebullCapture(mqttCapture)),
+          metricChannel = "gap",
+          lossScope = PriorityLossScope.MQTT,
+        )
+    }
+    return works
+  }
+
+  private fun priorityEntryFor(
     capture: WebullCapture,
     parsed: WebullPayload?,
     encoded: String,
-  ): PriorityWork? {
+  ): PriorityQueueEntry? {
     val targetTopic = resolvedPriorityTopic ?: return null
     val metricChannel = parsed?.channel ?: "malformed"
-    val (key, lossScope) =
-      when (val source = capture.source) {
-        is WebullSource.Mqtt -> {
-          if (source.topic != "quote" && source.topic != "tick") return null
-          val key =
-            if (parsed != null) {
-              parsed.observations.firstOrNull { it.symbol in prioritySymbols }?.symbol ?: return null
+    return when (val source = capture.source) {
+      is WebullSource.Mqtt -> {
+        if (source.topic != "quote" && source.topic != "tick") return null
+        val key =
+          if (parsed != null) {
+            parsed.observations.firstOrNull { it.symbol in prioritySymbols }?.symbol ?: return null
+          } else {
+            val peeked = peekWebullMqttSymbol(capture)
+            if (peeked != null && peeked !in prioritySymbols) return null
+            peeked ?: "control"
+          }
+        PriorityQueueEntry.Capture(
+          PriorityWork(
+            capture = capture,
+            record = ProducerRecord(targetTopic, key, encoded),
+            metricChannel = metricChannel,
+            lossScope = PriorityLossScope.MQTT,
+          ),
+        )
+      }
+      is WebullSource.Http -> {
+        if (source.endpoint != WEBULL_BARS_PATH) return null
+        val validRequested =
+          source.requestedSymbols.size in 1..20 &&
+            source.requestedSymbols.all(::isValidWebullSymbol) &&
+            source.requestedSymbols.distinct().size == source.requestedSymbols.size
+        val hasPriority =
+          source.requestedSymbols.any { it in prioritySymbols } ||
+            parsed?.observations?.any { it.symbol in prioritySymbols } == true
+        if (validRequested && !hasPriority) return null
+        // Key all priority bar batches and bar gaps to "bars" so multi-symbol batches,
+        // retries, and bar gaps stay strictly FIFO-ordered on one partition.
+        PriorityQueueEntry.Capture(
+          PriorityWork(
+            capture = capture,
+            record = ProducerRecord(targetTopic, "bars", encoded),
+            metricChannel = metricChannel,
+            lossScope = PriorityLossScope.BARS,
+          ),
+        )
+      }
+      is WebullSource.Collector -> {
+        if (source.operation != "gap") return null
+        if (!isPriorityGapCapture(capture, prioritySymbols)) return null
+        when (val scope = gapLossScope(capture)) {
+          PriorityLossScope.BARS ->
+            PriorityQueueEntry.Capture(
+              PriorityWork(
+                capture = capture,
+                record = ProducerRecord(targetTopic, "bars", encoded),
+                metricChannel = metricChannel,
+                lossScope = PriorityLossScope.BARS,
+              ),
+            )
+          PriorityLossScope.MQTT -> {
+            val body = parseGapBody(capture)
+            val bodySymbols =
+              (body?.get("symbols") as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
+            val targetSymbols =
+              if (bodySymbols != null) {
+                bodySymbols.filter { it in prioritySymbols }.distinct().sorted()
+              } else {
+                prioritySymbols.sorted()
+              }
+            if (body != null && targetSymbols.isNotEmpty()) {
+              val works = targetSymbols.map { symbol -> scopedMqttGapWork(targetTopic, capture, body, symbol) }
+              if (works.size == 1) {
+                PriorityQueueEntry.Capture(works.single())
+              } else {
+                PriorityQueueEntry.Fanout(ArrayDeque(works), PriorityLossScope.MQTT, metricChannel, capture.captureId)
+              }
             } else {
-              val peeked = peekWebullMqttSymbol(capture)
-              if (peeked != null && peeked !in prioritySymbols) return null
-              peeked ?: "control"
+              PriorityQueueEntry.Capture(
+                PriorityWork(
+                  capture = capture,
+                  record = ProducerRecord(targetTopic, "control", encoded),
+                  metricChannel = metricChannel,
+                  lossScope = PriorityLossScope.MQTT,
+                ),
+              )
             }
-          key to PriorityLossScope.MQTT
-        }
-        is WebullSource.Http -> {
-          if (source.endpoint != WEBULL_BARS_PATH) return null
-          val validRequested =
-            source.requestedSymbols.size in 1..20 &&
-              source.requestedSymbols.all(::isValidWebullSymbol) &&
-              source.requestedSymbols.distinct().size == source.requestedSymbols.size
-          val hasPriority =
-            source.requestedSymbols.any { it in prioritySymbols } ||
-              parsed?.observations?.any { it.symbol in prioritySymbols } == true
-          if (validRequested && !hasPriority) return null
-          // Key all priority bar batches and bar gaps to "bars" so multi-symbol batches,
-          // retries, and bar gaps stay strictly FIFO-ordered on one partition.
-          "bars" to PriorityLossScope.BARS
-        }
-        is WebullSource.Collector -> {
-          if (source.operation != "gap") return null
-          if (!isPriorityGapCapture(capture, prioritySymbols)) return null
-          val scope = gapLossScope(capture)
-          val gapKey = if (scope == PriorityLossScope.BARS) "bars" else "control"
-          gapKey to scope
+          }
+          PriorityLossScope.BOTH -> {
+            val works = malformedCollectorGapWorks(targetTopic, capture, encoded)
+            if (works.size == 1) {
+              PriorityQueueEntry.Capture(works.single())
+            } else {
+              PriorityQueueEntry.Fanout(ArrayDeque(works), PriorityLossScope.BOTH, metricChannel, capture.captureId)
+            }
+          }
         }
       }
-    return PriorityWork(
-      capture = capture,
-      record = ProducerRecord(targetTopic, key, encoded),
-      metricChannel = metricChannel,
-      lossScope = lossScope,
-    )
+    }
   }
 
   private fun overflowGapKeys(channel: String): List<String> =
@@ -267,12 +402,18 @@ internal class WebullPublisher(
 
   private fun offerPriority(
     targetTopic: String,
-    work: PriorityWork,
+    entry: PriorityQueueEntry,
   ) {
+    val (lossScope, metricChannel, captureId) =
+      when (entry) {
+        is PriorityQueueEntry.Capture -> Triple(entry.work.lossScope, entry.work.metricChannel, entry.work.capture.captureId)
+        is PriorityQueueEntry.Fanout -> Triple(entry.lossScope, entry.metricChannel, entry.captureId)
+        is PriorityQueueEntry.OverflowBarrier -> return
+      }
     var logFreshOverflow = false
     synchronized(priorityLock) {
       if (queuedCaptureCount < priorityQueueCapacity) {
-        priorityQueue.addLast(PriorityQueueEntry.Capture(work))
+        priorityQueue.addLast(entry)
         queuedCaptureCount++
         prioritySignal.trySend(Unit)
         return
@@ -287,7 +428,7 @@ internal class WebullPublisher(
           logFreshOverflow = true
           PriorityQueueEntry.OverflowBarrier().also { priorityQueue.addLast(it) }
         }
-      when (work.lossScope) {
+      when (lossScope) {
         PriorityLossScope.BARS -> barrier.barsDropped++
         PriorityLossScope.MQTT -> barrier.mqttDropped++
         PriorityLossScope.BOTH -> {
@@ -298,14 +439,14 @@ internal class WebullPublisher(
       prioritySignal.trySend(Unit)
     }
     progress.priorityDropped.incrementAndGet()
-    Metrics.registry.counter("webull_priority_dropped_total", "channel", work.metricChannel).increment()
+    Metrics.registry.counter("webull_priority_dropped_total", "channel", metricChannel).increment()
     if (logFreshOverflow) {
       logEvent(
         "webull.priority.overflow",
         mapOf(
           "topic" to targetTopic,
-          "channel" to work.metricChannel,
-          "captureId" to work.capture.captureId,
+          "channel" to metricChannel,
+          "captureId" to captureId,
         ),
       )
     }
@@ -320,6 +461,19 @@ internal class WebullPublisher(
             queuedCaptureCount--
             priorityInFlight = head.work
             return head.work
+          }
+          is PriorityQueueEntry.Fanout -> {
+            if (head.items.isNotEmpty()) {
+              val work = head.items.removeFirst()
+              if (head.items.isEmpty()) {
+                priorityQueue.removeFirst()
+                queuedCaptureCount--
+              }
+              priorityInFlight = work
+              return work
+            }
+            priorityQueue.removeFirst()
+            queuedCaptureCount--
           }
           is PriorityQueueEntry.OverflowBarrier -> {
             if (head.barsDropped > 0L) {
@@ -415,9 +569,9 @@ internal class WebullPublisher(
             val key = parsed?.observations?.firstOrNull()?.symbol ?: "control"
             val primaryRecord = ProducerRecord(topic, key, encoded)
             val primaryAttempt = send(producer, primaryRecord, isPriority = false)
-            val priorityWork = priorityWorkFor(capture, parsed, encoded)
-            if (priorityTopic != null && priorityWork != null) {
-              offerPriority(priorityTopic, priorityWork)
+            val priorityEntry = priorityEntryFor(capture, parsed, encoded)
+            if (priorityTopic != null && priorityEntry != null) {
+              offerPriority(priorityTopic, priorityEntry)
             }
             launch { acknowledgePrimary(capture, parsed, primaryRecord, primaryAttempt) }
           }

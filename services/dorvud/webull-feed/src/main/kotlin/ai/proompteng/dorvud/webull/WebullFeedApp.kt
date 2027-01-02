@@ -304,38 +304,14 @@ private suspend fun runWebullFeed(
               activeCatalog.symbols,
               prioritySymbols,
               collect = { candidates, cutoff ->
-                val batch = candidates.filter { it !in progress.invalidBarSymbols }
-                val resolved = candidates.filter { it in progress.invalidBarSymbols }.toMutableSet()
-                if (batch.isNotEmpty()) {
-                  try {
-                    collectWebullBarBatch(
-                      batch,
-                      fetch = {
-                        progress.requestedBars += it
-                        val response = api.completedBars(it, cutoff)
-                        resolved += observedClosedBarSymbols(it, response, cutoff)
-                      },
-                      invalid = { symbol ->
-                        progress.invalidBarSymbols.add(symbol)
-                        resolved += symbol
-                      },
-                    )
-                  } catch (cancelled: CancellationException) {
-                    throw cancelled
-                  } catch (failure: Exception) {
-                    control(
-                      "gap",
-                      buildJsonObject {
-                        put("channel", "bars")
-                        put("cutoff", cutoff.toString())
-                        put("symbols", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
-                        put("errorClass", failure.javaClass.simpleName)
-                        if (failure is WebullApiFailure) put("providerCode", failure.code)
-                      },
-                    )
-                  }
-                }
-                resolved
+                collectWebullBarBatchWithGap(
+                  candidates = candidates,
+                  cutoff = cutoff,
+                  invalidBarSymbols = progress.invalidBarSymbols,
+                  onRequested = { progress.requestedBars += it },
+                  fetchBars = { subBatch, pollCutoff -> api.completedBars(subBatch, pollCutoff) },
+                  emitGap = { body -> control("gap", body) },
+                )
               },
               sweepStarted = { sweepStartedAt, backgroundSymbols ->
                 webullCatalogSweepGap(
