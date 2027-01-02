@@ -267,6 +267,53 @@ internal fun alpacaTradesBackfillQuery(
     pageToken = pageToken,
   )
 
+internal fun shardOwnsSymbol(
+  symbol: String,
+  shardCount: Int,
+  shardIndex: Int,
+): Boolean {
+  if (shardCount <= 1) return true
+  val crc = CRC32()
+  crc.update(symbol.toByteArray(StandardCharsets.UTF_8))
+  val bucket = (crc.value % shardCount.toLong()).toInt()
+  return bucket == shardIndex
+}
+
+internal fun createIexSharingForSession(
+  config: ForwarderConfig,
+  feedConfig: FeedRuntimeConfig,
+  primarySymbols: Collection<String>,
+  relay: IexRelay?,
+  nowMs: () -> Long,
+): IexSharing? {
+  if (!feedConfig.core || feedConfig.equityFeed != EquityFeed.Iex || config.jangarSymbolsUrl != null) return null
+  val primaryPlan =
+    feedConfig.desiredSymbolsByChannel(primarySymbols).mapValues { (_, symbols) ->
+      if (relay != null) {
+        symbols
+      } else {
+        symbols.filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
+      }
+    }
+  val primaryUniverse =
+    if (relay != null) {
+      feedConfig.symbols
+    } else {
+      feedConfig.symbols
+        .map { it.trim().uppercase() }
+        .filter { it.isNotEmpty() }
+        .filter { feedConfig.symbolAllowlist.isEmpty() || it in feedConfig.symbolAllowlist }
+        .filter { shardOwnsSymbol(it, config.shardCount, config.shardIndex) }
+        .distinct()
+    }
+  return IexSharing(
+    primary = primaryPlan,
+    primaryUniverse = primaryUniverse,
+    includeRelay = relay != null,
+    nowMs = nowMs,
+  )
+}
+
 internal fun tradeBackfillSymbols(
   desiredSymbolsByChannel: Map<String, List<String>>,
   latestMarketData: LatestMarketDataConfig?,
@@ -850,16 +897,13 @@ class ForwarderApp(
   ) {
     val url = alpacaMarketDataStreamUrl(config, feed.config)
     val share =
-      if (feed === coreMarketDataFeed && feed.config.equityFeed == EquityFeed.Iex && config.jangarSymbolsUrl == null) {
-        IexSharing(
-          primary = feed.config.desiredSymbolsByChannel(symbolsTracker.current()),
-          primaryUniverse = feed.config.symbols,
-          includeRelay = relay != null,
-          nowMs = nowMs,
-        )
-      } else {
-        null
-      }
+      createIexSharingForSession(
+        config = config,
+        feedConfig = feed.config,
+        primarySymbols = symbolsTracker.current(),
+        relay = relay,
+        nowMs = nowMs,
+      )
     httpClient.webSocketWithBoundedCleanup({
       url(url)
       if (feed.config.marketType == AlpacaMarketType.OPTIONS) {
@@ -1485,13 +1529,7 @@ class ForwarderApp(
       .filter { ownsSymbol(it) }
       .distinct()
 
-  private fun ownsSymbol(symbol: String): Boolean {
-    if (config.shardCount <= 1) return true
-    val crc = CRC32()
-    crc.update(symbol.toByteArray(StandardCharsets.UTF_8))
-    val bucket = (crc.value % config.shardCount.toLong()).toInt()
-    return bucket == config.shardIndex
-  }
+  private fun ownsSymbol(symbol: String): Boolean = shardOwnsSymbol(symbol, config.shardCount, config.shardIndex)
 
   private fun handleTradeUpdate(
     data: JsonObject,

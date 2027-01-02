@@ -262,6 +262,98 @@ class IexSharingTest {
   }
 
   @Test
+  fun shardedStaticIexWithoutRelayScopesSupplementalSharingToShardOwnedSymbols() {
+    val universe = listOf("AAPL", "AMD", "AMZN", "COHR", "GOOGL", "META", "MSFT", "NVDA", "QQQ", "SPY")
+    val ownedByShard =
+      (0 until 2).associateWith { shardIndex ->
+        universe.filter { shardOwnsSymbol(it, shardCount = 2, shardIndex = shardIndex) }
+      }
+    assertTrue(ownedByShard.getValue(0).isNotEmpty())
+    assertTrue(ownedByShard.getValue(1).isNotEmpty())
+    assertTrue((ownedByShard.getValue(0).toSet() intersect ownedByShard.getValue(1).toSet()).isEmpty())
+
+    for (shardIndex in 0 until 2) {
+      val owned = ownedByShard.getValue(shardIndex)
+      val foreign = ownedByShard.getValue(1 - shardIndex).toSet()
+      val config =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_FEED" to "iex",
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "SYMBOLS" to universe.joinToString(","),
+            "SHARD_COUNT" to "2",
+            "SHARD_INDEX" to shardIndex.toString(),
+          ),
+        )
+      val feedConfig = config.marketDataFeedConfigs().single { it.core }
+      val sharing =
+        requireNotNull(
+          createIexSharingForSession(
+            config = config,
+            feedConfig = feedConfig,
+            primarySymbols = owned,
+            relay = null,
+            nowMs = { 1_000_000L },
+          ),
+        )
+      // Once this shard receives its own primary ACK, it must never request symbols owned by the other shard.
+      val primaryAck = AlpacaSubscription(trades = owned, quotes = owned, bars1m = owned)
+      assertEquals(primaryAck, sharing.forPrimary(primaryAck))
+      assertNull(sharing.afterPrimaryAck())
+      assertNull(sharing.nextSupplementalRequest())
+
+      // With channel overrides narrower than the shard's owned symbols, supplemental requests stay strictly within owned symbols.
+      val partialQuote = owned.first()
+      val overrideConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "ALPACA_FEED" to "iex",
+            "ALPACA_MARKET_DATA_CHANNELS" to "trades,quotes,bars",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to partialQuote,
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to partialQuote,
+            "ALPACA_MARKET_DATA_BARS_SYMBOLS" to universe.joinToString(","),
+            "SYMBOLS" to universe.joinToString(","),
+            "SHARD_COUNT" to "2",
+            "SHARD_INDEX" to shardIndex.toString(),
+          ),
+        )
+      val overrideFeed = overrideConfig.marketDataFeedConfigs().single { it.core }
+      val partialSharing =
+        requireNotNull(
+          createIexSharingForSession(
+            config = overrideConfig,
+            feedConfig = overrideFeed,
+            primarySymbols = owned,
+            relay = null,
+            nowMs = { 1_000_000L },
+          ),
+        )
+      var ack = AlpacaSubscription(trades = listOf(partialQuote), quotes = listOf(partialQuote), bars1m = owned)
+      partialSharing.forPrimary(ack)
+      while (true) {
+        val next = partialSharing.nextSupplementalRequest() ?: break
+        val channel = next.keys.single()
+        val requested = next.getValue(channel)
+        assertTrue(requested.none { it in foreign }, "shard $shardIndex requested foreign symbols: $requested")
+        assertTrue(requested.all { it in owned }, "shard $shardIndex requested non-owned symbols: $requested")
+        ack =
+          when (channel) {
+            "quotes" -> ack.copy(quotes = (ack.quotes + requested).distinct())
+            "trades" -> ack.copy(trades = (ack.trades + requested).distinct())
+            else -> error("unexpected channel $channel")
+          }
+        partialSharing.forPrimary(ack)
+      }
+      assertEquals(owned.toSet(), ack.quotes.toSet())
+      assertEquals(owned.toSet(), ack.trades.toSet())
+    }
+  }
+
+  @Test
   fun supplementalQuotesRespectThirtyUniqueSymbolBudget() {
     val extraUniverse = bars + listOf("EXTRA1", "EXTRA2", "EXTRA3", "EXTRA4", "EXTRA5")
     val sharing = IexSharing(plan, extraUniverse)
