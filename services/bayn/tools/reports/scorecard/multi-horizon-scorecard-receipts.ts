@@ -1,6 +1,7 @@
 import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, TerminalOutcome } from '@/src/execution/contracts'
+import { JevConsultationReportSchema, JevHttpStatusByPurposeReportSchema } from '@/src/jev/exit-advice-reporting'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema as Count,
@@ -388,6 +389,8 @@ const AuditSession = Schema.Struct({
   skipAttribution: Schema.optionalKey(SkipAttribution),
   executionLatency: Schema.optionalKey(ExecutionLatencySummary),
   xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
+  jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
+  jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,

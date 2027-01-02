@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
+import { JevConsultationReportSchema, JevHttpStatusByPurposeReportSchema } from '@/src/jev/exit-advice-reporting'
 import { jevProtocolVersionsWithCapability } from '@/src/jev/protocol-registry'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
@@ -313,6 +314,8 @@ const Session = Schema.Struct({
   entries: Schema.Array(Entry),
   skippedEntries: Schema.optionalKey(Schema.Array(SkippedEntry)),
   jevEvaluations: Schema.optionalKey(Schema.Array(JevEvaluation)),
+  jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
+  jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
   orders: Schema.Array(Order),
   fills: Schema.Array(Fill),
   controller: Schema.Array(Controller),

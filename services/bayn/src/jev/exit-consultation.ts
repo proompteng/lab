@@ -51,6 +51,11 @@ import {
   type JevExitAdviceFacts,
   type JevExitAdviceWindowBarSummary,
 } from './exit-advice'
+import {
+  deriveJevExitConsultationOutcome,
+  recordJevExitConsultationActionTakenMetric,
+  recordJevExitConsultationOutcomeMetric,
+} from './exit-advice-reporting'
 import type { JevPositionHold } from './hold'
 import { JevPurpose } from './portfolio'
 import { jevObservationQuery, jevPricingQuery } from './runtime'
@@ -559,9 +564,15 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
     const { protocol, sessionDate } = hold.evidence
     const { cycleId, symbol, entryDecisionHash, checkpointMinuteEndAt } = position
     const { authorityGenerationHash, observedAt, expiresAt, request, requestHash } = evaluation
-    if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
+    if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
+      yield* recordJevExitConsultationOutcomeMetric('EXPIRED', null)
+      return
+    }
     const claim = yield* store.claimRequest({ request: evaluation, entryDecisionHash, checkpointMinuteEndAt })
-    if (claim !== 'CLAIMED') return
+    if (claim !== 'CLAIMED') {
+      yield* recordJevExitConsultationOutcomeMetric('SKIPPED', null)
+      return
+    }
     const startedAt = yield* currentUtcInstant
     const budget = remaining(Date.parse(startedAt))
     const response =
@@ -616,6 +627,16 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       action,
       subreason,
     })
+    const derivedOutcome = yield* Effect.fromResult(
+      deriveJevExitConsultationOutcome({
+        request: evaluation,
+        checkpointMinuteEndAt,
+        receipt,
+        evaluation: { requestId: evaluation.requestId, action, subreason },
+        actionTaken: false,
+      }),
+    )
+    yield* recordJevExitConsultationOutcomeMetric(derivedOutcome.outcome, derivedOutcome.httpStatus)
     yield* Effect.logInfo('Jev position consultation recorded').pipe(
       Effect.annotateLogs({
         cycleId,
@@ -623,6 +644,10 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
         checkpointMinuteEndAt,
         requestId: evaluation.requestId,
         receiptHash: receipt.receiptHash,
+        consultationOutcome: derivedOutcome.outcome,
+        httpStatus: derivedOutcome.httpStatus,
+        usageStatus: derivedOutcome.usageStatus,
+        safeAction: action,
         action,
         subreason,
         outcome: Result.isFailure(response) ? response.failure.failure : 'RECEIVED',
@@ -677,6 +702,9 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
     )
     const now = yield* currentUtcInstant
     if (now >= hold.validUntil || now >= target.commitDeadlineAt || Date.parse(now) >= safetyDeadlineMs) return
+    if (decision.subreason !== null) {
+      yield* recordJevExitConsultationActionTakenMetric(decision.subreason)
+    }
     return target
   }).pipe(
     Effect.catch((cause) =>

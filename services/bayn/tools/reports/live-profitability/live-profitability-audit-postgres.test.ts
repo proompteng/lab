@@ -604,6 +604,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
           statement.includes('FROM intents') ||
+          statement.includes('has_table_privilege') ||
           statement.startsWith('WITH movements') ||
           statement.includes('FROM account_snapshots') ||
           statement.includes('FROM reconciliations') ||

@@ -1314,6 +1314,8 @@ const auditSession = (session: Session, closed?: (episode: ClosedEpisode) => voi
       : {}),
     ...(hasExecutionLatency ? { executionLatency } : {}),
     ...(xenonAttribution === undefined ? {} : { xenonAttribution }),
+    ...(session.jevConsultations === undefined ? {} : { jevConsultations: session.jevConsultations }),
+    ...(session.jevHttpStatusByPurpose === undefined ? {} : { jevHttpStatusByPurpose: session.jevHttpStatusByPurpose }),
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,
