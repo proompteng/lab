@@ -650,14 +650,16 @@ export const makeCaptureLeaseStore = (
     ticket: BrokerObservationTicket,
     nextPollNotBeforeMs: number,
     protectionAllowance?: ProtectionReadAllowance,
-  ) =>
-    runBrokerObservationStore(
+    options?: { readonly preserveCutTimestamps?: boolean },
+  ) => {
+    const preserveCutTimestamps = options?.preserveCutTimestamps === true
+    return runBrokerObservationStore(
       sql`
     WITH failed AS (
     UPDATE broker_observations SET
       available = CASE WHEN generation = ${ticket.generation} THEN false ELSE available END,
-      poll_started_at = CASE WHEN generation = ${ticket.generation} THEN ${ticket.startedAt}::timestamptz ELSE poll_started_at END,
-      completed_at = CASE WHEN generation = ${ticket.generation} THEN NULL ELSE completed_at END,
+      poll_started_at = CASE WHEN generation = ${ticket.generation} AND NOT ${preserveCutTimestamps}::boolean THEN ${ticket.startedAt}::timestamptz ELSE poll_started_at END,
+      completed_at = CASE WHEN generation = ${ticket.generation} AND NOT ${preserveCutTimestamps}::boolean THEN NULL ELSE completed_at END,
       protection_read_expires_at = CASE WHEN protection_read_claim_id IS NULL
         THEN to_timestamp(${protectionAllowance?.expiresAtMs ?? null}::double precision / 1000.0)
         ELSE protection_read_expires_at END,
@@ -672,6 +674,7 @@ export const makeCaptureLeaseStore = (
     WHERE account_id = ${accountId} AND generation = ${ticket.generation}
   `.pipe(Effect.asVoid),
     )
+  }
 
   const readProjection = (intentId: string | null, mode: 'history' | 'state') =>
     runBrokerObservationStore(

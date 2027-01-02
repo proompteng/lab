@@ -82,6 +82,9 @@ import {
 import { Clock, Context, Data, Duration, Effect, Option, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '../execution/contracts'
+import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
+import { SubmissionDenialReason } from '../execution/submission-denial'
+import { createBoundedLruMap } from '../lru'
 import { isXenonSessionReentryGateProtocol } from './session-reentry-policy'
 import {
   BAYN_FEATURE_FLAG_CATALOG,
@@ -124,7 +127,7 @@ import {
 } from '../observe-composition/intraday-market-data'
 import { retainVerifiedExecutionMarketDataRows } from '../shadow-decision-contract/market-data-binding'
 import type { EntryQuoteFreshness } from '../risk'
-import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
+import { currentUtcInstant, parseUtcMillis, utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import {
   JevBatchPlanVersion,
@@ -222,6 +225,174 @@ export const ConsumedJevAbstentions = Context.Reference<ConsumedJevAbstentionTra
   '@proompteng/bayn/jev/ConsumedJevAbstentions',
   { defaultValue: () => undefined },
 )
+
+export const defaultShortEligibilityMetadataCacheTtlMs = 10 * 60_000
+export const defaultShortEligibilityMetadataCacheMaxEntries = 128
+export const shortEligibilityObservationReuseMaxAgeMs = 10_000
+
+export interface ShortEligibilityMetadataCacheOptions {
+  readonly ttlMs?: number
+  readonly maxEntries?: number
+}
+
+export interface ShortEligibilityMetadataCache {
+  readonly ttlMs: number
+  readonly record: (
+    accountId: string,
+    entries: Readonly<Record<string, EquityShortEligibility>> | undefined,
+    nowMs: number,
+  ) => void
+  readonly getMetadataEligible: (accountId: string, symbol: string, nowMs: number) => boolean
+  readonly getFreshObservation: (
+    accountId: string,
+    symbol: string,
+    nowMs: number,
+    maximumAgeMs?: number,
+  ) => EquityShortEligibility | undefined
+  readonly invalidateSymbol: (accountId: string, symbol: string) => void
+  readonly invalidateAccount: (accountId: string) => void
+  readonly clear: () => void
+}
+
+interface CachedShortEligibilityMetadata {
+  readonly eligibility: EquityShortEligibility
+  readonly cachedAtMs: number
+  readonly observedAtMs: number
+}
+
+export const makeShortEligibilityMetadataCache = (
+  options: ShortEligibilityMetadataCacheOptions = {},
+): ShortEligibilityMetadataCache => {
+  const ttlMs = options.ttlMs ?? defaultShortEligibilityMetadataCacheTtlMs
+  const maxEntries = options.maxEntries ?? defaultShortEligibilityMetadataCacheMaxEntries
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new RangeError(`ShortEligibilityMetadataCache requires a positive finite ttlMs, received ${String(ttlMs)}`)
+  }
+  const entries = createBoundedLruMap<string, CachedShortEligibilityMetadata>(maxEntries)
+  const keyOf = (accountId: string, symbol: string) => `${accountId}\0${symbol}`
+  const isFresh = (
+    entry: CachedShortEligibilityMetadata | undefined,
+    nowMs: number,
+  ): entry is CachedShortEligibilityMetadata =>
+    entry !== undefined &&
+    Number.isFinite(nowMs) &&
+    nowMs >= entry.cachedAtMs &&
+    nowMs - entry.cachedAtMs < ttlMs &&
+    nowMs >= entry.observedAtMs &&
+    nowMs - entry.observedAtMs < ttlMs
+  const invalidateSymbol = (accountId: string, symbol: string) => {
+    entries.delete(keyOf(accountId, symbol))
+  }
+  const invalidateAccount = (accountId: string) => {
+    const prefix = `${accountId}\0`
+    for (const key of entries.keys()) {
+      if (key.startsWith(prefix)) entries.delete(key)
+    }
+  }
+  return {
+    ttlMs,
+    record: (accountId, observed, nowMs) => {
+      if (observed === undefined || !Number.isFinite(nowMs)) return
+      for (const [symbol, entry] of Object.entries(observed)) {
+        if (entry.accountId !== accountId || entry.symbol !== symbol) continue
+        if (!entry.accountActive || entry.shortingEnabled !== true || entry.noShorting !== false) {
+          invalidateAccount(accountId)
+          return
+        }
+        if (
+          !entry.assetActive ||
+          !entry.tradable ||
+          entry.marginable !== true ||
+          entry.shortable !== true ||
+          entry.easyToBorrow !== true
+        ) {
+          invalidateSymbol(accountId, symbol)
+          continue
+        }
+        const accountMs = parseUtcMillis(entry.accountObservedAt)
+        const configMs = parseUtcMillis(entry.configurationObservedAt)
+        const assetMs = parseUtcMillis(entry.assetObservedAt)
+        if (accountMs === undefined || configMs === undefined || assetMs === undefined) {
+          invalidateSymbol(accountId, symbol)
+          continue
+        }
+        const observedAtMs = Math.min(accountMs, configMs, assetMs)
+        if (nowMs >= observedAtMs && nowMs - observedAtMs < ttlMs) {
+          entries.set(keyOf(accountId, symbol), { eligibility: entry, cachedAtMs: nowMs, observedAtMs })
+        }
+      }
+    },
+    getMetadataEligible: (accountId, symbol, nowMs) => {
+      const cacheKey = keyOf(accountId, symbol)
+      const entry = entries.get(cacheKey)
+      if (!isFresh(entry, nowMs)) {
+        if (entry !== undefined) entries.delete(cacheKey)
+        return false
+      }
+      return true
+    },
+    getFreshObservation: (accountId, symbol, nowMs, maximumAgeMs = shortEligibilityObservationReuseMaxAgeMs) => {
+      const cacheKey = keyOf(accountId, symbol)
+      const entry = entries.get(cacheKey)
+      if (!isFresh(entry, nowMs)) {
+        if (entry !== undefined) entries.delete(cacheKey)
+        return undefined
+      }
+      const effectiveAgeMs = Math.min(maximumAgeMs, ttlMs)
+      return equityShortIsEligible(
+        entry.eligibility,
+        accountId,
+        symbol,
+        utcInstantFromEpochMillis(nowMs),
+        effectiveAgeMs,
+      )
+        ? entry.eligibility
+        : undefined
+    },
+    invalidateSymbol,
+    invalidateAccount,
+    clear: () => {
+      entries.clear()
+    },
+  }
+}
+
+export const ShortEligibilityMetadataCache = Context.Reference<ShortEligibilityMetadataCache | undefined>(
+  '@proompteng/bayn/jev/ShortEligibilityMetadataCache',
+  { defaultValue: () => undefined },
+)
+
+const explicitShortRejectPattern =
+  /not shortable|cannot be sold short|hard[_ ]to[_ ]borrow|not easy[_ ]to[_ ]borrow|no[_ ]shorting|shorting is disabled|shorting_enabled|lost broker short eligibility|short position not allowed/i
+
+export const isExplicitShortReject = (cause: unknown): boolean => {
+  let current: unknown = cause
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === 'string') {
+      return explicitShortRejectPattern.test(current)
+    }
+    if (typeof current !== 'object') return false
+    const record = current as {
+      readonly _tag?: unknown
+      readonly denialReason?: unknown
+      readonly message?: unknown
+      readonly cause?: unknown
+    }
+    if (
+      record.denialReason === SubmissionDenialReason.InstrumentError ||
+      record.denialReason === SubmissionDenialReason.IncreasingSellUnsupported ||
+      record._tag === 'InstrumentError' ||
+      record._tag === 'IncreasingSellUnsupported'
+    ) {
+      return true
+    }
+    if (typeof record.message === 'string' && explicitShortRejectPattern.test(record.message)) {
+      return true
+    }
+    current = record.cause
+  }
+  return false
+}
 
 const outsideEquitySession = (cycle: Pick<AutonomousCycle, 'window'>, calendar: MarketHours) =>
   isContinuousMarket(calendar) || jevMarketForCycle(cycle).market !== MarketKind.Equity
@@ -587,6 +758,39 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
           ? yield* loadXenonHistory
           : undefined
     const observationInput = xenonHistory === undefined ? input : { ...input, xenonHistory }
+    const metadataCache = yield* ShortEligibilityMetadataCache
+    const loadSymbolsEligibility = (
+      loader: (
+        symbols: readonly string[],
+      ) => Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R>,
+      symbols: readonly string[],
+    ): Effect.Effect<Parameters<typeof makeOwnedJevObservation>[0]['equityShortEligibility'], E, R> =>
+      Effect.gen(function* () {
+        if (metadataCache === undefined) return yield* loader(symbols)
+        const eligibilityAccountId = input.portfolio.brokerState.account.accountId
+        const nowMs = yield* Clock.currentTimeMillis
+        const merged: Record<string, EquityShortEligibility> = {}
+        const missing: string[] = []
+        for (const symbol of symbols) {
+          const cached = metadataCache.getFreshObservation(eligibilityAccountId, symbol, nowMs)
+          if (cached !== undefined) {
+            merged[symbol] = cached
+          } else {
+            missing.push(symbol)
+          }
+        }
+        if (missing.length > 0) {
+          const fetched = yield* loader(missing)
+          metadataCache.record(eligibilityAccountId, fetched, yield* Clock.currentTimeMillis)
+          if (fetched !== undefined) {
+            for (const [symbol, entry] of Object.entries(fetched)) {
+              merged[symbol] = entry
+            }
+          }
+        }
+        if (Object.keys(merged).length === 0) return {}
+        return Object.fromEntries(Object.entries(merged).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      })
     // Resolve fresh broker eligibility before fixing the final observation snapshot timestamp so
     // `equityShortIsEligible` always sees a nonnegative age on live IEX entry cuts.
     // For Xenon entries with a symbol-scoped loader, inspect the local snapshot first and only read
@@ -777,7 +981,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
           equityShortEligibility = undefined
           snapshot = initialSnapshot
         } else {
-          equityShortEligibility = yield* loadEligibility(shortSymbols)
+          equityShortEligibility = yield* loadSymbolsEligibility(loadEligibility, shortSymbols)
           snapshot = yield* loadSnapshot
           if (isV60 && !concurrentCapacityReached && snapshot.manifest.rangeEndAt === rangeEndAt) {
             const catchUpObservation = { ...preflightObservation, snapshot }
@@ -791,7 +995,7 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
               addPlannedShortSymbols(replanned.success, snapshot, catchUpOptions)
               if (shortSymbolSet.size > previousShortSymbols.size) {
                 const deltaSymbols = [...shortSymbolSet].filter((symbol) => !previousShortSymbols.has(symbol)).sort()
-                const deltaEligibility = yield* loadEligibility(deltaSymbols)
+                const deltaEligibility = yield* loadSymbolsEligibility(loadEligibility, deltaSymbols)
                 if (deltaEligibility !== undefined) {
                   const merged = { ...equityShortEligibility, ...deltaEligibility }
                   equityShortEligibility = Object.fromEntries(
@@ -805,11 +1009,18 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
         }
       } else {
         const fallbackSymbols = [...(initialSnapshot.manifest.candidateSymbols ?? input.protocol.candidateSymbols)]
-        equityShortEligibility = yield* loadEligibility(fallbackSymbols)
+        equityShortEligibility = yield* loadSymbolsEligibility(loadEligibility, fallbackSymbols)
         snapshot = yield* loadSnapshot
       }
     } else {
       equityShortEligibility = loadEligibility === undefined ? input.equityShortEligibility : yield* loadEligibility
+      if (loadEligibility !== undefined && metadataCache !== undefined) {
+        metadataCache.record(
+          input.portfolio.brokerState.account.accountId,
+          equityShortEligibility,
+          yield* Clock.currentTimeMillis,
+        )
+      }
       snapshot =
         preloadedSnapshot === undefined || loadEligibility !== undefined ? yield* loadSnapshot : preloadedSnapshot
     }

@@ -244,6 +244,81 @@ class VerifiedBrokerFeedTest {
       }
     }
 
+  @Test
+  fun `decouples websocket frame reading from slow Restate publication while preserving FIFO order and onReady ordering`() =
+    runBlocking {
+      val firstPublishBlocked = CompletableDeferred<Unit>()
+      val releaseFirstPublish = CompletableDeferred<Unit>()
+      val serverSentAll = CompletableDeferred<Unit>()
+      val allPublished = CompletableDeferred<Unit>()
+      val publishedEvents = ConcurrentLinkedQueue<String>()
+      val readyOrder = AtomicInteger(-1)
+      val frame1 = frame.replace("order-one", "order-1")
+      val frame2 = frame.replace("order-one", "order-2")
+      val frame3 = frame.replace("order-one", "order-3")
+
+      withBrokerServer(
+        routes = {
+          get("/v2/account") {
+            call.respondText("""{"id":"$accountId"}""", ContentType.Application.Json)
+          }
+          webSocket("/stream") {
+            incoming.receive()
+            send(Frame.Text("""{"stream":"authorization","data":{"status":"authorized"}}"""))
+            incoming.receive()
+            send(Frame.Text("""{"stream":"listening","data":{"streams":["trade_updates"]}}"""))
+            send(Frame.Binary(true, frame1.toByteArray()))
+            send(Frame.Binary(true, frame2.toByteArray()))
+            send(Frame.Binary(true, frame3.toByteArray()))
+            serverSentAll.complete(Unit)
+            while (incoming.receiveCatching().isSuccess) Unit
+          }
+        },
+      ) { client, port ->
+        val feed =
+          VerifiedBrokerFeed(
+            connection(port),
+            client,
+            publish = { _, _, notification ->
+              val msg = Json.parseToJsonElement(notification.message).jsonObject
+              val tag = msg.getValue("_tag").jsonPrimitive.content
+              if (tag == "TradeUpdate") {
+                val rawFrame = msg.getValue("frameJson").jsonPrimitive.content
+                if (rawFrame.contains("order-1")) {
+                  firstPublishBlocked.complete(Unit)
+                  releaseFirstPublish.await()
+                }
+              }
+              publishedEvents +=
+                if (tag == "SessionReady") {
+                  "SessionReady"
+                } else {
+                  val rawFrame = msg.getValue("frameJson").jsonPrimitive.content
+                  Regex("order-\\d").find(rawFrame)?.value ?: tag
+                }
+              if (publishedEvents.size == 4) allPublished.complete(Unit)
+            },
+            now = { Instant.parse("2026-11-11T17:37:19Z") },
+            newSessionId = { "session-async" },
+            onReady = { readyOrder.set(publishedEvents.size) },
+          )
+        val job = launch { feed.collect() }
+        try {
+          withTimeout(5_000) {
+            firstPublishBlocked.await()
+            serverSentAll.await()
+            // onReady fired immediately after SessionReady publication, before TradeUpdate #1 finished.
+            assertEquals(1, readyOrder.get())
+            releaseFirstPublish.complete(Unit)
+            allPublished.await()
+          }
+          assertEquals(listOf("SessionReady", "order-1", "order-2", "order-3"), publishedEvents.toList())
+        } finally {
+          job.cancelAndJoin()
+        }
+      }
+    }
+
   // Ktor 2.3.12 CIO's WeakTimeoutQueue.process() can spin forever if server.stop() cancels
   // WeakTimeoutQueue while a connection's pipelineWriterLoop is still winding down, and calling
   // embeddedServer directly inside runBlocking attaches serverJob as a child of the test scope.

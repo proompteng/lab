@@ -41,7 +41,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: publish
-              image: registry.ide-newton.ts.net/lab/signal-publisher@sha256:169db7eaf07f106776d9cfbaa4f0b29808002145e1b15b3a3ae17ef72a5fcc70
+              image: registry.ide-newton.ts.net/lab/signal-publisher@sha256:5230abf6df98ddd57a8e1955df776053ad5d42072fd46245196a67f544586887
               imagePullPolicy: IfNotPresent
               args:
                 - daily
@@ -72,11 +72,11 @@ spec:
                       name: bayn-universe-v2
                       key: HISTORY_FEED
                 - name: SIGNAL_CODE_REVISION
-                  value: 3869c2b6e45210362b04fb98037dcbd025a8cd35
+                  value: 29f6db0f0c6ddd086ebeff6a5301a0eaea7f7588
                 - name: SIGNAL_IMAGE_REPOSITORY
                   value: registry.ide-newton.ts.net/lab/signal-publisher
                 - name: SIGNAL_IMAGE_DIGEST
-                  value: sha256:169db7eaf07f106776d9cfbaa4f0b29808002145e1b15b3a3ae17ef72a5fcc70
+                  value: sha256:5230abf6df98ddd57a8e1955df776053ad5d42072fd46245196a67f544586887
                 - name: SIGNAL_CLICKHOUSE_URL
                   value: http://torghut-clickhouse.torghut.svc.cluster.local:8123
                 - name: SIGNAL_CLICKHOUSE_USERNAME

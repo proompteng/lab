@@ -17,7 +17,13 @@ import type { IntradayMarketDataService } from '../../market-data/intraday/model
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
 import { isIntradayAlphaRuntime, strategyTradingProtocol } from '../../strategy'
-import { ConsumedJevAbstentions, makeConsumedJevAbstentionTracker } from '../../jev/runtime'
+import {
+  ConsumedJevAbstentions,
+  isExplicitShortReject,
+  makeConsumedJevAbstentionTracker,
+  makeShortEligibilityMetadataCache,
+  ShortEligibilityMetadataCache,
+} from '../../jev/runtime'
 import { withObservedStage } from '../../telemetry'
 import { currentUtcInstant } from '../../time'
 import {
@@ -63,6 +69,9 @@ import {
 import {
   computeExecutionAdvanceDeadline,
   earliestProtectionWakeAt,
+  makeMutationRecoveryBackoffTracker,
+  MutationRecoveryBackoffHints,
+  mutationRecoveryBackoffDelayMs,
   recoveryFirstCycleNextDelayMs,
   runRestateAdvanceWithinTimeout,
   type DecisionReadinessContinuationDelayFn,
@@ -130,6 +139,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
     const confirmedTerminalExpiredEntries = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
     const concurrentEntryDeferral = yield* Ref.make<ConcurrentEntryDeferral | undefined>(undefined)
     const consumedAbstentions = makeConsumedJevAbstentionTracker()
+    const shortEligibilityMetadataCache = makeShortEligibilityMetadataCache()
     const clearEntrySchedulingCaches = Ref.set(concurrentEntryDeferral, undefined).pipe(
       Effect.tap(() => Effect.sync(() => consumedAbstentions.clear())),
     )
@@ -209,6 +219,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
     }
     const observeCycleFailure = (failure: CycleRunnerError, activeBoundCloseAt?: string) => {
       const error = routeDecisionReconciliationFailure(failure)
+      if (isExplicitShortReject(error)) {
+        shortEligibilityMetadataCache.invalidateAccount(input.accountId)
+      }
       return clearEntrySchedulingCaches.pipe(
         Effect.andThen(
           capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
@@ -281,9 +294,19 @@ export const makeRecoveryFirstCycleDriverEffect = (
       result: RecoveryFirstCyclePassResult,
       timedWaits: readonly RecoveryFirstWaitingCycleResult[] = [],
       extraNextWakeAt?: string,
+      backoffDueAtMs?: number,
     ) =>
       Effect.gen(function* () {
         const observedAt = yield* currentUtcInstant
+        if (
+          !isPostMutationReconciliation(result) &&
+          result.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          (result.waitReason === 'intent-unsuccessful' ||
+            (result.readiness !== undefined && isExplicitShortReject(result.readiness.message)))
+        ) {
+          shortEligibilityMetadataCache.invalidateAccount(input.accountId)
+        }
         // Report raw waits once, outside the timed pass. A borrowed wake is not an observation of the lending cycle.
         for (const wait of timedWaits) yield* timedExitTracker.observePassResult(wait, observedAt)
         const observed = timedWaits.some(
@@ -325,10 +348,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
               ? protectionWakeAt
               : extraNextWakeAt
         const pendingDelayMs =
-          result.outcome === 'RECOVERED' &&
-          result.action === 'WAITING' &&
-          result.waitReason === 'BROKER_OBSERVATION_PENDING'
-            ? Math.min(mutationConsistencyDelayMs, nextDelayMs)
+          result.outcome === 'RECOVERED' && result.action === 'WAITING'
+            ? result.waitReason === 'BROKER_OBSERVATION_PENDING'
+              ? Math.min(mutationConsistencyDelayMs, nextDelayMs)
+              : result.waitReason === 'MUTATION_RECOVERY_BACKOFF' && backoffDueAtMs !== undefined
+                ? mutationRecoveryBackoffDelayMs({
+                    nowMs: Date.parse(observedAt),
+                    dueAtMs: backoffDueAtMs,
+                    observedAt: result.observedAt,
+                    recoveryDelayMs: nextDelayMs,
+                  })
+                : undefined
             : undefined
         return {
           result,
@@ -414,6 +444,7 @@ export const makeRecoveryFirstCycleDriverEffect = (
           buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }
         const timedWaits: RecoveryFirstWaitingCycleResult[] = []
+        const backoffHints = makeMutationRecoveryBackoffTracker()
         const result = yield* runMutationPassWithinTimeout(
           runRecoveryFirstCyclePass(
             input,
@@ -428,15 +459,17 @@ export const makeRecoveryFirstCycleDriverEffect = (
               read: Ref.get(concurrentEntryDeferral),
               write: (next) => Ref.set(concurrentEntryDeferral, next),
             },
-          ),
+          ).pipe(Effect.provideService(MutationRecoveryBackoffHints, backoffHints)),
           cyclePassTimeoutMs,
         )
-        return { result, timedWaits }
+        return { result, timedWaits, backoffDueAtMs: backoffHints.readDueAtMs() }
       }).pipe(
         Effect.provideService(ConsumedJevAbstentions, consumedAbstentions),
+        Effect.provideService(ShortEligibilityMetadataCache, shortEligibilityMetadataCache),
         Effect.matchEffect({
           onFailure: (failure) => observeCycleFailure(failure, activeBoundCloseAt),
-          onSuccess: ({ result, timedWaits }) => completeCycleAdvance(result, timedWaits),
+          onSuccess: ({ result, timedWaits, backoffDueAtMs }) =>
+            completeCycleAdvance(result, timedWaits, undefined, backoffDueAtMs),
         }),
       )
     const reconciliationPreflight = (requirePreflight: boolean) =>
@@ -537,7 +570,11 @@ export const makeRecoveryFirstCycleDriverEffect = (
             observedAt: yield* currentUtcInstant,
             result,
           })
-          return { observation, result, nextDelayMs: Math.min(nextDelayMs, confirmation.success.delayMs) }
+          return {
+            observation,
+            result,
+            nextDelayMs: Math.max(1, Math.min(nextDelayMs, mutationConsistencyDelayMs, confirmation.success.delayMs)),
+          }
         }
         yield* Ref.set(cancellationContinuation, undefined)
         // Confirmation never replaces fresh, post-recovery reconciliation or grants submission authority.

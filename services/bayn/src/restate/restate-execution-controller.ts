@@ -1377,7 +1377,7 @@ export const makeBaynExecutionController = (
                   rejectedSnapshotHash: state.lastBrokerSnapshotHash,
                 },
                 inputSerde: brokerObservationJsonSerde,
-                idempotencyKey: `broker-rejected:${config.sourceRevision}:${state.lastBrokerSnapshotHash}`,
+                idempotencyKey: `broker-rejected:${config.sourceRevision}:${state.lastBrokerSnapshotHash}:${tick.epoch}:${tick.sequence}:${attempt}${tick.retryWindowHash === undefined ? '' : `:${tick.retryWindowHash}`}`,
               })
             }
 
@@ -1585,7 +1585,15 @@ export const makeBaynExecutionController = (
             observationSummary?.result === 'SUCCESS' &&
             (observationSummary.waitReason === 'POST_MUTATION_RECONCILIATION' ||
               observationSummary.waitReason === 'PROTECTION_EXIT_COMMITTED')
-          )
+          ) {
+            const completedAtMs = Date.parse(result.completedAt)
+            const nextDueAtMs = completed.nextDueAt === undefined ? undefined : Date.parse(completed.nextDueAt)
+            const consistencyNotBeforeMs =
+              nextDueAtMs !== undefined && Number.isSafeInteger(nextDueAtMs)
+                ? Number.isSafeInteger(completedAtMs)
+                  ? Math.min(nextDueAtMs, completedAtMs + mutationConsistencyDelayMs)
+                  : nextDueAtMs
+                : undefined
             ctx.genericSend({
               service: executionServiceName('observations', config.servicePrefix),
               method: 'refresh',
@@ -1600,10 +1608,12 @@ export const makeBaynExecutionController = (
                   : completed.lastBrokerSnapshotHash === undefined
                     ? {}
                     : { supersededSnapshotHash: completed.lastBrokerSnapshotHash }),
+                ...(consistencyNotBeforeMs === undefined ? {} : { consistencyNotBeforeMs }),
               },
               inputSerde: brokerObservationJsonSerde,
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
             })
+          }
 
           const rejectedObservation =
             (result.outcome._tag === ExecutionControllerOutcome.Blocked &&
@@ -1625,7 +1635,7 @@ export const makeBaynExecutionController = (
                 rejectedSnapshotHash: completed.lastBrokerSnapshotHash,
               },
               inputSerde: brokerObservationJsonSerde,
-              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}`,
+              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}:${completed.epoch}:${tick.sequence}`,
             })
 
           // Transport timing must use a live clock: a journaled sample can precede a crash before the send is recorded.

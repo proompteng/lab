@@ -30,7 +30,7 @@ import type { LoadedRuntimeConfig } from '../config/model'
 import { WriterFencedCycleStoreLive } from '../cycle/store/postgres'
 import { ExecutionControllerStatusStoreLive } from '../db/execution-controller-status-postgres'
 import { ExecutionCycleClosureStoreLive as ExecutionCycleClosureStorePostgresLive } from '../db/execution-cycle-closure-postgres'
-import { PostgresClientLive } from '../db/postgres-client'
+import { SharedExecutionReadOnlyPostgresLive, SharedExecutionReadWritePostgresLive } from '../db/postgres-client'
 import { PostgresMigrationsLive } from '../db/postgres-migrations'
 import { ExecutionStoreLive } from '../db/execution-store'
 import { PersistedCapitalGrantStoreLive } from '../db/persisted-capital-grant'
@@ -171,7 +171,7 @@ export const WorkerMarketProjectionLive = (
 
 const WorkerMarketDataLive = (
   plan: ApplicationIdentity,
-  postgres: ReturnType<typeof PostgresLive>,
+  postgres: ReturnType<typeof SharedExecutionReadOnlyPostgresLive>,
   prewarmedProjection?: Layer.Layer<KafkaMarketProjection>,
 ) => {
   if (plan.config.kafka === undefined)
@@ -190,7 +190,7 @@ const WorkerMarketDataLive = (
 }
 
 const PostgresLive = (config: PostgresResourceConfig) => {
-  const client = PostgresClientLive(config)
+  const client = SharedExecutionReadWritePostgresLive(config)
   const migrations = PostgresMigrationsLive(config)
   return Layer.merge(client, migrations)
 }
@@ -201,7 +201,7 @@ export const AutonomousWorkerApplicationResourcesLive = (
   featureFlags?: Layer.Layer<BaynFeatureFlagsService>,
 ) =>
   Layer.merge(
-    WorkerMarketDataLive(plan, PostgresLive(plan.config), prewarmedProjection),
+    WorkerMarketDataLive(plan, SharedExecutionReadOnlyPostgresLive(plan.config), prewarmedProjection),
     featureFlags ?? BaynFeatureFlagsLive(plan.config.featureFlags),
   ).pipe(Layer.provideMerge(ApplicationPlatformLive))
 
@@ -239,7 +239,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
             ),
           ),
         ),
-  ).pipe(Layer.provideMerge(PostgresClientLive(plan.config)), Layer.provide(ApplicationPlatformLive))
+  ).pipe(Layer.provideMerge(SharedExecutionReadWritePostgresLive(plan.config)), Layer.provide(ApplicationPlatformLive))
 
 export type JevRuntimeServices = Layer.Success<ReturnType<typeof JevRuntimeResourcesLive>>
 

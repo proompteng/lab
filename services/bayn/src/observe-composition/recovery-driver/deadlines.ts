@@ -1,4 +1,4 @@
-import { Duration, Effect, Semaphore } from 'effect'
+import { Context, Duration, Effect, Semaphore } from 'effect'
 
 import { mutationConsistencyDelayMs } from '../../broker/alpaca/model'
 import { unusedEntryExpiresAt } from '../../cycle/entry-admission'
@@ -13,6 +13,55 @@ import { ActiveExecutionStages, type ActiveExecutionStage, withObservedStage } f
 import { utcInstantFromEpochMillis } from '../../time'
 import { mutationCyclePassTimeoutError } from '../decision-builder'
 import type { RecoveryFirstCycleAdvance, RecoveryFirstWaitingCycleResult } from '../model'
+
+export interface MutationRecoveryBackoffTracker {
+  readonly recordDueAtMs: (dueAtMs: number) => void
+  readonly readDueAtMs: () => number | undefined
+}
+
+export const makeMutationRecoveryBackoffTracker = (): MutationRecoveryBackoffTracker => {
+  let earliestDueAtMs: number | undefined
+  return {
+    recordDueAtMs: (dueAtMs) => {
+      if (!Number.isSafeInteger(dueAtMs)) return
+      if (earliestDueAtMs === undefined || dueAtMs < earliestDueAtMs) {
+        earliestDueAtMs = dueAtMs
+      }
+    },
+    readDueAtMs: () => earliestDueAtMs,
+  }
+}
+
+export const MutationRecoveryBackoffHints = Context.Reference<MutationRecoveryBackoffTracker | undefined>(
+  '@proompteng/bayn/observe-composition/MutationRecoveryBackoffHints',
+  { defaultValue: () => undefined },
+)
+
+export const minimumMutationRecoveryBackoffDelayMs = 50
+
+export const mutationRecoveryBackoffDelayMs = (input: {
+  readonly nowMs: number
+  readonly dueAtMs?: number
+  readonly observedAt?: string
+  readonly explicitDelayMs?: number
+  readonly recoveryDelayMs: number
+}): number => {
+  const upperBoundMs = Math.min(mutationConsistencyDelayMs, input.recoveryDelayMs)
+  if (input.explicitDelayMs !== undefined && Number.isFinite(input.explicitDelayMs)) {
+    return Math.max(1, Math.min(upperBoundMs, Math.ceil(input.explicitDelayMs)))
+  }
+  if (input.dueAtMs !== undefined && Number.isSafeInteger(input.dueAtMs) && Number.isSafeInteger(input.nowMs)) {
+    return Math.min(upperBoundMs, Math.max(minimumMutationRecoveryBackoffDelayMs, input.dueAtMs - input.nowMs))
+  }
+  const observedMs = input.observedAt === undefined ? Number.NaN : Date.parse(input.observedAt)
+  if (Number.isSafeInteger(observedMs) && Number.isSafeInteger(input.nowMs) && input.nowMs >= observedMs) {
+    return Math.min(
+      upperBoundMs,
+      Math.max(minimumMutationRecoveryBackoffDelayMs, observedMs + mutationConsistencyDelayMs - input.nowMs),
+    )
+  }
+  return upperBoundMs
+}
 
 export const runRestateAdvanceWithinTimeout = <A, E, R>(
   operationPermit: Semaphore.Semaphore,
@@ -339,8 +388,17 @@ export const computeExecutionAdvanceDeadline = (
             else after(1, ExecutionDeadlineReason.Close)
           }
         }
+        if (reason === 'MUTATION_RECOVERY_BACKOFF')
+          after(
+            mutationRecoveryBackoffDelayMs({
+              nowMs: now,
+              observedAt: result.observedAt,
+              ...(advanced.nextDelayMs === undefined ? {} : { explicitDelayMs: advanced.nextDelayMs }),
+              recoveryDelayMs: policy.recoveryDelayMs,
+            }),
+            ExecutionDeadlineReason.UnknownMutation,
+          )
         if (
-          reason === 'MUTATION_RECOVERY_BACKOFF' ||
           reason === 'MUTATION_EVIDENCE_PENDING' ||
           reason === 'COMPLETION_EVIDENCE_PENDING' ||
           reason === 'unknown-mutation' ||

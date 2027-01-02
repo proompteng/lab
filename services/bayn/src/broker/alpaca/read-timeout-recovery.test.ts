@@ -83,7 +83,7 @@ test('cancels a stuck header attempt and retries the read before the observation
       expect(result.evidence).toMatchObject({ status: 200, requestId: 'successful-retry' })
       expect(result.evidence.contentHash).toMatch(/^[a-f0-9]{64}$/)
       expect(canceled).toBe(1)
-      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_200)
+      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 600)
     }),
     HttpClient.make(() => Effect.die('test must provide its own client')),
   )
@@ -325,7 +325,7 @@ test('a slow nested history retry can finish inside the original three-attempt h
       const result = yield* Fiber.join(pending)
       expect(result.evidence.requestId).toBe('slow-page')
       expect(result.value.map((order) => order.brokerOrderId)).toEqual([orderResponse.id])
-      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_800)
+      expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 900)
     }),
     client,
   )
@@ -483,7 +483,7 @@ describe('market-calendar single-stall header recovery', () => {
       [resp({ afterMs: 200 })],
       [200],
       { withBudget: true },
-      { calls: 1, canceled: 0, offsetMs: 200, requestId: 'cal-1', nextPollMs: 600 },
+      { calls: 1, canceled: 0, offsetMs: 200, requestId: 'cal-1', nextPollMs: 300 },
     ],
     [
       'healthy 2499ms boundary completes without splitting',
@@ -509,7 +509,7 @@ describe('market-calendar single-stall header recovery', () => {
         canceled: 1,
         offsetMs: 2_707,
         requestId: 'cal-2',
-        nextPollMs: 1_200,
+        nextPollMs: 600,
         events: ['start:1', 'finalized:1', 'start:2'],
       },
     ],

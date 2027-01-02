@@ -27,7 +27,7 @@ spec:
       cpu: 100m
       memory: 1Gi
     limits:
-      memory: 1Gi
+      memory: 1536Mi
   storage:
     storageClassName: ssd
     capacity: 10Gi
@@ -40,7 +40,7 @@ spec:
     certIssuer: bayn-valkey-ca
     certIssuerType: Issuer
   customConfigs:
-    maxmemory: 512mb
+    maxmemory: 1024mb
     maxmemory-policy: noeviction
     appendonly: "no"
     save: '""'

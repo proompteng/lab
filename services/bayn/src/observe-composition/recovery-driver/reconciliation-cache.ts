@@ -1,4 +1,4 @@
-import { Clock, Effect, Exit, Ref } from 'effect'
+import { Clock, Effect, Exit, Option, Ref } from 'effect'
 import { getNextSnapshot, initialTransition, type SnapshotFrom } from 'xstate'
 
 import type { AutonomousCycleStartupInput } from '../../app'
@@ -148,8 +148,46 @@ export const reconciliationForPreparation = <R>(
           : send({ type: 'REFRESH_FAILED' }),
       ),
     )
+    const refreshIfChanged = Effect.gen(function* () {
+      const current = yield* Ref.get(state)
+      const cached =
+        current.matches('PreflightFresh') || current.matches('ConfirmedFresh') ? current.context.cached : undefined
+      if (cached !== undefined) {
+        const maybeBroker = yield* Effect.serviceOption(BrokerRead)
+        const isReconciliationCurrent = Option.isSome(maybeBroker)
+          ? maybeBroker.value.projection?.isReconciliationCurrent
+          : undefined
+        const cut = reconciliationObservationCut(cached)
+        if (cut !== undefined && isReconciliationCurrent !== undefined) {
+          const now = yield* Clock.currentTimeMillis
+          const version = unchangedCutReconciliationVersion(cached, now, maximumAgeMs)
+          if (version !== undefined) {
+            const currentCut = yield* isReconciliationCurrent(cut, version).pipe(
+              Effect.tapError(() => send({ type: 'REFRESH_FAILED' })),
+            )
+            if (
+              currentCut &&
+              unchangedCutReconciliationVersion(cached, yield* Clock.currentTimeMillis, maximumAgeMs) !== undefined
+            ) {
+              const authority = yield* readAuthority
+              if (
+                cached.riskContext.authority !== null &&
+                cached.riskContext.authority.generationHash === authority.generationHash &&
+                cached.riskContext.authority.version === authority.version
+              ) {
+                if (current.matches('PreflightFresh')) {
+                  yield* send({ type: 'CONSUME_PREFLIGHT', authority })
+                }
+                return cached
+              }
+            }
+          }
+        }
+      }
+      return yield* refreshAndRemember
+    })
     return {
-      refresh: refreshAndRemember,
+      refresh: refreshIfChanged,
       read: Effect.gen(function* () {
         const currentBefore = yield* Ref.get(state)
         if (!currentBefore.matches('PreflightFresh') && !currentBefore.matches('ConfirmedFresh')) {

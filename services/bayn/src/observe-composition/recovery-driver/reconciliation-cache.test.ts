@@ -3,6 +3,9 @@ import { Effect, Exit, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerReadError, BrokerReadErrorKind } from '../../broker/alpaca/failures'
+import { BrokerRead } from '../../broker/alpaca/model'
+import { Authority } from '../../execution/contracts'
+import { runReconciliation } from '../../reconciliation/broker-reconciler-program'
 import { CycleDecisionBuildError, CycleRunnerError } from '../../cycle/runner/model'
 import { operationalError, retryableOperationalError } from '../../errors'
 import { OrderSide, OrderStatus, OrderType, ReconciliationStatus, TimeInForce } from '../../execution/contracts'
@@ -33,6 +36,9 @@ import {
   accountId,
   evaluatedAt,
   heldPosition,
+  makeExactReconciliationServices,
+  reconciledAt,
+  reconciliationProjectionFixture,
   reconciliationResultAt,
 } from '../observe-composition-harness.test-support'
 import {
@@ -574,5 +580,117 @@ describe('routeDecisionReconciliationFailure classification', () => {
       }),
     })
     expect(routeDecisionReconciliationFailure(transportError)).toBe(transportError)
+  })
+})
+
+describe('reconciliationForPreparation steady-cut refresh deduplication', () => {
+  test('reuses exact preflight reconciliation on same-pass refresh when broker cut and authority are unchanged, and refreshes when either advances', async () => {
+    const nowMs = Date.parse(reconciledAt)
+    const services = makeExactReconciliationServices(Authority.Execution)
+    let cutCurrent = true
+    let currencyChecks = 0
+    const projectedBroker = reconciliationProjectionFixture(
+      services.brokerRead,
+      Effect.sync(() => {
+        currencyChecks += 1
+        return cutCurrent
+      }),
+    )
+    const persistence = {
+      events: services.executionStore,
+      accounting: services.executionStore,
+      valuation: services.executionStore,
+      reconciliation: services.executionStore,
+      authorityRestriction: services.executionStore,
+    }
+    const preflight = await Effect.runPromise(
+      runReconciliation({
+        read: projectedBroker,
+        store: persistence,
+        fence: services.writerFence,
+        now: Effect.succeed(reconciledAt),
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    const authority = preflight.riskContext.authority
+    if (authority === null) throw new Error('Expected authority in reconciliation fixture')
+
+    const refreshed = { ...reconciliationResultAt(new Date(nowMs + 1_000).toISOString()) }
+    let authorityVersion = authority.version
+    let refreshCalls = 0
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const cache = yield* reconciliationForPreparation(
+          preflight,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.sync(() => ({ ...authority, version: authorityVersion })),
+          30_000,
+        )
+
+        // Same cut + same authority: refresh reuses preflight without running a second reconciliation pass.
+        expect(yield* cache.refresh).toBe(preflight)
+        expect(refreshCalls).toBe(0)
+        expect(currencyChecks).toBe(1)
+
+        // Authority version advances: refresh must not reuse preflight.
+        authorityVersion += 1
+        expect(yield* cache.refresh).toBe(refreshed)
+        expect(refreshCalls).toBe(1)
+
+        // Reset cache with a new preflight cut and test broker cut advancing (isReconciliationCurrent = false).
+        authorityVersion = authority.version
+        cutCurrent = false
+        const secondCache = yield* reconciliationForPreparation(
+          preflight,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.succeed(authority),
+          30_000,
+        )
+        expect(yield* secondCache.refresh).toBe(refreshed)
+        expect(refreshCalls).toBe(2)
+
+        // Non-exact preflight (unknownMutationCount > 0) must never skip refresh even when cutCurrent is true.
+        cutCurrent = true
+        const unknownPreflight = yield* runReconciliation({
+          read: projectedBroker,
+          store: {
+            ...persistence,
+            reconciliation: {
+              ...services.executionStore,
+              reconcile: (aid, snapshot) =>
+                services.executionStore.reconcile(aid, snapshot).pipe(
+                  Effect.map((written) => ({
+                    ...written,
+                    persisted: {
+                      ...written.persisted,
+                      riskContext: { ...written.persisted.riskContext, unknownMutationCount: 1 },
+                    },
+                  })),
+                ),
+            },
+          },
+          fence: services.writerFence,
+          now: Effect.succeed(reconciledAt),
+        })
+        const thirdCache = yield* reconciliationForPreparation(
+          unknownPreflight,
+          Effect.sync(() => {
+            refreshCalls += 1
+            return refreshed
+          }),
+          Effect.succeed(authority),
+          30_000,
+        )
+        expect(yield* thirdCache.refresh).toBe(refreshed)
+        expect(refreshCalls).toBe(3)
+      }).pipe(Effect.provideService(BrokerRead, projectedBroker), Effect.provide(TestClock.layer())),
+    )
   })
 })

@@ -9,7 +9,11 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -301,4 +305,44 @@ class RestateBrokerPublisherTest {
       brokerDeliveryIdentity(sourceRevision, "0".repeat(64), "session-1", "ingest", eventId).deliveryId,
     )
   }
+
+  @Test
+  fun `ordered broker queue preserves FIFO order, enforces bounded backpressure, and coalesces back-to-back heartbeats`() =
+    runBlocking {
+      val queue =
+        OrderedBrokerQueue<String>(
+          capacity = 2,
+          coalesce = { tail, incoming ->
+            if (tail.startsWith("hb:") && incoming.startsWith("hb:")) incoming else null
+          },
+        )
+      queue.enqueue("event:1")
+      queue.enqueue("hb:1")
+      // Queue is at capacity (2), yet a back-to-back heartbeat coalesces in place without blocking.
+      queue.enqueue("hb:2")
+      queue.enqueue("hb:3")
+      assertEquals(2L, queue.coalescedCount)
+
+      // Enqueueing a distinct event while at capacity suspends until the consumer drains a slot.
+      val thirdEnqueued = CompletableDeferred<Unit>()
+      val producer =
+        launch {
+          queue.enqueue("event:2")
+          thirdEnqueued.complete(Unit)
+          queue.enqueue("hb:4")
+          queue.close()
+        }
+      yield()
+      assertEquals(false, thirdEnqueued.isCompleted)
+
+      val drained = mutableListOf<String>()
+      withTimeout(5_000) {
+        while (true) {
+          val next = queue.receiveOrNull() ?: break
+          drained += next
+        }
+        producer.join()
+      }
+      assertEquals(listOf("event:1", "hb:3", "event:2", "hb:4"), drained)
+    }
 }
