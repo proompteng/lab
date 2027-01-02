@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { Clock, Context, Effect, Layer, Option, Result, Schema, Semaphore } from 'effect'
 
-import { BrokerRead, type BrokerReadShape } from '../../broker/alpaca/model'
+import { BrokerRead, type BrokerReadShape, type MarketCalendarSession } from '../../broker/alpaca/model'
 import { compareCodePoint } from '../../compare'
 import { OperationalError, operationalError, retryableOperationalError } from '../../errors'
 import { freezeEvidence } from '../../immutable-evidence'
@@ -15,7 +15,7 @@ import {
   type XenonHistory,
 } from '../../jev/xenon-history'
 import { marketHoursAreCanonical, regularEquitySessions } from '../../market-hours'
-import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, strictParseOptions } from '../../schemas'
+import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
 import { utcInstantFromEpochMillis } from '../../time'
 import { ValkeyCache } from '../../valkey-cache'
@@ -45,22 +45,63 @@ const xenonHistorySymbolsHash = createHash('sha256')
   )
   .digest('hex')
 
-export const xenonHistoryCacheKey = (
-  sessionDate: string,
-  priorSessions: readonly { readonly date: string }[],
-): string => {
+export const xenonHistoryCacheKey = (sessionDate: string, priorSessions: readonly MarketCalendarSession[]): string => {
   const firstPriorDate = priorSessions[0]?.date ?? ''
   const lastPriorDate = priorSessions.at(-1)?.date ?? ''
-  return `bayn:xenon-history:${xenonHistoryValkeySchemaVersion}:${sessionDate}:${firstPriorDate}:${lastPriorDate}:${xenonHistorySymbolsHash}`
+  const identityHash = createHash('sha256')
+    .update(
+      JSON.stringify({
+        symbolsHash: xenonHistorySymbolsHash,
+        priorSessions: priorSessions.map(({ date, openAt, closeAt }) => ({ date, openAt, closeAt })),
+      }),
+    )
+    .digest('hex')
+  return `bayn:xenon-history:${xenonHistoryValkeySchemaVersion}:${sessionDate}:${firstPriorDate}:${lastPriorDate}:${identityHash}`
 }
+
+const PriorSessionBoundarySchema = Schema.Struct({
+  date: IsoDateSchema,
+  openAt: UtcInstantSchema,
+  closeAt: UtcInstantSchema,
+})
 
 const XenonHistoryCacheEnvelopeSchema = Schema.Struct({
   schemaVersion: Schema.Literal(xenonHistoryValkeyEnvelopeSchemaVersion),
   sessionDate: IsoDateSchema,
-  priorSessionDates: Schema.Array(IsoDateSchema).check(Schema.isBetweenLength(lookback, lookback)),
+  priorSessions: Schema.Array(PriorSessionBoundarySchema).check(Schema.isBetweenLength(lookback, lookback)),
   symbolsHash: Schema.Literal(xenonHistorySymbolsHash),
   history: XenonHistorySchema,
 })
+
+const isValidCachedXenonHistory = (history: XenonHistory, sessions: readonly MarketCalendarSession[]): boolean => {
+  if (history.length !== sessions.length) return false
+  const expectedSymbolCount = market.candidateSymbols.length
+  const latestIndex = sessions.length - 1
+  for (let index = 0; index < sessions.length; index++) {
+    const day = history[index]
+    const session = sessions[index]
+    if (day === undefined || session === undefined || day.sessionDate !== session.date) return false
+    if (Object.keys(day.symbols).length !== expectedSymbolCount) return false
+    const isLatestSession = index === latestIndex
+    let latestClosingBarSymbols = 0
+    for (const symbol of market.candidateSymbols) {
+      if (!Object.hasOwn(day.symbols, symbol)) return false
+      const entry = day.symbols[symbol]
+      if (entry === undefined || entry.volume <= 0) return false
+      if (!isLatestSession) {
+        if (entry.open !== undefined || entry.closingBars !== undefined) return false
+        continue
+      }
+      if (entry.closingBars !== undefined) {
+        const finalBar = entry.closingBars.at(-1)
+        if (finalBar === undefined || finalBar[0] !== 1 || finalBar[4] !== entry.close) return false
+        latestClosingBarSymbols += 1
+      }
+    }
+    if (isLatestSession && latestClosingBarSymbols < minimumSessionBoundarySymbols) return false
+  }
+  return true
+}
 const rowSchema = Schema.Struct({
   session_date: IsoDateSchema,
   symbol: SymbolSchema,
@@ -187,15 +228,18 @@ export const makeXenonHistorySource = (
         return Option.none()
       }
       const envelope = decoded.success
-      const expectedDatesMatch =
+      const expectedSessionsMatch =
         envelope.sessionDate === date &&
-        envelope.priorSessionDates.length === sessions.length &&
-        envelope.priorSessionDates.every((priorDate, index) => priorDate === sessions[index]?.date) &&
-        envelope.history.length === sessions.length &&
-        envelope.history.every((day, index) => day.sessionDate === sessions[index]?.date)
-      if (!expectedDatesMatch) {
+        envelope.priorSessions.length === sessions.length &&
+        envelope.priorSessions.every(
+          (prior, index) =>
+            prior.date === sessions[index]?.date &&
+            prior.openAt === sessions[index]?.openAt &&
+            prior.closeAt === sessions[index]?.closeAt,
+        )
+      if (!expectedSessionsMatch || !isValidCachedXenonHistory(envelope.history, sessions)) {
         yield* Effect.logWarning(
-          'Xenon history Valkey payload did not match prior session boundaries; falling back to ClickHouse',
+          'Xenon history Valkey payload failed cached history invariants; falling back to ClickHouse',
         ).pipe(
           Effect.annotateLogs({
             service: 'bayn',
@@ -219,7 +263,11 @@ export const makeXenonHistorySource = (
     const payload = JSON.stringify({
       schemaVersion: xenonHistoryValkeyEnvelopeSchemaVersion,
       sessionDate: date,
-      priorSessionDates: sessions.map((session) => session.date),
+      priorSessions: sessions.map(({ date: priorDate, openAt, closeAt }) => ({
+        date: priorDate,
+        openAt,
+        closeAt,
+      })),
       symbolsHash: xenonHistorySymbolsHash,
       history,
     })

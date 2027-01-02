@@ -8,6 +8,7 @@ import {
   decodeMarketCalendar,
   decodeMarketCalendarQuery,
   type BrokerReadShape,
+  type MarketCalendarSession,
 } from '../../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../../broker/alpaca/normalizers'
 import { canonicalHashV1Result } from '../../hash'
@@ -37,6 +38,19 @@ const dates = [
   '2026-12-08',
   '2026-12-09',
 ]
+const priorSessionWindows = (
+  days = dates.slice(-10),
+  overrides?: Record<string, { readonly openAt?: string; readonly closeAt?: string }>,
+): readonly MarketCalendarSession[] =>
+  days.map((date) => {
+    const override = overrides?.[date]
+    return {
+      date,
+      openAt: override?.openAt ?? `${date}T14:30:00.000Z`,
+      closeAt: override?.closeAt ?? `${date}T${date === '2026-11-27' ? '18:00:00.000Z' : '21:00:00.000Z'}`,
+    }
+  })
+
 const calendar =
   (days = dates): BrokerReadShape['marketCalendar'] =>
   (query) => {
@@ -634,10 +648,7 @@ test('Xenon shares completed prior-session history across replicas via Valkey wi
   const fromBaseline = await Effect.runPromise(baseline.source.load('2026-12-10', calendar()))
   expect(replicaA.reads()).toBe(1)
   expect(recordedPuts).toHaveLength(1)
-  const expectedKey = xenonHistoryCacheKey(
-    '2026-12-10',
-    dates.slice(-10).map((date) => ({ date })),
-  )
+  const expectedKey = xenonHistoryCacheKey('2026-12-10', priorSessionWindows())
   expect(recordedPuts[0]?.key).toBe(expectedKey)
   expect(recordedPuts[0]?.ttlMs).toBe(xenonHistoryValkeyTtlMs)
   expect(fromA).toEqual(fromBaseline)
@@ -708,10 +719,7 @@ test('Xenon fails open to ClickHouse on Valkey read error, corrupt payload, mism
 
   // 2. Corrupt JSON in Valkey fails open to ClickHouse and repairs the key.
   const shared = valkeyFixture()
-  const key = xenonHistoryCacheKey(
-    '2026-12-10',
-    dates.slice(-10).map((date) => ({ date })),
-  )
+  const key = xenonHistoryCacheKey('2026-12-10', priorSessionWindows())
   await Effect.runPromise(shared.cache.put({ key, value: '{not-valid-json', ttlMs: 60_000 }))
   const corrupt = fixture({ valkeyCache: shared.cache })
   const repaired = await Effect.runPromise(corrupt.source.load('2026-12-10', calendar()))
@@ -725,7 +733,7 @@ test('Xenon fails open to ClickHouse on Valkey read error, corrupt payload, mism
       value: JSON.stringify({
         schemaVersion: 'bayn.xenon-history-cache.v1',
         sessionDate: '2026-12-11',
-        priorSessionDates: dates.slice(-10),
+        priorSessions: priorSessionWindows(),
         symbolsHash: 'wrong-hash',
         history: repaired,
       }),
@@ -768,9 +776,199 @@ test('ClickhouseXenonHistoryLive automatically consumes ValkeyCache when layered
   )
   expect(reader.reads()).toBe(0)
   expect(actual).toEqual(expected)
-  const key = xenonHistoryCacheKey(
-    '2026-12-10',
-    dates.slice(-10).map((date) => ({ date })),
-  )
+  const key = xenonHistoryCacheKey('2026-12-10', priorSessionWindows())
   expect(Option.isSome(await Effect.runPromise(shared.cache.get(key)))).toBe(true)
+})
+
+test('Xenon repairs mutated cached Valkey envelopes from ClickHouse and subsequent healthy replicas reuse', async () => {
+  const shared = valkeyFixture()
+  const writer = fixture({ valkeyCache: shared.cache })
+  const expected = await Effect.runPromise(writer.source.load('2026-12-10', calendar()))
+  expect(writer.reads()).toBe(1)
+  const expectedHash = Result.getOrThrow(canonicalHashV1Result(expected))
+  const key = xenonHistoryCacheKey('2026-12-10', priorSessionWindows())
+  const rawOption = await Effect.runPromise(shared.cache.get(key))
+  expect(Option.isSome(rawOption)).toBe(true)
+  const raw = Option.getOrThrow(rawOption)
+
+  type CachedEnvelope = {
+    history: Array<{
+      sessionDate: string
+      symbols: Record<string, { open?: number; close: number; rangeBps: number; volume: number; closingBars?: unknown }>
+    }>
+    priorSessions: Array<{ date: string; openAt: string; closeAt: string }>
+  }
+
+  const mutations: Array<{ readonly name: string; readonly mutate: (envelope: CachedEnvelope) => void }> = [
+    {
+      name: 'delete NVDA',
+      mutate: (envelope) => {
+        delete envelope.history.at(-1)!.symbols['NVDA']
+      },
+    },
+    {
+      name: 'add extra symbol XYZ',
+      mutate: (envelope) => {
+        const latestSymbols = envelope.history.at(-1)!.symbols
+        latestSymbols['XYZ'] = { ...latestSymbols['NVDA']! }
+      },
+    },
+    {
+      name: 'add 100 to NVDA.close with closingBars unchanged',
+      mutate: (envelope) => {
+        envelope.history.at(-1)!.symbols['NVDA']!.close += 100
+      },
+    },
+    {
+      name: 'remove every latest closingBars',
+      mutate: (envelope) => {
+        const latestSymbols = envelope.history.at(-1)!.symbols
+        for (const entry of Object.values(latestSymbols)) {
+          delete entry.closingBars
+        }
+      },
+    },
+  ]
+
+  for (const { name, mutate } of mutations) {
+    const mutated = JSON.parse(raw) as CachedEnvelope
+    mutate(mutated)
+    await Effect.runPromise(shared.cache.put({ key, value: JSON.stringify(mutated), ttlMs: xenonHistoryValkeyTtlMs }))
+
+    const coldReplica = fixture({ valkeyCache: shared.cache })
+    const recovered = await Effect.runPromise(coldReplica.source.load('2026-12-10', calendar()))
+    expect(coldReplica.reads(), name).toBe(1)
+    expect(Result.getOrThrow(canonicalHashV1Result(recovered)), name).toBe(expectedHash)
+    expect(recovered, name).toEqual(expected)
+
+    const nextReplica = fixture({ valkeyCache: shared.cache })
+    const reused = await Effect.runPromise(nextReplica.source.load('2026-12-10', calendar()))
+    expect(nextReplica.reads(), name).toBe(0)
+    expect(Result.getOrThrow(canonicalHashV1Result(reused)), name).toBe(expectedHash)
+    expect(reused, name).toEqual(expected)
+  }
+})
+
+test('Xenon preserves valid sparse IEX latest-session history across Valkey cache', async () => {
+  const shared = valkeyFixture()
+  const writer = fixture({ valkeyCache: shared.cache })
+  const idx = writer.rows.findIndex((row) => row.session_date === '2026-12-09' && row.symbol === 'COHR')
+  if (idx < 0) throw new Error('Expected COHR row on latest session')
+  const original = writer.rows[idx]!
+  writer.rows[idx] = {
+    ...original,
+    close: 344.8,
+    first_bar_ts: original.first_bar_ts + 120,
+    last_bar_ts: original.last_bar_ts - 60,
+    bar_count: original.bar_count - 3,
+    closing_bars: [
+      [3, 344, 345, 343.5, 344.5, 180],
+      [2, 344.5, 345.1, 344.2, 344.8, 250],
+    ],
+  }
+
+  const expected = await Effect.runPromise(writer.source.load('2026-12-10', calendar()))
+  expect(writer.reads()).toBe(1)
+  expect(expected.at(-1)?.symbols['COHR']?.open).toBeUndefined()
+  expect(expected.at(-1)?.symbols['COHR']?.closingBars).toBeUndefined()
+  expect(expected.at(-1)?.symbols['NVDA']?.closingBars).toEqual(writer.rows.at(-1)?.closing_bars)
+
+  const reader = fixture({ valkeyCache: shared.cache })
+  const fromValkey = await Effect.runPromise(reader.source.load('2026-12-10', calendar()))
+  expect(reader.reads()).toBe(0)
+  expect(Result.getOrThrow(canonicalHashV1Result(fromValkey))).toBe(Result.getOrThrow(canonicalHashV1Result(expected)))
+  expect(fromValkey.at(-1)?.symbols['COHR']?.open).toBeUndefined()
+  expect(fromValkey.at(-1)?.symbols['COHR']?.closingBars).toBeUndefined()
+  expect(fromValkey.at(-1)?.symbols['NVDA']?.closingBars).toEqual(writer.rows.at(-1)?.closing_bars)
+})
+
+test('Xenon binds prior session open/close boundaries in Valkey cache key and envelope validation', async () => {
+  const regularKey = xenonHistoryCacheKey('2026-12-10', priorSessionWindows())
+  const earlyCloseKey = xenonHistoryCacheKey(
+    '2026-12-10',
+    priorSessionWindows(dates.slice(-10), { '2026-12-09': { closeAt: '2026-12-09T18:00:00.000Z' } }),
+  )
+  const lateOpenKey = xenonHistoryCacheKey(
+    '2026-12-10',
+    priorSessionWindows(dates.slice(-10), { '2026-12-08': { openAt: '2026-12-08T15:00:00.000Z' } }),
+  )
+  const shiftedMidSessionKey = xenonHistoryCacheKey(
+    '2026-12-10',
+    priorSessionWindows(dates.slice(-10), { '2026-11-27': { closeAt: '2026-11-27T21:00:00.000Z' } }),
+  )
+  expect(earlyCloseKey).not.toBe(regularKey)
+  expect(lateOpenKey).not.toBe(regularKey)
+  expect(shiftedMidSessionKey).not.toBe(regularKey)
+
+  // End-to-end: writer caches regular close (16:00 ET on 2026-12-09); a replica whose calendar
+  // reports early close (13:00 ET on 2026-12-09) must miss Valkey and load from ClickHouse.
+  const shared = valkeyFixture()
+  const regularWriter = fixture({ valkeyCache: shared.cache })
+  const regularHistory = await Effect.runPromise(regularWriter.source.load('2026-12-10', calendar()))
+  expect(regularWriter.reads()).toBe(1)
+
+  const earlyCloseCalendar: BrokerReadShape['marketCalendar'] = (query) => {
+    const sessions = Result.getOrThrow(
+      decodeMarketCalendar(
+        dates.map((date) => ({
+          date,
+          open: '09:30',
+          close: date === '2026-11-27' || date === '2026-12-09' ? '13:00' : '16:00',
+          session_open: '0400',
+          session_close: '2000',
+        })),
+      ),
+    )
+    return Effect.succeed({
+      value: Result.getOrThrow(
+        normalizeMarketCalendarResult(sessions, Result.getOrThrow(decodeMarketCalendarQuery(query))),
+      ),
+      evidence: { requestId: 'test', status: 200, contentHash: '0'.repeat(64), observedAt: '2026-12-10T14:00:00.000Z' },
+    })
+  }
+  const earlyCloseReplica = fixture({ valkeyCache: shared.cache })
+  const earlyCloseSec = Date.parse('2026-12-09T18:00:00Z') / 1000
+  const openSec = Date.parse('2026-12-09T14:30:00Z') / 1000
+  for (let i = 0; i < earlyCloseReplica.rows.length; i++) {
+    const row = earlyCloseReplica.rows[i]!
+    if (row.session_date === '2026-12-09') {
+      earlyCloseReplica.rows[i] = {
+        ...row,
+        close: 340.5,
+        last_bar_ts: earlyCloseSec - 60,
+        bar_count: (earlyCloseSec - openSec) / 60,
+        closing_bars: [
+          [2, 340, 341, 339.5, 340.25, 250],
+          [1, 340.25, 341, 340, 340.5, 500],
+        ],
+      }
+    }
+  }
+  const earlyHistory = await Effect.runPromise(earlyCloseReplica.source.load('2026-12-10', earlyCloseCalendar))
+  expect(earlyCloseReplica.reads()).toBe(1)
+  expect(earlyHistory.at(-1)?.symbols['NVDA']?.close).toBe(340.5)
+  expect(Result.getOrThrow(canonicalHashV1Result(earlyHistory))).not.toBe(
+    Result.getOrThrow(canonicalHashV1Result(regularHistory)),
+  )
+
+  // Envelope mismatch: mutating priorSessions[1].closeAt inside a valid-key envelope triggers
+  // ClickHouse refresh and repairs Valkey for the next healthy replica.
+  const rawRegular = Option.getOrThrow(await Effect.runPromise(shared.cache.get(regularKey)))
+  const mutatedBoundary = JSON.parse(rawRegular) as {
+    priorSessions: Array<{ date: string; openAt: string; closeAt: string }>
+  }
+  mutatedBoundary.priorSessions[1]!.closeAt = '2026-11-27T21:00:00.000Z'
+  await Effect.runPromise(
+    shared.cache.put({ key: regularKey, value: JSON.stringify(mutatedBoundary), ttlMs: xenonHistoryValkeyTtlMs }),
+  )
+  const expectedHash = Result.getOrThrow(canonicalHashV1Result(regularHistory))
+  const boundaryRepair = fixture({ valkeyCache: shared.cache })
+  const repaired = await Effect.runPromise(boundaryRepair.source.load('2026-12-10', calendar()))
+  expect(boundaryRepair.reads()).toBe(1)
+  expect(Result.getOrThrow(canonicalHashV1Result(repaired))).toBe(expectedHash)
+
+  const afterRepair = fixture({ valkeyCache: shared.cache })
+  const reused = await Effect.runPromise(afterRepair.source.load('2026-12-10', calendar()))
+  expect(afterRepair.reads()).toBe(0)
+  expect(Result.getOrThrow(canonicalHashV1Result(reused))).toBe(expectedHash)
 })
