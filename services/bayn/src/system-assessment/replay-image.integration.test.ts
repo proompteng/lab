@@ -30,7 +30,9 @@ import {
   JevCompilerDependencyReceiptSchema,
   JevCompilerDependencyReceiptV5Schema,
   JevCompilerDependencyReceiptV6Schema,
+  JevCompilerDependencyReceiptV7Schema,
 } from '../jev/instruction-variant'
+import { hashSetupBuilderIdentity, hashSetupBuilderSource } from '../jev/setups/builder-identity'
 import { ResearchStrategyEngine } from './strategy-binding'
 import { Schema } from 'effect'
 import {
@@ -166,6 +168,118 @@ test('compiler receipt v6 binds one v61 root and resolves distinct v61/v60 Jev v
   expect(
     Result.isFailure(
       bindReplayImagePolicy({ ...receipt, compiledReplayStrategies: [...entries, v60] }, labels, makePolicy(root)),
+    ),
+  ).toBe(true)
+})
+
+test('compiler receipt v7 verifies setup builder identity manifest and OCI label', () => {
+  const entries = Result.getOrThrow(compiledReplayStrategyManifest())
+  const root = Result.getOrThrow(
+    makeResearchStrategyBinding({
+      engine: ResearchStrategyEngine.Jev,
+      parameters: Result.getOrThrow(loadActiveStrategyProtocol()),
+    }),
+  )
+  const makeBuilder = (setupId: string, entrypoint: string) => {
+    const files = { [entrypoint]: testHash(`src-${setupId}`) }
+    return {
+      schemaVersion: 'bayn.setup-builder-source.v1' as const,
+      setupId,
+      entrypoints: [entrypoint],
+      files,
+      builderRevision: Result.getOrThrow(hashSetupBuilderSource({ setupId, entrypoints: [entrypoint], files })),
+    }
+  }
+  const builders = {
+    'xenon-opening-directional': makeBuilder('xenon-opening-directional', 'services/bayn/src/jev/opening-precommit.ts'),
+    'xenon-opening-pair': makeBuilder('xenon-opening-pair', 'services/bayn/src/jev/opening-precommit.ts'),
+    'xenon-rolling': makeBuilder('xenon-rolling', 'services/bayn/src/jev/xenon-signals.ts'),
+  }
+  const identityHash = Result.getOrThrow(
+    hashSetupBuilderIdentity({
+      'xenon-opening-directional': builders['xenon-opening-directional'].builderRevision,
+      'xenon-opening-pair': builders['xenon-opening-pair'].builderRevision,
+      'xenon-rolling': builders['xenon-rolling'].builderRevision,
+    }),
+  )
+  const registered = nativeRegistrationFixture(registrationFixture()).policies.find(
+    (entry) => entry.policy === JevResearchPolicy.Candidate,
+  )!
+  const receipt = Schema.decodeUnknownSync(JevCompilerDependencyReceiptV7Schema)({
+    schemaVersion: 'bayn.jev-compiler-dependencies.v7',
+    sourceRevision: registered.sourceRevision,
+    bunVersion: '1.4.2',
+    files: { 'src/backtest-command.ts': testHash('backtest') },
+    controlFiles: { 'src/control-study-command.ts': testHash('control') },
+    compilerFiles: { 'tools/jev/jev-instruction-variant.ts': testHash('compiler') },
+    applicationStrategyBinding: root,
+    compiledReplayStrategies: entries,
+    setupBuilderIdentity: {
+      schemaVersion: 'bayn.setup-builder-identity.v1',
+      identityHash,
+      builders,
+    },
+  })
+  const labels = {
+    'proompteng.ai/bayn.strategy-behavior-hash': root.strategy.behaviorHash,
+    'proompteng.ai/bayn.strategy-parameter-hash': root.strategy.parameterHash,
+    'proompteng.ai/bayn.strategy-protocol-hash': root.protocolHash,
+    'proompteng.ai/bayn.setup-builder-identity-hash': identityHash,
+  }
+  const policy = {
+    ...registered,
+    strategyBinding: root,
+    strategyHash: root.strategy.behaviorHash,
+    parametersHash: root.strategy.parameterHash,
+    protocolHash: root.protocolHash,
+  }
+  expect(Result.isSuccess(bindReplayImagePolicy(receipt, labels, policy))).toBe(true)
+  expect(
+    Result.isFailure(
+      bindReplayImagePolicy(
+        receipt,
+        { ...labels, 'proompteng.ai/bayn.setup-builder-identity-hash': testHash('wrong-label') },
+        policy,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      bindReplayImagePolicy(
+        {
+          ...receipt,
+          setupBuilderIdentity: {
+            ...receipt.setupBuilderIdentity,
+            builders: {
+              'xenon-opening-directional': builders['xenon-opening-directional'],
+              'xenon-opening-pair': builders['xenon-opening-pair'],
+            },
+          },
+        },
+        labels,
+        policy,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      bindReplayImagePolicy(
+        {
+          ...receipt,
+          setupBuilderIdentity: {
+            ...receipt.setupBuilderIdentity,
+            builders: {
+              ...builders,
+              'xenon-rolling': {
+                ...builders['xenon-rolling'],
+                files: { 'services/bayn/src/jev/xenon-signals.ts': testHash('tampered-source') },
+              },
+            },
+          },
+        },
+        labels,
+        policy,
+      ),
     ),
   ).toBe(true)
 })

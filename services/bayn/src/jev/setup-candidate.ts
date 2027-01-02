@@ -17,6 +17,7 @@ import {
   verifyJevSetupProposalBinding,
   type JevSetupProposalBinding,
 } from './setup-binding'
+import { lookupVerifiedSetupBuilderRevisionForSetup } from './setups/builder-identity'
 import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
 import { lookupSetupById } from './setups/registry'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
@@ -156,6 +157,7 @@ export const validateInstalledSetupCandidateEntryInput = (
         }),
       )
     }
+    yield* lookupVerifiedSetupBuilderRevisionForSetup(setup)
     if (usesSetupPolicyBinding(input.protocol)) {
       const binding = candidate.setupBinding
       if (binding === undefined) {

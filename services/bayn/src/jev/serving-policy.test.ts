@@ -39,6 +39,14 @@ import {
   rollingSetup,
 } from './setups/incumbent'
 import {
+  lookupVerifiedSetupBuilderRevision,
+  verifiedSetupBuilderRevision,
+  verifiedSetupBuilderRevisionForSetup,
+} from './setups/builder-identity'
+import { compileResearchOpeningRangePolicy, openingRangeBreakoutSetup } from './setups/opening-range-breakout'
+import { compileServingPolicyResult } from './setups/registry'
+import type { AnySetupDefinition } from './setups/types'
+import {
   bindSetupProposalToBatchRequest,
   hashRecordedEntryFlags,
   hashXenonCompanionSet,
@@ -331,17 +339,47 @@ describe('Jev serving policy v61', () => {
     expect(dirBinding.setupId).toBe(openingDirectionalSetup.ref.setupId)
     expect(dirBinding.setupFamily).toBe('OPENING_DIRECTIONAL')
     expect(dirBinding.setupVersionHash).toBe(openingDirectionalSetup.ref.versionHash)
+    expect(dirBinding.builderRevision).toBe(verifiedSetupBuilderRevision(openingDirectionalSetup.ref.setupId))
+    expect(dirBinding.builderRevision).not.toBe(openingDirectionalSetup.ref.behaviorHash)
     expect(pairBinding.setupId).toBe(openingPairSetup.ref.setupId)
     expect(pairBinding.setupFamily).toBe('OPENING_PAIR')
     expect(pairBinding.setupVersionHash).toBe(openingPairSetup.ref.versionHash)
+    expect(pairBinding.builderRevision).toBe(verifiedSetupBuilderRevision(openingPairSetup.ref.setupId))
     expect(rollingBinding.setupId).toBe(rollingSetup.ref.setupId)
     expect(rollingBinding.setupFamily).toBe('ROLLING')
     expect(rollingBinding.setupVersionHash).toBe(rollingSetup.ref.versionHash)
+    expect(rollingBinding.builderRevision).toBe(verifiedSetupBuilderRevision(rollingSetup.ref.setupId))
 
-    // Cross-setup tag/setupId mismatch must be rejected.
+    // Cross-setup tag/setupId mismatch, static behaviorHash label, or forged builderRevision must be rejected.
     expect(
       Result.isFailure(
         verifyJevSetupProposalBinding(dirBinding, { groupTag: 'P2_MID_SEMI', requestId: null, batchId: null }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(
+          { ...dirBinding, builderRevision: openingDirectionalSetup.ref.behaviorHash },
+          { groupTag: 'F1_DIR_SEMI', requestId: null, batchId: null },
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(
+          { ...dirBinding, builderRevision: '7'.repeat(64) },
+          { groupTag: 'F1_DIR_SEMI', requestId: null, batchId: null },
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(dirBinding, {
+          groupTag: 'F1_DIR_SEMI',
+          builderRevision: rollingBinding.builderRevision,
+          requestId: null,
+          batchId: null,
+        }),
       ),
     ).toBe(true)
     expect(
@@ -407,5 +445,117 @@ describe('Jev serving policy v61', () => {
     ]) {
       expect(Result.isFailure(verifyJevSetupProposalBinding(sealed, expectation))).toBe(true)
     }
+  })
+
+  test('verifies builder identities for isolated ORB and mixed policies while rejecting missing or forged identities', () => {
+    const orbPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false })
+    const combinedPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: true })
+    const orbExpectedRevision = verifiedSetupBuilderRevisionForSetup(openingRangeBreakoutSetup)
+
+    // Without a policy, research-only ORB is rejected by active incumbent lookup.
+    expect(Result.isFailure(lookupVerifiedSetupBuilderRevision(openingRangeBreakoutSetup.ref.setupId))).toBe(true)
+    expect(
+      Result.getOrThrow(lookupVerifiedSetupBuilderRevision(openingRangeBreakoutSetup.ref.setupId, orbPolicy)),
+    ).toBe(orbExpectedRevision)
+    expect(
+      Result.getOrThrow(lookupVerifiedSetupBuilderRevision(openingRangeBreakoutSetup.ref.setupId, combinedPolicy)),
+    ).toBe(orbExpectedRevision)
+    expect(orbExpectedRevision).not.toBe(openingRangeBreakoutSetup.ref.behaviorHash)
+
+    const recordedFlagsHash = hashRecordedEntryFlags(undefined)
+    const baseInput = {
+      protocolHash: candidateJevProtocolV61Identity.protocolHash,
+      authorityGenerationHash: 'a'.repeat(64),
+      observationHash: 'b'.repeat(64),
+      availableAt: '2026-10-01T14:00:01.000Z',
+      expiresAt: '2026-10-01T14:01:00.000Z',
+      proposalHash: '1'.repeat(64),
+      companionSetHash: '2'.repeat(64),
+      questionSetHash: 'c'.repeat(64),
+      recordedFlagsHash,
+      symbol: 'AAPL',
+      side: 'LONG' as const,
+    }
+
+    const orbBinding = makeJevSetupProposalBinding({ ...baseInput, groupTag: 'ORB_15M_LONG' }, orbPolicy)
+    expect(orbBinding.builderRevision).toBe(orbExpectedRevision)
+    expect(orbBinding.builderRevision).not.toBe(openingRangeBreakoutSetup.ref.behaviorHash)
+    expect(
+      Result.isSuccess(
+        verifyJevSetupProposalBinding(
+          orbBinding,
+          { groupTag: 'ORB_15M_LONG', requestId: null, batchId: null },
+          orbPolicy,
+        ),
+      ),
+    ).toBe(true)
+    // Reject static behaviorHash label, forged 64-hex revision, and cross-setup revision.
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(
+          { ...orbBinding, builderRevision: openingRangeBreakoutSetup.ref.behaviorHash },
+          { groupTag: 'ORB_15M_LONG', requestId: null, batchId: null },
+          orbPolicy,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(
+          { ...orbBinding, builderRevision: 'f'.repeat(64) },
+          { groupTag: 'ORB_15M_LONG', requestId: null, batchId: null },
+          orbPolicy,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevSetupProposalBinding(
+          { ...orbBinding, builderRevision: verifiedSetupBuilderRevision(rollingSetup.ref.setupId) },
+          { groupTag: 'ORB_15M_LONG', requestId: null, batchId: null },
+          orbPolicy,
+        ),
+      ),
+    ).toBe(true)
+
+    // Combined policy supports both incumbent and ORB bindings under the shared policy.
+    const combinedOrbBinding = makeJevSetupProposalBinding({ ...baseInput, groupTag: 'ORB_15M_LONG' }, combinedPolicy)
+    const combinedDirBinding = makeJevSetupProposalBinding({ ...baseInput, groupTag: 'F1_DIR_SEMI' }, combinedPolicy)
+    expect(combinedOrbBinding.builderRevision).toBe(orbExpectedRevision)
+    expect(combinedDirBinding.builderRevision).toBe(verifiedSetupBuilderRevision(openingDirectionalSetup.ref.setupId))
+    expect(
+      Result.isSuccess(
+        verifyJevSetupProposalBinding(
+          combinedOrbBinding,
+          { groupTag: 'ORB_15M_LONG', requestId: null, batchId: null },
+          combinedPolicy,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isSuccess(
+        verifyJevSetupProposalBinding(
+          combinedDirBinding,
+          { groupTag: 'F1_DIR_SEMI', requestId: null, batchId: null },
+          combinedPolicy,
+        ),
+      ),
+    ).toBe(true)
+
+    // Compiling a workflow setup with missing, forged plain-object, or transplanted builderIdentity fails closed.
+    const withoutIdentity: AnySetupDefinition = { ...openingRangeBreakoutSetup, builderIdentity: undefined }
+    expect(Result.isFailure(compileServingPolicyResult([withoutIdentity]))).toBe(true)
+
+    const forgedPlainObject: AnySetupDefinition = {
+      ...openingRangeBreakoutSetup,
+      builderIdentity: { ...openingRangeBreakoutSetup.builderIdentity! },
+    }
+    expect(Result.isFailure(compileServingPolicyResult([forgedPlainObject]))).toBe(true)
+
+    const transplantedIdentity: AnySetupDefinition = {
+      ...openingRangeBreakoutSetup,
+      builderIdentity: rollingSetup.builderIdentity,
+    }
+    expect(Result.isFailure(compileServingPolicyResult([transplantedIdentity]))).toBe(true)
   })
 })
