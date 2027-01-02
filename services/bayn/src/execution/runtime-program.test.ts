@@ -2599,5 +2599,47 @@ describe('execution with the native reconciliation cache', () => {
     )
     expect(finalAuthorizationFailureTag(expiredPreWireExit)).toBe('ExecutionWindowExpired')
     expect(transmitted).toBe(0)
+
+    // 4. Pre-wire guard requires remaining lease time > operationTimeoutMs:
+    //    with a 35s lease and 30s operationTimeoutMs, a 6s delay after TX 2 leaves 29s <= 30s
+    //    and fails closed before transmit, while a 1s delay leaves 34s > 30s and dispatches cleanly.
+    const runPreWireDelay = async (delayAfterTx2Ms: number) => {
+      let calls = 0
+      let dispatches = 0
+      const delayedClock = Effect.sync(() => {
+        calls += 1
+        return calls >= 7 ? new Date(Date.parse(observedAt) + delayAfterTx2Ms).toISOString() : observedAt
+      })
+      const exit = await Effect.runPromiseExit(
+        authorizeCachedFinalBrokerSubmit(
+          authority,
+          intent,
+          Effect.sync(() => {
+            dispatches += 1
+          }),
+          {
+            ...base,
+            operationTimeoutMs: 30_000,
+            brokerRead: stableBrokerRead([], brokerAccount()),
+            intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+            persistedCapitalGrants: grantStore,
+            mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+            writerFence: { check: Effect.void, transaction: (effect) => effect },
+            currentUtcInstant: delayedClock,
+          },
+          undefined,
+          false,
+        ),
+      )
+      return { exit, dispatches }
+    }
+
+    const sixSecondDelay = await runPreWireDelay(6_000)
+    expect(finalAuthorizationFailureTag(sixSecondDelay.exit)).toBe('ExecutionWindowExpired')
+    expect(sixSecondDelay.dispatches).toBe(0)
+
+    const oneSecondDelay = await runPreWireDelay(1_000)
+    expect(Exit.isSuccess(oneSecondDelay.exit)).toBe(true)
+    expect(oneSecondDelay.dispatches).toBe(1)
   })
 })

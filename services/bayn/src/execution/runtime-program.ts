@@ -40,6 +40,7 @@ import {
   type PreparedProtectionClose,
 } from './coordinator'
 import {
+  defaultOperationTimeoutMs,
   resolveSubmitLeaseDurationMs,
   selectStoredIntent,
   submitLeaseExpiresAt,
@@ -464,11 +465,19 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
       )
 
       // Step 4 (Unlocked, NO WriterFence, NO PG TX): pre-wire deadline + lease guard (Execution.lean:183-189)
-      // immediately before dispatching idempotent POST /v2/orders.
+      // immediately before dispatching idempotent POST /v2/orders. Require strictly enough remaining lease
+      // to cover the upcoming broker HTTP timeout so recovery cannot mark the submit unknown mid-flight.
       const preWireAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
       const preWireMillis = parseUtcMillis(preWireAt)
       const leaseExpiresMillis = parseUtcMillis(leaseExpiresAt)
-      if (preWireMillis === undefined || leaseExpiresMillis === undefined || preWireMillis >= leaseExpiresMillis) {
+      const requiredRemainingLeaseMs =
+        dependencies.operationTimeoutMs ??
+        (dependencies.submitLeaseDurationMs === undefined ? defaultOperationTimeoutMs : 0)
+      if (
+        preWireMillis === undefined ||
+        leaseExpiresMillis === undefined ||
+        leaseExpiresMillis - preWireMillis <= requiredRemainingLeaseMs
+      ) {
         return yield* Effect.fail({
           _tag: 'ExecutionWindowExpired' as const,
           expiresAt: leaseExpiresAt,
