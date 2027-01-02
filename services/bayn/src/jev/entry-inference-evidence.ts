@@ -6,6 +6,8 @@ import {
   buildV59XenonJevRequestFromEntryInput,
   type BuiltV59XenonCandidateRequest,
 } from './v59-xenon-candidate-request'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { lookupSetupByTag } from './setups/registry'
 import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import {
   ChartStageInferenceSchema,
@@ -360,7 +362,16 @@ const decodeXenonV59EntryHandoff = (
 ) =>
   Result.gen(function* () {
     if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
-    const built = yield* buildV59XenonJevRequestFromEntryInput(source.input)
+    const rawXenonCandidate = source.input.numericalState['xenonCandidate']
+    const built =
+      typeof rawXenonCandidate === 'object' &&
+      rawXenonCandidate !== null &&
+      'tag' in rawXenonCandidate &&
+      typeof rawXenonCandidate['tag'] === 'string'
+        ? yield* lookupSetupByTag(incumbentXenonServingPolicy, rawXenonCandidate['tag']).pipe(
+            Result.flatMap((setup) => setup.entry.present(source.input)),
+          )
+        : yield* buildV59XenonJevRequestFromEntryInput(source.input)
     const primary = verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, built)
     if (Result.isSuccess(primary)) return primary.success
     if (

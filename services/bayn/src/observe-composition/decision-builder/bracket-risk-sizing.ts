@@ -14,6 +14,7 @@ import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import { reconciledOpenProtectionOrders } from '../../execution/reconciled-protection-orders'
 import { MarketKind, instrumentMarket } from '../../instruments'
 import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
+import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { quantityScale } from '../../quantity'
 import type { ReconciliationPassResult } from '../../reconciler'
@@ -261,7 +262,8 @@ export const constrainAllocationCapitalByBracketRisk = (
         typeof plan.levels.source === 'object' &&
         plan.levels.source !== null &&
         'tag' in plan.levels.source &&
-        (plan.levels.source.tag === 'F3_W1A_L' || plan.levels.source.tag === 'F3_W1A_S'),
+        typeof plan.levels.source.tag === 'string' &&
+        incumbentLegByTag.get(plan.levels.source.tag)?.isPairLeg === true,
       quantityIncrementAtoms:
         instrumentMarket(symbol) === MarketKind.Equity
           ? quantityScale.toString()

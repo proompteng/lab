@@ -8,6 +8,7 @@ import {
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
+import { incumbentFamilyForTag, requireIncumbentLeg } from './setups/incumbent-metadata'
 import { selectFundedXenonBasket } from './xenon-basket'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
@@ -887,14 +888,18 @@ export const selectJevEntryCandidates = (
       const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
       const isLiveF1Plan =
         options?.legacyXenonPlan !== true &&
-        plan.fullOriginatingOrders.some((order) => order.action === 'ENTER' && order.tag.startsWith('F1_'))
+        plan.fullOriginatingOrders.some(
+          (order) => order.action === 'ENTER' && incumbentFamilyForTag(order.tag) === 'OPENING_DIRECTIONAL',
+        )
       const plannedF1DirNotionalMicros = isLiveF1Plan
         ? (yield* evaluateXenonPlanWithFullBasket(
             observation,
             signalOptions === undefined ? { graceMinutes: 2 } : { graceMinutes: 2, ...signalOptions },
           )).fullOriginatingOrders.reduce(
             (sum, order) =>
-              order.action === 'ENTER' && order.tag.startsWith('F1_') && order.tag !== 'F1_MEGA_HEDGE'
+              order.action === 'ENTER' &&
+              incumbentFamilyForTag(order.tag) === 'OPENING_DIRECTIONAL' &&
+              !requireIncumbentLeg(order.tag).isHedgeLeg
                 ? sum + order.notionalMicros
                 : sum,
             0n,
@@ -931,6 +936,8 @@ export const selectJevEntryCandidates = (
           return {
             request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
             rawResponse: inf.jev.inference.response,
+            requestHash: inf.jev.inference.requestHash,
+            responseHash: inf.jev.inference.responseHash,
           }
         },
         basketOptions,

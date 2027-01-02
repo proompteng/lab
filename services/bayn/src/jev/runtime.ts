@@ -144,6 +144,7 @@ import {
   type JevBatchEvaluationOptions,
 } from './batch-evaluation'
 import { JevContractError } from './contract'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 import { JevAvailabilityReason, jevAvailabilityMessage } from './evidence'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './decision'
 import {
@@ -711,9 +712,12 @@ export const loadNativeEntryObservation = <E, R, EH = never, RH = never>(
             if (heldSymbols?.has(symbol) === true) continue
             if (side === 'SHORT') {
               if (ctx.observedRanking === true) needObservedShortPeers = true
-              else if (tag === 'F1_MEGA_HEDGE') needShortMegaHedgePeers = true
-              else if (tag === 'F1_DIR_SEMI' || tag === 'P2_MID_SEMI') needShortSemiPeers = true
-              else if (tag === 'F1_DIR_ETF' || tag === 'F3_W1B_ETF' || tag === 'P2_MID_ETF') needShortEtfPeers = true
+              else {
+                const peerScope = requireIncumbentLeg(tag).shortPeerScope
+                if (peerScope === 'MEGA_HEDGE') needShortMegaHedgePeers = true
+                else if (peerScope === 'SEMI') needShortSemiPeers = true
+                else if (peerScope === 'ETF') needShortEtfPeers = true
+              }
             }
             if (!isShortAllowedByCooldown(symbol)) continue
             if (
