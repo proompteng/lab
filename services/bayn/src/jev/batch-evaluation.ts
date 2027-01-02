@@ -22,6 +22,7 @@ import { JevEvidenceError } from './evidence'
 import { utcInstantFromEpochMillis } from '../time'
 import type { MarketSnapshotReference } from '../market-data/intraday/model'
 import { isPreparedJevBatch, type PreparedJevBatch } from './trading-signals'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 export interface JevBatchEvidence {
   readonly plan: JevBatchPlan
@@ -127,7 +128,9 @@ export const classifyJevBatchAdmission = (saved: JevBatchAdmission): JevBatchAdm
   }
 }
 
-export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions
+export type JevBatchEvaluationOptions = EntryInferenceEvaluationOptions & {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
 
 export type JevBatchAdmissionOptions = JevBatchEvaluationOptions &
   (
@@ -143,10 +146,17 @@ export class JevBatchExpired extends Data.TaggedError('JevBatchExpired')<{
   readonly checkedAt: string
 }> {}
 
+export interface JevBatchStorePolicyOptions {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
+
 export class JevBatchStore extends Context.Service<
   JevBatchStore,
   {
-    readonly read: (batchId: string) => Effect.Effect<JevBatchEvidence | null, OperationalError>
+    readonly read: (
+      batchId: string,
+      options?: JevBatchStorePolicyOptions,
+    ) => Effect.Effect<JevBatchEvidence | null, OperationalError>
     readonly pending: (
       cycleId: string,
       authorityGenerationHash?: string,
@@ -155,11 +165,15 @@ export class JevBatchStore extends Context.Service<
       batch: PreparedJevBatch,
       options?: JevBatchAdmissionOptions,
     ) => Effect.Effect<JevBatchAdmission, OperationalError | JevBatchExpired>
-    readonly finish: (batchId: string) => Effect.Effect<JevBatchEvidence, OperationalError>
+    readonly finish: (
+      batchId: string,
+      options?: JevBatchStorePolicyOptions,
+    ) => Effect.Effect<JevBatchEvidence, OperationalError>
     readonly complete: (
       plan: JevBatchPlan,
       observation: unknown,
       result: JevBatchResult,
+      options?: JevBatchStorePolicyOptions,
     ) => Effect.Effect<JevBatchEvidence, OperationalError>
   }
 >()('@proompteng/bayn/JevBatchStore') {}
@@ -191,25 +205,33 @@ export const evaluateAdmittedJevBatch = (
         break
     }
     const { plan, requiresFinishRecovery } = disposition
-    if (requiresFinishRecovery) return yield* store.finish(plan.batchId)
+    const dispatches = [...disposition.dispatches]
+    const effectivePolicy = options.servingPolicy ?? dispatches[0]?.servingPolicy
+    const policyOptions: JevBatchStorePolicyOptions | undefined =
+      effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+    if (requiresFinishRecovery) return yield* store.finish(plan.batchId, policyOptions)
     // The chart cannot reconstruct cross-symbol or full-session facts. Bind every dispatch
     // to the original verified cohort before releasing any provider request.
     // The local control journal reconstructs a new, independently sealed copy.
     const local = isPreparedJevBatch(source)
     const claimed = local ? undefined : readClaimedJevSource(source)
     if (
-      !isVerifiedJevBatchPlan(plan) ||
+      !isVerifiedJevBatchPlan(plan, effectivePolicy) ||
       (local
         ? source.plan.batchId !== plan.batchId
         : claimed?.plan !== plan || claimed.pins?.observationBindingsVerified !== true)
     )
       return yield* new JevEvidenceError({ message: 'Jev batch differs from its admitted observation' })
-    const dispatches = [...disposition.dispatches]
     const expected = new Set(
       plan.candidates.flatMap((entry) => (entry.status === JevCandidatePlanStatus.Requested ? [entry.request] : [])),
     )
     if (
-      dispatches.some((dispatch) => !isJevDispatch(dispatch) || !expected.delete(dispatch.request)) ||
+      dispatches.some(
+        (dispatch) =>
+          !isJevDispatch(dispatch) ||
+          !expected.delete(dispatch.request) ||
+          dispatch.servingPolicy?.policyVersionHash !== effectivePolicy?.policyVersionHash,
+      ) ||
       expected.size !== 0
     ) {
       return yield* new JevEvidenceError({ message: 'Jev dispatches do not match the admitted requests' })
@@ -218,7 +240,7 @@ export const evaluateAdmittedJevBatch = (
     const completions = yield* evaluateClaimedEntryInferences(dispatches, options).pipe(
       Effect.catchTag('EntryInferenceError', () => Effect.succeed(null)),
     )
-    if (completions === null) return yield* store.finish(plan.batchId)
+    if (completions === null) return yield* store.finish(plan.batchId, policyOptions)
     const byRequest = new Map(completions.map((completion) => [completion.handoff.requestId, completion]))
     const dispatchByRequest = new Map(dispatches.map((item) => [item.request.requestId, item]))
     const records: JevEvaluationRecord[] = []
@@ -235,13 +257,17 @@ export const evaluateAdmittedJevBatch = (
         if (completion === undefined || dispatch === undefined)
           return yield* new JevEvidenceError({ message: 'Completed evaluations do not cover the admitted batch' })
         const receipt = yield* Effect.fromResult(
-          makeJevEvaluationReceipt(request, {
-            schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-            requestId: request.requestId,
-            startedAt: dispatch.claimedAt,
-            completedAt: completion.completedAt,
-            outcome: { status: JevOutcome.Completed, completion },
-          }),
+          makeJevEvaluationReceipt(
+            request,
+            {
+              schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+              requestId: request.requestId,
+              startedAt: dispatch.claimedAt,
+              completedAt: completion.completedAt,
+              outcome: { status: JevOutcome.Completed, completion },
+            },
+            effectivePolicy,
+          ),
         )
         const resolution = yield* Effect.fromResult(
           makeJevResolution(request, receipt, {
@@ -261,15 +287,19 @@ export const evaluateAdmittedJevBatch = (
         })
       }
       const result = yield* Effect.fromResult(
-        makeJevBatchResult(plan, {
-          schemaVersion: 'bayn.jev-batch-result.v1',
-          batchId: plan.batchId,
-          completedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
-          candidates,
-        }),
+        makeJevBatchResult(
+          plan,
+          {
+            schemaVersion: 'bayn.jev-batch-result.v1',
+            batchId: plan.batchId,
+            completedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
+            candidates,
+          },
+          effectivePolicy,
+        ),
       )
       const verifiedResult = claimed !== undefined ? attachVerifiedJevCompletion(plan, result) : result
-      const completed = yield* store.complete(plan, observation, verifiedResult)
+      const completed = yield* store.complete(plan, observation, verifiedResult, policyOptions)
       return completed
     }).pipe(
       Effect.onExit((exit) =>

@@ -3,32 +3,37 @@ import { Context, Data, Effect, Option, Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { legacyCycleClosureSchemaVersion, legacyExecutionAuthorityToken } from '../execution/legacy-wire'
 import type { JevProtocol } from '../jev/protocol'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
 import {
-  ExecutionDecisionDocumentSchema,
   decodeRegisteredJevExecutionDecisionDocument,
+  makeExecutionDecisionDocumentSchema,
+  type DecisionValidationPolicyOptions,
 } from '../shadow-decision-contract'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
-const ExecutionCycleClosureMaterialSchema = Schema.Struct({
-  schemaVersion: Schema.Literal(legacyCycleClosureSchemaVersion),
-  cycleId: Sha256Schema,
-  entryDecisionHash: Sha256Schema,
-  document: ExecutionDecisionDocumentSchema,
-  createdAt: UtcInstantSchema,
-  expiresAt: UtcInstantSchema,
-}).check(
-  Schema.makeFilter(
-    (closure) =>
-      closure.document.mode === legacyExecutionAuthorityToken &&
-      closure.document.dispatchable &&
-      closure.document.bindings.cycleId === closure.cycleId &&
-      closure.document.submissionCutoffAt === closure.expiresAt &&
-      closure.document.expiresAt === closure.expiresAt &&
-      closure.document.createdAt === closure.createdAt &&
-      (closure.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5' ||
-        closure.document.strategyDecision.entryDecisionHash === closure.entryDecisionHash),
-  ),
-)
+const makeExecutionCycleClosureMaterialSchema = (options?: DecisionValidationPolicyOptions) =>
+  Schema.Struct({
+    schemaVersion: Schema.Literal(legacyCycleClosureSchemaVersion),
+    cycleId: Sha256Schema,
+    entryDecisionHash: Sha256Schema,
+    document: makeExecutionDecisionDocumentSchema(options),
+    createdAt: UtcInstantSchema,
+    expiresAt: UtcInstantSchema,
+  }).check(
+    Schema.makeFilter(
+      (closure) =>
+        closure.document.mode === legacyExecutionAuthorityToken &&
+        closure.document.dispatchable &&
+        closure.document.bindings.cycleId === closure.cycleId &&
+        closure.document.submissionCutoffAt === closure.expiresAt &&
+        closure.document.expiresAt === closure.expiresAt &&
+        closure.document.createdAt === closure.createdAt &&
+        (closure.document.strategyDecision?.schemaVersion !== 'bayn.jev-exit-target.v5' ||
+          closure.document.strategyDecision.entryDecisionHash === closure.entryDecisionHash),
+    ),
+  )
+
+const ExecutionCycleClosureMaterialSchema = makeExecutionCycleClosureMaterialSchema()
 
 export const ExecutionCycleClosureSchema = Schema.Struct({
   ...ExecutionCycleClosureMaterialSchema.fields,
@@ -40,6 +45,21 @@ export const ExecutionCycleClosureSchema = Schema.Struct({
     return Result.isSuccess(expected) && expected.success === closure.contentHash
   }),
 )
+
+const makeExecutionCycleClosureSchema = (options?: DecisionValidationPolicyOptions) =>
+  options?.servingPolicy !== undefined &&
+  options.servingPolicy.policyVersionHash !== incumbentXenonPolicyDescriptor.policyVersionHash
+    ? Schema.Struct({
+        ...makeExecutionCycleClosureMaterialSchema(options).fields,
+        contentHash: Sha256Schema,
+      }).check(
+        Schema.makeFilter((closure) => {
+          const { contentHash: _contentHash, ...material } = closure
+          const expected = canonicalHashV1Result(material)
+          return Result.isSuccess(expected) && expected.success === closure.contentHash
+        }),
+      )
+    : ExecutionCycleClosureSchema
 
 export type ExecutionCycleClosureMaterial = typeof ExecutionCycleClosureMaterialSchema.Type
 export type ExecutionCycleClosure = typeof ExecutionCycleClosureSchema.Type
@@ -87,10 +107,14 @@ export class ExecutionCycleClosureStore extends Context.Service<
   ExecutionCycleClosureStoreShape
 >()('@proompteng/bayn/db/execution-cycle-closure/ExecutionCycleClosureStore') {}
 
-export const decodeExecutionCycleClosureResult = Schema.decodeUnknownResult(
-  ExecutionCycleClosureSchema,
-  strictParseOptions,
-)
+export const decodeExecutionCycleClosureResult = (
+  input: unknown,
+  options?: DecisionValidationPolicyOptions,
+): Result.Result<ExecutionCycleClosure, Schema.SchemaError> =>
+  Schema.decodeUnknownResult(makeExecutionCycleClosureSchema(options), strictParseOptions)(input) as Result.Result<
+    ExecutionCycleClosure,
+    Schema.SchemaError
+  >
 
 const RegisteredExecutionCycleClosureEnvelopeSchema = Schema.Struct({
   schemaVersion: Schema.Literal(legacyCycleClosureSchemaVersion),
@@ -106,6 +130,7 @@ const RegisteredExecutionCycleClosureEnvelopeSchema = Schema.Struct({
 export const decodeRegisteredJevExecutionCycleClosureResult = (
   input: unknown,
   expectedProtocol: JevProtocol,
+  options?: DecisionValidationPolicyOptions,
 ): Result.Result<ExecutionCycleClosure, ExecutionCycleClosureStoreError> =>
   Result.gen(function* () {
     const envelope = yield* Result.mapError(
@@ -119,7 +144,7 @@ export const decodeRegisteredJevExecutionCycleClosureResult = (
         }),
     )
     const document = yield* Result.mapError(
-      decodeRegisteredJevExecutionDecisionDocument(envelope.document, expectedProtocol),
+      decodeRegisteredJevExecutionDecisionDocument(envelope.document, expectedProtocol, options),
       (cause) =>
         new ExecutionCycleClosureStoreError({
           operation: 'read',

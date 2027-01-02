@@ -14,6 +14,7 @@ import {
 } from '../../../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis, utcInstantFromEpochMillis } from '../../../time'
 import { jevEntryQuoteIsFresh, jevMaximumHoldDueAt } from '../../exit'
+import { computeExitSpreadBps } from '../../exit-advice-policy'
 import { jevSignalIntervalMs, jevSignalWindowEndMs } from '../../observation-query'
 import {
   evaluateSessionReentryGate,
@@ -313,16 +314,8 @@ const isPausedDuringInterval = (
 }
 
 export const computeQuoteSpreadBps = (quote: OpeningRangeQuote): number | null => {
-  if (
-    !Number.isFinite(quote.bidPrice) ||
-    !Number.isFinite(quote.askPrice) ||
-    quote.bidPrice <= 0 ||
-    quote.askPrice < quote.bidPrice
-  ) {
-    return null
-  }
-  const mid = (quote.bidPrice + quote.askPrice) / 2
-  return mid > 0 ? ((quote.askPrice - quote.bidPrice) / mid) * 10_000 : null
+  const spread = computeExitSpreadBps(quote.bidPrice, quote.askPrice)
+  return Number.isFinite(spread) ? spread : null
 }
 
 const round2 = (value: number): number => Math.round(value * 100) / 100

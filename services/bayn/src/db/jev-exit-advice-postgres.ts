@@ -10,10 +10,13 @@ import {
   JevExitAdviceEvaluationReceiptSchema,
   JevExitAdviceEvaluationRequestSchema,
   JevExitAdviceFactsSchema,
+  jevExitAdvicePolicyHash,
   JevExitAdviceStore,
+  SetupExitAdviceFactsSchema,
   type JevExitAdvicePositionHistory,
   type JevExitAdviceRecordedExit,
   type JevExitAdviceRecordedExitActionStatus,
+  type JevExitAdviceRecordedFacts,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from '../jev/exit-advice'
 import {
@@ -58,7 +61,25 @@ const decodePendingExitDetailRows = Schema.decodeUnknownEffect(
 const decodeRequestResult = Schema.decodeUnknownResult(JevExitAdviceEvaluationRequestSchema, strictParseOptions)
 const decodeReceiptResult = Schema.decodeUnknownResult(JevExitAdviceEvaluationReceiptSchema, strictParseOptions)
 const decodeFactsResult = Schema.decodeUnknownResult(JevExitAdviceFactsSchema, strictParseOptions)
+const decodeSetupFactsResult = Schema.decodeUnknownResult(SetupExitAdviceFactsSchema, strictParseOptions)
 const decodeResolutionResult = Schema.decodeUnknownResult(JevResolutionSchema, strictParseOptions)
+
+const decodeExitAdviceFactsForPolicy = (
+  facts: unknown,
+  policyHash: string,
+  expectedSymbol: string,
+): Result.Result<JevExitAdviceRecordedFacts, unknown> => {
+  if (policyHash === jevExitAdvicePolicyHash) {
+    return decodeFactsResult(facts)
+  }
+  return decodeSetupFactsResult(facts).pipe(
+    Result.flatMap((decoded) =>
+      decoded['symbol'] === expectedSymbol
+        ? Result.succeed(decoded)
+        : Result.fail(validationError('Setup exit advice facts symbol does not match request symbol')),
+    ),
+  )
+}
 
 interface ExitAdviceValidationError {
   readonly _tag: 'ExitAdviceValidationError'
@@ -228,8 +249,11 @@ const decodePendingExit = (
   }
   const request = decodeRequestResult(row.pendingRequest)
   const receipt = decodeReceiptResult(row.pendingReceipt)
-  const facts = decodeFactsResult(row.pendingFacts)
-  if (Result.isFailure(request) || Result.isFailure(receipt) || Result.isFailure(facts)) {
+  if (Result.isFailure(request) || Result.isFailure(receipt)) {
+    return undefined
+  }
+  const facts = decodeExitAdviceFactsForPolicy(row.pendingFacts, row.pendingPolicyHash, request.success.symbol)
+  if (Result.isFailure(facts)) {
     return undefined
   }
   if (receipt.success.outcome.status !== 'RECEIVED') return undefined
@@ -502,8 +526,8 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
               AND i.protection IS NULL
               AND i.order_type = 'LIMIT'
               AND (
-                (decision.facts->>'positionSide' = 'LONG' AND i.side = 'SELL')
-                OR (decision.facts->>'positionSide' = 'SHORT' AND i.side = 'BUY')
+                (COALESCE(decision.facts->>'positionSide', decision.facts->>'direction') = 'LONG' AND i.side = 'SELL')
+                OR (COALESCE(decision.facts->>'positionSide', decision.facts->>'direction') = 'SHORT' AND i.side = 'BUY')
               )
               AND i.created_at >= COALESCE(request.observed_at, (request.payload->>'observedAt')::timestamptz)
           ) AS "pendingHasClosingIntent",
@@ -641,8 +665,8 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
               AND i.protection IS NULL
               AND i.order_type = 'LIMIT'
               AND (
-                (decision.facts->>'positionSide' = 'LONG' AND i.side = 'SELL')
-                OR (decision.facts->>'positionSide' = 'SHORT' AND i.side = 'BUY')
+                (COALESCE(decision.facts->>'positionSide', decision.facts->>'direction') = 'LONG' AND i.side = 'SELL')
+                OR (COALESCE(decision.facts->>'positionSide', decision.facts->>'direction') = 'SHORT' AND i.side = 'BUY')
               )
               AND i.created_at >= COALESCE(request.observed_at, (request.payload->>'observedAt')::timestamptz)
           ) AS "pendingHasClosingIntent",
@@ -1054,14 +1078,14 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
         Effect.mapError((cause) => validationError('Exit advice resolution failed validation', cause)),
       )
       let validatedContextSnapshotId: string | null = null
-      let validatedFacts: typeof JevExitAdviceFactsSchema.Type | null = null
+      let validatedFacts: JevExitAdviceRecordedFacts | null = null
       if (input.action === 'EXIT') {
         if (receipt.outcome.status !== 'RECEIVED' || input.subreason === null || input.facts === undefined) {
           return yield* Effect.fail(
             validationError('Accepted EXIT advice must persist RECEIVED receipt, subreason, and facts'),
           )
         }
-        const factsDecoded = decodeFactsResult(input.facts)
+        const factsDecoded = decodeExitAdviceFactsForPolicy(input.facts, input.policyHash, request.symbol)
         if (Result.isFailure(factsDecoded)) {
           return yield* Effect.fail(validationError('Exit advice facts failed schema validation', factsDecoded.failure))
         }

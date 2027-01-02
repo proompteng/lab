@@ -20,6 +20,8 @@ import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
 import { JevSetupProposalBindingSchema, hashXenonSetupProposal, verifyJevSetupProposalBinding } from './setup-binding'
+import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xenon-evidence'
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
@@ -131,6 +133,7 @@ type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
   v60Geometry: 'v60_focused' | 'v60' = 'v60_focused',
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -278,17 +281,21 @@ const extractXenonChartParameters = (
         typeof session['observedAt'] === 'string'
           ? session['observedAt']
           : undefined
-      yield* verifyJevSetupProposalBinding(context.setupBinding, {
-        protocolHash,
-        proposalHash,
-        questionSetHash: v60OrderFlowXenonJevPolicyHash,
-        symbol: input.chartSource.symbol,
-        side: context.side,
-        groupTag: context.tag,
-        ...(observedAt === undefined ? {} : { availableAt: observedAt }),
-        requestId: null,
-        batchId: null,
-      })
+      yield* verifyJevSetupProposalBinding(
+        context.setupBinding,
+        {
+          protocolHash,
+          proposalHash,
+          questionSetHash: v60OrderFlowXenonJevPolicyHash,
+          symbol: input.chartSource.symbol,
+          side: context.side,
+          groupTag: context.tag,
+          ...(observedAt === undefined ? {} : { availableAt: observedAt }),
+          requestId: null,
+          batchId: null,
+        },
+        servingPolicy,
+      )
     } else if (context.setupBinding !== undefined) {
       return yield* Result.fail(
         new JevContractError({ message: 'Setup proposal binding requires a setup-policy-bound protocol' }),
@@ -474,19 +481,30 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
   return prewarmXenonCandidateChartBatch(entries)
 }
 
+const isDefaultIncumbentPolicy = (policy?: CompiledServingPolicy<AnySetupDefinition>): boolean =>
+  policy === undefined || policy.policyVersionHash === incumbentXenonPolicyDescriptor.policyVersionHash
+
 /**
  * Pure fail-closed validation of a Xenon `EntryInferenceMaterial` without rendering a PNG or
  * serializing a throwaway Jev request. Checks every protocol, v60 semantics, chart bound,
  * split-scale projection layout, state byte budget, and jaggedness rule enforced by
  * `buildV59XenonJevRequestFromEntryInput`.
  */
-export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Result<void, JevContractError> => {
+export const validateV59XenonEntryInput = (
+  input: XenonEvidenceInput,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): Result.Result<void, JevContractError> => {
+  const defaultPolicy = isDefaultIncumbentPolicy(servingPolicy)
   const frozen = isFrozenEvidence(input)
-  if (frozen && (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))) {
+  if (defaultPolicy && frozen && (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))) {
     return Result.void
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, 'v60_focused')
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(
+      input,
+      'v60_focused',
+      servingPolicy,
+    )
     yield* validateXenonCandidateChart(bars, chartInput)
     const projection = computeAnnotatedChartProjection(bars, chartInput)
     const chartScaleLayout = chartScaleLayoutForProjection(projection, true)
@@ -496,7 +514,7 @@ export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Re
       signalMinute: context.signalMinute,
       ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
     })
-    if (frozen) {
+    if (defaultPolicy && frozen) {
       frozenValidatedV59Inputs.add(input)
     }
   })
@@ -511,14 +529,20 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
   v60Geometry: 'v60_focused' | 'v60',
   cache: WeakMap<object, BuiltV59XenonCandidateRequest>,
   includeSplitScaleLegend = true,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> => {
+  const defaultPolicy = isDefaultIncumbentPolicy(servingPolicy)
   const frozen = isFrozenEvidence(input)
-  if (frozen) {
+  if (defaultPolicy && frozen) {
     const cached = cache.get(input)
     if (cached !== undefined) return Result.succeed(cached)
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, v60Geometry)
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(
+      input,
+      v60Geometry,
+      servingPolicy,
+    )
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
     const chartScaleLayout = chartScaleLayoutForProjection(rendered.projection, includeSplitScaleLegend)
@@ -557,7 +581,7 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
       chartHash,
       policyHash,
     })
-    if (frozen) {
+    if (defaultPolicy && frozen) {
       cache.set(input, result)
     }
     return result
@@ -566,8 +590,9 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
 
 export const buildV59XenonJevRequestFromEntryInput = (
   input: XenonEvidenceInput,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<BuiltV59XenonCandidateRequest, JevContractError> =>
-  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests, true)
+  buildXenonJevRequestFromEntryInputWithGeometry(input, 'v60_focused', frozenBuiltV59Requests, true, servingPolicy)
 
 /**
  * Verifies retained historical V60 PAPER handoffs signed with the original unified `v60` chart geometry
