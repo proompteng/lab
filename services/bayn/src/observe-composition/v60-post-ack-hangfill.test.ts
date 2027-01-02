@@ -580,6 +580,7 @@ describe('V60 PAPER post-ack hang-fill prevention', () => {
       intentId: intent.intentId,
       observedAt: before,
       submitExpiresAt: rollover,
+      zeroExposureEntry: true,
     })
     expect(await prepare(rollover)).toEqual({ _tag: 'Block', reason: CycleTerminalReason.Risk, observedAt: rollover })
   })

@@ -6,8 +6,11 @@ import { Effect, Exit, FileSystem, Redacted } from 'effect'
 
 const netExports = { ...actualNet }
 const postgresExports = { ...actualPostgres }
-const configured: actualPostgres.PgClient.PgClientConfig[] = []
+type PgMakeOptions = Parameters<typeof actualPostgres.PgClient.make>[0]
+const configured: PgMakeOptions[] = []
 const sockets: TestSocket[] = []
+let allowMockPoolCreation = false
+let createdMockClients = 0
 
 class TestSocket {
   readonly calls: string[] = []
@@ -48,15 +51,31 @@ await mock.module('@effect/sql-pg', () => ({
   ...postgresExports,
   PgClient: {
     ...postgresExports.PgClient,
-    make: (options: actualPostgres.PgClient.PgClientConfig) => {
+    make: (options: PgMakeOptions) => {
       configured.push(options)
+      if (allowMockPoolCreation) {
+        const id = ++createdMockClients
+        const client = Object.assign(() => Effect.succeed([]), {
+          id,
+          config: options,
+        }) as unknown as actualPostgres.PgClient.PgClient
+        return Effect.succeed(client)
+      }
       return Effect.fail(new Error('Fixture stops before acquiring a PostgreSQL connection'))
     },
   },
 }))
 
 try {
-  const { PostgresClientLive } = await import('./postgres-client')
+  const {
+    acquireSharedExecutionPostgresPools,
+    activeSharedExecutionPostgresPools,
+    executionReadOnlyPoolOptions,
+    executionReadWritePoolOptions,
+    PostgresClientLive,
+    SharedExecutionReadOnlyPostgresLive,
+    SharedExecutionReadWritePostgresLive,
+  } = await import('./postgres-client')
   const cases: readonly {
     readonly name: string
     readonly url: string
@@ -80,10 +99,21 @@ try {
       tls: false,
       budgetMs: 30_000,
       statementTimeoutMs: 25_000,
-      socketTimeoutMs: 27_500,
+      socketTimeoutMs: 45_000,
       destination: { host: 'postgres.example', port: 5433 },
       clientTarget: { host: 'postgres.example', port: 5433, username: 'fixture', database: 'database' },
       options: '-c lock_timeout=1000 -c statement_timeout=25000',
+    },
+    {
+      name: 'long-budget',
+      url: 'postgresql://fixture@postgres.example:5433/database',
+      tls: false,
+      budgetMs: 60_000,
+      statementTimeoutMs: 55_000,
+      socketTimeoutMs: 70_000,
+      destination: { host: 'postgres.example', port: 5433 },
+      clientTarget: { host: 'postgres.example', port: 5433, username: 'fixture', database: 'database' },
+      options: '-c statement_timeout=55000',
     },
     {
       name: 'tls',
@@ -91,7 +121,7 @@ try {
       tls: true,
       budgetMs: 6_000,
       statementTimeoutMs: 3_000,
-      socketTimeoutMs: 4_500,
+      socketTimeoutMs: 45_000,
       destination: { host: 'secure-postgres.example', port: 5432 },
       clientTarget: { host: 'secure-postgres.example', port: 5432, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=3000',
@@ -103,7 +133,7 @@ try {
       servername: 'bayn-db-ro.bayn.svc.cluster.local',
       budgetMs: 6_000,
       statementTimeoutMs: 3_000,
-      socketTimeoutMs: 4_500,
+      socketTimeoutMs: 45_000,
       destination: { host: '127.0.0.1', port: 55432 },
       clientTarget: { host: '127.0.0.1', port: 55432, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=3000',
@@ -114,7 +144,7 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 7_500,
+      socketTimeoutMs: 45_000,
       destination: { path: '/tmp/fixture-pg/.s.PGSQL.5544' },
       clientTarget: { host: '/tmp/fixture-pg', port: 5544, username: 'fixture', database: 'database' },
       options: '-c statement_timeout=5000',
@@ -125,7 +155,7 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 7_500,
+      socketTimeoutMs: 45_000,
       destination: { host: 'selected.example', port: 5545 },
       clientTarget: { host: 'selected.example', port: 5545, username: 'selected-user', database: 'selected-db' },
       options: '-c statement_timeout=5000',
@@ -136,7 +166,7 @@ try {
       tls: false,
       budgetMs: 10_000,
       statementTimeoutMs: 5_000,
-      socketTimeoutMs: 7_500,
+      socketTimeoutMs: 45_000,
       destination: { host: '::1', port: 5546 },
       clientTarget: { host: '::1', port: 5546, username: 'fixture owner', database: 'path database' },
       options: '-c statement_timeout=5000',
@@ -237,8 +267,64 @@ try {
     assert.deepEqual(certificateReads, [])
   }
   assert.equal(configured.length, 0)
+
+  allowMockPoolCreation = true
+  const sharedConfig = {
+    operationTimeoutMs: 30_000,
+    postgres: {
+      url: Redacted.make('postgresql://fixture@shared-postgres.example:5432/bayn'),
+      tls: false,
+      caPath: '/fixture/ca.pem',
+    },
+  }
+  const sharedPoolSummary = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const pools = yield* acquireSharedExecutionPostgresPools(sharedConfig)
+        assert.equal(activeSharedExecutionPostgresPools(sharedConfig), pools)
+        const rw1 = yield* actualPostgres.PgClient.PgClient.pipe(
+          Effect.provide(SharedExecutionReadWritePostgresLive(sharedConfig)),
+        )
+        const rw2 = yield* actualPostgres.PgClient.PgClient.pipe(
+          Effect.provide(SharedExecutionReadWritePostgresLive(sharedConfig)),
+        )
+        const ro1 = yield* actualPostgres.PgClient.PgClient.pipe(
+          Effect.provide(SharedExecutionReadOnlyPostgresLive(sharedConfig)),
+        )
+        const ro2 = yield* actualPostgres.PgClient.PgClient.pipe(
+          Effect.provide(SharedExecutionReadOnlyPostgresLive(sharedConfig)),
+        )
+        assert.equal(rw1, pools.rw)
+        assert.equal(rw2, pools.rw)
+        assert.equal(ro1, pools.ro)
+        assert.equal(ro2, pools.ro)
+        assert.notEqual(pools.rw, pools.ro)
+        return {
+          createdPools: configured.length,
+          rwApplicationName: configured[0]?.applicationName,
+          rwMaxConnections: configured[0]?.maxConnections,
+          roApplicationName: configured[1]?.applicationName,
+          roMaxConnections: configured[1]?.maxConnections,
+          roOptions:
+            configured[1]?.url === undefined
+              ? null
+              : new URL(Redacted.value(configured[1].url)).searchParams.get('options'),
+        }
+      }),
+    ).pipe(Effect.provide(FileSystem.layerNoop({}))),
+  )
+  assert.equal(activeSharedExecutionPostgresPools(sharedConfig), undefined)
+  assert.deepEqual(sharedPoolSummary, {
+    createdPools: 2,
+    rwApplicationName: executionReadWritePoolOptions.applicationName,
+    rwMaxConnections: executionReadWritePoolOptions.maxConnections,
+    roApplicationName: executionReadOnlyPoolOptions.applicationName,
+    roMaxConnections: executionReadOnlyPoolOptions.maxConnections,
+    roOptions: '-c statement_timeout=25000 -c default_transaction_read_only=on',
+  })
+
   process.stdout.write(
-    `POSTGRES_SOCKET_RESULT=${JSON.stringify({ cases: cases.map(({ name }) => name), sockets: sockets.length })}\n`,
+    `POSTGRES_SOCKET_RESULT=${JSON.stringify({ cases: cases.map(({ name }) => name), sockets: sockets.length, sharedPoolSummary })}\n`,
   )
 } finally {
   await mock.module('node:net', () => netExports)

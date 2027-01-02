@@ -1,13 +1,13 @@
 import { isIP, Socket } from 'node:net'
 
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Effect, Exit, FileSystem, Layer, Redacted, Schedule, Schema, Scope } from 'effect'
-import { Statement } from 'effect/sql'
+import { Clock, Context, Duration, Effect, Exit, FileSystem, Layer, Redacted, Schedule, Schema, Scope } from 'effect'
+import { SqlClient, Statement } from 'effect/sql'
 import { isSqlError, type SqlError } from 'effect/sql/SqlError'
 
 import type { RuntimeConfig } from '../config/model'
 import { StrictNonEmptyStringSchema } from '../schemas'
-import { classifyDatabaseError, databaseError, runDatabase } from './database-error'
+import { classifyDatabaseError, databaseError, type DatabaseError, runDatabase } from './database-error'
 
 export const PostgresTlsServerNameSchema = StrictNonEmptyStringSchema.check(
   Schema.makeFilter((value: string) => isIP(value) === 0 && isIP(value.replace(/^\[|\]$/g, '')) === 0, {
@@ -47,6 +47,47 @@ export const connectPostgresWithStartupRetry = <A, R>(open: Effect.Effect<A, Sql
     )
   })
 
+export const executionReadWritePoolOptions = {
+  maxConnections: 8,
+  applicationName: 'bayn-exec-rw',
+} as const
+
+export const executionReadOnlyPoolOptions = {
+  maxConnections: 4,
+  applicationName: 'bayn-exec-ro',
+  readOnly: true,
+} as const
+
+export interface SharedExecutionPostgresPools {
+  readonly key: string
+  readonly rw: PgClient.PgClient
+  readonly ro: PgClient.PgClient
+  readonly rwContext: Context.Context<PgClient.PgClient | SqlClient.SqlClient>
+  readonly rwLayer: Layer.Layer<PgClient.PgClient | SqlClient.SqlClient>
+  readonly roLayer: Layer.Layer<PgClient.PgClient | SqlClient.SqlClient>
+}
+
+const sharedExecutionPostgresPools = new Map<string, SharedExecutionPostgresPools>()
+
+const sharedExecutionPoolKey = (config: PostgresClientConfig): string | undefined => {
+  if (config.postgres === undefined) return undefined
+  return JSON.stringify([
+    Redacted.value(config.postgres.url),
+    config.postgres.tls,
+    config.postgres.caPath,
+    config.postgres.servername ?? null,
+  ])
+}
+
+export const activeSharedExecutionPostgresPools = (
+  config: PostgresClientConfig,
+): SharedExecutionPostgresPools | undefined => {
+  const key = sharedExecutionPoolKey(config)
+  return key === undefined ? undefined : sharedExecutionPostgresPools.get(key)
+}
+
+export const postgresPoolIdleTimeoutMs = 30_000
+
 export const PostgresClientLive = (
   config: PostgresClientConfig,
   options: { readonly maxConnections: number; readonly applicationName: string; readonly readOnly?: boolean } = {
@@ -54,13 +95,16 @@ export const PostgresClientLive = (
     applicationName: 'bayn',
   },
 ) => {
+  const idleTimeoutMs = postgresPoolIdleTimeoutMs
   const passBudgetMs = Math.min(
     config.operationTimeoutMs,
     config.alpaca?.reconciliationIntervalMs ?? config.operationTimeoutMs,
   )
   // The SQL adapter can spend five seconds canceling a query. Let the server abort first and leave rollback time.
   const statementTimeoutMs = Math.max(1, Math.floor(passBudgetMs - Math.min(5_000, passBudgetMs / 2)))
-  const socketTimeoutMs = Math.max(1, Math.floor((statementTimeoutMs + passBudgetMs) / 2))
+  // Keep the idle socket deadline above idleTimeoutMs and the reconciliation cadence so pooled sockets
+  // retire cleanly rather than being destroyed mid-checkout while statement_timeout bounds slow SQL.
+  const socketTimeoutMs = Math.max(idleTimeoutMs + 15_000, passBudgetMs + 10_000)
   const sessionConnection = Effect.try({
     try: () => {
       const url = new URL(Redacted.value(config.postgres.url))
@@ -136,7 +180,7 @@ export const PostgresClientLive = (
                     })
                     return socket.connect(host.startsWith('/') ? { path: `${host}/.s.PGSQL.${port}` } : { host, port })
                   },
-                  idleTimeout: '30 seconds',
+                  idleTimeout: Duration.millis(idleTimeoutMs),
                   maxConnections: options.maxConnections,
                   minConnections: 0,
                   transformJson: false,
@@ -155,3 +199,59 @@ export const PostgresClientLive = (
     ),
   )
 }
+
+export const acquireSharedExecutionPostgresPools = (
+  config: PostgresClientConfig,
+): Effect.Effect<SharedExecutionPostgresPools, DatabaseError, Scope.Scope | FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const key = sharedExecutionPoolKey(config)
+    if (key === undefined) {
+      return yield* databaseError({
+        failure: 'invariant',
+        operation: 'connect',
+        message: 'missing PostgreSQL configuration for shared execution pools',
+      })
+    }
+    const existing = sharedExecutionPostgresPools.get(key)
+    if (existing !== undefined) return existing
+    const rwContext = yield* Layer.build(PostgresClientLive(config, executionReadWritePoolOptions))
+    const roContext = yield* Layer.build(PostgresClientLive(config, executionReadOnlyPoolOptions))
+    const rw = Context.get(rwContext, PgClient.PgClient)
+    const ro = Context.get(roContext, PgClient.PgClient)
+    const pools: SharedExecutionPostgresPools = {
+      key,
+      rw,
+      ro,
+      rwContext,
+      rwLayer: Layer.succeedContext(rwContext),
+      roLayer: Layer.succeedContext(roContext),
+    }
+    const previous = sharedExecutionPostgresPools.get(key)
+    sharedExecutionPostgresPools.set(key, pools)
+    yield* Scope.addFinalizer(
+      yield* Effect.scope,
+      Effect.sync(() => {
+        if (sharedExecutionPostgresPools.get(key) !== pools) return
+        if (previous === undefined) sharedExecutionPostgresPools.delete(key)
+        else sharedExecutionPostgresPools.set(key, previous)
+      }),
+    )
+    return pools
+  })
+
+export const SharedExecutionReadWritePostgresLive = (config: PostgresClientConfig) =>
+  Layer.unwrap(
+    Effect.sync(
+      () =>
+        activeSharedExecutionPostgresPools(config)?.rwLayer ??
+        PostgresClientLive(config, executionReadWritePoolOptions),
+    ),
+  )
+
+export const SharedExecutionReadOnlyPostgresLive = (config: PostgresClientConfig) =>
+  Layer.unwrap(
+    Effect.sync(
+      () =>
+        activeSharedExecutionPostgresPools(config)?.roLayer ?? PostgresClientLive(config, executionReadOnlyPoolOptions),
+    ),
+  )

@@ -97,17 +97,22 @@ export const terminalizeBlockedExecutionCycle = (
           mutationRunnerError({ message: 'blocked execution cycle finalization failed', cause, failure: 'store' }),
         ),
         Effect.tap(() =>
-          restrictionStore
-            .restrictAuthority(`${executionMandateFailureRestrictionPrefix} ${restrictionReason}`, outcome.observedAt)
-            .pipe(
-              Effect.mapError((cause) =>
-                mutationRunnerError({
-                  message: 'authority restriction failed after a bound execution cycle failure',
-                  cause: { subject: 'Bayn execution cycle loop', reason: restrictionReason, cause },
-                  failure: 'store',
-                }),
-              ),
-            ),
+          outcome.preserveAuthority === true
+            ? Effect.void
+            : restrictionStore
+                .restrictAuthority(
+                  `${executionMandateFailureRestrictionPrefix} ${restrictionReason}`,
+                  outcome.observedAt,
+                )
+                .pipe(
+                  Effect.mapError((cause) =>
+                    mutationRunnerError({
+                      message: 'authority restriction failed after a bound execution cycle failure',
+                      cause: { subject: 'Bayn execution cycle loop', reason: restrictionReason, cause },
+                      failure: 'store',
+                    }),
+                  ),
+                ),
         ),
         Effect.bindTo('cycleReceipt'),
         Effect.bind('intentReceipt', () =>
@@ -129,11 +134,16 @@ export const terminalizeBlockedExecutionCycle = (
         ),
       ),
     )
-    yield* Effect.logWarning('Bayn execution cycle terminalized with restricted mutation authority').pipe(
+    yield* Effect.logWarning(
+      outcome.preserveAuthority === true
+        ? 'Bayn execution cycle terminalized without restricting mutation authority'
+        : 'Bayn execution cycle terminalized with restricted mutation authority',
+    ).pipe(
       Effect.annotateLogs({
         service: 'bayn',
         cycleId: cycle.identity.cycleId,
         terminalReason: outcome.reason,
+        authorityPreserved: outcome.preserveAuthority === true,
         blockedIntentCount: intentReceipt.blockedIntentCount,
         expiredIntentCount: intentReceipt.expiredIntentCount,
         terminalIntentCount: intentReceipt.terminalIntentCount,

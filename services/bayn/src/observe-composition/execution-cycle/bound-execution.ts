@@ -54,6 +54,7 @@ import {
   documentWorkingCloseCancelDueAt,
   executionSubmitExpiresAt,
   expiredExecutionPlanTerminalReason,
+  isPreTransmitExpiryDenial,
   mutationIntentReconciliationDelayMs,
   type PreparedMutationCycleStep,
 } from '../mutation-decisions'
@@ -208,10 +209,17 @@ export const executePreparedMutationCycleStep = (
       protectionClose !== undefined &&
       executed.settlement.outcome === 'denied' &&
       executed.denialReason === SubmissionDenialReason.BrokerStateStale
+    const zeroExposurePreTransmitExpiry =
+      !closeOnly &&
+      step.action === 'SUBMIT' &&
+      step.zeroExposureEntry === true &&
+      executed.settlement.outcome === 'denied' &&
+      isPreTransmitExpiryDenial(executed.denialReason)
     if (
       executed.operation === MutationOperation.Submit &&
       executed.settlement.outcome !== 'accepted' &&
-      !staleScopedClose
+      !staleScopedClose &&
+      !zeroExposurePreTransmitExpiry
     ) {
       yield* restrictMutationAuthority(
         executionCycleRestrictionSubject,

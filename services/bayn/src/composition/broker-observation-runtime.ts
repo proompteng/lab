@@ -24,11 +24,7 @@ import { HttpClient } from 'effect/http'
 import type { ApplicationPlan } from '../app'
 import { layer as brokerSessionLayer, BrokerSession } from '../broker/alpaca/session'
 import { alpacaHttpLayer, make as makeAlpacaRead } from '../broker/alpaca/http'
-import {
-  brokerObservationQuotaWindowMs,
-  brokerReadBackoffUntil,
-  makeBrokerObservationBudget,
-} from '../broker/alpaca/poll-budget'
+import { brokerReadBackoffUntil, makeBrokerObservationBudget } from '../broker/alpaca/poll-budget'
 import {
   brokerSnapshotCacheConfig,
   makeBrokerObservationCapture,
@@ -58,7 +54,12 @@ import {
   recordProtectionReleaseProof,
   rejectProtectionProbe,
 } from '../db/protection-release'
-import { PostgresClientLive } from '../db/postgres-client'
+import {
+  activeSharedExecutionPostgresPools,
+  executionReadWritePoolOptions,
+  PostgresClientLive,
+  type SharedExecutionPostgresPools,
+} from '../db/postgres-client'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import {
   retryWriterAcquisition,
@@ -399,8 +400,11 @@ export const runSourceEventProjectionWithFenceRetry = <A, E, R>(
     mapFenceError: (error) => error,
   })
 
+export const interruptedBrokerCaptureCooldownMs = 10_000
+
 export const acquireBrokerObservationRuntime = (
   plan: ApplicationPlan,
+  sharedPools?: SharedExecutionPostgresPools,
 ): Effect.Effect<
   {
     readonly runtime: BrokerObservationRuntime
@@ -420,26 +424,30 @@ export const acquireBrokerObservationRuntime = (
       Layer.succeed(Tracer.Tracer, yield* Tracer.Tracer),
       Layer.succeed(Clock.Clock, yield* Clock.Clock),
     )
-    const persistenceResources = IntentStoreLive.pipe(
+    const resolvedPools = sharedPools ?? activeSharedExecutionPostgresPools(plan.config)
+    const rwPostgres =
+      resolvedPools !== undefined
+        ? resolvedPools.rwLayer
+        : PostgresClientLive(plan.config, executionReadWritePoolOptions).pipe(Layer.provide(NodeServices.layer))
+    const roPostgres = resolvedPools !== undefined ? resolvedPools.roLayer : undefined
+    const persistenceResources = Layer.merge(IntentStoreLive, BrokerProjectionStoreLive).pipe(
       Layer.provideMerge(WriterFenceLive),
-      Layer.provideMerge(PostgresClientLive(plan.config).pipe(Layer.provide(NodeServices.layer))),
+      Layer.provideMerge(rwPostgres),
       Layer.provideMerge(telemetry),
     )
+    // ManagedRuntime builds its layer on the first run. Both observation persistence and source projection share the
+    // pod's read-write PostgreSQL pool while pure read queries use the shared read-only pool when available.
     const managed = yield* Effect.acquireRelease(
       Effect.sync(() => ManagedRuntime.make(persistenceResources)),
       (value) => value.disposeEffect,
     )
-    const projectionResources = BrokerProjectionStoreLive.pipe(
-      Layer.provideMerge(WriterFenceLive),
-      Layer.provideMerge(PostgresClientLive(plan.config).pipe(Layer.provide(NodeServices.layer))),
-      Layer.provideMerge(telemetry),
-    )
-    // ManagedRuntime builds its layer on the first run. Source projection owns only PostgreSQL evidence and intent
-    // bindings; financial reconciliation and TigerBeetle remain outside this runtime.
-    const projection = yield* Effect.acquireRelease(
-      Effect.sync(() => ManagedRuntime.make(projectionResources)),
-      (value) => value.disposeEffect,
-    )
+    const roManaged =
+      roPostgres === undefined
+        ? managed
+        : yield* Effect.acquireRelease(
+            Effect.sync(() => ManagedRuntime.make(roPostgres.pipe(Layer.provideMerge(telemetry)))),
+            (value) => value.disposeEffect,
+          )
     const budget = yield* makeBrokerObservationBudget
     const pollingHttp = Layer.effect(HttpClient.HttpClient, Effect.map(HttpClient.HttpClient, budget.decorate)).pipe(
       Layer.provide(alpacaHttpLayer(plan.config.alpaca)),
@@ -499,21 +507,21 @@ export const acquireBrokerObservationRuntime = (
     )
     const config = yield* brokerSnapshotCacheConfig.pipe(Effect.orDie)
     const captureTimeoutMs = Math.min(plan.config.operationTimeoutMs, Math.floor(config.maxAgeMs / 2))
-    const store = yield* Effect.cached(
-      Effect.map(PgClient.PgClient, (sql) =>
-        makeBrokerObservationStore(
-          sql,
-          plan.config.alpaca.expectedAccountId,
-          plan.config.build.sourceRevision,
-          config.maxAgeMs,
-          cache,
-        ),
+    const makeStore = Effect.map(PgClient.PgClient, (sql) =>
+      makeBrokerObservationStore(
+        sql,
+        plan.config.alpaca.expectedAccountId,
+        plan.config.build.sourceRevision,
+        config.maxAgeMs,
+        cache,
       ),
     )
-    const runStoreActivity = <A>(
+    const store = yield* Effect.cached(makeStore)
+    const roStore = roPostgres === undefined ? store : yield* Effect.cached(makeStore)
+    const runReadOnlyStore = <A>(
       read: (value: ReturnType<typeof makeBrokerObservationStore>) => Effect.Effect<A, BrokerReadError>,
     ): Effect.Effect<A, BrokerReadError> =>
-      Effect.promise((signal) => managed.runPromiseExit(Effect.flatMap(store, read), { signal })).pipe(
+      Effect.promise((signal) => roManaged.runPromiseExit(Effect.flatMap(roStore, read), { signal })).pipe(
         Effect.flatMap((exit) => (Exit.isSuccess(exit) ? Effect.succeed(exit.value) : Effect.failCause(exit.cause))),
         Effect.mapError((cause) =>
           cause instanceof BrokerReadError
@@ -594,14 +602,14 @@ export const acquireBrokerObservationRuntime = (
     const sandboxActivity =
       plan.config.alpaca.environment === BrokerEnvironment.Sandbox
         ? {
-            state: runStoreActivity((value) => value.readAccountActivityState),
-            ready: runStoreActivity((value) => value.readAccountActivity),
-            retainedFeeWitnesses: runStoreActivity((value) => value.readRetainedFeeWitnesses),
+            state: runReadOnlyStore((value) => value.readAccountActivityState),
+            ready: runReadOnlyStore((value) => value.readAccountActivity),
+            retainedFeeWitnesses: runReadOnlyStore((value) => value.readRetainedFeeWitnesses),
           }
         : undefined
     const observeProjectionBacklog = Effect.promise((signal) =>
-      managed.runPromise(
-        Effect.flatMap(store, (value) => value.readProjectionBacklog),
+      roManaged.runPromise(
+        Effect.flatMap(roStore, (value) => value.readProjectionBacklog),
         { signal },
       ),
     ).pipe(
@@ -637,8 +645,8 @@ export const acquireBrokerObservationRuntime = (
       activityRuntime: {
         verify: (candidate, nowMs) => verifyBrokerActivity(candidate, plan.config.alpaca, nowMs),
         cursor: (signal) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.readActivityCursor),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.readActivityCursor),
             { signal },
           ),
         record: (signal, event) =>
@@ -665,37 +673,37 @@ export const acquireBrokerObservationRuntime = (
             { signal },
           ),
         isNotificationCovered: (signal, eventId) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isNotificationCovered(eventId)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isNotificationCovered(eventId)),
             { signal },
           ),
         isSourceNotificationCovered: (signal, snapshotHash, eventId) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
         isSnapshotAvailable: (signal, snapshotHash) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isSnapshotAvailable(snapshotHash)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isSnapshotAvailable(snapshotHash)),
             { signal },
           ),
         isMutationRefreshCovered: (signal, snapshotHash) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isMutationRefreshCovered(snapshotHash)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isMutationRefreshCovered(snapshotHash)),
             { signal },
           ),
         isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
             { signal },
           ),
         isActivityHeartbeatCovered: (signal, snapshotHash, activityEvidence) =>
-          managed.runPromise(
-            Effect.flatMap(store, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
+          roManaged.runPromise(
+            Effect.flatMap(roStore, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
             { signal },
           ),
         project: (signal, eventId, _allowProtectionWait = true) =>
-          projection.runPromise(
+          managed.runPromise(
             Effect.gen(function* () {
               const source = yield* store
               const retained = yield* source.readSourceProjection(eventId)
@@ -851,8 +859,7 @@ export const acquireBrokerObservationRuntime = (
             }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
-            const interruptedNotBeforeMs =
-              captureStartDeadlineMs + plan.config.operationTimeoutMs * 3 + brokerObservationQuotaWindowMs
+            const interruptedNotBeforeMs = requestedAtMs + interruptedBrokerCaptureCooldownMs
             const claim = yield* persistence.begin(reservation.captureId, interruptedNotBeforeMs)
             if (claim.status !== BrokerObservationClaimStatus.Reserved) {
               return {
@@ -946,7 +953,7 @@ export const acquireBrokerObservationRuntime = (
                       )
                       if (captureTimeoutMs - elapsedMs < minimumBracketSlideRemainingMs) return false
                       if (!(yield* budget.canSpendAdditionalReads(estimatedAdditionalReads))) return false
-                      return yield* runStoreActivity((value) => value.isTicketUnfenced(ticket)).pipe(
+                      return yield* runReadOnlyStore((value) => value.isTicketUnfenced(ticket)).pipe(
                         Effect.catchCause((cause) =>
                           Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.succeed(false),
                         ),
@@ -1049,8 +1056,15 @@ export const acquireBrokerObservationRuntime = (
                       classified.operation,
                     )
                     const protectionAllowance = resetPool ? undefined : yield* budget.protectionReadAllowance
+                    const preserveCutTimestamps =
+                      !resetPool && failure.pollFailureReason === BrokerPollFailureReason.SnapshotRejected
                     const failExit = yield* persistence
-                      .failed(ticket, yield* budget.nextPollNotBeforeMs, protectionAllowance)
+                      .failed(
+                        ticket,
+                        yield* budget.nextPollNotBeforeMs,
+                        protectionAllowance,
+                        preserveCutTimestamps ? { preserveCutTimestamps: true } : undefined,
+                      )
                       .pipe(Effect.exit)
                     if (resetPool) yield* runPoolReset
                     if (Exit.isFailure(failExit)) return yield* Effect.failCause(failExit.cause)
@@ -1098,7 +1112,9 @@ export const acquireBrokerObservationRuntime = (
                       BrokerObservationCaptureFailureReason.None,
                       'none',
                     )
-                    yield* persistence.failed(ticket, nextPollNotBeforeMs, protectionAllowance)
+                    yield* persistence.failed(ticket, nextPollNotBeforeMs, protectionAllowance, {
+                      preserveCutTimestamps: true,
+                    })
                     return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
                   }
                   yield* recordCapture(
