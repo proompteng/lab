@@ -6573,6 +6573,7 @@ describe('policy comparison runnable replay and public CLI', () => {
     const ctrlAccountBindingHash = base.registration.arms.control.accountBindingHash
     const treatAccountBindingHash = base.registration.arms.treatment.accountBindingHash
     const costCoverageHash = base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash
+    if (costCoverageHash === null) throw new Error('Expected non-null cost coverage sourceHash')
     const baseSingle = singleWindowInput(base, { controlOnly: true })
 
     const makeFee = (

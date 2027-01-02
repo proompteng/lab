@@ -2244,6 +2244,7 @@ describe('policy comparison registration and report', () => {
     }
     const threeRegHash = hash(threeReg)
     const threeCostHash = threeBase.evidence.arms.control.sessions[0]!.operatingCosts.coverage[0]!.sourceHash
+    if (threeCostHash === null) throw new Error('Expected non-null cost coverage sourceHash')
     const makeThreeArm = (
       baseArm: ComparisonArmEvidence,
       s2OpenEquity: string,
