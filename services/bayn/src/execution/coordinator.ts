@@ -1,4 +1,4 @@
-import { Cause, Clock, Data, Effect, Match, Result } from 'effect'
+import { Cause, Clock, Data, Effect, Match, Option, Result } from 'effect'
 
 import {
   BrokerMutation,
@@ -194,6 +194,25 @@ const denyStartedSubmit = (
     ),
   )
 
+const replayRecoveredSubmit = (
+  mutations: MutationStore['Service'],
+  started: MutationEvent,
+  expectedBrokerOrderId: string | undefined,
+  conflict: MutationStoreError,
+) =>
+  mutations
+    .latest(started.intentId, MutationOperation.Submit)
+    .pipe(
+      Effect.flatMap((latest) =>
+        latest !== undefined &&
+        latest.eventType === MutationEventType.RecoveryFound &&
+        latest.requestHash === started.requestHash &&
+        (expectedBrokerOrderId === undefined || latest.brokerOrderId === expectedBrokerOrderId)
+          ? Effect.succeed(latest)
+          : Effect.fail(conflict),
+      ),
+    )
+
 const persistSubmitDecision = (
   services: MutationServices,
   started: MutationEvent,
@@ -205,19 +224,7 @@ const persistSubmitDecision = (
         services.mutations.submitAccepted(started.intentId, started.requestHash, order, evidence, terminalOutcome).pipe(
           Effect.catchIf(
             (error): error is MutationStoreError => error instanceof MutationStoreError && error.failure === 'conflict',
-            (conflict) =>
-              services.mutations
-                .latest(started.intentId, MutationOperation.Submit)
-                .pipe(
-                  Effect.flatMap((latest) =>
-                    latest !== undefined &&
-                    latest.eventType === MutationEventType.RecoveryFound &&
-                    latest.requestHash === started.requestHash &&
-                    latest.brokerOrderId === order.brokerOrderId
-                      ? Effect.succeed(latest)
-                      : Effect.fail(conflict),
-                  ),
-                ),
+            (conflict) => replayRecoveredSubmit(services.mutations, started, order.brokerOrderId, conflict),
           ),
         ),
       SubmitRejected: ({ evidence }) =>
@@ -226,13 +233,15 @@ const persistSubmitDecision = (
       SubmitUnknown: ({ brokerOrderId, evidence }) =>
         (evidence === undefined ? localOutcomeInstant(started) : Effect.succeed(evidence.observedAt)).pipe(
           Effect.flatMap((occurredAt) =>
-            services.mutations.submitUnknown(
-              started.intentId,
-              started.requestHash,
-              occurredAt,
-              evidence,
-              brokerOrderId,
-            ),
+            services.mutations
+              .submitUnknown(started.intentId, started.requestHash, occurredAt, evidence, brokerOrderId)
+              .pipe(
+                Effect.catchIf(
+                  (error): error is MutationStoreError =>
+                    error instanceof MutationStoreError && error.failure === 'conflict',
+                  (conflict) => replayRecoveredSubmit(services.mutations, started, brokerOrderId, conflict),
+                ),
+              ),
           ),
         ),
     }),
@@ -768,48 +777,111 @@ const continueRecovery = (
       if (Result.isFailure(lookup)) return yield* liftDecision(delayCheck)
       const previewDecision = decideRecoverySuccess(stored.intent, operation, event, lookup.success, undefined)
       if (previewDecision._tag !== 'RecoveryFound') return yield* liftDecision(delayCheck)
-      const interrupted = yield* markInterruptedStart(
-        services.mutations,
-        event,
-        utcInstantFromEpochMillis(currentMillis),
-        false,
-      )
-      if (
-        interrupted.eventType === MutationEventType.SubmitAccepted ||
-        interrupted.eventType === MutationEventType.RecoveryFound
-      ) {
-        if (interrupted.brokerOrderId !== previewDecision.brokerOrderId) {
+      const resolveConcurrentSubmit = (resolved: MutationEvent) =>
+        Effect.gen(function* () {
+          if (resolved.brokerOrderId !== previewDecision.brokerOrderId) {
+            return yield* new ExecutionError({
+              operation,
+              failure: ExecutionFailure.InvalidState,
+              message: 'concurrent submit resolution recorded a different broker order identity',
+            })
+          }
+          const current = yield* readIntent(operation, stored.intent.intentId)
+          if (
+            current.intent.state === IntentState.Terminal ||
+            previewDecision.terminalOutcome === undefined ||
+            lookup.success.evidence.observedAt < resolved.occurredAt
+          ) {
+            return { event: resolved, persisted: false, previous: resolved, decision: previewDecision }
+          }
+          const decision = decideRecoverySuccess(current.intent, operation, resolved, lookup.success, undefined)
+          const persisted = yield* persistRecoveryDecision(
+            services,
+            stored.intent.intentId,
+            operation,
+            resolved.requestHash,
+            resolved,
+            decision,
+          )
+          return {
+            event: persisted,
+            persisted: persisted.eventId !== resolved.eventId,
+            previous: resolved,
+            decision,
+          }
+        })
+      const commitPositiveLeaseRecovery = Effect.gen(function* () {
+        const currentIntent = yield* readIntent(operation, stored.intent.intentId)
+        const currentLatest = yield* services.mutations.latest(stored.intent.intentId, MutationOperation.Submit)
+        if (currentLatest === undefined || currentLatest.requestHash !== event.requestHash) {
           return yield* new ExecutionError({
             operation,
             failure: ExecutionFailure.InvalidState,
-            message: 'concurrent submit resolution recorded a different broker order identity',
+            message: 'submit mutation changed before positive lease recovery could commit',
           })
         }
-        const current = yield* readIntent(operation, stored.intent.intentId)
         if (
-          current.intent.state === IntentState.Terminal ||
-          previewDecision.terminalOutcome === undefined ||
-          lookup.success.evidence.observedAt < interrupted.occurredAt
+          currentLatest.eventType === MutationEventType.SubmitAccepted ||
+          currentLatest.eventType === MutationEventType.RecoveryFound
         ) {
-          return interrupted
+          return yield* resolveConcurrentSubmit(currentLatest)
         }
-      }
-      const decision = decideRecoverySuccess(stored.intent, operation, interrupted, lookup.success, undefined)
+        if (
+          currentLatest.eventType !== MutationEventType.SubmitStarted &&
+          currentLatest.eventType !== MutationEventType.SubmitUnknown
+        ) {
+          return yield* new ExecutionError({
+            operation,
+            failure: ExecutionFailure.InvalidState,
+            message: `unexpected submit state ${currentLatest.eventType} during positive lease recovery`,
+          })
+        }
+        const interrupted =
+          currentLatest.eventType === MutationEventType.SubmitStarted
+            ? yield* markInterruptedStart(
+                services.mutations,
+                currentLatest,
+                utcInstantFromEpochMillis(currentMillis),
+                false,
+              )
+            : currentLatest
+        if (
+          interrupted.eventType === MutationEventType.SubmitAccepted ||
+          interrupted.eventType === MutationEventType.RecoveryFound
+        ) {
+          return yield* resolveConcurrentSubmit(interrupted)
+        }
+        const decision = decideRecoverySuccess(currentIntent.intent, operation, interrupted, lookup.success, undefined)
+        const persisted = yield* persistRecoveryDecision(
+          services,
+          stored.intent.intentId,
+          operation,
+          interrupted.requestHash,
+          interrupted,
+          decision,
+        )
+        return {
+          event: persisted,
+          persisted: persisted.eventId !== interrupted.eventId || interrupted.eventId !== currentLatest.eventId,
+          previous: interrupted,
+          decision,
+        }
+      })
+      // Commit SUBMIT_UNKNOWN (lease deletion) and RECOVERY_FOUND inside one WriterFence transaction so
+      // concurrent reconciliation cannot observe an intermediate UNKNOWN state without a submit lease.
+      const fence = yield* Effect.serviceOption(WriterFence)
+      const committed = Option.isSome(fence)
+        ? yield* fence.value.transaction(commitPositiveLeaseRecovery)
+        : yield* commitPositiveLeaseRecovery
       if (
-        decision._tag === 'RecoveryFound' &&
-        recoveryObservationRequiresPersistence(interrupted, decision) &&
-        !recoveryPreservesBrokerObservation(operation, interrupted, decision)
+        committed.persisted &&
+        committed.decision._tag === 'RecoveryFound' &&
+        recoveryObservationRequiresPersistence(committed.previous, committed.decision) &&
+        !recoveryPreservesBrokerObservation(operation, committed.previous, committed.decision)
       ) {
         yield* services.broker.projection?.withMutation(Effect.void) ?? Effect.void
       }
-      return yield* persistRecoveryDecision(
-        services,
-        stored.intent.intentId,
-        operation,
-        interrupted.requestHash,
-        interrupted,
-        decision,
-      )
+      return committed.event
     }
     const ready = yield* liftDecision(delayCheck)
     const interrupted = yield* markInterruptedStart(

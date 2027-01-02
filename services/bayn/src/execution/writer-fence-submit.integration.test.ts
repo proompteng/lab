@@ -19,7 +19,7 @@ import {
 } from '../broker/alpaca/model'
 import { BrokerRead } from '../broker/alpaca/model'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
-import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { MutationOperation, unknownOutcome } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import type { RuntimeConfig } from '../config/model'
 import { ExecutionStoreLive } from '../db/execution-store'
@@ -1226,6 +1226,144 @@ describePostgres('Wave 2B Alpaca submit WriterFence release and durable submit l
         expect(
           yield* sql`SELECT intent_id FROM public.intent_submit_leases WHERE intent_id = ${intent.intentId}`,
         ).toEqual([])
+      }).pipe(Effect.provideService(Clock.Clock, sessionClock)),
+    )
+  }, 30_000)
+
+  test('allowPositiveLeaseRecovery commits SUBMIT_UNKNOWN + RECOVERY_FOUND in one Postgres WriterFence transaction and late POST timeout replays cleanly', async () => {
+    db = await template.clone()
+    mainRuntime = makeMainRuntime(db.url)
+
+    const sessionClock = makeRegularSessionClockService()
+    const clock = currentUtcInstant.pipe(Effect.provideService(Clock.Clock, sessionClock))
+    const brokerOrders: AlpacaOrder[] = []
+    const postEntered = await Effect.runPromise(Deferred.make<void>())
+    const releaseTimedOutPost = await Effect.runPromise(Deferred.make<void>())
+    const brokerOrderId = 'alpaca-wave2b-positive-lease-1'
+
+    const { direct: reconcileBrokerRead, projected: brokerRead } = makeDynamicBrokerRead({
+      now: clock,
+      getOrders: () => brokerOrders,
+    })
+
+    await mainRuntime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const intents = yield* IntentStore
+        const mutations = yield* MutationStore
+        const { baseline, authority, intent, genHash, riskExpiresAt } = yield* seedExecutionFixture(
+          reconcileBrokerRead,
+          clock,
+          'positive-lease-single-fence',
+        )
+
+        const cache = makeBrokerStateCache(accountId, genHash)
+        yield* cache.record(baseline)
+
+        const submitProgram = Result.getOrThrow(
+          makeExecutionProgram(authority, {
+            brokerStateCache: cache,
+            verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
+              verifyBrokerStateVersion(sql, accountId, version, intentId, requireCryptoEntryFeeBound),
+            brokerRead,
+            brokerMutation: {
+              submit: (submittedIntent) =>
+                Effect.gen(function* () {
+                  const acceptedAt = yield* clock
+                  const order: AlpacaOrder = {
+                    ...makeAcceptedOrder(submittedIntent, brokerOrderId, acceptedAt),
+                    status: AlpacaOrderStatus.Filled,
+                    filledQuantityAtoms: submittedIntent.quantityAtoms,
+                    filledAveragePriceMicros: '200000000',
+                  }
+                  brokerOrders.push(order)
+                  yield* Deferred.succeed(postEntered, undefined)
+                  yield* Deferred.await(releaseTimedOutPost)
+                  return yield* unknownOutcome({
+                    operation: MutationOperation.Submit,
+                    message: 'simulated late POST timeout after CloseOnly positive lease recovery',
+                  })
+                }),
+              cancel: () => Effect.die(new Error('unexpected cancel')),
+            },
+            intentStore: intents,
+            mutationStore: mutations,
+            writerFence: fence,
+            persistedCapitalGrants: {
+              lockForSubmit: () => Effect.die(new Error('unexpected live grant lock')),
+              read: () => Effect.die(new Error('unexpected live grant read')),
+            },
+            riskPolicy,
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              readFinalExecutionRiskContext(sql, accountId, at, undefined, committedIntentId),
+            currentUtcInstant: clock,
+          }),
+        )
+
+        let recoveryOuterFenceTransactions = 0
+        const trackedFence = {
+          check: fence.check,
+          transaction: <A, E, R>(
+            effect: Effect.Effect<A, E, R>,
+            finalize?: (prepared: A) => Effect.Effect<A, E, R> | undefined,
+          ) => {
+            recoveryOuterFenceTransactions += 1
+            return fence.transaction(effect, finalize)
+          },
+        }
+
+        const closeOnlyRecoveryProgram = Result.getOrThrow(
+          makeExecutionProgram(authority, {
+            brokerStateCache: cache,
+            verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
+              verifyBrokerStateVersion(sql, accountId, version, intentId, requireCryptoEntryFeeBound),
+            brokerRead,
+            brokerMutation: {
+              submit: () => Effect.die(new Error('unexpected submit')),
+              cancel: () => Effect.die(new Error('unexpected cancel')),
+            },
+            intentStore: intents,
+            mutationStore: mutations,
+            writerFence: trackedFence,
+            allowPositiveLeaseRecovery: true,
+            persistedCapitalGrants: {
+              lockForSubmit: () => Effect.die(new Error('unexpected live grant lock')),
+              read: () => Effect.die(new Error('unexpected live grant read')),
+            },
+            riskPolicy,
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              readFinalExecutionRiskContext(sql, accountId, at, undefined, committedIntentId),
+            currentUtcInstant: clock,
+          }),
+        )
+
+        const submitFiber = yield* submitProgram
+          .submit(intent.intentId, 1_000, riskExpiresAt)
+          .pipe(Effect.forkChild({ startImmediately: true }))
+
+        yield* Deferred.await(postEntered)
+        yield* Effect.sleep('1100 millis')
+
+        const recovered = yield* closeOnlyRecoveryProgram.recover(intent.intentId, MutationOperation.Submit)
+        expect(recovered.eventType).toBe(MutationEventType.RecoveryFound)
+        expect(recovered.brokerOrderId).toBe(brokerOrderId)
+        expect(recoveryOuterFenceTransactions).toBe(1)
+
+        expect(
+          yield* sql`SELECT intent_id FROM public.intent_submit_leases WHERE intent_id = ${intent.intentId}`,
+        ).toEqual([])
+        const events = yield* sql<{ readonly event_type: string }>`
+            SELECT event_type FROM mutation_events WHERE intent_id = ${intent.intentId} ORDER BY sequence
+          `
+        expect(events.map((row) => row.event_type)).toEqual(['SUBMIT_STARTED', 'SUBMIT_UNKNOWN', 'RECOVERY_FOUND'])
+
+        // Release the timed-out POST -> TX 3 submitUnknown replays RECOVERY_FOUND cleanly without conflict.
+        yield* Deferred.succeed(releaseTimedOutPost, undefined)
+        const submitOutcome = yield* Fiber.join(submitFiber)
+        expect(submitOutcome.eventType).toBe(MutationEventType.RecoveryFound)
+        expect(submitOutcome.eventId).toBe(recovered.eventId)
+        expect(submitOutcome.brokerOrderId).toBe(brokerOrderId)
       }).pipe(Effect.provideService(Clock.Clock, sessionClock)),
     )
   }, 30_000)

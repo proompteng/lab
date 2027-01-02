@@ -2739,6 +2739,116 @@ describe('execution coordinator', () => {
     expect(recoveryFoundCalls).toBe(0)
   })
 
+  test('allowPositiveLeaseRecovery commits SUBMIT_UNKNOWN and RECOVERY_FOUND inside one WriterFence transaction', async () => {
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
+    let fenceDepth = 0
+    let fenceTransactions = 0
+    const writeDepths: number[] = []
+    const countingFence = {
+      check: Effect.void,
+      transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            fenceTransactions += 1
+            fenceDepth += 1
+          }),
+          () => effect,
+          () =>
+            Effect.sync(() => {
+              fenceDepth -= 1
+            }),
+        ),
+    }
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (...args) =>
+        Effect.sync(() => {
+          writeDepths.push(fenceDepth)
+        }).pipe(Effect.andThen(harness.mutations.submitUnknown(...args))),
+      recoveryFound: (...args) =>
+        Effect.sync(() => {
+          writeDepths.push(fenceDepth)
+        }).pipe(Effect.andThen(harness.mutations.recoveryFound(...args))),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          yield* TestClock.adjust(2_000)
+          return yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.provideService(WriterFence, countingFence),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(fenceTransactions).toBe(1)
+    expect(writeDepths).toEqual([1, 1])
+    expect(harness.state()).toBe(IntentState.Terminal)
+  })
+
+  test('late TX 3 submitUnknown timeout replays cleanly when positive lease recovery already recorded matching RECOVERY_FOUND', async () => {
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (...args) =>
+        harness.mutations.latest(args[0], MutationOperation.Submit).pipe(
+          Effect.flatMap((current) =>
+            current?.eventType === MutationEventType.RecoveryFound
+              ? Effect.fail(
+                  new MutationStoreError({
+                    operation: 'record-submit',
+                    failure: 'conflict',
+                    message: 'invalid mutation transition from RECOVERY_FOUND to SUBMIT_UNKNOWN',
+                  }),
+                )
+              : harness.mutations.submitUnknown(...args),
+          ),
+        ),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const broker = yield* BrokerMutation
+          return yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.provideService(BrokerMutation, {
+              ...broker,
+              submit: () =>
+                Effect.gen(function* () {
+                  yield* TestClock.adjust(2_000)
+                  // Simulate restricted CloseOnly positive-lease recovery committing RECOVERY_FOUND while POST is in flight.
+                  yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+                    Effect.provideService(MutationStore, leasedMutations),
+                    Effect.provideService(IntentStore, harness.intentStore),
+                    Effect.provideService(BrokerRead, harness.read),
+                    Effect.orDie,
+                  )
+                  // Original POST then times out without a brokerOrderId -> TX 3 attempts submitUnknown.
+                  return yield* unknownOutcome({
+                    operation: MutationOperation.Submit,
+                    message: 'late POST timed out after positive lease recovery',
+                  })
+                }),
+            }),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(result.brokerOrderId).toBe(orderId)
+    expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 1 })
+  })
+
   test('recovers an ambiguous POST through verified read lookup after the committed delay', async () => {
     const harness = makeHarness({ notFoundOnce: true, unknownSubmit: true })
     const result = await Effect.runPromise(
