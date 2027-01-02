@@ -43,8 +43,8 @@ import {
 } from './protocol-features'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
-import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
+import { incumbentXenonEntryPolicy } from './setups/incumbent-entry'
 import { lookupSetupByTag } from './setups/registry'
 import { equityRiskParityMode, MacroContextSchema } from './v47-equity-policy'
 import { hasPostStopCooldownProtocol } from './protocol'
@@ -189,7 +189,10 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }),
       )
     if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
-      if (isV60PaperXenonProtocol(prepared.input.protocol) && classifyV60EntrySemantics(prepared.input) !== 'active') {
+      if (
+        isPaperXenonV60OrNewerProtocol(prepared.input.protocol) &&
+        classifyV60EntrySemantics(prepared.input) !== 'active'
+      ) {
         return yield* Result.fail(
           new EntryInferenceError({
             category: 'INPUT',
@@ -205,7 +208,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           'tag' in rawXenonCandidate &&
           typeof rawXenonCandidate['tag'] === 'string'
         ) {
-          const resolvedSetup = lookupSetupByTag(incumbentXenonServingPolicy, rawXenonCandidate['tag'])
+          const resolvedSetup = lookupSetupByTag(incumbentXenonEntryPolicy, rawXenonCandidate['tag'])
           if (Result.isFailure(resolvedSetup)) {
             return Result.fail(
               new EntryInferenceError({

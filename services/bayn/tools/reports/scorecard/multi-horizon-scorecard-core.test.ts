@@ -2325,13 +2325,14 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
   const v59Hash = jevPrograms.JEV_V59.strategyProtocol
   const v60Hash = jevPrograms.JEV_V60.strategyProtocol
   const v60OrderFlowHash = candidateJevProtocolV60OrderFlowIdentity.protocolHash
+  const v61Hash = jevPrograms.JEV_V61.strategyProtocol
 
   expect(v60OrderFlowHash).not.toBe(v60Hash)
   expect(xenonV59Protocols).toHaveLength(4)
   expect(xenonV59Protocols).toContain(v59Hash)
   expect(xenonV59Protocols).not.toContain(v60Hash)
   expect(xenonV59Protocols).not.toContain(v60OrderFlowHash)
-  expect(xenonV60Protocols).toEqual([v60Hash, v60OrderFlowHash])
+  expect(xenonV60Protocols).toEqual([v60Hash, v60OrderFlowHash, v61Hash])
   expect(xenonSystemOneProtocols).toEqual([...xenonV59Protocols, ...xenonV60Protocols])
   expect(xenonStrategyProtocols).toEqual([v58Hash, ...xenonSystemOneProtocols])
   expect(rollingXenonProgram(v60OrderFlowHash)?.strategyProtocol).toBe(v60OrderFlowHash)
@@ -2536,6 +2537,91 @@ test('keeps JEV_V60 and JEV_V59 Xenon cohorts strictly distinct across protocol 
   expect(Result.isFailure(mixedFlow)).toBe(true)
   if (Result.isFailure(mixedFlow)) {
     expect(Redacted.value(mixedFlow.failure.cause)).toMatchObject({ _tag: 'MixedJevProtocols' })
+  }
+})
+
+test('accepts JEV_V61 sessions with 3x triple-risk sizing and observedRanking in scorecard scope', () => {
+  const v61Hash = jevPrograms.JEV_V61.strategyProtocol
+  for (const observedRanking of [true, false] as const) {
+    const date = '2026-12-30'
+    const base = report(
+      { date, openAt: at(date, '14:30:00.000000000'), closeAt: at(date, '21:00:00.000') },
+      '14180000',
+      'JEV_V61',
+      'NVDA',
+      149,
+      { postedFeeDebitMicros: '10000', pendingFees: 0 },
+    )
+    const session = base.sessions[0]!
+    const policy = {
+      strategyProtocol: v61Hash,
+      admissionMode: 'CONVICTION' as const,
+      riskMultiplier: 3 as const,
+      observedRanking,
+    }
+    const contribution = {
+      policy,
+      entries: 1,
+      filledEntries: 1,
+      partiallyFilledEntries: 0,
+      fills: session.metrics.fills,
+      grossRealizedMicros: session.metrics.realizedMicros!,
+      directFeesMicros: session.metrics.directFeesMicros,
+      afterDirectFeesMicros: (
+        BigInt(session.metrics.realizedMicros!) - BigInt(session.metrics.directFeesMicros)
+      ).toString(),
+      tradedNotionalMicros: session.metrics.tradedNotionalMicros,
+    }
+    const v61Session = {
+      ...base,
+      sessions: [
+        {
+          ...session,
+          strategyProtocolHashes: [v61Hash],
+          entries: [
+            {
+              ...session.entries[0]!,
+              xenonTag: 'P2_MID_SEMI' as const,
+              xenonPolicy: policy,
+            },
+          ],
+          xenonAttribution: {
+            ...session.xenonAttribution!,
+            byBasket: [
+              {
+                ...contribution,
+                family: 'P2_MID' as const,
+                originatingMinute: 60,
+                tags: ['P2_MID_SEMI' as const],
+                entryKind: 'FIRST_ENTRY' as const,
+              },
+            ],
+            byPolicy: [
+              {
+                ...contribution,
+                evaluations: 1,
+                activeAdmitted: 1,
+                activeRejected: 0,
+              },
+            ],
+          },
+        },
+      ],
+    }
+    const card = Result.getOrThrow(
+      buildScorecard({ intraday: [v61Session] }, { date, intradayAccountId: 'paper', strategyProtocol: v61Hash }),
+    )
+    expect(card.QUALIFICATION_GATE).toBe(Gate.Incomplete)
+    expect(card.blockingReasons.some((r) => r.includes('conflict with the protocol'))).toBe(false)
+    expect(card.sessions[0]?.netMicros).toBe('14170000')
+    expect(card.intraday.slippage).toMatchObject({ cohort: 'JEV_V61', strategyProtocol: v61Hash })
+    expect(card.protocolCohorts?.[0]).toMatchObject({
+      cohort: 'JEV_V61',
+      strategyProtocol: v61Hash,
+      grossRealizedMicros: '14180000',
+      feesMicros: '10000',
+      netRealizedMicros: '14170000',
+    })
   }
 })
 

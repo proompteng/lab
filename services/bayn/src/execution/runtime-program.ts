@@ -1,4 +1,4 @@
-import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60 } from '../jev/protocol-features'
+import { hasBreakevenRatchetProtocol, isJevProtocolV55OrNewer, isJevProtocolV60OrNewer } from '../jev/protocol-features'
 import { be30Config, be30ConfigForProtocol } from './be30'
 import { Cause, Effect, Exit, Result } from 'effect'
 import { getNextSnapshot, initialTransition, setup } from 'xstate'
@@ -106,7 +106,7 @@ interface FinalExecutionCapitalAuthorization {
 const isV60Paper = (authority: MutationExecutionAuthority) =>
   authority.brokerIdentity.environment === BrokerEnvironment.Sandbox &&
   authority.strategy.name === 'jev' &&
-  isJevProtocolV60({ schemaVersion: authority.strategy.parameterSchemaVersion })
+  isJevProtocolV60OrNewer({ schemaVersion: authority.strategy.parameterSchemaVersion })
 
 const executionPolicyLimits = (
   authority: MutationExecutionAuthority,

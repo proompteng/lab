@@ -36,7 +36,12 @@ import {
 } from '../jev/exit-advice'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
-import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from '../jev/protocol'
+import {
+  candidateJevProtocolV60OrderFlowDocument,
+  candidateJevProtocolV61Document,
+  candidateJevProtocolV61Identity,
+  decodeJevProtocol,
+} from '../jev/protocol'
 import { IntradaySnapshotPurpose, type IntradayBar, type IntradayQuote } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -61,6 +66,7 @@ import {
 
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
 const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
+const v61 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV61Document))
 const accountId = 'v60-exit-advice-pg-test'
 const generationHash = '1'.repeat(64)
 const parentGenerationHash = '2'.repeat(64)
@@ -192,6 +198,52 @@ const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, t
     return native.draft.identity.cycleId
   })
 
+const seedV61CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, targetAccountId: string = accountId) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const state = native.portfolio.brokerState
+    const r = state.reconciliation
+    const initialAt = new Date(Date.parse(fillAt) - 2000).toISOString()
+    const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(targetAccountId, v61.universe))
+    const policyHash = yield* Effect.fromResult(canonicalHashV1Result(policy))
+    const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v61))
+    expect(native.draft.identity.strategyProtocolHash).toBe(candidateJevProtocolV61Identity.protocolHash)
+    yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,maximum,authority_version,activated_at)
+      VALUES (${parentGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${initialAt})
+      ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+      VALUES (${r.reconciliationId},${r.schemaVersion},${targetAccountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${fillAt})
+      ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO authority_generations(
+      generation_hash,schema_version,activation_schema_version,previous_generation_hash,maximum,authority_version,
+      activation_source_revision,activation_image_repository,activation_image_digest,
+      strategy_name,strategy_behavior_hash,strategy_parameter_hash,strategy_parameter_schema_version,strategy_protocol_hash,
+      account_id,broker_identity_schema_version,broker_identity_hash,broker_provider,broker_environment,
+      risk_policy_hash,proof_plan_hash,reconciliation_id,reconciliation_content_hash,research_plan_hash,activated_at
+    ) VALUES (
+      ${generationHash},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',${parentGenerationHash},'PAPER',2,
+      ${fixtureRuntime.provenance.sourceRevision},${fixtureRuntime.provenance.image.repository},${fixtureRuntime.provenance.image.digest},
+      'jev',${candidateJevProtocolV61Identity.behaviorHash},${paramHash},${v61.schemaVersion},${candidateJevProtocolV61Identity.protocolHash},
+      ${targetAccountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
+      ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${fillAt}
+    ) ON CONFLICT DO NOTHING`
+    yield* sql`INSERT INTO authority_state (
+      singleton, schema_version, generation_hash, maximum, effective, kill_state, reason, version, updated_at
+    ) VALUES (true, 'bayn.paper-authority.v1', ${parentGenerationHash}, 'OBSERVE', 'OBSERVE', 'CLEAR', NULL, 1, ${initialAt})`
+    yield* sql`UPDATE authority_state SET
+      generation_hash = ${generationHash},
+      maximum = 'PAPER',
+      effective = 'PAPER',
+      kill_state = 'CLEAR',
+      reason = NULL,
+      version = 2,
+      updated_at = ${fillAt}
+    WHERE singleton`
+    const cycleStore = yield* makeCycleStore()
+    yield* cycleStore.acquire(native.draft, fillAt)
+    return native.draft.identity.cycleId
+  })
+
 describePostgres('Jev exit advice PostgreSQL persistence and expense attribution', () => {
   let runtime: ManagedRuntime.ManagedRuntime<
     PgClient.PgClient | SqlClient.SqlClient | Layer.Success<typeof NodeServices.layer>,
@@ -220,6 +272,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
     checkpointMinuteEndAt: string,
     observedAt: string,
     stepRatio = 0.0003,
+    protocol: typeof v60 | typeof v61 = v60,
   ) => {
     if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
     const symbol = native.portfolio.entryFills[0]!.symbol
@@ -244,7 +297,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       prepareJevExitAdviceQuote({
         portfolio: native.portfolio,
         exitPlan,
-        protocol: v60,
+        protocol,
         symbol,
         observedAt,
         exitAt: '2026-09-04T20:00:00.000Z',
@@ -270,7 +323,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         snapshotId,
         symbol,
         observedAt,
-        expiresAt: new Date(Date.parse(observedAt) + v60.inferenceValidityMs).toISOString(),
+        expiresAt: new Date(Date.parse(observedAt) + protocol.inferenceValidityMs).toISOString(),
         requestHash: built.requestHash,
         request: built.request,
       }),
@@ -289,7 +342,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('persists v1 MANAGE rows, enforces dedup and 12-call cap, freezes expense quote, and rejects invalid v1 rows', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const sql = yield* PgClient.PgClient
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
@@ -570,7 +623,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('enforces concurrent double-claim race safety, crash recovery, monotonic cache isolation, and indexed <8s lookup', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const sql = yield* PgClient.PgClient
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
@@ -763,7 +816,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('recovers EXIT evidence across fresh PG store, reconciles ambiguous commit by request_id, bounds optional pool wait, and verifies EXPLAIN ANALYZE', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const sql = yield* PgClient.PgClient
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
@@ -1538,7 +1591,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('retains active unrecorded claim expiry across workers so cooldown cache never hides a later EXIT', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
         const storeA = yield* makeJevExitAdviceStore
@@ -1616,7 +1669,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('invalidates duplicate-claim cache so a competing worker still recovers a later EXIT during cooldown', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
         const storeA = yield* makeJevExitAdviceStore
@@ -1698,9 +1751,9 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       Effect.gen(function* () {
         yield* resetAndMigratePostgresSchema
         const sql = yield* PgClient.PgClient
-        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
         if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
-        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const cycleId = yield* seedV61CycleAndAuthority(native)
         const intentId = native.portfolio.entryIntentIds[0]!
         const cancelTargets = [
           undefined,
@@ -1773,13 +1826,13 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
 
         for (const protectionCancelTarget of cancelTargets) {
           yield* resetAndMigratePostgresSchema
-          yield* seedV60CycleAndAuthority(native)
+          yield* seedV61CycleAndAuthority(native)
           const storeA = yield* makeJevExitAdviceStore
 
           // Race 1: probe sees an unrecorded claim (hasUnrecorded=true, hasExit=false);
           // Worker A commits a valid paid EXIT before readUnrecordedClaimExpiryTx runs.
           const slot1Minute = '2026-09-04T14:47:00.000Z'
-          const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z')
+          const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z', 0.0003, v61)
           expect(
             yield* storeA.claimRequest({
               request: slot1.evalRequest,
@@ -1821,7 +1874,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           // Race 2: probe sees an expired prior EXIT (hasExit=true, hasUnrecorded=false);
           // Worker A claims a new unrecorded slot before readPendingExitDetail*Tx runs, then records EXIT.
           const slot2Minute = '2026-09-04T14:52:00.000Z'
-          const slot2 = buildRequestForSlot(native, cycleId, slot2Minute, '2026-09-04T14:52:10.000Z')
+          const slot2 = buildRequestForSlot(native, cycleId, slot2Minute, '2026-09-04T14:52:10.000Z', 0.0003, v61)
           const hook2 = makeAfterProbeHookSql(() =>
             storeA
               .claimRequest({
@@ -2365,7 +2418,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
   test('enforces v2 chart check constraints and derives truthful readJevConsultationMetrics joined on request_id', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
         const sql = yield* PgClient.PgClient
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
@@ -2858,7 +2911,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const store = yield* makeJevExitAdviceStore
-        yield* resetAndMigratePostgresSchema
+        yield* resetAndMigratePostgresSchemaWhere((id) => id <= 298)
 
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
         const cycleId = yield* seedV60CycleAndAuthority(native)
@@ -3005,8 +3058,8 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       Effect.gen(function* () {
         yield* resetAndMigratePostgresSchema
         const sql = yield* PgClient.PgClient
-        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
-        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
+        const cycleId = yield* seedV61CycleAndAuthority(native)
         const seedStore = yield* makeJevExitAdviceStore
 
         const slots = [
@@ -3019,7 +3072,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         let symbol = ''
         for (const slotMinute of slots) {
           const observedAt = utcInstantFromEpochMillis(Date.parse(slotMinute) + 10_000)
-          const slot = buildRequestForSlot(native, cycleId, slotMinute, observedAt)
+          const slot = buildRequestForSlot(native, cycleId, slotMinute, observedAt, 0.0003, v61)
           entryDecisionHash = slot.entryDecisionHash
           symbol = slot.symbol
           expect(
@@ -3125,6 +3178,68 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         yield* Effect.all([Fiber.join(fiber1), Fiber.join(fiber2)])
         expect(blocked._tag).toBe('Failure')
         expect(elapsedMs).toBeLessThan(1_800)
+
+        // Recording a real v61 v2 EXIT on the full 0300 schema transitions readPositionHistory to recover pendingExit.
+        // Progressive cooldown after 4 evaluations is 10 minutes (15:02 -> 15:12).
+        const exitSlotMinute = '2026-09-04T15:12:00.000Z'
+        const exitObservedAt = '2026-09-04T15:12:10.000Z'
+        const exitSlot = buildRequestForSlot(native, cycleId, exitSlotMinute, exitObservedAt, 0.0003, v61)
+        expect(
+          yield* seedStore.claimRequest({
+            request: exitSlot.evalRequest,
+            entryDecisionHash,
+            checkpointMinuteEndAt: exitSlotMinute,
+          }),
+        ).toBe('CLAIMED')
+        const decodedExit = Result.getOrThrow(decodeJevResponse(exitSlot.evalRequest.request, exitSlot.rawResponse))
+        const exitResponseHash = Result.getOrThrow(canonicalHashV1Result(decodedExit))
+        const exitStartedAt = '2026-09-04T15:12:10.050Z'
+        const exitCompletedAt = '2026-09-04T15:12:10.200Z'
+        const exitReceipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(exitSlot.evalRequest, {
+            startedAt: exitStartedAt,
+            completedAt: exitCompletedAt,
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: exitSlot.evalRequest.requestHash,
+                responseHash: exitResponseHash,
+                startedAt: exitStartedAt,
+                completedAt: exitCompletedAt,
+                response: authenticateJevResponse(exitSlot.evalRequest.requestHash, exitResponseHash, decodedExit),
+              },
+            },
+          }),
+        )
+        const exitResolution = Result.getOrThrow(makeJevExitAdviceResolution(exitSlot.evalRequest, exitReceipt))
+        yield* seedStore.recordOutcome({
+          request: exitSlot.evalRequest,
+          receipt: exitReceipt,
+          resolution: exitResolution,
+          entryDecisionHash,
+          checkpointMinuteEndAt: exitSlotMinute,
+          factsHash: exitSlot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: exitSlot.contextSnapshotId,
+          facts: exitSlot.facts,
+        })
+        const recovered = yield* tracedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: exitSlotMinute,
+          observedAt: '2026-09-04T15:12:11.000Z',
+        })
+        expect(recovered.evaluationCount).toBe(5)
+        expect(recovered.latestCheckpointMinuteEndAt).toBe(exitSlotMinute)
+        expect(recovered.pendingExit).toBeDefined()
+        expect(recovered.pendingExit!.request.requestId).toBe(exitSlot.evalRequest.requestId)
+        expect(recovered.pendingExit!.actionStatus).toBe('PENDING')
+        expect(recovered.pendingExit!.subreason).toBe('FAILED_THESIS')
+        expect(recovered.pendingExit!.contextSnapshotId).toBe(exitSlot.contextSnapshotId)
+        expect(recovered.pendingExit!.facts).toEqual(exitSlot.facts)
       }),
     )
   })

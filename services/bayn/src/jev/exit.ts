@@ -5,7 +5,7 @@ import {
   xenonP2ExitMinute,
   xenonWaveBaseHoldMinutes,
 } from '../strategy/xenon-intraday-core/policy'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
@@ -284,7 +284,7 @@ export const validXenonPlanHoldForSession = (
   )
     return true
   const baseHold = xenonWaveBaseHoldMinutes(source.tag)
-  if (!isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })) {
+  if (!isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion })) {
     return plan.levels.maximumHoldingMinutes === baseHold
   }
   if (calendar === undefined || sessionDate === undefined || isContinuousMarket(calendar)) {
@@ -329,7 +329,8 @@ export const jevBasketExitReason = (
       // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
       const orders = yield* xenonOrders(
         {
-          ...(protocol.schemaVersion !== undefined && isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })
+          ...(protocol.schemaVersion !== undefined &&
+          isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion })
             ? {
                 protocol: {
                   schemaVersion: protocol.schemaVersion,
@@ -675,7 +676,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const { facts } = advice
         if (
           protocol.schemaVersion === undefined ||
-          !isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+          !isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion }) ||
           protocol.decisionDelaySeconds === undefined ||
           inferenceValidityMs === undefined ||
           firstFill === undefined ||

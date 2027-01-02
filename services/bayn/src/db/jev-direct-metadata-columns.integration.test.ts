@@ -591,7 +591,7 @@ describePostgres('Wave 19C direct JEV base-table metadata columns and zero-TOAST
           WHERE singleton`
         yield* sql`ALTER TABLE authority_state ENABLE TRIGGER USER`
 
-        yield* postgresMigrations
+        yield* migratePostgresSchemaWhere((id) => id <= 299)
         expect(yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id = 299`).toEqual([
           { migration_id: 299, name: 'v60_protocol_observe_settlement' },
         ])

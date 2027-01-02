@@ -1,4 +1,4 @@
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { Result, Schema } from 'effect'
 
@@ -258,7 +258,7 @@ const verifiedPriorWindowProtectedSymbols = (input: {
   if (
     !rollingEntry ||
     protocol === undefined ||
-    !isV60PaperXenonProtocol(protocol) ||
+    !isPaperXenonV60OrNewerProtocol(protocol) ||
     portfolio.purpose !== JevPurpose.Entry ||
     portfolio.concurrentDisjointPositions !== true ||
     portfolio.brokerState.orders === undefined
@@ -859,7 +859,7 @@ export const evaluateXenonPlanWithFullBasket = (
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, {
     riskMultiplier,
-    ...(isV60PaperXenonProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
+    ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
   })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
@@ -909,7 +909,7 @@ export const evaluateXenonPlanWithFullBasket = (
       : []
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
   const observedRankingEnabled =
-    isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+    isPaperXenonV60OrNewerProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
@@ -1120,7 +1120,7 @@ export const evaluateXenonPlanWithFullBasket = (
     })
     if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
-    if (rollingEntry && isV60PaperXenonProtocol(protocol) && minute > originatingMinute) {
+    if (rollingEntry && isPaperXenonV60OrNewerProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
@@ -1275,7 +1275,7 @@ export const evaluateXenonPlanWithFullBasket = (
           ...w1bCur29,
           positions,
           closes0to29,
-          ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+          ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
           ...w1bExecutionEligibility,
           ...observedOpeningInput,
         })
@@ -1300,7 +1300,7 @@ export const evaluateXenonPlanWithFullBasket = (
               ...w1bCur29,
               positions: preWindowPositions,
               closes0to29,
-              ...(isV60PaperXenonProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+              ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
               ...w1bExecutionEligibility,
               ...observedOpeningInput,
             })
@@ -1326,7 +1326,7 @@ export const evaluateXenonPlanWithFullBasket = (
     orders = orders.filter(admitsOrder)
   }
 
-  if (isV60PaperXenonProtocol(protocol)) {
+  if (isPaperXenonV60OrNewerProtocol(protocol)) {
     const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
       list.flatMap((order): readonly XenonPlannedOrder[] => {
         if (order.action !== 'ENTER') return [order]

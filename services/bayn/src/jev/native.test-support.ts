@@ -44,7 +44,7 @@ import {
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { makeStrategyProtocolHashResult } from '../contracts'
-import { jevBehaviorHash } from './protocol'
+import { jevBehaviorHashForProtocol } from './protocol'
 import { prepareJevRequest, decodeJevResponse } from './contract'
 import {
   JevBatchPlanVersion,
@@ -212,7 +212,7 @@ export const nativeJevCycleDraft = (
         strategyProtocolHash: Result.getOrThrow(
           makeStrategyProtocolHashResult({
             name: 'jev',
-            behaviorHash: jevBehaviorHash,
+            behaviorHash: jevBehaviorHashForProtocol(protocol),
             parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
             parameterSchemaVersion: protocol.schemaVersion,
           }),

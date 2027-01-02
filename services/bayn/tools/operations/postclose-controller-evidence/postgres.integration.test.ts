@@ -8,6 +8,7 @@ import { postgresMigrations } from '@/src/db/postgres-migrations'
 import { provideTestLayer } from '@/src/effect-test-support'
 import { Broker, OrderSide, OrderStatus } from '@/src/execution/contracts'
 import { sha256 } from '@/src/hash'
+import { candidateJevProtocolV61Identity } from '@/src/jev/protocol'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import {
@@ -81,7 +82,7 @@ const seedFixture = Effect.gen(function* () {
       research_plan_hash, activated_at
     ) VALUES
       (${mainGen}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3', ${obsGen}, 'PAPER', 2,
-       ${revOld}, 'registry.example/bayn', ${digestOld}, 'jev', ${mainGen}, ${mainGen}, 'bayn.jev.protocol.v44',
+       ${revOld}, 'registry.example/bayn', ${digestOld}, 'jev', ${candidateJevProtocolV61Identity.behaviorHash}, ${mainGen}, 'bayn.jev.protocol.v61',
        ${mainGen}, ${mainAccount}, 'bayn.broker-identity.v2', ${mainKey}, 'alpaca', 'sandbox',
        ${mainGen}, ${mainGen}, ${recMain}, ${recMain}, ${mainGen}, '2026-12-01T00:00:00Z'::timestamptz),
       (${macroGen}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3', ${obsGen}, 'PAPER', 3,

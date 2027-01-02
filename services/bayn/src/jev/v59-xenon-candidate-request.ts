@@ -18,7 +18,8 @@ import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
+import { JevSetupProposalBindingSchema, hashXenonSetupProposal, verifyJevSetupProposalBinding } from './setup-binding'
 import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xenon-evidence'
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
@@ -30,7 +31,7 @@ import {
   maximumUnverifiedGap,
   openingContextMinutes,
 } from './xenon-history'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol, isV60PaperXenonProtocol } from './xenon-rolling-flags'
 import { PeerContextSchema } from './xenon-peer-context'
 import { TaSignalsContextSchema } from './xenon-ta-signals'
 import { WebullTapeContextSchema } from './xenon-webull-tape'
@@ -63,6 +64,7 @@ export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   originatingBarCloseMicros: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
   priorSessionPrices: Schema.optionalKey(PriorSessionPricesSchema),
   openingHistory: Schema.optionalKey(ClosingBarsSchema),
+  setupBinding: Schema.optionalKey(JevSetupProposalBindingSchema),
   visibleSessionVwap: Schema.Array(Schema.Finite.check(Schema.isGreaterThan(0))).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(120),
@@ -194,9 +196,9 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Prior session prices require consistent observed opening evidence' }),
       )
     }
-    if (context.featureInputs.observedMarket !== undefined && !isV60PaperXenonProtocol(input.protocol)) {
+    if (context.featureInputs.observedMarket !== undefined && !isPaperXenonV60OrNewerProtocol(input.protocol)) {
       return yield* Result.fail(
-        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER' }),
+        new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER or newer' }),
       )
     }
     const candidateLeg = requireIncumbentLeg(context.tag)
@@ -249,7 +251,49 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const v60Chart = isV60PaperXenonProtocol(input.protocol)
+    const v60Chart = isPaperXenonV60OrNewerProtocol(input.protocol)
+    const requiresSetupBinding = usesSetupPolicyBinding(input.protocol)
+    if (requiresSetupBinding) {
+      const protocolHash = yield* canonicalHashV1Result(input.protocol).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: 'Unable to hash protocol for setup binding', cause }),
+        ),
+      )
+      const proposalHash = yield* hashXenonSetupProposal({
+        symbol: input.chartSource.symbol,
+        side: context.side,
+        tag: context.tag,
+        stopBps: context.stopBps,
+        entryPriceMicros: context.entryPriceMicros,
+        stopPriceMicros: context.stopPriceMicros,
+        originatingMinute: context.originatingMinute,
+        signalMinute: context.signalMinute,
+        originatingBarCloseMicros: context.originatingBarCloseMicros,
+      })
+      const session = input.numericalState['session']
+      const observedAt =
+        typeof session === 'object' &&
+        session !== null &&
+        'observedAt' in session &&
+        typeof session['observedAt'] === 'string'
+          ? session['observedAt']
+          : undefined
+      yield* verifyJevSetupProposalBinding(context.setupBinding, {
+        protocolHash,
+        proposalHash,
+        questionSetHash: v60OrderFlowXenonJevPolicyHash,
+        symbol: input.chartSource.symbol,
+        side: context.side,
+        groupTag: context.tag,
+        ...(observedAt === undefined ? {} : { availableAt: observedAt }),
+        requestId: null,
+        batchId: null,
+      })
+    } else if (context.setupBinding !== undefined) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup proposal binding requires a setup-policy-bound protocol' }),
+      )
+    }
     const hasV60SemanticFields =
       context.featureInputs.spreadAdmissionMode !== undefined ||
       context.featureInputs.effectiveHoldMinutes !== undefined ||

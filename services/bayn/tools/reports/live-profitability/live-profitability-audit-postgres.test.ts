@@ -157,6 +157,7 @@ test('rejects a late commit that adds a decision before the original session cut
             jevPrograms.JEV_V59.strategyProtocol,
             jevPrograms.JEV_V60.strategyProtocol,
             candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+            jevPrograms.JEV_V61.strategyProtocol,
           ],
           endAt,
           endAt,

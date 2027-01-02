@@ -69,6 +69,7 @@ import {
 } from '@/src/jev/setups/exclusion-audit'
 import { incumbentXenonServingPolicy } from '@/src/jev/setups/incumbent'
 import { compileSetupSchedule } from '@/src/jev/setups/schedule'
+import { isPaperXenonV60OrNewerProtocol } from '@/src/jev/xenon-rolling-flags'
 
 export {
   auditCandidateSelectionAttempt,
@@ -81,7 +82,6 @@ export {
 
 export const compileIncumbentAuditSchedule = (protocol: Parameters<typeof compileSetupSchedule>[1]) =>
   compileSetupSchedule(incumbentXenonServingPolicy, protocol)
-import { isV60PaperXenonProtocol } from '@/src/jev/xenon-rolling-flags'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -395,7 +395,7 @@ const recordedXenonPolicy = (
   strategyProtocol,
   admissionMode: resolveV59XenonAdmissionMode({ protocol: observation.protocol, tag }),
   riskMultiplier: effectiveXenonRiskMultiplier(observation.protocol, featureFlags),
-  observedRanking: isV60PaperXenonProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
+  observedRanking: isPaperXenonV60OrNewerProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
 })
 
 export const extractXenonSystemOneDecisionAudit = (

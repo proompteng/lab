@@ -19,6 +19,7 @@ export const JEV_PROTOCOL_VERSIONS = Object.freeze([
   'bayn.jev.protocol.v58',
   'bayn.jev.protocol.v59',
   'bayn.jev.protocol.v60',
+  'bayn.jev.protocol.v61',
 ] as const)
 
 export type JevProtocolVersion = (typeof JEV_PROTOCOL_VERSIONS)[number]
@@ -45,6 +46,7 @@ export type JevEquityPolicyProfile =
   | 'v58'
   | 'v59'
   | 'v60'
+  | 'v61'
 export type JevPortfolioRiskProfile = 'v52' | 'v53' | 'v54' | 'v56' | 'v60'
 export type JevAlphaFilterProfile = 'v47' | 'v51' | 'v52' | 'v54'
 export type JevTradeAnchoredProfile = 'default' | 'v52' | 'v57' | 'v59'
@@ -77,6 +79,7 @@ export interface JevProtocolCapabilities {
   readonly flowExhaustionGate: boolean
   readonly intradayRegime: boolean
   readonly xenonTripleRiskSizing: boolean
+  readonly setupPolicyBound: boolean
 }
 
 export type JevProtocolCapabilityKey = keyof JevProtocolCapabilities
@@ -155,6 +158,7 @@ const baseCapabilities: JevProtocolCapabilities = Object.freeze({
   flowExhaustionGate: false,
   intradayRegime: false,
   xenonTripleRiskSizing: false,
+  setupPolicyBound: false,
 })
 
 const baseProfiles: JevProtocolPolicyProfiles = Object.freeze({
@@ -527,6 +531,17 @@ const v60Descriptor = freezeDescriptor({
   },
 })
 
+const v61Descriptor = freezeDescriptor({
+  ...v60Descriptor,
+  schemaVersion: 'bayn.jev.protocol.v61',
+  versionNumber: 61,
+  equityPolicyProfile: 'v61',
+  capabilities: {
+    ...v60Descriptor.capabilities,
+    setupPolicyBound: true,
+  },
+})
+
 export const jevProtocolRegistry: Readonly<Record<JevProtocolVersion, JevProtocolDescriptor>> = Object.freeze({
   'bayn.jev.protocol.v40': v40Descriptor,
   'bayn.jev.protocol.v41': v41Descriptor,
@@ -548,6 +563,7 @@ export const jevProtocolRegistry: Readonly<Record<JevProtocolVersion, JevProtoco
   'bayn.jev.protocol.v58': v58Descriptor,
   'bayn.jev.protocol.v59': v59Descriptor,
   'bayn.jev.protocol.v60': v60Descriptor,
+  'bayn.jev.protocol.v61': v61Descriptor,
 })
 
 export const isRegisteredJevProtocolVersion = (version: string): version is JevProtocolVersion =>

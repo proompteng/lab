@@ -21,8 +21,8 @@ import { canSelectXenonTripleRisk } from '../../jev/protocol-schema'
 import { type JevProtocolMaterial } from '../../jev/protocol'
 import { rollingEntryRejection } from '../../jev/rolling-entry-confirmation'
 import { jevSignalDueAtMs, jevSignalIntervalMs, jevSignalWindowEndMs } from '../../jev/observation-query'
-import { isV60PaperXenonProtocol } from '../../jev/xenon-rolling-flags'
-import { hasPostStopCooldownProtocol, isJevProtocolV60, isXenonProtocol } from '../../jev/protocol-features'
+import { isPaperXenonV60OrNewerProtocol } from '../../jev/xenon-rolling-flags'
+import { hasPostStopCooldownProtocol, isJevProtocolV60OrNewer, isXenonProtocol } from '../../jev/protocol-features'
 import { nextXenonEntryWindowDueAtMs } from '../../jev/xenon-window'
 import { decodeJevPortfolio, JevPurpose, type JevPortfolio } from '../../jev/portfolio'
 import {
@@ -296,7 +296,7 @@ export const readObserveDecisionFacts = <R>(
         reconciliation.sessionStoppedSides,
         entryCooldownSessionDate(input.cycle, evaluatedAt),
       )
-      const isV60Paper = isV60PaperXenonProtocol(input.strategy.definition.parameters)
+      const isV60Paper = isPaperXenonV60OrNewerProtocol(input.strategy.definition.parameters)
       const lastEquityMicros = reconciliationLastEquityMicros(reconciliation)
       const entryRiskBudget =
         requiredAuthority === Authority.Execution &&
@@ -421,7 +421,7 @@ const classifyIntradayEntrySnapshotFailure = (
     })
   })
 
-// Only exact sealed V60 PAPER protocols under an execution-mode v8 policy with verified
+// Only exact sealed V60/V61 PAPER protocols under an execution-mode v8 policy with verified
 // Execution authority and matching account binding receive the normalized 210bp sizing profile.
 const admitsV60PaperSizing = (input: {
   readonly protocol: JevProtocolMaterial
@@ -432,7 +432,7 @@ const admitsV60PaperSizing = (input: {
   readonly requiredAuthority: DecisionAuthorityRequirement
 }): boolean =>
   input.requiredAuthority === Authority.Execution &&
-  input.protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
+  isPaperXenonV60OrNewerProtocol(input.protocol) &&
   canSelectXenonTripleRisk(input.protocol) &&
   input.policy.schemaVersion === 'bayn.execution-risk-policy.v8' &&
   input.policy.brokerMode === BrokerMode.Execution &&
@@ -743,7 +743,7 @@ export const compileObserveStrategyDecision = <R>(
     const sourceExpiresAt = protectedEntryExpiresAtMs(decision)
     const snapshotRangeEndMs = Date.parse(snapshot.manifest.rangeEndAt)
     const signalWindowRolledAt = (at: number) =>
-      isV60PaperXenonProtocol(protocol) &&
+      isPaperXenonV60OrNewerProtocol(protocol) &&
       decision.selectedSymbols.length > 0 &&
       jevSignalWindowEndMs(at, protocol) > snapshotRangeEndMs
     const brokerHeadroomExhaustedAt = (at: number) =>
@@ -882,7 +882,7 @@ export const compileObserveStrategyDecision = <R>(
       return plan !== undefined && isShortExitPlan(plan)
     })
     const initialCompiled =
-      selectedShortSymbols.length > 0 && isJevProtocolV60(protocol)
+      selectedShortSymbols.length > 0 && isJevProtocolV60OrNewer(protocol)
         ? {
             kind: 'deferred' as const,
             value: yield* Effect.fromResult(

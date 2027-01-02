@@ -467,10 +467,9 @@ describe('Jev MANAGE HTTP wire boundary', () => {
     expect(Result.isFailure(evalResult)).toBe(true)
   })
 
-  test('sealed serving identity and ENTRY protocol remain unchanged', () => {
-    // Matches argocd/applications/bayn/alpaca-sealedsecret.yaml mandate identity
+  test('sealed v61 serving identity and retained v60 ENTRY protocol match contract', () => {
     expect(activeStrategyName).toBe('jev')
-    expect(activeStrategyBehaviorHash).toBe('76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67')
+    expect(activeStrategyBehaviorHash).toBe('5391a8924c304f3efe9f8dde23cc434519dca848239d11a416bb18c86bbade43')
     expect(candidateJevProtocolV60OrderFlowIdentity.schemaVersion).toBe('bayn.jev.protocol.v60')
     expect(candidateJevProtocolV60OrderFlowIdentity.parameterHash).toBe(
       '50138e53385cebdbadb8c0f20bac8f2611ef1255a6275f42500f15eacd204825',

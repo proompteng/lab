@@ -993,3 +993,28 @@ test('archive-integration isolates its Dorvud Flink Gradle cache from broker-fee
   expect(buildStep?.['working-directory']).toBe('services/dorvud')
   expect(buildStep?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
 })
+
+test('packaged compiler receipt contract test runs under pinned Bun 1.4.2 while preserving Bun 1.4.3 parallel suites', () => {
+  const prChecks = workflow.jobs['pr-checks']
+  expect(prChecks?.with?.['bun-version']).toBe('1.4.2')
+  expect(prChecks?.with?.['build-command']).toContain(
+    '(cd services/bayn && bun test tools/jev/compiler-receipt-v6.test.ts)',
+  )
+
+  const unitTests = workflow.jobs['unit-tests']
+  const bunSetup = unitTests?.steps.find((step) => step.uses === 'oven-sh/setup-bun@v2')
+  expect(bunSetup?.with?.['bun-version']).toBe('1.4.3')
+  const unitRun = unitTests?.steps.find((step) => step.name === 'Verify isolated unit shard without broker credentials')
+  expect(unitRun?.run).toContain('--parallel=3')
+  expect(unitRun?.run).toContain("--path-ignore-patterns='tools/jev/compiler-receipt-v6.test.ts'")
+
+  const fastChecks = workflow.jobs['fast-checks']
+  expect(fastChecks?.with?.['bun-version']).toBe('1.4.3')
+  expect(fastChecks?.with?.['test-command']).toContain("--path-ignore-patterns='tools/jev/compiler-receipt-v6.test.ts'")
+
+  const onlyPathsRaw = workflow.jobs.changes?.steps.find((step) => step.uses === './.github/actions/affected-inputs')
+    ?.with?.['only-paths']
+  if (typeof onlyPathsRaw !== 'string') throw new Error('Missing Bayn only-paths')
+  const onlyPaths = YAML.parse(onlyPathsRaw) as string[]
+  expect(matchesPaths('services/bayn/tools/jev/compiler-receipt-v6.test.ts', onlyPaths)).toBe(false)
+})
