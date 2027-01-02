@@ -2,8 +2,10 @@ import { expect, setDefaultTimeout, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Option, Result } from 'effect'
 
+import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { sourceTimestamp } from '../../broker/observations'
 import { CycleStore } from '../../cycle/store/model'
+import { canonicalHashV1Result } from '../../hash'
 import { JevExitReason, type JevExitTarget } from '../../jev/exit'
 import { evaluateJevPositionManagement } from '../../jev/runtime'
 import type { IntradayMarketDataService } from '../../market-data/intraday/model'
@@ -521,6 +523,353 @@ describeNativeJevPostgres((postgres) => {
         )
         expect(crossCycleRace.map((item) => item._tag).toSorted()).toEqual(['New', 'NotEligible'])
         expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
+      }).pipe(atObservation),
+    )
+  })
+
+  test('earlier unrelated canceled broker child on the same intent does not block scheduled release admission', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { portfolio, managed } = yield* seedManagedPosition({
+          nativeProtection: 'strategy',
+          heldMinutes: 44.5,
+        })
+        const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
+        const management = yield* evaluateJevPositionManagement({
+          cycle,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          protocol: fixture.protocol,
+          calendar: managed.snapshot.manifest.calendar,
+          brokerState: portfolio.brokerState,
+          marketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(fixture.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0 }),
+                  query,
+                ).snapshot,
+              ),
+          },
+        })
+        if (management._tag !== 'Exit') throw new Error('Expected exit trigger')
+
+        const intentId = portfolio.entryIntentIds[0]!
+        const levels = portfolio.exitPolicy.plans['AAPL']!.levels
+        const observedAt = management.target.observedAt
+        const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(observedAt))
+        const targetBrokerOrderId = 'aapl-target-child'
+        const unrelatedBrokerOrderId = 'aapl-unrelated-child'
+        const reanchorBrokerOrderId = 'aapl-reanchor-child'
+        const unrelatedAt = new Date(Date.parse(observedAt) - 500).toISOString()
+        const unrelatedReqHash = Result.getOrThrow(
+          canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: unrelatedBrokerOrderId }),
+        )
+        const nullContentHash = Result.getOrThrow(canonicalHashV1Result(null))
+        const eventId = '8'.repeat(64)
+
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${eventId},'bayn.paper-broker-event.v1',${eventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${targetBrokerOrderId}:${providerUpdatedAt}`},100,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${eventId},${replayAccountId},'bayn.order.v3',${targetBrokerOrderId},'aapl-target-client',${intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${levels.stopLimitPriceMicros},${levels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+
+            // Earlier unrelated accepted non-reanchor cancel on the SAME intent (different broker_order_id).
+            yield* sql`INSERT INTO native_protection_cancel_commands(
+              intent_id,account_id,broker_order_id,requested_at,exit_target,reanchor
+            ) VALUES (
+              ${intentId},${replayAccountId},${unrelatedBrokerOrderId},${unrelatedAt}::timestamptz,NULL,false
+            )`
+            yield* sql`INSERT INTO native_protection_cancel_receipts(
+              intent_id,account_id,broker_order_id,requested_at,
+              request_hash,request_id,response_status,response_content_hash,observed_at
+            ) VALUES (
+              ${intentId},${replayAccountId},${unrelatedBrokerOrderId},${unrelatedAt}::timestamptz,
+              ${unrelatedReqHash},'unrelated-cancel-req',204,${nullContentHash},${unrelatedAt}::timestamptz
+            )`
+
+            // Earlier reanchor=true cancel on the SAME intent.
+            yield* sql`INSERT INTO native_protection_cancel_commands(
+              intent_id,account_id,broker_order_id,requested_at,exit_target,reanchor
+            ) VALUES (
+              ${intentId},${replayAccountId},${reanchorBrokerOrderId},${unrelatedAt}::timestamptz,NULL,true
+            )`
+          }),
+        )
+
+        const store = yield* IntentStore
+        const phaseCloseTarget: JevExitTarget = {
+          ...management.target,
+          reason: JevExitReason.XenonPhaseClose,
+        }
+        const first = yield* store.beginProtectionCancel(intentId, targetBrokerOrderId, observedAt, phaseCloseTarget)
+        expect(first._tag).toBe('New')
+
+        const immediateDuplicate = yield* store.beginProtectionCancel(
+          intentId,
+          targetBrokerOrderId,
+          observedAt,
+          phaseCloseTarget,
+        )
+        expect(immediateDuplicate._tag).toBe('PendingUnknown')
+      }).pipe(atObservation),
+    )
+  })
+
+  test('concurrent distinct live intents racing on the same symbol admit strictly once under ambiguous acknowledgement while distinct symbols remain unblocked', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { portfolio, managed } = yield* seedManagedPosition({
+          nativeProtection: 'strategy',
+          heldMinutes: 44.5,
+        })
+        const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
+        const management = yield* evaluateJevPositionManagement({
+          cycle,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          protocol: fixture.protocol,
+          calendar: managed.snapshot.manifest.calendar,
+          brokerState: portfolio.brokerState,
+          marketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(fixture.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0 }),
+                  query,
+                ).snapshot,
+              ),
+          },
+        })
+        if (management._tag !== 'Exit') throw new Error('Expected exit trigger')
+
+        const baseIntentId = portfolio.entryIntentIds[0]!
+        const basePosition = portfolio.brokerState.positions[0]!
+        const basePlan = portfolio.exitPolicy.plans['AAPL']
+        if (basePlan === undefined || basePlan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4') {
+          throw new Error('Expected v4 funded exit plan for AAPL')
+        }
+        const baseLevels = basePlan.levels
+        const observedAt = management.target.observedAt
+        const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(observedAt))
+
+        const aaplPrimary = {
+          symbol: 'AAPL' as const,
+          cycleId: nativeInput.cycleId,
+          intentId: baseIntentId,
+          brokerOrderId: 'aapl-primary-race-child',
+          eventId: '1a'.repeat(32),
+          decisionHash: portfolio.entryDecisionHash,
+        }
+        const aaplSibling = {
+          symbol: 'AAPL' as const,
+          cycleId: '4b'.repeat(32),
+          intentId: '4c'.repeat(32),
+          brokerOrderId: 'aapl-sibling-race-child',
+          eventId: '4d'.repeat(32),
+          decisionHash: portfolio.entryDecisionHash,
+        }
+        const msftSpec = {
+          symbol: 'MSFT' as const,
+          cycleId: '5b'.repeat(32),
+          intentId: '5c'.repeat(32),
+          brokerOrderId: 'msft-race-child',
+          eventId: '5d'.repeat(32),
+          decisionHash: portfolio.entryDecisionHash,
+        }
+
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${aaplPrimary.eventId},'bayn.paper-broker-event.v1',${aaplPrimary.eventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${aaplPrimary.brokerOrderId}:${providerUpdatedAt}`},100,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${aaplPrimary.eventId},${replayAccountId},'bayn.order.v3',${aaplPrimary.brokerOrderId},'aapl-primary-race-client',${aaplPrimary.intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${baseLevels.stopLimitPriceMicros},${baseLevels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+
+            for (const [offset, clone] of [aaplSibling, msftSpec].entries()) {
+              yield* sql`DROP TABLE IF EXISTS pg_temp.clone_cycle`
+              yield* sql`CREATE TEMP TABLE clone_cycle ON COMMIT DROP AS
+                SELECT * FROM autonomous_cycles WHERE cycle_id = ${nativeInput.cycleId}`
+              yield* sql`UPDATE clone_cycle
+                SET cycle_id = ${clone.cycleId},
+                    entry_attempt_ordinal = ${offset + 20},
+                    state = 'PENDING',
+                    state_version = 1,
+                    snapshot_id = NULL,
+                    decision_hash = NULL,
+                    terminal_reason = NULL,
+                    terminal_at = NULL,
+                    created_at = ${observedAt}::timestamptz,
+                    updated_at = ${observedAt}::timestamptz,
+                    submission_cutoff_at = GREATEST(submission_cutoff_at, ${observedAt}::timestamptz + interval '10 minutes')`
+              yield* sql`INSERT INTO autonomous_cycles SELECT * FROM clone_cycle`
+              yield* sql`UPDATE autonomous_cycles
+                SET state = 'ACTIVE',
+                    state_version = 2,
+                    updated_at = ${observedAt}::timestamptz + interval '1 millisecond'
+                WHERE cycle_id = ${clone.cycleId}`
+              yield* sql`UPDATE autonomous_cycles
+                SET snapshot_id = (SELECT snapshot_id FROM autonomous_cycles WHERE cycle_id = ${nativeInput.cycleId}),
+                    decision_hash = ${clone.decisionHash},
+                    state_version = 3,
+                    updated_at = ${observedAt}::timestamptz + interval '2 milliseconds'
+                WHERE cycle_id = ${clone.cycleId}`
+
+              yield* sql`INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+                SELECT
+                  ${clone.cycleId},
+                  schema_version,
+                  jsonb_set(
+                    jsonb_set(
+                      jsonb_set(
+                        document,
+                        '{bindings,cycleId}',
+                        to_jsonb(${clone.cycleId}::text)
+                      ),
+                      '{orderedIntentIds}',
+                      jsonb_build_array(${clone.intentId}::text)
+                    ),
+                    ARRAY['strategyDecision', 'exitPolicy', 'plans', ${clone.symbol}::text],
+                    jsonb_set(
+                      document #> ARRAY['strategyDecision', 'exitPolicy', 'plans', 'AAPL'],
+                      '{levels,symbol}',
+                      to_jsonb(${clone.symbol}::text)
+                    )
+                  ),
+                  created_at
+                FROM autonomous_cycle_shadow_decisions
+                WHERE cycle_id = ${nativeInput.cycleId} AND decision_hash = ${portfolio.entryDecisionHash}`
+
+              yield* sql`DROP TABLE IF EXISTS pg_temp.clone_intent`
+              yield* sql`CREATE TEMP TABLE clone_intent ON COMMIT DROP AS
+                SELECT * FROM intents WHERE intent_id = ${baseIntentId}`
+              yield* sql`UPDATE clone_intent
+                SET intent_id = ${clone.intentId},
+                    risk_decision_id = NULL,
+                    cycle_id = ${clone.cycleId},
+                    client_order_id = ${`${clone.brokerOrderId}-entry-client`},
+                    symbol = ${clone.symbol},
+                    state = 'PLANNED',
+                    terminal_outcome = NULL,
+                    state_version = 1,
+                    updated_at = created_at`
+              yield* sql`INSERT INTO intents SELECT * FROM clone_intent`
+
+              yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+                source_event_id,source_sequence,occurred_at,observed_at)
+                VALUES(${clone.eventId},'bayn.paper-broker-event.v1',${clone.eventId},'ORDER','ALPACA',${replayAccountId},
+                  ${`order:${clone.brokerOrderId}:${providerUpdatedAt}`},${101 + offset},${observedAt},${observedAt})`
+
+              yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+                symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+                broker_updated_at)
+                VALUES(${clone.eventId},${replayAccountId},'bayn.order.v3',${clone.brokerOrderId},${`${clone.brokerOrderId}-client`},${clone.intentId},
+                  ${clone.symbol},'SELL','STOP_LIMIT','DAY',5000000000,0,${baseLevels.stopLimitPriceMicros},${baseLevels.stopPriceMicros},'NEW',
+                  ${providerUpdatedAt})`
+            }
+          }),
+        )
+
+        const sharedBook = {
+          ...portfolio.brokerState,
+          positions: [basePosition, { ...basePosition, symbol: 'MSFT' }],
+        }
+        const sharedHash = Result.getOrThrow(reconciledStateHash(sharedBook))
+        const sharedBrokerState = {
+          ...sharedBook,
+          reconciliation: {
+            ...sharedBook.reconciliation,
+            expectedHash: sharedHash,
+            observedHash: sharedHash,
+          },
+        }
+        const exitPolicyForSymbol = (symbol: string) =>
+          symbol === 'AAPL'
+            ? portfolio.exitPolicy
+            : {
+                ...portfolio.exitPolicy,
+                plans: {
+                  ...portfolio.exitPolicy.plans,
+                  [symbol]: {
+                    ...basePlan,
+                    levels: {
+                      ...basePlan.levels,
+                      symbol,
+                    },
+                  },
+                },
+              }
+        const buildTarget = (spec: {
+          readonly symbol: string
+          readonly cycleId: string
+          readonly decisionHash: string
+        }): JevExitTarget => ({
+          ...management.target,
+          cycleId: spec.cycleId,
+          entryDecisionHash: spec.decisionHash,
+          symbols: [spec.symbol],
+          reason: JevExitReason.XenonPhaseClose,
+          evidence: {
+            ...management.target.evidence,
+            portfolio: {
+              ...portfolio,
+              concurrentDisjointPositions: true,
+              exitPolicy: exitPolicyForSymbol(spec.symbol),
+              brokerState: sharedBrokerState,
+            },
+          },
+        })
+
+        const store = yield* IntentStore
+        // Race two distinct live AAPL intents concurrently; winner leaves an ambiguous ack (no receipt row).
+        const raceResults = yield* Effect.forEach(
+          [aaplPrimary, aaplSibling],
+          (spec) =>
+            store
+              .beginProtectionCancel(spec.intentId, spec.brokerOrderId, observedAt, buildTarget(spec))
+              .pipe(Effect.map((admission) => ({ spec, tag: admission._tag }))),
+          { concurrency: 2 },
+        )
+        expect(raceResults.map((item) => item.tag).toSorted()).toEqual(['New', 'NotEligible'])
+        expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
+
+        // Loser retry while winner has no receipt (ambiguous ack) stays strictly NotEligible.
+        const loser = raceResults.find((item) => item.tag === 'NotEligible')!.spec
+        const loserRetry = yield* store.beginProtectionCancel(
+          loser.intentId,
+          loser.brokerOrderId,
+          observedAt,
+          buildTarget(loser),
+        )
+        expect(loserRetry._tag).toBe('NotEligible')
+
+        // Distinct symbol MSFT remains unblocked and admits cleanly.
+        const msftAdmission = yield* store.beginProtectionCancel(
+          msftSpec.intentId,
+          msftSpec.brokerOrderId,
+          observedAt,
+          buildTarget(msftSpec),
+        )
+        expect(msftAdmission._tag).toBe('New')
+        expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 2 }])
       }).pipe(atObservation),
     )
   })

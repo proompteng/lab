@@ -97,7 +97,8 @@ const scheduledReleaseGuard = (sql: PgClient.PgClient, target: JevExitTarget | u
     JOIN intents sibling USING (account_id, cycle_id)
     JOIN native_protection_cancel_commands command USING (account_id, intent_id)
     WHERE active.account_id = i.account_id AND active.state = 'ACTIVE'
-      AND sibling.symbol = ${targetSymbol} AND NOT command.reanchor
+      AND sibling.symbol = ${targetSymbol} AND sibling.intent_id <> i.intent_id
+      AND NOT command.reanchor
   )`
 }
 
