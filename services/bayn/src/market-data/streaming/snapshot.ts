@@ -463,38 +463,67 @@ export type SelectedStreamingInputs =
 
 export const preselectedStreamingInputsKey = '__baynPreselectedStreamingInputs' as const
 
+type MapArraySnapshot<A> = readonly (readonly [string, readonly A[]])[]
+type TaSignalsMapSnapshot = readonly (readonly [
+  string,
+  StreamingProjection['taSignals']['symbols'] extends ReadonlyMap<string, infer W>
+    ? W extends { readonly pt1s: infer S; readonly pt1m: infer M }
+      ? readonly [S, M]
+      : never
+    : never,
+])[]
+type WebullMqttMapSnapshot = readonly (readonly [
+  string,
+  StreamingProjection['webull']['mqtt'] extends ReadonlyMap<string, infer S>
+    ? S extends { readonly quotes: infer Q; readonly ticks: infer T; readonly buckets: infer B }
+      ? readonly [Q, T, B]
+      : never
+    : never,
+])[]
+
 interface PreselectedStreamingCutStateIdentity {
   readonly sequence: number
   readonly epoch: string
   readonly availabilityMode: StreamingProjection['availabilityMode']
   readonly minimumObservationMs: number
-  readonly sourceTopics: StreamingProjection['sources'] extends ReadonlyMap<string, infer U>
-    ? U extends { readonly topics: infer T }
-      ? T | undefined
-      : never
-    : never
+  readonly source: StreamingProjection['sources'] extends ReadonlyMap<string, infer U> ? U | undefined : never
   readonly technicalTopic: string | undefined
   readonly taSignalsTopic: string | undefined
   readonly webullTopic: string | undefined
-  readonly technicalRejectionCount: number
+  readonly webullDiscardedThroughSequence: number
+  readonly webullMqttDiscardedThroughSequence: number
+  readonly technicalRejections: StreamingProjection['technicalRejections']
   readonly technicalRejectionsDiscardedThrough: StreamingProjection['technicalRejectionsDiscardedThrough']
-  readonly discardedRejectionsCount: number
-  readonly rejectionCount: number
-  readonly fullBarWindowStartsSize: number
-  readonly minimumQuoteObservationMsSize: number
-  readonly minimumTradeObservationMsSize: number
-  readonly minimumBarRevisionObservationMsSize: number
-  readonly taConflictPartitionCount: number
-  readonly webullRejectionCount: number
-  readonly webullMqttRejectionCount: number
-  readonly barEntryCount: number
-  readonly quoteEntryCount: number
-  readonly tradeEntryCount: number
-  readonly featureEntryCount: number
-  readonly technicalFeatureEntryCount: number
-  readonly taSignalEntryCount: number
-  readonly webullBarEntryCount: number
-  readonly webullMqttEntryCount: number
+  readonly discardedRejectionsThroughMs: StreamingProjection['discardedRejectionsThroughMs']
+  readonly rejections: StreamingProjection['rejections']
+  readonly fullBarWindowStarts: StreamingProjection['fullBarWindowStarts']
+  readonly minimumQuoteObservationMs: StreamingProjection['minimumQuoteObservationMs']
+  readonly minimumTradeObservationMs: StreamingProjection['minimumTradeObservationMs']
+  readonly minimumBarRevisionObservationMs: StreamingProjection['minimumBarRevisionObservationMs']
+  readonly taConflictsByPartition: StreamingProjection['taSignals']['conflictsByPartition']
+  readonly taRejections: StreamingProjection['taSignals']['rejections']
+  readonly webullRejections: StreamingProjection['webull']['rejections']
+  readonly webullMqttRejections: StreamingProjection['webull']['mqttRejections']
+  readonly bars: MapArraySnapshot<
+    StreamingProjection['bars'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly quoteHistory: MapArraySnapshot<
+    StreamingProjection['quoteHistory'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly tradeHistory: MapArraySnapshot<
+    StreamingProjection['tradeHistory'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly features: MapArraySnapshot<
+    StreamingProjection['features'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly technicalFeatures: MapArraySnapshot<
+    StreamingProjection['technicalFeatures'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly taSignals: TaSignalsMapSnapshot
+  readonly webullBars: MapArraySnapshot<
+    StreamingProjection['webull']['bars'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly webullMqtt: WebullMqttMapSnapshot
 }
 
 interface PreselectedStreamingCut {
@@ -507,22 +536,63 @@ type CompactedStreamingProjection = StreamingProjection & {
   readonly [preselectedStreamingInputsKey]?: PreselectedStreamingCut
 }
 
-const countMapArrayValues = (map: ReadonlyMap<string, readonly unknown[]>): number => {
-  let total = 0
-  for (const entries of map.values()) total += entries.length
-  return total
+const snapshotMapArrays = <A>(map: ReadonlyMap<string, readonly A[]>): MapArraySnapshot<A> =>
+  [...map].map(([key, entries]) => [key, entries.slice()])
+
+const sameArrayRefs = <A>(actual: readonly A[], expected: readonly A[]): boolean => {
+  if (actual.length !== expected.length) return false
+  for (let i = 0; i < expected.length; i++) {
+    if (actual[i] !== expected[i]) return false
+  }
+  return true
 }
 
-const countTaSignalEntries = (symbols: StreamingProjection['taSignals']['symbols']): number => {
-  let total = 0
-  for (const windows of symbols.values()) total += windows.pt1s.length + windows.pt1m.length
-  return total
+const sameMapArrayRefs = <A>(map: ReadonlyMap<string, readonly A[]>, expected: MapArraySnapshot<A>): boolean => {
+  if (map.size !== expected.length) return false
+  for (const [key, expectedEntries] of expected) {
+    const actual = map.get(key)
+    if (actual === undefined || !sameArrayRefs(actual, expectedEntries)) return false
+  }
+  return true
 }
 
-const countWebullMqttEntries = (mqtt: StreamingProjection['webull']['mqtt']): number => {
-  let total = 0
-  for (const state of mqtt.values()) total += state.quotes.length + state.ticks.length + state.buckets.length
-  return total
+const snapshotTaSignalsMap = (symbols: StreamingProjection['taSignals']['symbols']): TaSignalsMapSnapshot =>
+  [...symbols].map(([symbol, windows]) => [symbol, [windows.pt1s.slice(), windows.pt1m.slice()] as const] as const)
+
+const sameTaSignalsMapRefs = (
+  symbols: StreamingProjection['taSignals']['symbols'],
+  expected: TaSignalsMapSnapshot,
+): boolean => {
+  if (symbols.size !== expected.length) return false
+  for (const [symbol, [expectedPt1s, expectedPt1m]] of expected) {
+    const actual = symbols.get(symbol)
+    if (actual === undefined || !sameArrayRefs(actual.pt1s, expectedPt1s) || !sameArrayRefs(actual.pt1m, expectedPt1m))
+      return false
+  }
+  return true
+}
+
+const snapshotWebullMqttMap = (mqtt: StreamingProjection['webull']['mqtt']): WebullMqttMapSnapshot =>
+  [...mqtt].map(
+    ([symbol, state]) => [symbol, [state.quotes.slice(), state.ticks.slice(), state.buckets.slice()] as const] as const,
+  )
+
+const sameWebullMqttMapRefs = (
+  mqtt: StreamingProjection['webull']['mqtt'],
+  expected: WebullMqttMapSnapshot,
+): boolean => {
+  if (mqtt.size !== expected.length) return false
+  for (const [symbol, [expectedQuotes, expectedTicks, expectedBuckets]] of expected) {
+    const actual = mqtt.get(symbol)
+    if (
+      actual === undefined ||
+      !sameArrayRefs(actual.quotes, expectedQuotes) ||
+      !sameArrayRefs(actual.ticks, expectedTicks) ||
+      !sameArrayRefs(actual.buckets, expectedBuckets)
+    )
+      return false
+  }
+  return true
 }
 
 /**
@@ -536,36 +606,39 @@ export const attachPreselectedStreamingCut = (
   selected: SelectedStreamingInputs,
 ): StreamingProjection => {
   const preselected: PreselectedStreamingCut = {
-    request,
+    request: structuredClone(request),
     selected,
     stateIdentity: {
       sequence: projection.sequence,
       epoch: projection.epoch,
       availabilityMode: projection.availabilityMode,
       minimumObservationMs: projection.minimumObservationMs,
-      sourceTopics: projection.sources.get(request.universeId)?.topics,
+      source: structuredClone(projection.sources.get(request.universeId)),
       technicalTopic: projection.technicalTopic,
       taSignalsTopic: projection.taSignals.topic,
       webullTopic: projection.webull.topic,
-      technicalRejectionCount: projection.technicalRejections.length,
-      technicalRejectionsDiscardedThrough: projection.technicalRejectionsDiscardedThrough,
-      discardedRejectionsCount: projection.discardedRejectionsThroughMs.size,
-      rejectionCount: countMapArrayValues(projection.rejections),
-      fullBarWindowStartsSize: projection.fullBarWindowStarts.size,
-      minimumQuoteObservationMsSize: projection.minimumQuoteObservationMs.size,
-      minimumTradeObservationMsSize: projection.minimumTradeObservationMs.size,
-      minimumBarRevisionObservationMsSize: projection.minimumBarRevisionObservationMs.size,
-      taConflictPartitionCount: projection.taSignals.conflictsByPartition.size,
-      webullRejectionCount: projection.webull.rejections.length,
-      webullMqttRejectionCount: projection.webull.mqttRejections.length,
-      barEntryCount: countMapArrayValues(projection.bars),
-      quoteEntryCount: countMapArrayValues(projection.quoteHistory),
-      tradeEntryCount: countMapArrayValues(projection.tradeHistory),
-      featureEntryCount: countMapArrayValues(projection.features),
-      technicalFeatureEntryCount: countMapArrayValues(projection.technicalFeatures),
-      taSignalEntryCount: countTaSignalEntries(projection.taSignals.symbols),
-      webullBarEntryCount: countMapArrayValues(projection.webull.bars),
-      webullMqttEntryCount: countWebullMqttEntries(projection.webull.mqtt),
+      webullDiscardedThroughSequence: projection.webull.discardedThroughSequence,
+      webullMqttDiscardedThroughSequence: projection.webull.mqttDiscardedThroughSequence,
+      technicalRejections: structuredClone(projection.technicalRejections),
+      technicalRejectionsDiscardedThrough: structuredClone(projection.technicalRejectionsDiscardedThrough),
+      discardedRejectionsThroughMs: structuredClone(projection.discardedRejectionsThroughMs),
+      rejections: structuredClone(projection.rejections),
+      fullBarWindowStarts: structuredClone(projection.fullBarWindowStarts),
+      minimumQuoteObservationMs: structuredClone(projection.minimumQuoteObservationMs),
+      minimumTradeObservationMs: structuredClone(projection.minimumTradeObservationMs),
+      minimumBarRevisionObservationMs: structuredClone(projection.minimumBarRevisionObservationMs),
+      taConflictsByPartition: structuredClone(projection.taSignals.conflictsByPartition),
+      taRejections: structuredClone(projection.taSignals.rejections),
+      webullRejections: structuredClone(projection.webull.rejections),
+      webullMqttRejections: structuredClone(projection.webull.mqttRejections),
+      bars: snapshotMapArrays(projection.bars),
+      quoteHistory: snapshotMapArrays(projection.quoteHistory),
+      tradeHistory: snapshotMapArrays(projection.tradeHistory),
+      features: snapshotMapArrays(projection.features),
+      technicalFeatures: snapshotMapArrays(projection.technicalFeatures),
+      taSignals: snapshotTaSignalsMap(projection.taSignals.symbols),
+      webullBars: snapshotMapArrays(projection.webull.bars),
+      webullMqtt: snapshotWebullMqttMap(projection.webull.mqtt),
     },
   }
   const attached: CompactedStreamingProjection = {
@@ -594,54 +667,43 @@ const readPreselectedStreamingCut = (
     state.technicalTopic !== stateIdentity.technicalTopic ||
     state.taSignals.topic !== stateIdentity.taSignalsTopic ||
     state.webull.topic !== stateIdentity.webullTopic ||
-    state.technicalRejections.length !== stateIdentity.technicalRejectionCount ||
-    !isDeepStrictEqual(state.technicalRejectionsDiscardedThrough, stateIdentity.technicalRejectionsDiscardedThrough) ||
-    state.discardedRejectionsThroughMs.size !== stateIdentity.discardedRejectionsCount ||
-    countMapArrayValues(state.rejections) !== stateIdentity.rejectionCount ||
-    state.fullBarWindowStarts.size !== stateIdentity.fullBarWindowStartsSize ||
-    state.minimumQuoteObservationMs.size !== stateIdentity.minimumQuoteObservationMsSize ||
-    state.minimumTradeObservationMs.size !== stateIdentity.minimumTradeObservationMsSize ||
-    state.minimumBarRevisionObservationMs.size !== stateIdentity.minimumBarRevisionObservationMsSize ||
-    state.taSignals.conflictsByPartition.size !== stateIdentity.taConflictPartitionCount ||
-    state.webull.rejections.length !== stateIdentity.webullRejectionCount ||
-    state.webull.mqttRejections.length !== stateIdentity.webullMqttRejectionCount ||
-    countMapArrayValues(state.bars) !== stateIdentity.barEntryCount ||
-    countMapArrayValues(state.quoteHistory) !== stateIdentity.quoteEntryCount ||
-    countMapArrayValues(state.tradeHistory) !== stateIdentity.tradeEntryCount ||
-    countMapArrayValues(state.features) !== stateIdentity.featureEntryCount ||
-    countMapArrayValues(state.technicalFeatures) !== stateIdentity.technicalFeatureEntryCount ||
-    countTaSignalEntries(state.taSignals.symbols) !== stateIdentity.taSignalEntryCount ||
-    countMapArrayValues(state.webull.bars) !== stateIdentity.webullBarEntryCount ||
-    countWebullMqttEntries(state.webull.mqtt) !== stateIdentity.webullMqttEntryCount
+    state.webull.discardedThroughSequence !== stateIdentity.webullDiscardedThroughSequence ||
+    state.webull.mqttDiscardedThroughSequence !== stateIdentity.webullMqttDiscardedThroughSequence
   ) {
     return undefined
   }
-  if (!isDeepStrictEqual(state.sources.get(request.universeId)?.topics, stateIdentity.sourceTopics)) return undefined
-  if (!isDeepStrictEqual(cachedRequest, request)) return undefined
-  // Verify pointer identity across compacted collections and preselected receipts.
-  // structuredClone preserves shared references within one IPC message, while any post-compaction
-  // map/entry swap or clear breaks identity and falls back cleanly to selectStreamingInputs.
-  const retainedEntries = new Set<unknown>()
-  for (const entries of state.bars.values()) for (const entry of entries) retainedEntries.add(entry)
-  for (const entries of state.quoteHistory.values()) for (const entry of entries) retainedEntries.add(entry)
-  for (const entries of state.tradeHistory.values()) for (const entry of entries) retainedEntries.add(entry)
-  if (retainedEntries.size !== selected.entries.length) return undefined
-  for (const entry of selected.entries) {
-    if (!retainedEntries.has(entry)) return undefined
+  // Verify exact wrapper object identity across all compacted collections (structuredClone
+  // deduplicates shared references within one IPC payload, while any post-compaction swap,
+  // wrapper edit, or clear breaks identity and falls back cleanly to selectStreamingInputs).
+  if (
+    !sameMapArrayRefs(state.bars, stateIdentity.bars) ||
+    !sameMapArrayRefs(state.quoteHistory, stateIdentity.quoteHistory) ||
+    !sameMapArrayRefs(state.tradeHistory, stateIdentity.tradeHistory) ||
+    !sameMapArrayRefs(state.features, stateIdentity.features) ||
+    !sameMapArrayRefs(state.technicalFeatures, stateIdentity.technicalFeatures) ||
+    !sameTaSignalsMapRefs(state.taSignals.symbols, stateIdentity.taSignals) ||
+    !sameMapArrayRefs(state.webull.bars, stateIdentity.webullBars) ||
+    !sameWebullMqttMapRefs(state.webull.mqtt, stateIdentity.webullMqtt)
+  ) {
+    return undefined
   }
-  const retainedFeatures = new Set<unknown>()
-  for (const entries of state.features.values()) for (const entry of entries) retainedFeatures.add(entry.value)
-  if (retainedFeatures.size !== selected.featureReceipts.length) return undefined
-  for (const receipt of selected.featureReceipts) {
-    if (!retainedFeatures.has(receipt.value)) return undefined
-  }
-  const retainedTechnical = new Set<unknown>()
-  for (const entries of state.technicalFeatures.values())
-    for (const entry of entries) retainedTechnical.add(entry.value)
-  const expectedTechnical = selected.technical?.features ?? []
-  if (retainedTechnical.size !== expectedTechnical.length) return undefined
-  for (const receipt of expectedTechnical) {
-    if (!retainedTechnical.has(receipt.value)) return undefined
+  if (
+    !isDeepStrictEqual(state.sources.get(request.universeId), stateIdentity.source) ||
+    !isDeepStrictEqual(state.technicalRejections, stateIdentity.technicalRejections) ||
+    !isDeepStrictEqual(state.technicalRejectionsDiscardedThrough, stateIdentity.technicalRejectionsDiscardedThrough) ||
+    !isDeepStrictEqual(state.discardedRejectionsThroughMs, stateIdentity.discardedRejectionsThroughMs) ||
+    !isDeepStrictEqual(state.rejections, stateIdentity.rejections) ||
+    !isDeepStrictEqual(state.fullBarWindowStarts, stateIdentity.fullBarWindowStarts) ||
+    !isDeepStrictEqual(state.minimumQuoteObservationMs, stateIdentity.minimumQuoteObservationMs) ||
+    !isDeepStrictEqual(state.minimumTradeObservationMs, stateIdentity.minimumTradeObservationMs) ||
+    !isDeepStrictEqual(state.minimumBarRevisionObservationMs, stateIdentity.minimumBarRevisionObservationMs) ||
+    !isDeepStrictEqual(state.taSignals.conflictsByPartition, stateIdentity.taConflictsByPartition) ||
+    !isDeepStrictEqual(state.taSignals.rejections, stateIdentity.taRejections) ||
+    !isDeepStrictEqual(state.webull.rejections, stateIdentity.webullRejections) ||
+    !isDeepStrictEqual(state.webull.mqttRejections, stateIdentity.webullMqttRejections) ||
+    !isDeepStrictEqual(cachedRequest, request)
+  ) {
+    return undefined
   }
   return selected
 }
