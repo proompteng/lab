@@ -52,6 +52,7 @@ import {
   type ExecutionControllerStatus,
   type ExecutionControllerStatusStoreError,
   type ExecutionControllerStatusStoreShape,
+  type ExecutionControllerStatusWithCompletion,
 } from '../execution/controller-status'
 import { advanceExecutionOnce, TransientExecutionFailure, type AdvanceExecutionCommand } from '../execution/advance'
 import {
@@ -431,11 +432,14 @@ const persistControllerStatus = (
     Effect.mapError(projectionFailure),
   )
 
-const retainedProjectedPass = (
+const retainedProjectedCompletion = (
   controllerKey: string,
   state: ExecutionControllerState,
   stored: ExecutionControllerStatus | null,
-): RetainedAutonomousCyclePassObservation | undefined => {
+): {
+  readonly lastPass?: RetainedAutonomousCyclePassObservation
+  readonly lastExitAdviceDispatches?: ExecutionControllerStatusWithCompletion['lastExitAdviceDispatches']
+} => {
   const completion = state.lastCompletion
   if (
     completion === undefined ||
@@ -449,9 +453,14 @@ const retainedProjectedPass = (
     stored.lastReceiptHash !== completion.receiptHash ||
     stored.completedAt !== completion.completedAt
   ) {
-    return undefined
+    return {}
   }
-  return stored.lastPass
+  return {
+    ...(stored.lastPass === undefined ? {} : { lastPass: stored.lastPass }),
+    ...(stored.lastExitAdviceDispatches === undefined
+      ? {}
+      : { lastExitAdviceDispatches: stored.lastExitAdviceDispatches }),
+  }
 }
 
 export const projectExecutionControllerState = (
@@ -463,7 +472,7 @@ export const projectExecutionControllerState = (
     Effect.mapError(projectionFailure),
     Effect.flatMap((stored) => {
       const completion = state.lastCompletion
-      const lastPass = retainedProjectedPass(controllerKey, state, stored)
+      const retained = retainedProjectedCompletion(controllerKey, state, stored)
       return persistControllerStatus(statusStore, {
         schemaVersion: 1,
         controllerKey,
@@ -479,7 +488,10 @@ export const projectExecutionControllerState = (
               lastReceiptHash: completion.receiptHash,
               completedAt: completion.completedAt,
               ...(state.nextDueAt === undefined ? {} : { nextDueAt: state.nextDueAt }),
-              ...(lastPass === undefined ? {} : { lastPass }),
+              ...(retained.lastPass === undefined ? {} : { lastPass: retained.lastPass }),
+              ...(retained.lastExitAdviceDispatches === undefined
+                ? {}
+                : { lastExitAdviceDispatches: retained.lastExitAdviceDispatches }),
             }),
       })
     }),
@@ -512,6 +524,9 @@ const replayProjectedAdvance = (
       ...(status.lastPass === undefined
         ? {}
         : { observationSummary: summarizeExecutionAdvanceObservation(status.lastPass) }),
+      ...(status.lastExitAdviceDispatches === undefined
+        ? {}
+        : { exitAdviceDispatches: status.lastExitAdviceDispatches }),
       outcome: {
         _tag: status.lastOutcome,
         receiptHash: status.lastReceiptHash,
@@ -603,6 +618,7 @@ const advanceAndProject = (
           completedAt,
           ...(step.outcome.nextWakeAt === undefined ? {} : { nextDueAt: step.outcome.nextWakeAt }),
           lastPass: outcome.observation,
+          ...(step.exitAdviceDispatches === undefined ? {} : { lastExitAdviceDispatches: step.exitAdviceDispatches }),
         })
         .pipe(
           Effect.flatMap((projection) =>

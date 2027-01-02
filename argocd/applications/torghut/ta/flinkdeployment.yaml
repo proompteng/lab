@@ -10,7 +10,7 @@ metadata:
 spec:
   image: registry.ide-newton.ts.net/lab/torghut-ta@sha256:c4fe8147a4579e7ab4907ff73e03955c83a0498982034ae8c0eed6888c0552cb
   imagePullPolicy: IfNotPresent
-  restartNonce: 38
+  restartNonce: 39
   flinkVersion: v2_3
   serviceAccount: torghut-runtime
   logConfiguration:

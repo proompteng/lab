@@ -23,7 +23,10 @@ import { BrokerEnvironment } from '../broker/identity'
 import { sourceTimestamp } from '../broker/observations'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { makeCycleStore } from '../cycle/store/postgres'
+import { executeNativeExecutionAdvance } from '../composition/native-execution-runtime'
 import { Authority, KillState, OrderSide, OrderStatus, OrderType, TimeInForce } from '../execution/contracts'
+import { ExecutionControllerStatusStore, ExecutionControllerStatusStoreError } from '../execution/controller-status'
+import { ExecutionControllerStatusStoreLive } from './execution-controller-status-postgres'
 import { clientOrderIdForIntentId, IntentStore } from '../execution/intents/domain'
 import { IntentStoreLive } from '../execution/intents/postgres'
 import { legacyAuthorityStateSchemaVersion } from '../execution/legacy-wire'
@@ -5261,6 +5264,122 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         `
         expect(slot6Claims).toBe(0)
         expect(jevCalls).toBe(0)
+      }),
+    )
+  })
+
+  test('replayed exitAdviceDispatches from a committed-but-errored projection executes strictly one paid claim', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
+        const cycleId = yield* seedV61CycleAndAuthority(native)
+        const controllerKey = '1'.repeat(64)
+        const planHash = '2'.repeat(64)
+        const sourceRevision = '3'.repeat(40)
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const observedAt = '2026-09-04T14:47:10.000Z'
+        const slot = buildRequestForSlot(native, cycleId, slotMinute, observedAt, 0.0003, v61)
+        const obsMs = Date.parse(observedAt)
+        const dispatch: ExitAdviceStepDispatch = {
+          schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          authorityGenerationHash: generationHash,
+          symbol: slot.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt,
+          requestId: slot.evalRequest.requestId,
+          requestHash: slot.evalRequest.requestHash,
+          expiresAt: slot.evalRequest.expiresAt,
+          optionalCutoffAt: slot.evalRequest.expiresAt,
+          safetyDeadlineAt: utcInstantFromEpochMillis(obsMs + 300_000),
+          holdValidUntil: utcInstantFromEpochMillis(obsMs + 120_000),
+          contextSnapshotId: slot.contextSnapshotId,
+          factsHash: slot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          facts: slot.facts,
+        }
+        const statusStore = yield* ExecutionControllerStatusStore.pipe(
+          Effect.provide(ExecutionControllerStatusStoreLive),
+        )
+        const faultingStore = {
+          ...statusStore,
+          project: (candidate: Parameters<typeof statusStore.project>[0]) =>
+            statusStore.project(candidate).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ExecutionControllerStatusStoreError({
+                    operation: 'project',
+                    failure: 'query',
+                    message: 'lost response after projection commit',
+                  }),
+                ),
+              ),
+            ),
+        }
+        const command = { controllerKey, epoch: 1, sequence: 1, issuedAt: observedAt, sourceRevision }
+        const firstStep = yield* executeNativeExecutionAdvance(
+          command,
+          {
+            advance: Effect.succeed({
+              observation: { result: 'SUCCESS' as const, observedAt, outcome: 'WINDOW_CLOSED' as const },
+              exitAdviceDispatches: [dispatch],
+            }),
+            nextDelayMs: 30_000,
+          },
+          faultingStore,
+          planHash,
+        )
+        const freshStatusStore = yield* ExecutionControllerStatusStore.pipe(
+          Effect.provide(ExecutionControllerStatusStoreLive),
+        )
+        const replayedStep = yield* executeNativeExecutionAdvance(
+          { ...command, issuedAt: '2026-09-04T14:47:11.000Z' },
+          { advance: Effect.die('replayed step must not re-advance'), nextDelayMs: 30_000 },
+          freshStatusStore,
+          planHash,
+        )
+        expect(replayedStep).toEqual(firstStep)
+        const recoveredDispatch = replayedStep.exitAdviceDispatches?.[0]
+        if (recoveredDispatch === undefined) throw new Error('expected replayed exit advice dispatch')
+
+        let jevCalls = 0
+        const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const inference = {
+          requestHash: slot.evalRequest.requestHash,
+          responseHash,
+          startedAt: '2026-09-04T14:47:11.000Z',
+          completedAt: '2026-09-04T14:47:11.000Z',
+          response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+        }
+        const client: JevClient['Service'] = {
+          evaluate: () =>
+            Effect.sync(() => {
+              jevCalls += 1
+              return inference
+            }),
+        }
+        const runRecovered = (nowIso: string) =>
+          Effect.gen(function* () {
+            const adviceStore = yield* makeJevExitAdviceStore
+            yield* TestClock.setTime(Date.parse(nowIso))
+            return yield* executeJevExitAdviceInference(recoveredDispatch, {
+              fence: { controllerKey, planHash, epoch: 1 },
+            }).pipe(Effect.provideService(JevExitAdviceStore, adviceStore))
+          }).pipe(Effect.provideService(JevClient, client), Effect.provide(TestClock.layer()))
+
+        const firstRun = yield* runRecovered('2026-09-04T14:47:11.000Z')
+        const secondRun = yield* runRecovered('2026-09-04T14:47:12.000Z')
+        expect(jevCalls).toBe(1)
+        expect(firstRun).toMatchObject({ status: 'Completed', requestId: dispatch.requestId })
+        expect(secondRun).toEqual(firstRun)
+        const [{ claims }] = yield* sql<{ claims: number }>`
+          SELECT count(*)::integer AS claims FROM jev_exit_advice_claims WHERE request_id = ${dispatch.requestId}
+        `
+        expect(claims).toBe(1)
       }),
     )
   })

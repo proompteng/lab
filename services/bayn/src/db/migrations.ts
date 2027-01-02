@@ -43,6 +43,7 @@ import jevSetupPolicyCutover from '../../migrations/0300_jev_setup_policy_cutove
 import closeRecoveryCompletionEvidence from '../../migrations/0301_close_recovery_completion_evidence'
 import toastPreguardAndTriggerOrder from '../../migrations/0302_toast_preguard_and_trigger_order'
 import intentSubmitLeases from '../../migrations/0303_intent_submit_leases'
+import controllerStatusExitAdviceDispatches from '../../migrations/0304_controller_status_exit_advice_dispatches'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -354,6 +355,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '301_close_recovery_completion_evidence': closeRecoveryCompletionEvidence,
   '302_toast_preguard_and_trigger_order': toastPreguardAndTriggerOrder,
   '303_intent_submit_leases': intentSubmitLeases,
+  '304_controller_status_exit_advice_dispatches': controllerStatusExitAdviceDispatches,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,
