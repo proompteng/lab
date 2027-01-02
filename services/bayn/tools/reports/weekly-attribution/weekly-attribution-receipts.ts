@@ -1,6 +1,7 @@
 import { Data, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '@/src/hash'
+import { JevConsultationReportSchema, JevHttpStatusByPurposeReportSchema } from '@/src/jev/exit-advice-reporting'
 import {
   IsoDateSchema,
   NonNegativeIntegerSchema as Count,
@@ -235,6 +236,8 @@ export const ScorecardReceipt = Schema.Struct({
   executionQuality: Schema.optionalKey(Schema.NullOr(ExecutionQualityScorecardSummary)),
   xenonDiagnostics: Schema.optionalKey(Schema.NullOr(XenonDiagnosticsScorecardSummary)),
   protocolCohorts: Schema.optionalKey(Schema.Array(ProtocolCohortSummary)),
+  jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
+  jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
   sessions: Schema.Array(
     Schema.Struct({
       date: Date,

@@ -99,6 +99,9 @@ export const reduceRiskInputs = (
               positionsObservedAt: input.reconciliation.brokerState.positionsObservedAt,
               orders: input.reconciliation.brokerState.orders,
               ordersObservedAt: input.reconciliation.brokerState.ordersObservedAt,
+              ...(input.reconciliation.brokerState.settledOrderTail === undefined
+                ? {}
+                : { settledOrderTail: input.reconciliation.brokerState.settledOrderTail }),
               reconciliation: input.reconciliation.brokerState.reconciliation,
               authority: input.authorityObservation.authority,
               authorityObservedAt: input.authorityObservation.observedAt,

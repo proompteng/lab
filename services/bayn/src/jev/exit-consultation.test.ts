@@ -40,6 +40,7 @@ import { JevExitReason } from './exit'
 import {
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   JevExitAdviceStore,
+  verifyJevExitAdviceTrigger,
   type JevExitAdvicePositionHistory,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from './exit-advice'
@@ -112,26 +113,66 @@ const makeAdviceResponse = (
 const makeTrackingStore = () => {
   let historyReads = 0
   let claimCalls = 0
+  const historyTimeouts: (number | undefined)[] = []
+  const claimTimeouts: (number | undefined)[] = []
   const claimedKeys = new Set<string>()
   const claims: { readonly checkpointMinuteEndAt: string; readonly symbol: string; readonly requestId: string }[] = []
   const recorded: JevExitAdviceStoreRecordOutcomeInput[] = []
+  const actionStatusByRequestId = new Map<
+    string,
+    'PENDING' | 'PROTECTION_CANCEL_ACCEPTED' | 'CLOSING_INTENT_COMMITTED'
+  >()
   const store: JevExitAdviceStore['Service'] = {
     readPositionHistory: (input): Effect.Effect<JevExitAdvicePositionHistory> =>
       Effect.sync(() => {
         historyReads += 1
+        historyTimeouts.push(input.timeoutMs)
         const matches = claims.filter((c) => c.symbol === input.symbol)
         const latest = matches
           .map((c) => c.checkpointMinuteEndAt)
           .toSorted()
           .at(-1)
+        const pendingRow =
+          input.observedAt === undefined
+            ? undefined
+            : recorded
+                .filter(
+                  (row) =>
+                    row.request.cycleId === input.cycleId &&
+                    row.entryDecisionHash === input.entryDecisionHash &&
+                    row.request.symbol === input.symbol &&
+                    row.action === 'EXIT' &&
+                    row.facts !== undefined &&
+                    row.subreason !== null &&
+                    row.receipt.outcome.status === 'RECEIVED' &&
+                    row.request.expiresAt > input.observedAt!,
+                )
+                .toSorted((a, b) => b.checkpointMinuteEndAt.localeCompare(a.checkpointMinuteEndAt))[0]
         return {
           evaluationCount: matches.length,
           latestCheckpointMinuteEndAt: latest ?? null,
+          ...(pendingRow === undefined
+            ? {}
+            : {
+                pendingExit: {
+                  request: pendingRow.request,
+                  receipt: pendingRow.receipt,
+                  entryDecisionHash: pendingRow.entryDecisionHash,
+                  checkpointMinuteEndAt: pendingRow.checkpointMinuteEndAt,
+                  contextSnapshotId: pendingRow.contextSnapshotId ?? null,
+                  facts: pendingRow.facts!,
+                  factsHash: pendingRow.factsHash,
+                  policyHash: pendingRow.policyHash,
+                  subreason: pendingRow.subreason!,
+                  actionStatus: actionStatusByRequestId.get(pendingRow.request.requestId) ?? 'PENDING',
+                },
+              }),
         }
       }),
     claimRequest: (input) =>
       Effect.sync(() => {
         claimCalls += 1
+        claimTimeouts.push(input.timeoutMs)
         const key = `${input.request.cycleId}:${input.entryDecisionHash}:${input.request.symbol}:${input.checkpointMinuteEndAt}`
         if (claimedKeys.has(key)) return 'DUPLICATE' as const
         claimedKeys.add(key)
@@ -151,6 +192,9 @@ const makeTrackingStore = () => {
     store,
     claims,
     recorded,
+    historyTimeouts,
+    claimTimeouts,
+    actionStatusByRequestId,
     get historyReads() {
       return historyReads
     },
@@ -471,6 +515,7 @@ const runConsult = (params: {
   readonly store: JevExitAdviceStore['Service']
   readonly client: JevClient['Service']
   readonly beforeMs: number
+  readonly passDeadlineMs?: number
   readonly clockMs?: number
 }) =>
   Effect.runPromise(
@@ -483,6 +528,7 @@ const runConsult = (params: {
         marketData: params.marketData,
         hold: params.hold,
         beforeMs: params.beforeMs,
+        ...(params.passDeadlineMs === undefined ? {} : { passDeadlineMs: params.passDeadlineMs }),
       })
       if (prepared === undefined) return
       return yield* executeJevPositionExitConsultation(prepared)
@@ -1798,5 +1844,435 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
     ].toSorted(compareJevExitUrgency)
 
     expect(ordered.map((item) => item.symbol)).toEqual(['NVDA', 'AAPL', 'MSFT', 'INTC', 'NFLX', 'AMD'])
+  })
+
+  test('recovers a durable EXIT after failed liquidation refresh before cooldown suppresses new inference', async () => {
+    const fillAt = '2026-09-04T14:31:00.000Z'
+    const t0 = '2026-09-04T14:47:10.000Z'
+    const t1 = '2026-09-04T14:47:11.000Z'
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 18 }, (_, i) => base.entryPrice * (1 + sign * (0.0005 + i * 0.0001)))
+    const last = closes.at(-1)!
+    let failNextLiquidation = true
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
+    })
+    const flakyMarketData: IntradayMarketDataService = {
+      ...md.service,
+      loadSnapshot: (query) =>
+        query.purpose === IntradaySnapshotPurpose.Liquidation && failNextLiquidation
+          ? Effect.sync(() => {
+              failNextLiquidation = false
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  retryableOperationalError({
+                    component: 'market-data',
+                    operation: 'load',
+                    message: 'transient quote failure',
+                  }),
+                ),
+              ),
+            )
+          : md.service.loadSnapshot(query),
+    }
+    const tracking = makeTrackingStore()
+    let jevCalls = 0
+    const client = {
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) => {
+        jevCalls += 1
+        return Effect.sync(() => makeAdviceResponse(req, t0, 'EXIT'))
+      },
+    }
+    const sc0 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t0,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    const first = await runConsult({
+      cycle: sc0.cycle,
+      hold: sc0.hold,
+      marketData: flakyMarketData,
+      store: tracking.store,
+      client,
+      beforeMs,
+    })
+    expect(first).toBeUndefined()
+    expect(jevCalls).toBe(1)
+    expect(tracking.recorded.length).toBe(1)
+    expect(tracking.recorded[0]?.action).toBe('EXIT')
+    expect(tracking.recorded[0]?.facts).toBeDefined()
+
+    const sc1 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    const recovered = await runConsult({
+      cycle: sc1.cycle,
+      hold: sc1.hold,
+      marketData: flakyMarketData,
+      store: tracking.store,
+      client,
+      beforeMs,
+    })
+    expect(jevCalls).toBe(1)
+    expect(tracking.claimCalls).toBe(1)
+    expect(tracking.recorded.length).toBe(1)
+    expect(recovered?.reason).toBe(JevExitReason.JevExitAdvice)
+  })
+
+  test('discards recovered EXIT on generation, quantity, stop, policy, deadline, or committed closing intent changes', async () => {
+    const fillAt = '2026-09-04T14:31:00.000Z'
+    const t0 = '2026-09-04T14:47:10.000Z'
+    const t1 = '2026-09-04T14:47:11.000Z'
+    const tExpired = '2026-09-04T14:47:20.000Z'
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 18 }, (_, i) => base.entryPrice * (1 + sign * (0.0005 + i * 0.0001)))
+    const last = closes.at(-1)!
+    let failLiquidation = true
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
+    })
+    const flakyMd: IntradayMarketDataService = {
+      ...md.service,
+      loadSnapshot: (query) =>
+        query.purpose === IntradaySnapshotPurpose.Liquidation && failLiquidation
+          ? Effect.fail(retryableOperationalError({ component: 'market-data', operation: 'load', message: 'fail' }))
+          : md.service.loadSnapshot(query),
+    }
+    const tracking = makeTrackingStore()
+    let jevCalls = 0
+    const client = {
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) => {
+        jevCalls += 1
+        return Effect.sync(() => makeAdviceResponse(req, t0, 'EXIT'))
+      },
+    }
+    const sc0 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t0,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    await runConsult({ cycle: sc0.cycle, hold: sc0.hold, marketData: flakyMd, store: tracking.store, client, beforeMs })
+    failLiquidation = false
+    expect(jevCalls).toBe(1)
+
+    // Changed generation
+    const wrongGen = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+      generationHash: '9'.repeat(64),
+    })
+    expect(
+      await runConsult({
+        cycle: wrongGen.cycle,
+        hold: wrongGen.hold,
+        marketData: flakyMd,
+        store: tracking.store,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+
+    // Changed remaining quantity (recorded EXIT quantity differs from live position)
+    const wrongQtyBase = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    const wrongQtyStore: JevExitAdviceStore['Service'] = {
+      ...tracking.store,
+      readPositionHistory: (input) =>
+        tracking.store.readPositionHistory(input).pipe(
+          Effect.map((history) =>
+            history.pendingExit === undefined
+              ? history
+              : {
+                  ...history,
+                  pendingExit: {
+                    ...history.pendingExit,
+                    facts: {
+                      ...history.pendingExit.facts,
+                      quantityAtoms: (BigInt(history.pendingExit.facts.quantityAtoms) / 2n).toString(),
+                    },
+                  },
+                },
+          ),
+        ),
+    }
+    expect(
+      await runConsult({
+        cycle: wrongQtyBase.cycle,
+        hold: wrongQtyBase.hold,
+        marketData: flakyMd,
+        store: wrongQtyStore,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+
+    // Changed active stop price (e.g. BE30 moved stop)
+    const wrongStop = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+      activeStopPriceMicros: (BigInt(base.stopPriceMicros) + (base.short ? -10_000n : 10_000n)).toString(),
+    })
+    expect(
+      await runConsult({
+        cycle: wrongStop.cycle,
+        hold: wrongStop.hold,
+        marketData: flakyMd,
+        store: tracking.store,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+
+    // Expired original deadline
+    const expired = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: tExpired,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    expect(
+      await runConsult({
+        cycle: expired.cycle,
+        hold: expired.hold,
+        marketData: flakyMd,
+        store: tracking.store,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+
+    // Already committed closing intent -> discarded
+    const reqId = tracking.recorded[0]!.request.requestId
+    tracking.actionStatusByRequestId.set(reqId, 'CLOSING_INTENT_COMMITTED')
+    const committed = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    expect(
+      await runConsult({
+        cycle: committed.cycle,
+        hold: committed.hold,
+        marketData: flakyMd,
+        store: tracking.store,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+
+    // Accepted cancel -> awaits publication without second Jev call or re-cancel
+    tracking.actionStatusByRequestId.set(reqId, 'PROTECTION_CANCEL_ACCEPTED')
+    const preparedAccepted = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(t1))
+        return yield* prepareJevPositionExitConsultation({
+          cycle: committed.cycle,
+          calendar: baseCalendar,
+          marketData: flakyMd,
+          hold: committed.hold,
+          beforeMs,
+          loadContextSnapshot: makeJevExitContextLoader(flakyMd),
+        })
+      }).pipe(
+        Effect.provideService(JevExitAdviceStore, tracking.store),
+        Effect.provideService(JevClient, client),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(preparedAccepted?.mode).toBe('AWAIT_CANCEL_PUBLICATION')
+    expect(jevCalls).toBe(1)
+  })
+
+  test('bounds optional history and claim timeoutMs to actual remaining slack', async () => {
+    const fillAt = '2026-09-04T14:31:00.000Z'
+    const t0 = '2026-09-04T14:47:10.000Z'
+    // Position still has >120s remaining, while a sibling deadline 30_650 ms away leaves 650 ms of optional slack (<750 ms).
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const passDeadlineMs = Date.parse(t0) + 30_650
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 18 }, (_, i) => base.entryPrice * (1 + sign * (0.0005 + i * 0.0001)))
+    const last = closes.at(-1)!
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
+    })
+    const tracking = makeTrackingStore()
+    const client = {
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) =>
+        Effect.sync(() => makeAdviceResponse(req, t0, 'HOLD')),
+    }
+    const sc = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t0,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    await runConsult({
+      cycle: sc.cycle,
+      hold: sc.hold,
+      marketData: md.service,
+      store: tracking.store,
+      client,
+      beforeMs,
+      passDeadlineMs,
+    })
+    expect(tracking.historyTimeouts[0]).toBe(650)
+    expect(tracking.claimTimeouts[0]).toBe(650)
+  })
+
+  test('preserves recorded checkpointMinuteEndAt when recovering EXIT across a minute slot boundary', async () => {
+    const fillAt = '2026-09-04T14:31:00.000Z'
+    const t0 = '2026-09-04T14:47:58.000Z'
+    const t1 = '2026-09-04T14:48:02.000Z'
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 18 }, (_, i) => base.entryPrice * (1 + sign * (0.0005 + i * 0.0001)))
+    const last = closes.at(-1)!
+    let failLiquidation = true
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
+    })
+    const flakyMd: IntradayMarketDataService = {
+      ...md.service,
+      loadSnapshot: (query) =>
+        query.purpose === IntradaySnapshotPurpose.Liquidation && failLiquidation
+          ? Effect.sync(() => {
+              failLiquidation = false
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  retryableOperationalError({ component: 'market-data', operation: 'load', message: 'fail' }),
+                ),
+              ),
+            )
+          : md.service.loadSnapshot(query),
+    }
+    const tracking = makeTrackingStore()
+    let jevCalls = 0
+    const client = {
+      evaluate: (req: Parameters<typeof makeAdviceResponse>[0]) => {
+        jevCalls += 1
+        return Effect.sync(() => makeAdviceResponse(req, t0, 'EXIT'))
+      },
+    }
+    const sc0 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t0,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    expect(
+      await runConsult({
+        cycle: sc0.cycle,
+        hold: sc0.hold,
+        marketData: flakyMd,
+        store: tracking.store,
+        client,
+        beforeMs,
+      }),
+    ).toBeUndefined()
+    expect(jevCalls).toBe(1)
+    expect(tracking.recorded[0]?.checkpointMinuteEndAt).toBe('2026-09-04T14:47:00.000Z')
+
+    const sc1 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t1,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    const recovered = await runConsult({
+      cycle: sc1.cycle,
+      hold: sc1.hold,
+      marketData: flakyMd,
+      store: tracking.store,
+      client,
+      beforeMs,
+    })
+    expect(jevCalls).toBe(1)
+    expect(recovered?.reason).toBe(JevExitReason.JevExitAdvice)
+    if (recovered?.evidence.trigger.reason !== JevExitReason.JevExitAdvice) {
+      throw new Error('expected JevExitAdvice trigger')
+    }
+    expect(recovered.evidence.trigger.advice.checkpointMinuteEndAt).toBe('2026-09-04T14:47:00.000Z')
+    expect(
+      Result.isSuccess(
+        verifyJevExitAdviceTrigger({
+          cycleId: sc1.cycle.identity.cycleId,
+          entryDecisionHash: sc1.hold.entryDecisionHash,
+          symbol: base.symbol,
+          positionSide: base.short ? 'SHORT' : 'LONG',
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: recovered.observedAt,
+          decisionDelaySeconds: v60.decisionDelaySeconds,
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: recovered.evidence.trigger.advice,
+        }),
+      ),
+    ).toBe(true)
   })
 })

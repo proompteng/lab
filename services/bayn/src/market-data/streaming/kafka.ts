@@ -57,23 +57,31 @@ import {
   partitionLagMeasurements,
   projectionCoverageMeasurements,
   safeKafkaFailureCodes,
+  snapshotCutMeasurement,
+  snapshotFailureMeasurement,
 } from './telemetry'
 
 import {
-  emptyStreamingProjection,
-  incorporateMarketRecord,
+  createLiveStreamingProjection,
   topicPartitionKey,
+  type LiveReadableProjection,
   type StreamingProjection,
 } from './projection'
+import { compactStreamingProjection } from './query-cut'
+import { inspectStreamingPricingQuote } from './snapshot'
 import {
   base64MarketTopics,
   kafkaProducerClockSkewAllowanceMs,
-  marketSourceForTopic,
   marketSourceKind,
   type KafkaMarketRecord,
   type MarketSources,
 } from './raw-events'
-import type { IntradaySnapshotFailure, IntradaySnapshotQuery, ObservedPricingQuoteState } from '../intraday/model'
+import {
+  IntradaySnapshotPurpose,
+  type IntradaySnapshotFailure,
+  type IntradaySnapshotQuery,
+  type ObservedPricingQuoteState,
+} from '../intraday/model'
 import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
@@ -386,6 +394,11 @@ export interface KafkaProjectionCut {
   readonly bootstrap: KafkaBootstrapEvidence
   readonly positions: readonly KafkaPartitionPosition[]
 }
+export interface LiveKafkaProjectionCut {
+  readonly projection: LiveReadableProjection
+  readonly bootstrap: KafkaBootstrapEvidence
+  readonly positions: readonly KafkaPartitionPosition[]
+}
 export interface KafkaProjectionRead extends KafkaProjectionCut {
   readonly consumerSequence: number
   readonly deliveredPositions: readonly KafkaPartitionPosition[]
@@ -415,67 +428,15 @@ export class KafkaMarketProjection extends Context.Service<
   }
 >()('@proompteng/bayn/KafkaMarketProjection') {}
 
-export interface NativeArrivalCaptureDeadline {
+interface CaptureWindow {
+  readonly startMs: number
   readonly untilMs: number
-  readonly onExpired?: Effect.Effect<void>
 }
 
 export interface NativeArrivalCaptureWindowSchedule {
-  readonly windows: readonly {
-    readonly startMs?: number | undefined
-    readonly untilMs: number
-  }[]
+  readonly windows: readonly CaptureWindow[]
   readonly onWindowClosed?: Effect.Effect<void>
   readonly onAllExpired?: Effect.Effect<void>
-}
-
-type NormalizedCaptureWindow = {
-  readonly startMs: number | undefined
-  readonly untilMs: number
-}
-
-const normalizeCaptureSchedule = (
-  deadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
-): Effect.Effect<{
-  readonly windows: readonly NormalizedCaptureWindow[]
-  readonly onWindowClosed?: Effect.Effect<void> | undefined
-  readonly onAllExpired?: Effect.Effect<void> | undefined
-}> => {
-  if ('untilMs' in deadline) {
-    if (!Number.isSafeInteger(deadline.untilMs))
-      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
-    return Effect.succeed({
-      windows: [{ startMs: undefined, untilMs: deadline.untilMs }],
-      onAllExpired: deadline.onExpired,
-    })
-  }
-  if (deadline.windows.length === 0)
-    return Effect.die('Native arrival capture schedule must contain at least one bounded UTC window')
-  const normalized: NormalizedCaptureWindow[] = []
-  let previousUntilMs: number | undefined
-  for (const [index, window] of deadline.windows.entries()) {
-    if (!Number.isSafeInteger(window.untilMs))
-      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
-    if (window.startMs !== undefined) {
-      if (
-        !Number.isSafeInteger(window.startMs) ||
-        window.untilMs <= window.startMs ||
-        window.untilMs - window.startMs > maximumNativeArrivalCaptureWindowDurationMs
-      )
-        return Effect.die('Native arrival capture schedule window bounds are invalid')
-    } else if (index > 0) {
-      return Effect.die('Native arrival capture schedule windows after the first require an explicit start boundary')
-    }
-    if (previousUntilMs !== undefined && (window.startMs === undefined || window.startMs <= previousUntilMs))
-      return Effect.die('Native arrival capture schedule windows must be strictly ordered and disjoint')
-    normalized.push({ startMs: window.startMs, untilMs: window.untilMs })
-    previousUntilMs = window.untilMs
-  }
-  return Effect.succeed({
-    windows: normalized,
-    onWindowClosed: deadline.onWindowClosed,
-    onAllExpired: deadline.onAllExpired,
-  })
 }
 
 type KafkaProjectionEpochContext = {
@@ -600,16 +561,29 @@ export const makeKafkaMarketProjection = (
   notifications?: {
     readonly changed: (reason: MarketChangedWakeup['reason']) => Effect.Effect<void>
   },
-  captureDeadline?: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
+  schedule?: NativeArrivalCaptureWindowSchedule,
 ) =>
   Effect.gen(function* () {
     const clock = yield* Clock.Clock
     const owner = yield* Effect.scope
-    const schedule =
-      captureFactory === undefined || captureDeadline === undefined
-        ? undefined
-        : yield* normalizeCaptureSchedule(captureDeadline)
+    if ((captureFactory === undefined) !== (schedule === undefined) || schedule?.windows.length === 0)
+      return yield* failure('bootstrap', 'Native arrival capture requires bounded windows')
     const scheduleWindows = schedule?.windows
+    let previousUntilMs: number | undefined
+    for (const { startMs, untilMs } of scheduleWindows ?? []) {
+      if (
+        !Number.isSafeInteger(startMs) ||
+        !Number.isSafeInteger(untilMs) ||
+        untilMs <= startMs ||
+        untilMs - startMs > maximumNativeArrivalCaptureWindowDurationMs ||
+        (previousUntilMs !== undefined && startMs <= previousUntilMs)
+      )
+        return yield* failure(
+          'bootstrap',
+          'Native arrival capture requires ordered, disjoint windows of at most 24 hours',
+        )
+      previousUntilMs = untilMs
+    }
     const captureOnWindowClosed = schedule?.onWindowClosed
     const captureOnAllExpired = schedule?.onAllExpired
     const captureLock = yield* Semaphore.make(1)
@@ -618,7 +592,7 @@ export const makeKafkaMarketProjection = (
     let allExpiredNotified = false
     type ActiveCaptureHandle = {
       readonly capture: NativeArrivalCapture
-      readonly untilMs: number | undefined
+      readonly untilMs: number
       readonly isFrozen: () => boolean
       readonly freeze: () => void
       readonly close: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
@@ -626,7 +600,7 @@ export const makeKafkaMarketProjection = (
     let activeCapture: ActiveCaptureHandle | undefined
     type ActiveCycleHandle = {
       readonly epoch: string
-      readonly window: NormalizedCaptureWindow | undefined
+      readonly window: CaptureWindow | undefined
       readonly rotate: Deferred.Deferred<void>
       rotationSignaled: boolean
     }
@@ -653,10 +627,8 @@ export const makeKafkaMarketProjection = (
             ),
           ),
     )
-    const notifyCaptureBoundaryClosed = (untilMs: number | undefined) =>
-      scheduleWindows !== undefined &&
-      untilMs !== undefined &&
-      nextNativeArrivalCaptureWindow(scheduleWindows, untilMs) === undefined
+    const notifyCaptureBoundaryClosed = (untilMs: number) =>
+      scheduleWindows !== undefined && nextNativeArrivalCaptureWindow(scheduleWindows, untilMs) === undefined
         ? notifyAllExpired
         : notifyWindowClosed
     const closeActiveCapture = (target: ActiveCaptureHandle) =>
@@ -688,10 +660,7 @@ export const makeKafkaMarketProjection = (
           while (!ownerClosing) {
             const nowMs = yield* Clock.currentTimeMillis
             const current = activeCapture
-            if (
-              current !== undefined &&
-              (current.isFrozen() || (current.untilMs !== undefined && nowMs >= current.untilMs))
-            ) {
+            if (current !== undefined && (current.isFrozen() || nowMs >= current.untilMs)) {
               yield* closeActiveCapture(current)
               continue
             }
@@ -704,7 +673,7 @@ export const makeKafkaMarketProjection = (
                   'Rotating Kafka market projection epoch for scheduled native arrival capture window',
                   {
                     epoch: running.epoch,
-                    windowStartMs: active.startMs ?? null,
+                    windowStartMs: active.startMs,
                     windowUntilMs: active.untilMs,
                   },
                 )
@@ -721,7 +690,7 @@ export const makeKafkaMarketProjection = (
               continue
             }
             const next = nextNativeArrivalCaptureWindow(scheduleWindows, nowMs)
-            if (next === undefined || next.startMs === undefined) {
+            if (next === undefined) {
               yield* notifyAllExpired
               break
             }
@@ -741,11 +710,14 @@ export const makeKafkaMarketProjection = (
       .technicalFeatures
     const webullTopic = universe.find((source) => source.topics.webullBars !== undefined)?.topics.webullBars
     const taSignalsTopic = universe.find((source) => source.topics.taSignals !== undefined)?.topics.taSignals
-    let projection = emptyStreamingProjection('starting', technicalTopic, webullTopic, taSignalsTopic)
+    let live = createLiveStreamingProjection('starting', technicalTopic, webullTopic, taSignalsTopic)
     let projectionConsumerSequence = 0
-    let deliveredPositions = new Map<string, KafkaPartitionPosition>()
     let bootstrap: KafkaBootstrapEvidence | undefined
-    let positions: readonly KafkaPartitionPosition[] = []
+    let positions: KafkaPartitionPosition[] = []
+    let memoPositions: readonly KafkaPartitionPosition[] = positions
+    let offsetMemo: Array<{ last: string; parsedLast: bigint; base: string; next: string | null } | undefined> = []
+    let syncActivePositions = () => {}
+    let readDeliveredPositions = (): readonly KafkaPartitionPosition[] => []
     let epochState: SnapshotFrom<typeof kafkaProjectionEpochMachine> = initialTransition(kafkaProjectionEpochMachine)[0]
     const sendEpoch = (event: KafkaProjectionEpochEvent) => {
       epochState = getNextSnapshot(kafkaProjectionEpochMachine, epochState, event)
@@ -789,11 +761,12 @@ export const makeKafkaMarketProjection = (
             arrivalEnvelope: arrivals.measurement(),
           }),
         )
-        projection = emptyStreamingProjection(epoch, technicalTopic, webullTopic, taSignalsTopic)
+        live = createLiveStreamingProjection(epoch, technicalTopic, webullTopic, taSignalsTopic)
         projectionConsumerSequence = 0
-        deliveredPositions = new Map()
         bootstrap = undefined
         positions = []
+        syncActivePositions = () => {}
+        readDeliveredPositions = () => []
         lastFailure = undefined
         closeFailure = undefined
 
@@ -803,8 +776,7 @@ export const makeKafkaMarketProjection = (
         const cycleWindow =
           scheduleWindows === undefined ? undefined : activeNativeArrivalCaptureWindow(scheduleWindows, cycleStartMs)
         const cycleCaptureUntilMs = cycleWindow?.untilMs
-        const captureEnabled =
-          captureFactory !== undefined && (scheduleWindows === undefined || cycleWindow !== undefined)
+        const captureEnabled = captureFactory !== undefined && cycleCaptureUntilMs !== undefined
         const rotateForCapture = yield* Deferred.make<void>()
         const cycleHandle: ActiveCycleHandle = {
           epoch,
@@ -897,6 +869,7 @@ export const makeKafkaMarketProjection = (
           )
         }
         const owners = new Map<string, string>()
+        const sourceByTopic = new Map<string, MarketSources[number]>()
         const seekGroups = new Map<number, string[]>()
         for (const source of universe) {
           const raw = [source.topics.bars, source.topics.quotes, source.topics.trades]
@@ -915,6 +888,7 @@ export const makeKafkaMarketProjection = (
           for (const topic of unique) {
             if (owners.has(topic)) return yield* failure('bootstrap', 'Market sources cannot share topics')
             owners.set(topic, source.universeId)
+            sourceByTopic.set(topic, source)
             const timestamp = timestampForTopic(source, topic)
             const group = seekGroups.get(timestamp)
             if (group === undefined) seekGroups.set(timestamp, [topic])
@@ -948,10 +922,10 @@ export const makeKafkaMarketProjection = (
         const evidence = bootstrap
         let capture: NativeArrivalCapture | undefined
         let captureFrozen = false
-        if (captureEnabled && captureFactory !== undefined) {
+        if (captureEnabled) {
           capture = yield* captureLock.withPermit(
             Effect.gen(function* () {
-              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+              if ((yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
                 captureFrozen = true
                 Queue.offerUnsafe(scheduleWake, undefined)
                 yield* notifyCaptureBoundaryClosed(cycleCaptureUntilMs)
@@ -963,7 +937,7 @@ export const makeKafkaMarketProjection = (
                 Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(captureScope, exit) : Effect.void)),
                 Effect.mapError((cause) => failure('bootstrap', 'Native arrival capture could not start', cause)),
               )
-              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+              if ((yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
                 captureFrozen = true
                 Queue.offerUnsafe(scheduleWake, undefined)
                 yield* Scope.close(captureScope, Exit.void)
@@ -1011,15 +985,28 @@ export const makeKafkaMarketProjection = (
           return 'rotate' as const
         }
         let invalidation: KafkaMarketFailure | undefined
-        const terminals = new Map<string, KafkaPartitionPosition>()
-        positions = partitions.map((partition) => ({
+        let announced = false
+        let drainedDirty = true
+        let terminalsDirty = false
+        let extraPositionsDirty = false
+        const positionKeys = partitions.map((partition) => topicPartitionKey(partition.topic, partition.partition))
+        const positionIndexByKey = new Map<string, number>(positionKeys.map((key, index) => [key, index]))
+        const bootstrapEndOffsets = partitions.map((partition) => BigInt(partition.endOffset))
+        const bootstrapEndOffsetByKey = new Map<string, string>(
+          partitions.map((partition, index) => [positionKeys[index]!, partition.endOffset]),
+        )
+        const positionNextOffsets = partitions.map((partition) => BigInt(partition.startOffset))
+        const terminalNextOffsets = partitions.map(() => -1n)
+        const deliveredNextOffsets = partitions.map((partition) => BigInt(partition.startOffset))
+        const extraDelivered = new Map<string, { readonly topic: string; readonly partition: number; offset: bigint }>()
+        const extraTerminals = new Map<string, { readonly topic: string; readonly partition: number; offset: bigint }>()
+        let hasExtraPositions = false
+        const cyclePositions: KafkaPartitionPosition[] = partitions.map((partition) => ({
           topic: partition.topic,
           partition: partition.partition,
           offset: partition.startOffset,
         }))
-        deliveredPositions = new Map(
-          positions.map((position) => [topicPartitionKey(position.topic, position.partition), { ...position }]),
-        )
+        positions = cyclePositions
 
         const source = yield* operation('consume', () =>
           transport.consume(
@@ -1030,7 +1017,7 @@ export const makeKafkaMarketProjection = (
             })),
             (cause) => {
               // Cleanup and SDK rejoin events must not overwrite the first causal failure of this epoch.
-              if (projection.epoch !== epoch || invalidation !== undefined || !isEpochActive()) return
+              if (live.epoch !== epoch || invalidation !== undefined || !isEpochActive()) return
               invalidation = failure('consume', 'Kafka assignment invalidated', cause)
               sendEpoch({ type: 'INVALIDATE' })
               lastFailure = invalidation
@@ -1041,12 +1028,119 @@ export const makeKafkaMarketProjection = (
               }
               Queue.offerUnsafe(progress, undefined)
             },
-            () => Queue.offerUnsafe(progress, undefined),
+            () => {
+              drainedDirty = true
+              if (!announced) Queue.offerUnsafe(progress, undefined)
+            },
           ),
         )
+        const syncPositions = (forceDrainedCheck = false) => {
+          if (!forceDrainedCheck && !drainedDirty && !terminalsDirty && !extraPositionsDirty) return
+          const extraDrained: KafkaPartitionPosition[] = []
+          if (forceDrainedCheck || drainedDirty) {
+            drainedDirty = false
+            const drained = source.drainedPositions()
+            if (drained !== undefined) {
+              for (const pos of drained) {
+                const key = topicPartitionKey(pos.topic, pos.partition)
+                const idx = positionIndexByKey.get(key)
+                if (idx !== undefined) {
+                  const drainedOffset = BigInt(pos.offset)
+                  const terminalOffset = terminalNextOffsets[idx]!
+                  const effective = terminalOffset > drainedOffset ? terminalOffset : drainedOffset
+                  if (effective !== positionNextOffsets[idx]!) {
+                    positionNextOffsets[idx] = effective
+                    positions[idx] =
+                      terminalOffset > drainedOffset
+                        ? { topic: pos.topic, partition: pos.partition, offset: String(terminalOffset) }
+                        : pos
+                    if (memoPositions === positions && idx < offsetMemo.length) offsetMemo[idx] = undefined
+                  }
+                } else {
+                  extraDrained.push(pos)
+                }
+              }
+            }
+          }
+          if (terminalsDirty) {
+            terminalsDirty = false
+            for (let idx = 0; idx < terminalNextOffsets.length; idx++) {
+              const terminalOffset = terminalNextOffsets[idx]!
+              if (terminalOffset > positionNextOffsets[idx]!) {
+                const current = positions[idx]!
+                positionNextOffsets[idx] = terminalOffset
+                positions[idx] = {
+                  topic: current.topic,
+                  partition: current.partition,
+                  offset: String(terminalOffset),
+                }
+                if (memoPositions === positions && idx < offsetMemo.length) offsetMemo[idx] = undefined
+              }
+            }
+          }
+          if (extraDrained.length > 0 || extraPositionsDirty) {
+            extraPositionsDirty = false
+            hasExtraPositions = true
+            const incorporated = new Map<string, KafkaPartitionPosition>(
+              positions.map((position) => [topicPartitionKey(position.topic, position.partition), position]),
+            )
+            for (const pos of extraDrained) {
+              incorporated.set(topicPartitionKey(pos.topic, pos.partition), pos)
+            }
+            for (const [key, entry] of extraTerminals) {
+              const prior = incorporated.get(key)
+              if (prior === undefined || BigInt(prior.offset) < entry.offset) {
+                incorporated.set(key, {
+                  topic: entry.topic,
+                  partition: entry.partition,
+                  offset: String(entry.offset),
+                })
+              }
+            }
+            positions = [...canonicalPositions([...incorporated.values()])]
+            positionIndexByKey.clear()
+            positionNextOffsets.length = 0
+            terminalNextOffsets.length = 0
+            for (let idx = 0; idx < positions.length; idx++) {
+              const pos = positions[idx]!
+              const key = topicPartitionKey(pos.topic, pos.partition)
+              positionIndexByKey.set(key, idx)
+              const parsed = BigInt(pos.offset)
+              positionNextOffsets.push(parsed)
+              terminalNextOffsets.push(extraTerminals.get(key)?.offset ?? -1n)
+            }
+          }
+        }
+        const buildDeliveredPositions = (): readonly KafkaPartitionPosition[] => {
+          if (extraDelivered.size === 0) {
+            return partitions.map((partition, idx) => ({
+              topic: partition.topic,
+              partition: partition.partition,
+              offset: String(deliveredNextOffsets[idx]!),
+            }))
+          }
+          const combined: KafkaPartitionPosition[] = partitions.map((partition, idx) => ({
+            topic: partition.topic,
+            partition: partition.partition,
+            offset: String(deliveredNextOffsets[idx]!),
+          }))
+          for (const entry of extraDelivered.values()) {
+            combined.push({ topic: entry.topic, partition: entry.partition, offset: String(entry.offset) })
+          }
+          return canonicalPositions(combined)
+        }
+        const isBootstrapCaughtUp = (): boolean => {
+          if (hasExtraPositions) return kafkaBootstrapComplete(evidence, positions)
+          for (let idx = 0; idx < bootstrapEndOffsets.length; idx++) {
+            if (positionNextOffsets[idx]! < bootstrapEndOffsets[idx]!) return false
+          }
+          return true
+        }
+        syncActivePositions = syncPositions
+        readDeliveredPositions = buildDeliveredPositions
         sendEpoch({ type: 'BOOTSTRAPPED' })
         const epochFenceFailure = () => invalidation ?? failure('consume', 'Kafka assignment invalidated')
-        const isCurrentEpochValid = () => invalidation === undefined && projection.epoch === epoch && isEpochActive()
+        const isCurrentEpochValid = () => invalidation === undefined && live.epoch === epoch && isEpochActive()
         let recordsSinceYield = 0
         const consume = Stream.fromAsyncIterable(source, (cause) =>
           failure('consume', 'Kafka consumption failed', cause),
@@ -1068,39 +1162,39 @@ export const makeKafkaMarketProjection = (
               }
               const availableAtMs = clock.currentTimeMillisUnsafe()
               arrivals.observe(availableAtMs, record.tombstone === true ? 0 : record.rawByteLength)
-              const previousProjection = projection
-              const previousSequence = projection.sequence
               const deliveryKey = topicPartitionKey(record.topic, record.partition)
-              const priorDelivery = deliveredPositions.get(deliveryKey)
-              if (priorDelivery === undefined || BigInt(priorDelivery.offset) <= BigInt(record.offset))
-                deliveredPositions.set(deliveryKey, {
-                  topic: record.topic,
-                  partition: record.partition,
-                  offset: String(BigInt(record.offset) + 1n),
-                })
+              const nextRecordOffset = BigInt(record.offset) + 1n
+              const partitionIdx = positionIndexByKey.get(deliveryKey)
+              if (partitionIdx !== undefined) {
+                if (nextRecordOffset > deliveredNextOffsets[partitionIdx]!) {
+                  deliveredNextOffsets[partitionIdx] = nextRecordOffset
+                }
+              } else {
+                const priorExtra = extraDelivered.get(deliveryKey)
+                if (priorExtra === undefined || nextRecordOffset > priorExtra.offset) {
+                  extraDelivered.set(deliveryKey, {
+                    topic: record.topic,
+                    partition: record.partition,
+                    offset: nextRecordOffset,
+                  })
+                }
+              }
+              let incorporationResult = undefined
               if (record.tombstone !== true) {
-                const source = marketSourceForTopic(universe, record.topic)
-                if (source === undefined)
+                const topicSource = sourceByTopic.get(record.topic)
+                if (topicSource === undefined)
                   return yield* failure('consume', 'Consumer delivered an unconfigured market topic')
-                projection = incorporateMarketRecord(projection, record, source, availableAtMs)
+                incorporationResult = live.incorporate(record, topicSource, availableAtMs)
               }
               projectionConsumerSequence = consumerSequence
               const disposition =
-                record.tombstone === true
-                  ? CaptureDisposition.Rejected
-                  : kafkaCaptureDisposition(previousProjection, projection)
-              if (
-                disposition === CaptureDisposition.Accepted &&
-                projection.lastUnretainedBarSequence === previousProjection.lastUnretainedBarSequence &&
-                projection.taSignals.symbols === previousProjection.taSignals.symbols &&
-                projection.webull.mqtt === previousProjection.webull.mqtt &&
-                notifications !== undefined
-              )
+                incorporationResult === undefined ? CaptureDisposition.Rejected : incorporationResult.disposition
+              if (incorporationResult?.notifyDataChange === true && notifications !== undefined)
                 yield* notifications.changed(MarketChangeReason.Data)
               if (!isCurrentEpochValid()) return yield* epochFenceFailure()
 
-              if (capture !== undefined && !captureFrozen) {
-                if (cycleCaptureUntilMs !== undefined && availableAtMs >= cycleCaptureUntilMs) {
+              if (capture !== undefined && !captureFrozen && cycleCaptureUntilMs !== undefined) {
+                if (availableAtMs >= cycleCaptureUntilMs) {
                   captureFrozen = true
                   Queue.offerUnsafe(scheduleWake, undefined)
                 } else {
@@ -1108,15 +1202,14 @@ export const makeKafkaMarketProjection = (
                     record,
                     availableAtMs,
                     consumerSequence,
-                    projectionSequence: projection.sequence,
+                    projectionSequence: live.sequence,
                     disposition,
                     assignmentInvalidated: false,
                   })
                   if (!isEpochReady() && !captureFrozen && capture.paceBootstrap !== undefined) {
                     const nowMs = clock.currentTimeMillisUnsafe()
                     const bootstrapReserveMs = Math.min(30_000, Math.floor(config.bootstrapTimeoutMs / 4))
-                    const untilLimitMs =
-                      cycleCaptureUntilMs === undefined ? Number.POSITIVE_INFINITY : cycleCaptureUntilMs - nowMs
+                    const untilLimitMs = cycleCaptureUntilMs - nowMs
                     const maxWaitMs = Math.min(deadlineAtMs - nowMs - bootstrapReserveMs, untilLimitMs)
                     if (maxWaitMs > 0) {
                       yield* capture.paceBootstrap({ maxWaitMs })
@@ -1138,48 +1231,60 @@ export const makeKafkaMarketProjection = (
                   'Kafka consumption failed',
                   new Error('Kafka market message has no payload'),
                 )
-              terminals.set(topicPartitionKey(record.topic, record.partition), {
-                topic: record.topic,
-                partition: record.partition,
-                offset: record.offset,
-              })
-              Queue.offerUnsafe(progress, undefined)
-              if (projection.technicalRejections !== previousProjection.technicalRejections)
+              if (partitionIdx !== undefined) {
+                if (nextRecordOffset > terminalNextOffsets[partitionIdx]!) {
+                  terminalNextOffsets[partitionIdx] = nextRecordOffset
+                  terminalsDirty = true
+                }
+              } else {
+                const priorExtra = extraTerminals.get(deliveryKey)
+                if (priorExtra === undefined || nextRecordOffset > priorExtra.offset) {
+                  extraTerminals.set(deliveryKey, {
+                    topic: record.topic,
+                    partition: record.partition,
+                    offset: nextRecordOffset,
+                  })
+                  extraPositionsDirty = true
+                }
+              }
+              if (!announced) Queue.offerUnsafe(progress, undefined)
+              if (incorporationResult === undefined) return
+              if (incorporationResult.technicalRejected)
                 yield* Effect.logWarning('Kafka technical feature withheld', {
                   epoch,
                   topic: record.topic,
                   partition: record.partition,
                   offset: record.offset,
-                  rejection: projection.technicalRejections.at(-1),
+                  rejection: live.lastTechnicalRejection(),
                 })
-              if (projection.webull.rejections !== previousProjection.webull.rejections)
+              if (incorporationResult.webullRejected)
                 yield* Effect.logWarning('Kafka Webull context withheld', {
                   epoch,
                   topic: record.topic,
                   partition: record.partition,
                   offset: record.offset,
-                  rejection: projection.webull.rejections.at(-1),
+                  rejection: live.lastWebullRejection(),
                 })
-              if (projection.webull.mqttRejections !== previousProjection.webull.mqttRejections)
+              if (incorporationResult.webullMqttRejected)
                 yield* Effect.logWarning('Kafka Webull MQTT context withheld', {
                   epoch,
                   topic: record.topic,
                   partition: record.partition,
                   offset: record.offset,
-                  rejection: projection.webull.mqttRejections.at(-1),
+                  rejection: live.lastWebullMqttRejection(),
                 })
-              if (projection.taSignals.rejections !== previousProjection.taSignals.rejections)
+              if (incorporationResult.taSignalRejected)
                 yield* Effect.logWarning('Kafka TA signal withheld', {
                   epoch,
                   topic: record.topic,
                   partition: record.partition,
                   offset: record.offset,
-                  rejection: projection.taSignals.rejections.at(-1),
+                  rejection: live.lastTaSignalRejection(),
                 })
-              if (projection.webull.bars !== previousProjection.webull.bars) {
-                const arrivals = [...projection.webull.bars.values()].flatMap((bars) => {
+              if (incorporationResult.webullBarsChanged) {
+                const webullArrivals = [...live.webullBarsView().values()].flatMap((bars) => {
                   const bar = bars[0]
-                  return bar === undefined || bar.delivery.sequence !== projection.sequence
+                  return bar === undefined || bar.delivery.sequence !== live.sequence
                     ? []
                     : [
                         {
@@ -1192,80 +1297,63 @@ export const makeKafkaMarketProjection = (
                         },
                       ]
                 })
-                if (arrivals.length > 0)
+                if (webullArrivals.length > 0)
                   yield* Effect.logInfo('Kafka Webull minute bars incorporated', {
                     epoch,
                     topic: record.topic,
                     partition: record.partition,
                     offset: record.offset,
                     consumerPurpose: diagnosticStartMs === undefined ? 'execution-worker' : 'retained-input-diagnostic',
-                    arrivals,
+                    arrivals: webullArrivals,
                   })
               }
-              if (projection.technicalFeatureArrival !== null && projection.sequence !== previousSequence)
+              if (live.technicalFeatureArrival !== null && incorporationResult.sequenceChanged)
                 yield* Effect.logInfo('Kafka technical feature incorporated', {
                   ...featureAvailabilityMeasurement(
                     epoch,
-                    projection.technicalFeatureArrival,
-                    partitions.find(
-                      (partition) => partition.topic === record.topic && partition.partition === record.partition,
-                    )?.endOffset,
+                    live.technicalFeatureArrival,
+                    bootstrapEndOffsetByKey.get(deliveryKey),
                   ),
-                  definitionId: projection.technicalFeatureArrival.value.material.definitionId,
+                  definitionId: live.technicalFeatureArrival.value.material.definitionId,
                   consumerPurpose: diagnosticStartMs === undefined ? 'execution-worker' : 'retained-input-diagnostic',
                 })
-              if (
-                universe.some((source) => record.topic === source.topics.features) &&
-                projection.sequence !== previousSequence
-              ) {
-                const incorporatedFeature = projection.featureArrival
-                if (incorporatedFeature !== null)
-                  yield* Effect.logInfo('Kafka feature incorporated', {
-                    ...featureAvailabilityMeasurement(
-                      epoch,
-                      incorporatedFeature,
-                      partitions.find(
-                        (partition) => partition.topic === record.topic && partition.partition === record.partition,
-                      )?.endOffset,
-                    ),
-                    consumerPurpose: diagnosticStartMs === undefined ? 'execution-worker' : 'retained-input-diagnostic',
-                  })
+              if (live.featureArrival !== null && incorporationResult.sequenceChanged) {
+                yield* Effect.logInfo('Kafka feature incorporated', {
+                  ...featureAvailabilityMeasurement(
+                    epoch,
+                    live.featureArrival,
+                    bootstrapEndOffsetByKey.get(deliveryKey),
+                  ),
+                  consumerPurpose: diagnosticStartMs === undefined ? 'execution-worker' : 'retained-input-diagnostic',
+                })
               }
             }),
           ),
           Effect.andThen(Effect.fail(failure('consume', 'Kafka consumption ended'))),
         )
+        const currentInvalidation = (): KafkaMarketFailure | undefined => invalidation
         const monitor = Effect.gen(function* () {
-          let announced = false
           while (true) {
-            if (announced) yield* Queue.take(progress)
-            else
-              yield* Queue.take(progress).pipe(
-                Effect.timeoutOrElse({
-                  duration: Math.max(1, deadlineAtMs + 1 - (yield* Clock.currentTimeMillis)),
-                  orElse: () => Effect.void,
-                }),
-              )
-            if (invalidation !== undefined) return yield* invalidation
-            const drained = source.drainedPositions()
-            const incorporated = new Map(
-              positions.map((position) => [topicPartitionKey(position.topic, position.partition), position]),
-            )
-            for (const position of drained ?? [])
-              incorporated.set(topicPartitionKey(position.topic, position.partition), position)
-            for (const record of terminals.values()) {
-              const key = topicPartitionKey(record.topic, record.partition)
-              const prior = incorporated.get(key)
-              if (prior === undefined || BigInt(prior.offset) <= BigInt(record.offset))
-                incorporated.set(key, {
-                  topic: record.topic,
-                  partition: record.partition,
-                  offset: String(BigInt(record.offset) + 1n),
-                })
+            const existingInvalidation = currentInvalidation()
+            if (existingInvalidation !== undefined) return yield* existingInvalidation
+            if (announced) {
+              // Post-bootstrap steady state: stay parked until invalidation or scope interruption.
+              yield* Queue.take(progress)
+              const postWaitInvalidation = currentInvalidation()
+              if (postWaitInvalidation !== undefined) return yield* postWaitInvalidation
+              continue
             }
-            positions = canonicalPositions([...incorporated.values()])
-            const caughtUp = kafkaBootstrapComplete(evidence, positions)
-            if (!announced && (yield* Clock.currentTimeMillis) > deadlineAtMs) {
+            yield* Queue.take(progress).pipe(
+              Effect.timeoutOrElse({
+                duration: Math.max(1, deadlineAtMs + 1 - (yield* Clock.currentTimeMillis)),
+                orElse: () => Effect.void,
+              }),
+            )
+            const postBootstrapWaitInvalidation = currentInvalidation()
+            if (postBootstrapWaitInvalidation !== undefined) return yield* postBootstrapWaitInvalidation
+            syncPositions(true)
+            const caughtUp = isBootstrapCaughtUp()
+            if ((yield* Clock.currentTimeMillis) > deadlineAtMs) {
               sendEpoch({ type: 'INVALIDATE' })
               return yield* failure(
                 'bootstrap',
@@ -1273,7 +1361,7 @@ export const makeKafkaMarketProjection = (
                 new KafkaBootstrapDeadlineExceeded(),
               )
             }
-            if (caughtUp && !announced) {
+            if (caughtUp) {
               sendEpoch({ type: 'CAUGHT_UP' })
               announced = true
               if (notifications !== undefined) yield* notifications.changed(MarketChangeReason.Ready)
@@ -1281,9 +1369,9 @@ export const makeKafkaMarketProjection = (
               yield* Effect.logInfo('Kafka market projection bootstrap completed', {
                 epoch,
                 partitions: positions.length,
-                incorporatedRecords: projection.sequence,
+                incorporatedRecords: live.sequence,
                 elapsedMs: (yield* Clock.currentTimeMillis) - observedAtMs,
-                rejectedPartitions: projection.rejections.size,
+                rejectedPartitions: live.rejectedPartitionCount,
               })
               if (recovery !== undefined) {
                 const completed = recovery
@@ -1293,7 +1381,7 @@ export const makeKafkaMarketProjection = (
                   recoveredEpoch: epoch,
                   reason: completed.reason,
                   elapsedMs: (yield* Clock.currentTimeMillis) - completed.startedAtMs,
-                  incorporatedRecords: projection.sequence,
+                  incorporatedRecords: live.sequence,
                   partitions: positions.length,
                 })
               }
@@ -1312,10 +1400,11 @@ export const makeKafkaMarketProjection = (
               catch: (cause) => failure('read', 'Kafka read failed', cause),
             }).pipe(Effect.result)
             const measuredAtMs = yield* Clock.currentTimeMillis
+            syncPositions()
             yield* Effect.logInfo('Kafka market projection measurements', {
               schemaVersion: 'bayn.kafka-projection-measurements.v1',
               epoch,
-              sequence: projection.sequence,
+              sequence: live.sequence,
               consumerSequence,
               consumerKnownRawBytes,
               consumerUnknownRawByteLengthRecords,
@@ -1333,7 +1422,7 @@ export const makeKafkaMarketProjection = (
               nativeArrivalCapture: capture?.status() ?? null,
               partitions: partitionLagMeasurements(positions, Result.isSuccess(ends) ? ends.success : undefined),
               ...projectionCoverageMeasurements(
-                projection,
+                live.readView(),
                 universe.flatMap((source) => source.symbols),
                 measuredAtMs,
               ),
@@ -1353,13 +1442,13 @@ export const makeKafkaMarketProjection = (
           lastFailure ??= cause
 
           recovery ??= {
-            failedEpoch: projection.epoch,
+            failedEpoch: live.epoch,
             startedAtMs: yield* Clock.currentTimeMillis,
             reason: invalidationReason(lastFailure.cause),
           }
           if (notifications !== undefined) yield* notifications.changed(MarketChangeReason.Recovery)
           yield* Effect.logWarning('Kafka market projection cycle failed', {
-            epoch: projection.epoch,
+            epoch: live.epoch,
             operation: lastFailure.operation,
             reason: invalidationReason(lastFailure.cause),
             failureCodes: projectionFailureCodes(lastFailure.cause),
@@ -1380,7 +1469,7 @@ export const makeKafkaMarketProjection = (
           if (isEpochActive()) sendEpoch({ type: 'INVALIDATE' })
           lastFailure ??= failure('consume', 'Kafka market projection stopped', cause)
           yield* Effect.logError('Kafka market projection stopped', {
-            epoch: projection.epoch,
+            epoch: live.epoch,
             operation: lastFailure.operation,
             reason: invalidationReason(lastFailure.cause),
             failureCodes: projectionFailureCodes(lastFailure.cause),
@@ -1400,52 +1489,63 @@ export const makeKafkaMarketProjection = (
         lastFailure ??= failure('read', 'Kafka projection is stopped')
       }),
     )
-    let memoPositions = positions
-    let offsetMemo: Array<{ last: string; parsedLast: bigint; base: string; next: string | null } | undefined> = []
+    const prepareReadCut = (requireHistory: boolean) => {
+      if (
+        isEpochClosed() ||
+        (requireHistory && !isEpochReady()) ||
+        bootstrap === undefined ||
+        lastFailure !== undefined
+      )
+        return Result.fail(
+          lastFailure ??
+            failure(
+              'read',
+              isEpochClosed() ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
+            ),
+        )
+      syncActivePositions()
+      // Retain only immutable offset calculations for the current position inventory.
+      if (memoPositions !== positions) {
+        memoPositions = positions
+        offsetMemo = []
+      }
+      offsetMemo.length = positions.length
+      const offsets = live.offsetsMap
+      const cutPositions = positions.map((position, index) => {
+        const last = offsets.get(topicPartitionKey(position.topic, position.partition))
+        if (last === undefined) return position
+        const memo = offsetMemo[index]
+        // Preserve conversion before the base getter, and both conversions for non-string inputs.
+        const parsedLast = typeof last === 'string' && memo?.last === last ? memo.parsedLast : BigInt(last)
+        const base = position.offset
+        if (typeof last === 'string' && typeof base === 'string' && memo?.last === last && memo.base === base)
+          return memo.next === null ? position : { ...position, offset: memo.next }
+        const advances = parsedLast >= BigInt(base)
+        if (typeof last !== 'string' || typeof base !== 'string')
+          return advances ? { ...position, offset: String(BigInt(last) + 1n) } : position
+        const next = advances ? String(parsedLast + 1n) : null
+        const result = next === null ? position : { ...position, offset: next }
+        offsetMemo[index] = { last, parsedLast, base, next }
+        return result
+      })
+      return Result.succeed({
+        consumerSequence: projectionConsumerSequence,
+        deliveredPositions: readDeliveredPositions(),
+        bootstrap,
+        positions: cutPositions,
+      })
+    }
     const readCut = (requireHistory: boolean) =>
       Effect.suspend(() => {
-        // Retain only immutable offset calculations for the current position inventory.
-        if (memoPositions !== positions) {
-          memoPositions = positions
-          offsetMemo = []
-        }
-        offsetMemo.length = positions.length
-        return !isEpochClosed() &&
-          (!requireHistory || isEpochReady()) &&
-          bootstrap !== undefined &&
-          lastFailure === undefined
-          ? Effect.succeed({
-              projection,
-              consumerSequence: projectionConsumerSequence,
-              deliveredPositions: canonicalPositions([...deliveredPositions.values()]).map((position) => ({
-                ...position,
-              })),
-              bootstrap,
-              positions: positions.map((position, index) => {
-                const last = projection.offsets.get(topicPartitionKey(position.topic, position.partition))
-                if (last === undefined) return position
-                const memo = offsetMemo[index]
-                // Preserve conversion before the base getter, and both conversions for non-string inputs.
-                const parsedLast = typeof last === 'string' && memo?.last === last ? memo.parsedLast : BigInt(last)
-                const base = position.offset
-                if (typeof last === 'string' && typeof base === 'string' && memo?.last === last && memo.base === base)
-                  return memo.next === null ? position : { ...position, offset: memo.next }
-                const advances = parsedLast >= BigInt(base)
-                if (typeof last !== 'string' || typeof base !== 'string')
-                  return advances ? { ...position, offset: String(BigInt(last) + 1n) } : position
-                const next = advances ? String(parsedLast + 1n) : null
-                const result = next === null ? position : { ...position, offset: next }
-                offsetMemo[index] = { last, parsedLast, base, next }
-                return result
-              }),
-            })
-          : Effect.fail(
-              lastFailure ??
-                failure(
-                  'read',
-                  isEpochClosed() ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
-                ),
-            )
+        const prepared = prepareReadCut(requireHistory)
+        if (Result.isFailure(prepared)) return Effect.fail(prepared.failure)
+        return Effect.succeed({
+          projection: live.snapshot(),
+          consumerSequence: prepared.success.consumerSequence,
+          deliveredPositions: prepared.success.deliveredPositions,
+          bootstrap: prepared.success.bootstrap,
+          positions: prepared.success.positions,
+        })
       })
     return {
       startWakeups: (
@@ -1463,24 +1563,71 @@ export const makeKafkaMarketProjection = (
                   isEpochClosed() ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
                 ),
             )
-          const source = projection.sources.get(query.universeId)
+          const source = live.sourcesMap.get(query.universeId)
           const observedAtMs = parseUtcMillis(query.observedAt)
           if (
             source === undefined ||
-            projection.availabilityMode !== 'observed' ||
-            bootstrap.epoch !== projection.epoch ||
+            live.availabilityMode !== 'observed' ||
+            bootstrap.epoch !== live.epoch ||
             observedAtMs === undefined ||
             bootstrap.observedAtMs > observedAtMs
           )
             return Effect.succeed(false)
-          return Effect.succeed(hasObservedEntryFeature(projection, query))
+          return Effect.succeed(hasObservedEntryFeature(live.readView(), query))
+        }),
+      inspectPricingQuote: (
+        query: IntradaySnapshotQuery,
+        sustainedStaleAfterMs: number,
+      ): Effect.Effect<ObservedPricingQuoteState> =>
+        Effect.sync(() => {
+          const prepared = prepareReadCut(false)
+          if (Result.isFailure(prepared)) return { _tag: 'LoadSnapshot' } satisfies ObservedPricingQuoteState
+          return inspectStreamingPricingQuote(
+            {
+              projection: live.readView(),
+              bootstrap: prepared.success.bootstrap,
+              positions: prepared.success.positions,
+            },
+            query,
+            sustainedStaleAfterMs,
+          )
+        }),
+      readCompact: (
+        query: IntradaySnapshotQuery,
+      ): Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure> =>
+        Effect.suspend((): Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure> => {
+          const requireHistory = query.purpose !== IntradaySnapshotPurpose.Liquidation
+          const prepared = prepareReadCut(requireHistory)
+          if (Result.isFailure(prepared)) return Effect.fail(prepared.failure)
+          const liveCut: LiveKafkaProjectionCut = {
+            projection: live.readView(),
+            bootstrap: prepared.success.bootstrap,
+            positions: prepared.success.positions,
+          }
+          const bounded = compactStreamingProjection(liveCut, query)
+          if (Result.isFailure(bounded)) {
+            const failureAnnotations = snapshotFailureMeasurement(bounded.failure, query, liveCut.projection)
+            const cutAnnotations = snapshotCutMeasurement(liveCut, query)
+            return Effect.logWarning('Streaming market snapshot rejected').pipe(
+              Effect.annotateLogs(failureAnnotations),
+              Effect.annotateLogs({ inputCut: cutAnnotations }),
+              Effect.andThen(Effect.fail(bounded.failure)),
+            )
+          }
+          return Effect.succeed({
+            projection: live.isolateCompactProjection(bounded.success),
+            consumerSequence: prepared.success.consumerSequence,
+            deliveredPositions: prepared.success.deliveredPositions,
+            bootstrap: prepared.success.bootstrap,
+            positions: prepared.success.positions,
+          })
         }),
       read: readCut(true),
       readForLiquidation: readCut(false),
       status: Effect.sync(() => ({
-        epoch: projection.epoch,
+        epoch: live.epoch,
         ready: !isEpochClosed() && isEpochReady() && lastFailure === undefined,
-        sequence: projection.sequence,
+        sequence: live.sequence,
         bootstrapDeadlineAtMs: isEpochReady() ? null : epochState.context.bootstrapDeadlineAtMs,
         ...(lastFailure === undefined ? {} : { failure: lastFailure.message }),
       })),

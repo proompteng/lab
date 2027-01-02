@@ -5,7 +5,13 @@ import { OrderClass, OrderStatus, OrderSide } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import type { IntentBinding } from '../db/intent-bindings'
 import { canonicalHashV1Result } from '../hash'
-import { reconciledStateHash } from './broker-model'
+import {
+  brokerStateV2SchemaVersion,
+  reconciledStateHash,
+  settledOrderTailHash,
+  settledOrderTailSchemaVersion,
+  stripOrderObservedAt,
+} from './broker-model'
 import { normalizeSnapshot } from './broker-normalization'
 import { normalizationFixture } from './broker-normalization.test-support'
 
@@ -393,6 +399,78 @@ test('reconciledStateHash on frozen normalized orders matches uncached canonical
   expect(fastHash).toBe(uncachedHash)
   expect(fastHash).toBe(expectedStateHash)
   expect(Object.isFrozen(state.orders[0])).toBe(true)
+})
+
+test('reconciledStateHash v2 with settledOrderTail matches uncached canonicalHash bit-for-bit for frozen and empty orders', () => {
+  const { snapshot, bindings } = normalizationFixture(10)
+  const normalized = Result.getOrThrow(normalizeSnapshot(snapshot, bindings))
+  const allOrders = normalized.orderEvents.map((event) => event.order)
+  const workingOrders = allOrders.slice(0, 3)
+  const tailOrders = allOrders.slice(3)
+  const tailHash = Result.getOrThrow(settledOrderTailHash(normalized.account.accountId, tailOrders))
+  const expectedTailHash = Result.getOrThrow(
+    canonicalHashV1Result({
+      schemaVersion: settledOrderTailSchemaVersion,
+      accountId: normalized.account.accountId,
+      orders: tailOrders
+        .toSorted((left, right) => (left.brokerOrderId < right.brokerOrderId ? -1 : 1))
+        .map(stripOrderObservedAt),
+    }),
+  )
+  expect(tailHash).toBe(expectedTailHash)
+
+  // Updating per-poll observedAt on every tail order leaves tailHash unchanged (and hits the LRU cache).
+  const repolledTailOrders = tailOrders.map((order) =>
+    Object.freeze({ ...order, observedAt: '2026-10-25T00:00:03.000Z' }),
+  )
+  expect(Result.getOrThrow(settledOrderTailHash(normalized.account.accountId, repolledTailOrders))).toBe(tailHash)
+  // Changing a semantic field or accountId changes tailHash.
+  const mutatedTailOrders = tailOrders.map((order, index) =>
+    index === 0 ? Object.freeze({ ...order, filledQuantityAtoms: '1' }) : order,
+  )
+  expect(Result.getOrThrow(settledOrderTailHash(normalized.account.accountId, mutatedTailOrders))).not.toBe(tailHash)
+  expect(Result.getOrThrow(settledOrderTailHash('other-account', tailOrders))).not.toBe(tailHash)
+
+  const settledOrderTail = {
+    tailHash,
+    orderCount: tailOrders.length,
+    latestObservedAt: snapshot.history.orders.observedAt,
+  }
+
+  for (const orders of [Object.freeze(workingOrders), [] as const]) {
+    const state = {
+      account: normalized.account.account,
+      positions: normalized.positions.positions.map((event) => event.position),
+      positionsObservedAt: normalized.positions.observedAt,
+      orders,
+      ordersObservedAt: snapshot.history.orders.observedAt,
+      settledOrderTail,
+      accountingHash: 'a'.repeat(64),
+    }
+    const clonedState = structuredClone(state)
+    const fastHash = Result.getOrThrow(reconciledStateHash(state))
+    const uncachedHash = Result.getOrThrow(reconciledStateHash(clonedState))
+    const expectedBrokerStateHash = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: brokerStateV2SchemaVersion,
+        account: clonedState.account,
+        positions: clonedState.positions,
+        positionsObservedAt: clonedState.positionsObservedAt,
+        orders: clonedState.orders,
+        ordersObservedAt: clonedState.ordersObservedAt,
+        settledOrderTail: clonedState.settledOrderTail,
+      }),
+    )
+    const expectedStateHash = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.paper-risk-reconciled-state.v1',
+        brokerStateHash: expectedBrokerStateHash,
+        accountingHash: clonedState.accountingHash,
+      }),
+    )
+    expect(fastHash).toBe(uncachedHash)
+    expect(fastHash).toBe(expectedStateHash)
+  }
 })
 
 test('protection child duplicate comparison rejects every single differing field and extra key', () => {

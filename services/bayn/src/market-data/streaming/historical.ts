@@ -25,6 +25,7 @@ import {
   marketSourceKind,
   MarketSourcesSchema,
   marketSourceForTopic,
+  type MarketSource,
   type MarketSources,
 } from './raw-events'
 
@@ -38,28 +39,120 @@ const ArrivalFields = {
     timestampMs: Schema.optionalKey(NonNegativeIntegerSchema),
   }),
 }
-export const HistoricalMarketArrivalSchema = Schema.Union([
-  Schema.Struct(ArrivalFields),
+const OriginalArrivalReceiptSchema = Schema.Struct({
+  captureId: StrictNonEmptyStringSchema,
+  consumerEpoch: StrictNonEmptyStringSchema,
+  sequence: PositiveIntegerSchema,
+  consumerSequence: PositiveIntegerSchema,
+  projectionSequence: NonNegativeIntegerSchema,
+  disposition: Schema.Enum(CaptureDisposition),
+  tombstone: Schema.Boolean,
+  rawValueSha256: Schema.NullOr(Sha256Schema),
+  rawByteLength: Schema.NullOr(NonNegativeIntegerSchema),
+  reason: Schema.optionalKey(StrictNonEmptyStringSchema),
+})
+export const OriginalMarketArrivalV2Schema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.original-market-arrival.v2'),
+  ...ArrivalFields,
+  originalTransport: OriginalKafkaTransportSchema,
+  rawValueBase64: Schema.NullOr(Schema.String),
+  receipt: OriginalArrivalReceiptSchema,
+})
+const OriginalArrivalV3CommonFields = {
+  schemaVersion: Schema.Literal('bayn.original-market-arrival.v3'),
+  availableAtMs: NonNegativeIntegerSchema,
+  record: Schema.Struct({
+    topic: StrictNonEmptyStringSchema,
+    partition: NonNegativeIntegerSchema,
+    offset: UnsignedMicrosSchema,
+  }),
+  originalTransport: OriginalKafkaTransportSchema,
+  receipt: OriginalArrivalReceiptSchema,
+}
+export const OriginalMarketArrivalV3Schema = Schema.Union([
   Schema.Struct({
-    schemaVersion: Schema.Literal('bayn.original-market-arrival.v2'),
-    ...ArrivalFields,
-    originalTransport: OriginalKafkaTransportSchema,
-    rawValueBase64: Schema.NullOr(Schema.String),
-    receipt: Schema.Struct({
-      captureId: StrictNonEmptyStringSchema,
-      consumerEpoch: StrictNonEmptyStringSchema,
-      sequence: PositiveIntegerSchema,
-      consumerSequence: PositiveIntegerSchema,
-      projectionSequence: NonNegativeIntegerSchema,
-      disposition: Schema.Enum(CaptureDisposition),
-      tombstone: Schema.Boolean,
-      rawValueSha256: Schema.NullOr(Sha256Schema),
-      rawByteLength: Schema.NullOr(NonNegativeIntegerSchema),
-      reason: Schema.optionalKey(StrictNonEmptyStringSchema),
-    }),
+    ...OriginalArrivalV3CommonFields,
+    rawEncoding: Schema.Literals(['utf8', 'base64']),
+    rawValue: Schema.String,
+  }),
+  Schema.Struct({
+    ...OriginalArrivalV3CommonFields,
+    rawEncoding: Schema.Literal('tombstone'),
+    rawValue: Schema.Null,
   }),
 ])
+export const SuppliedMarketArrivalSchema = Schema.Struct(ArrivalFields)
+export type SuppliedMarketArrival = typeof SuppliedMarketArrivalSchema.Type
+export const HistoricalMarketArrivalSchema = Schema.Union([
+  SuppliedMarketArrivalSchema,
+  OriginalMarketArrivalV2Schema,
+  OriginalMarketArrivalV3Schema,
+])
 export type HistoricalMarketArrival = typeof HistoricalMarketArrivalSchema.Type
+export type OriginalMarketArrivalV2 = typeof OriginalMarketArrivalV2Schema.Type
+export type OriginalMarketArrivalV3 = typeof OriginalMarketArrivalV3Schema.Type
+export type OriginalMarketArrival = OriginalMarketArrivalV2 | OriginalMarketArrivalV3
+
+export const isOriginalMarketArrival = (event: HistoricalMarketArrival): event is OriginalMarketArrival =>
+  'schemaVersion' in event &&
+  (event.schemaVersion === 'bayn.original-market-arrival.v2' ||
+    event.schemaVersion === 'bayn.original-market-arrival.v3')
+
+export interface VerifiedOriginalArrivalPayload {
+  readonly rawBytes: Buffer | null
+  readonly value: string
+}
+
+export const verifyOriginalMarketArrivalPayload = (
+  arrival: OriginalMarketArrival,
+  source: MarketSource | undefined,
+): VerifiedOriginalArrivalPayload | undefined => {
+  if (arrival.schemaVersion === 'bayn.original-market-arrival.v2') {
+    if (arrival.record.timestampMs !== undefined) return undefined
+    const rawBytes = arrival.rawValueBase64 === null ? null : Buffer.from(arrival.rawValueBase64, 'base64')
+    if (rawBytes === null) {
+      if (
+        !arrival.receipt.tombstone ||
+        arrival.record.value !== '' ||
+        arrival.receipt.rawValueSha256 !== null ||
+        arrival.receipt.rawByteLength !== null
+      )
+        return undefined
+      return { rawBytes: null, value: '' }
+    }
+    if (
+      arrival.receipt.tombstone ||
+      rawBytes.toString('base64') !== arrival.rawValueBase64 ||
+      sha256(rawBytes) !== arrival.receipt.rawValueSha256 ||
+      rawBytes.byteLength !== arrival.receipt.rawByteLength
+    )
+      return undefined
+    const expectedValue = expectedKafkaRecordValue(rawBytes, source, arrival.record.topic)
+    if (expectedValue !== arrival.record.value) return undefined
+    return { rawBytes, value: expectedValue }
+  }
+  if (arrival.rawEncoding === 'tombstone') {
+    if (
+      arrival.rawValue !== null ||
+      !arrival.receipt.tombstone ||
+      arrival.receipt.rawValueSha256 !== null ||
+      arrival.receipt.rawByteLength !== null
+    )
+      return undefined
+    return { rawBytes: null, value: '' }
+  }
+  if (arrival.receipt.tombstone) return undefined
+  const rawBytes =
+    arrival.rawEncoding === 'utf8' ? Buffer.from(arrival.rawValue, 'utf8') : Buffer.from(arrival.rawValue, 'base64')
+  const canonicalEncoded = arrival.rawEncoding === 'utf8' ? rawBytes.toString('utf8') : rawBytes.toString('base64')
+  if (
+    canonicalEncoded !== arrival.rawValue ||
+    rawBytes.byteLength !== arrival.receipt.rawByteLength ||
+    sha256(rawBytes) !== arrival.receipt.rawValueSha256
+  )
+    return undefined
+  return { rawBytes, value: expectedKafkaRecordValue(rawBytes, source, arrival.record.topic) }
+}
 const decodeHistoricalMarketArrival = Schema.decodeUnknownResult(HistoricalMarketArrivalSchema, strictParseOptions)
 
 /** Explicit counterfactual delivery; computedAt and the published payload are never rewritten. */
@@ -270,8 +363,7 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
     const { record } = event
     const last = cursor.lastArrival
     const receipt = 'receipt' in event ? event.receipt : undefined
-    const original =
-      'schemaVersion' in event && event.schemaVersion === 'bayn.original-market-arrival.v2' ? event : undefined
+    const original = isOriginalMarketArrival(event) ? event : undefined
     const model = cursor.source?.deliveryModel
     const originalModel = model?.schemaVersion === 'bayn.original-capture-arrivals.v1' ? model : undefined
     if (
@@ -321,24 +413,14 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
           offset: record.offset,
         }),
       )
-    if (original !== undefined) {
-      const raw = original.rawValueBase64 === null ? null : Buffer.from(original.rawValueBase64, 'base64')
+    if (isOriginalMarketArrival(event)) {
+      const verified = verifyOriginalMarketArrivalPayload(event, universe)
       const priorConsumerSequence =
         last?.receipt !== undefined && 'consumerSequence' in last.receipt ? last.receipt.consumerSequence : 0
       if (
-        original.receipt.consumerSequence !== priorConsumerSequence + 1 ||
-        (originalModel !== undefined && original.receipt.consumerSequence > originalModel.finalConsumerSequence) ||
-        original.record.timestampMs !== undefined ||
-        (raw === null
-          ? !original.receipt.tombstone ||
-            original.receipt.rawValueSha256 !== null ||
-            original.receipt.rawByteLength !== null ||
-            record.value !== ''
-          : original.receipt.tombstone ||
-            raw.toString('base64') !== original.rawValueBase64 ||
-            sha256(raw) !== original.receipt.rawValueSha256 ||
-            raw.byteLength !== original.receipt.rawByteLength ||
-            expectedKafkaRecordValue(raw, universe, record.topic) !== record.value)
+        verified === undefined ||
+        event.receipt.consumerSequence !== priorConsumerSequence + 1 ||
+        (originalModel !== undefined && event.receipt.consumerSequence > originalModel.finalConsumerSequence)
       )
         return yield* Result.fail(
           new HistoricalMarketArrivalFailure({
@@ -348,23 +430,23 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
             offset: record.offset,
           }),
         )
-      if (!original.receipt.tombstone && original.receipt.reason !== 'assignment-invalidated') {
-        const timestampMs = restoreKafkaTransportTimestamp(original.originalTransport)
+      if (!event.receipt.tombstone && event.receipt.reason !== 'assignment-invalidated') {
+        const timestampMs = restoreKafkaTransportTimestamp(event.originalTransport)
         const incorporated = incorporateSimulatedMarketRecordWithQuote(
           cursor.projection,
-          { ...record, ...(timestampMs === undefined ? {} : { timestampMs }) },
+          { ...event.record, value: verified.value, ...(timestampMs === undefined ? {} : { timestampMs }) },
           universe,
           event.availableAtMs,
         )
         projection = incorporated.projection
         acceptedQuote = incorporated.acceptedQuote
       }
-      const disposition = original.receipt.tombstone
+      const disposition = event.receipt.tombstone
         ? CaptureDisposition.Rejected
-        : original.receipt.reason === 'assignment-invalidated'
+        : event.receipt.reason === 'assignment-invalidated'
           ? CaptureDisposition.Ignored
           : kafkaCaptureDisposition(cursor.projection, projection)
-      if (projection.sequence !== original.receipt.projectionSequence || disposition !== original.receipt.disposition)
+      if (projection.sequence !== event.receipt.projectionSequence || disposition !== event.receipt.disposition)
         return yield* Result.fail(
           new HistoricalMarketArrivalFailure({
             message: 'Original arrival does not reproduce its captured reducer disposition or sequence',
@@ -376,7 +458,7 @@ export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketC
     } else {
       const incorporated = incorporateSimulatedMarketRecordWithQuote(
         cursor.projection,
-        record,
+        event.record,
         universe,
         event.availableAtMs,
         cursor.regeneratedFeaturesRecordedAtMs ?? event.availableAtMs,

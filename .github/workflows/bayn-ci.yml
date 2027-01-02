@@ -130,6 +130,7 @@ jobs:
             - '!services/bayn/tools/control/compile-frozen-control.ts'
             - '!services/bayn/tools/control/frozen-control-*.ts'
             - '!services/bayn/tools/jev/*jev-compiler-dependencies*.ts'
+            - '!services/bayn/tools/jev/compiler-receipt-v6.test.ts'
             - '!services/bayn/tools/jev/*jev-instruction*.ts'
             - '!services/bayn/tools/multi-account-daily-sleeves/**'
             # Bayn imports this retained acceptance protocol as source.
@@ -271,6 +272,7 @@ jobs:
         ./src/market-data/alpaca-history/history-export.test.ts
         ./src/intraday-replay/control-binding-command.test.ts
         ./src/intraday-replay/entry-timing-export.test.ts
+        --path-ignore-patterns='tools/jev/compiler-receipt-v6.test.ts'
         --parallel=2 --timeout=15000 &&
         python3 -B -m unittest discover -s tools/research/equities
 
@@ -721,6 +723,7 @@ jobs:
           bun test src tools --parallel=3 --shard=${{ matrix.shard }}/3 --timeout=15000
           --path-ignore-patterns='**/*.integration.test.ts'
           --path-ignore-patterns='src/cycle/store/integration.test.ts'
+          --path-ignore-patterns='tools/jev/compiler-receipt-v6.test.ts'
           --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results
@@ -747,6 +750,7 @@ jobs:
       build-command: >-
         bun run --cwd services/bayn build &&
         bun services/bayn/tools/ci/verify-image-metadata.ts &&
+        (cd services/bayn && bun test tools/jev/compiler-receipt-v6.test.ts) &&
         bun run --cwd services/bayn build:research &&
         bash packages/scripts/src/bayn/verify-research-commands.sh
 

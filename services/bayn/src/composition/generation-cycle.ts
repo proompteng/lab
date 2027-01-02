@@ -90,6 +90,25 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
     }
   })
 
+const readOnlyMutationWaitReasons = new Set<string>([
+  'JEV_POSITION_HELD',
+  'AWAITING_SUBMISSION_OPEN',
+  'AWAITING_CLOSE_WINDOW',
+  'ENTRY_INTENTS_SETTLED_UNTIL_CLOSE',
+  'BROKER_OBSERVATION_PENDING',
+])
+
+const isReadOnlyMutationPass = (advanced: RecoveryFirstCycleAdvance): boolean => {
+  if (advanced.observation.result !== 'SUCCESS' || advanced.result === undefined) return false
+  const { result } = advanced
+  if (result.outcome === 'WINDOW_CLOSED' || result.outcome === 'ADMISSION_WAITING') return true
+  if (result.outcome !== 'RECOVERED' || result.action !== 'WAITING') return false
+  return (
+    result.readiness !== undefined ||
+    (result.waitReason !== undefined && readOnlyMutationWaitReasons.has(result.waitReason))
+  )
+}
+
 interface GenerationCycleInput {
   readonly generationHash: string
   readonly mode: 'Mutation' | 'CloseOnly'
@@ -186,6 +205,9 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
           cycleInProgress = true
           const advanced = yield* driver.advance
           cycleInProgress = false
+          if (input.mode === 'Mutation' && isReadOnlyMutationPass(advanced)) {
+            return advanced
+          }
           const after = disposition(yield* readAuthority)
           if (after === 'Rebind') yield* requestRebind
           else if (after === 'Continue' && input.mode === 'CloseOnly' && advanced.result !== undefined) yield* settle

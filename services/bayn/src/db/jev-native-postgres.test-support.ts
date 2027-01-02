@@ -1,3 +1,4 @@
+import { recordDecisionMarketSources } from '../testing/decision-sources.test-support'
 import { DecisionConstruction } from '../decision-construction'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
@@ -310,6 +311,7 @@ export const seedManagedPosition = (
       orderedIntentIds: portfolio.entryIntentIds,
     }
     yield* acquireEntryCycle(entryAt)
+    if (options.entryDocument !== undefined) yield* recordDecisionMarketSources(sql, options.entryDocument)
     if (options.entryDocument === undefined) yield* (yield* CycleStore).activate(nativeInput.cycleId, entryAt)
     yield* sql.withTransaction(
       Effect.gen(function* () {

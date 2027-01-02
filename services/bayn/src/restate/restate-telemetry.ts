@@ -195,17 +195,31 @@ export const makeObservedSpanExporter = (
   }
 }
 
+type OtlpTraceExporterCompression = NonNullable<
+  NonNullable<ConstructorParameters<typeof OTLPTraceExporter>[0]>['compression']
+>
+
+const gzipCompression = 'gzip' as OtlpTraceExporterCompression
+
 const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string): RestateTelemetryResource => {
   const resourceAttributes = traceResourceAttributes(options)
   const serviceVersion = options.serviceVersion ?? resourceAttributes['bayn.execution_build.source_revision']
-  const exporter = makeObservedSpanExporter(new OTLPTraceExporter({ url: endpoint, timeoutMillis: 3_000 }), {
-    serviceName: options.serviceName,
-    ...(serviceVersion === undefined ? {} : { serviceVersion }),
-  })
+  const exporter = makeObservedSpanExporter(
+    new OTLPTraceExporter({
+      url: endpoint,
+      timeoutMillis: 3_000,
+      compression: gzipCompression,
+      httpAgentOptions: { keepAlive: true, maxSockets: 4 },
+    }),
+    {
+      serviceName: options.serviceName,
+      ...(serviceVersion === undefined ? {} : { serviceVersion }),
+    },
+  )
   const processor = new BatchSpanProcessor(exporter, {
-    maxQueueSize: 1_024,
-    maxExportBatchSize: 128,
-    scheduledDelayMillis: 1_000,
+    maxQueueSize: 2_048,
+    maxExportBatchSize: 512,
+    scheduledDelayMillis: 5_000,
     exportTimeoutMillis: 3_000,
   })
   const provider = new NodeTracerProvider({

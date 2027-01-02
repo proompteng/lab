@@ -1,39 +1,44 @@
-# Verify Bayn's session evidence and object storage
+# Bayn storage and archive recovery
 
-The session evidence PVC and the two S3 buckets have different owners. The PVC
-`bayn-session-evidence-20261112-b35c37e1` holds private, immutable research evidence.
-Copy it with the offline PVC worker. Keep its name, session labels, description, read-only
-source and original retained PV. Check the receipt's file count, byte count and digest.
+Bayn uses the Ceph `ssd` RBD pool for active volumes and the existing private HDD buckets
+for cold data. The shared HDD OSDs use NVMe for BlueStore metadata. Keep those devices
+separate from the Bayn volume inventory.
 
-## Check both buckets
+## Find a cutover archive
 
-Run `python3 -B scripts/bayn-ssd/objects.py` before and after the maintenance window. It
-resolves the bound backup and research claims, pins RGW's `objectstore` zone, and hashes
-the complete sorted key, length, ETag and content-type inventory in the tools pod.
-It checks the listed count and byte sum against RGW. Active backups, WAL archival,
-retention and research uploads change this inventory. Compare frozen copies while
-writers and retention are stopped. Keep receipts in private storage outside the checkout.
+[The archive manifest](ssd-archives.sha256) pins each private object and its JSON receipt by
+SHA-256. Each receipt records the original volume identity, file count, byte count and
+source digest.
 
-The [placement of an existing bucket is immutable](https://docs.ceph.com/en/latest/radosgw/placement/).
-Both claims originally used the shared HDD `default-placement`. Creating an optional
-[Rook placement](https://rook.io/docs/rook/latest/Storage-Configuration/Object-Storage-RGW/object-storage/#create-local-object-stores-with-pool-placements)
-only affects buckets created with that placement. Preserve shared defaults and other
-tenants. Never repoint a shared pool or edit bucket metadata to force a move. Each
-bucket owner has a one-bucket quota. Replacement buckets require a separate authorized
-destination and a plan for ongoing backup and WAL recovery.
+| Data | Location | Recovery boundary |
+| --- | --- | --- |
+| PostgreSQL | `cnpg-bayn/bayn-db-live/` | Use the [Barman base backup and WAL](cnpg-backup-restore.md) within the 14-day recovery window. |
+| TigerBeetle | `cnpg-bayn/bayn-ledger-archive/cutover-20270101/` | Restore all three stopped ordinals together in an isolated environment. Keep them outside Barman's managed prefix. |
+| Historical replica 1 | `cnpg-bayn/bayn-ledger-archive/ryzen-handoff-20261229/` | Pre-handoff evidence only. Never mix this older replica with the cutover set or production. |
 
-## Validate a replacement before release
+Use the owning bucket's credentials only inside the cluster. Download the exact archive and
+its receipt into private scratch space and verify both SHA-256 values before extracting.
+Check the receipt's file count, byte count and ledger file digest where applicable. Never
+attach a historical replica to the running ledger. Valkey's expired cache entries have no
+archive.
 
-Resolve any multipart uploads with the backup or research owner before copying. Keep
-the originals. An ETag can describe multipart assembly and cannot prove byte equality.
-Run `scripts/bayn-ssd/objects_readback.py` inside the cluster with Python and boto3 for
-each frozen source and destination. Supply the corresponding OBC's `BUCKET_NAME` as
-`BAYN_OBJECT_BUCKET` and reference its existing `AWS_ACCESS_KEY_ID` and
-`AWS_SECRET_ACCESS_KEY` via the workload's Secret. Keep credentials in the cluster.
+## Check placement while writers run
 
-Compare the before and after object counts, bytes and `content_sha256`. The digest
-covers every key, payload, user metadata, content headers, tags and ACL. Repeat the
-index check to detect concurrent changes. Run `python3 -B scripts/bayn-ssd/objects.py
---require-ssd` after rebinding. It checks both current placements, the SSD data,
-index and multipart pools, and the CRUSH rule. Prove a physical restore with archived
-WAL and verify research reads before retiring any original.
+Run `python3 -B scripts/bayn-ssd/objects.py placement` with context `galactic-tailscale`.
+It verifies both bucket claims, their RGW placement and the CRUSH rules for the data, index,
+multipart and SSD pools. It checks the SSD devices for separate DB or WAL devices.
+Use `kubectl --context galactic-tailscale -n bayn get pvc` to check active claims separately.
+
+## Compare frozen copies
+
+Run `python3 -B scripts/bayn-ssd/objects.py inventory` on each frozen copy. The default
+command performs the same check. It hashes the sorted key, length, ETag and content type
+inside the tools pod and rejects a count or byte mismatch. Backups and WAL archival change
+the index during normal operation.
+
+For a full content comparison, resolve outstanding multipart uploads with their owner.
+Run `scripts/bayn-ssd/objects_readback.py` inside the cluster with Python and boto3.
+Supply the bucket claim's `BUCKET_NAME` as `BAYN_OBJECT_BUCKET` and reference the existing
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` through the workload Secret. Compare
+object counts, bytes and `content_sha256` across both reads. The digest includes every
+payload, key, user metadata, content headers, tags and ACL. Keep receipts private.

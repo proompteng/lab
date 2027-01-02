@@ -808,7 +808,7 @@ class OneSecondSignalCausalityTest {
           """"payload":{"p":$price,"s":100,"t":"$ts"},"source":"ws"}"""
       rawRecords += ArchiveKafkaRecord("torghut.trades.v1", 0, offset++, body)
     }
-    // REST latest point sample must still be excluded from trade-volume microbars.
+    // Non-final latest REST sample must still be rejected from trade-volume microbars.
     val latestTs = dec30Open.plusSeconds(elapsed + 1L).minusMillis(200)
     rawRecords +=
       ArchiveKafkaRecord(
@@ -816,7 +816,7 @@ class OneSecondSignalCausalityTest {
         0,
         offset++,
         """{"ingestTs":"${latestTs.plusMillis(100)}","eventTs":"$latestTs","feed":"iex",""" +
-          """"channel":"trades","symbol":"INTC","seq":$offset,""" +
+          """"channel":"trades","symbol":"INTC","seq":$offset,"isFinal":false,""" +
           """"payload":{"p":99.0,"s":500,"t":"$latestTs"},"source":"rest_latest"}""",
       )
 

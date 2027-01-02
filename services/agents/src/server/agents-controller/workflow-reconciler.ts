@@ -12,6 +12,7 @@ import { referencedImplementation } from './implementation-contract'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { makeName, type verifyJobConfigMaps } from './job-runtime'
+import { isJobTerminallyFailed } from './job-status'
 import { resolveMemory } from './namespace-state'
 import {
   extractProviderSecretEnvNames,
@@ -1609,7 +1610,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 const prefetchedSucceeded = Number(prefetchedStatus.succeeded ?? 0)
                 const prefetchedFailed = Number(prefetchedStatus.failed ?? 0)
                 const terminalSuccess = prefetchedSucceeded > 0 || deps.isJobComplete(prefetchedJobForTimeout)
-                const terminalFailure = prefetchedFailed > 0 && deps.isJobFailed(prefetchedJobForTimeout)
+                const terminalFailure =
+                  (prefetchedFailed > 0 && deps.isJobFailed(prefetchedJobForTimeout)) ||
+                  (await isJobTerminallyFailed(kube, jobNamespace, prefetchedJobForTimeout))
                 terminalJobStateObserved = terminalSuccess || terminalFailure
               }
             }
@@ -1894,7 +1897,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           completedJobs.push({ job, namespace: jobNamespace, observedRunner })
           continue
         }
-        if (failed > 0 && deps.isJobFailed(job)) {
+        if ((failed > 0 && deps.isJobFailed(job)) || (await isJobTerminallyFailed(kube, jobNamespace, job))) {
           const failureDetail = await extractProviderAwareJobFailure(kube, jobNamespace, jobName, job, {
             reason: 'WorkflowStepFailed',
             message: `workflow step ${stepSpec.name} failed`,

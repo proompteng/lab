@@ -25,7 +25,7 @@ import {
   jsonbTimestamptz,
   jsonbValue,
 } from './jsonb-paths'
-import { jevBehaviorHash, qualifyingJevProtocolHash } from '../jev/protocol'
+import { jevBehaviorHashForProtocol, qualifyingJevProtocolHash } from '../jev/protocol'
 import { xenonEntryWindow } from '../jev/xenon-window'
 import {
   alphaObservationVersion,
@@ -67,7 +67,7 @@ const recordCandidateObservation = (
         (yield* Effect.fromResult(
           makeStrategyProtocolHashResult({
             name: 'jev',
-            behaviorHash: jevBehaviorHash,
+            behaviorHash: jevBehaviorHashForProtocol(reproduced.protocol),
             parameterHash,
             parameterSchemaVersion: reproduced.protocol.schemaVersion,
           }),
@@ -94,7 +94,9 @@ const recordCandidateObservation = (
         ) AS matches
       `,
       )
-      yield* verifyJevPortfolioSources(sql, reproduced.cycleId, reproduced.portfolio)
+      yield* verifyJevPortfolioSources(sql, reproduced.cycleId, reproduced.portfolio, {
+        skipReconciliationCheck: true,
+      })
     }
     const inserted = yield* sql`
       INSERT INTO intraday_candidate_observations (content_hash, cycle_id, observed_at, payload)
@@ -108,7 +110,7 @@ const recordCandidateObservation = (
     )(inserted)
     if (rows.length === 1 && rows[0]?.content_hash === contentHash) return
     const existing = yield* sql`
-      SELECT payload = ${sql.json(payload)} AS matches
+      SELECT candidate_observation_payload(payload) = ${sql.json(payload)} AS matches
       FROM intraday_candidate_observations WHERE content_hash = ${contentHash}
     `
     yield* Schema.decodeUnknownEffect(
@@ -229,7 +231,7 @@ const confirmedUnfilledAttempt = (
       FROM autonomous_cycle_shadow_decisions d_bound
       JOIN intraday_candidate_observations o2
         ON o2.cycle_id = c.cycle_id
-        AND o2.content_hash = ${jsonbText('d_bound.document', DecisionDocumentPaths.strategyObservationHash)}
+        AND o2.content_hash = coalesce(d_bound.observation_hash, ${jsonbText('d_bound.document', DecisionDocumentPaths.strategyObservationHash)})
       WHERE d_bound.cycle_id = c.cycle_id
         AND d_bound.decision_hash = c.decision_hash
         AND ${jsonbText('d_bound.document', DecisionDocumentPaths.mode)} = 'PAPER'
@@ -344,7 +346,7 @@ const readXenonWindowQuery = (
       AND c.execution_session_date = current.execution_session_date
       AND ${jsonbTimestamptz('o.payload', ObservationPayloadPaths.manifestRangeStartAt)} = current.execution_open_at
       AND ${jsonbText('d.document', DecisionDocumentPaths.mode)} = 'PAPER'
-      AND ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationHash)} = o.content_hash
+      AND coalesce(d.observation_hash, ${jsonbText('d.document', DecisionDocumentPaths.strategyObservationHash)}) = o.content_hash
     LEFT JOIN intents entry
       ON entry.cycle_id = c.cycle_id AND entry.account_id = c.account_id
       AND ${jsonbValue('d.document', DecisionDocumentPaths.orderedIntentIds)} ? entry.intent_id
@@ -381,7 +383,7 @@ export const makeCandidateObservationStore = Effect.gen(function* () {
       ),
     readXenonWindow: (input: XenonWindowRead) =>
       Effect.gen(function* () {
-        const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt)
+        const window = xenonEntryWindow(input.session, input.protocol, input.rangeEndAt, input.setupSchedule)
         if (window === null) return null
         const protocolHash = qualifyingJevProtocolHash(input.protocol)
         if (protocolHash === null) return null

@@ -1,9 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
+import { OrderSide, OrderStatus, OrderType, TimeInForce, type Order } from './execution/contracts'
 import { decideJevEntry, retainOwnedWorkerEntryTarget } from './jev/decision'
 import { isFrozenEvidence } from './immutable-evidence'
 import { canonicalHashV1Result } from './hash'
+import {
+  decodeAndInternFrozenOrders,
+  isVerifiedFrozenOrderArray,
+  reconciledStateHash,
+} from './reconciliation/broker-model'
 import {
   decodeCycleDecisionDocument,
   decodeExecutionDecisionDocument,
@@ -149,5 +155,108 @@ describe('shadow decision contract optimizations', () => {
       bid_price: 'not-a-number',
     })
     expect(Result.isFailure(makeExecutionDecisionDocument(corruptedMaterial))).toBe(true)
+  })
+
+  test('decodeAndInternFrozenOrders and fastBrokerStateHash match cold canonical hash on frozen & cloned arrays and fail closed on tampering', async () => {
+    const fixture = await Effect.runPromise(decisionConstructionFixture)
+    const baseBrokerState = fixture.input.plannerInput.brokerState
+    const observedAt = baseBrokerState.ordersObservedAt
+    const rawOrders: Order[] = Array.from({ length: 24 }, (_, index) => ({
+      schemaVersion: 'bayn.order.v3',
+      accountId: baseBrokerState.account.accountId,
+      brokerOrderId: `ord-${String(index).padStart(4, '0')}`,
+      clientOrderId: `cli-${String(index).padStart(4, '0')}`,
+      intentId: (index + 1).toString(16).padStart(64, 'a'),
+      symbol: 'AAPL',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '10000000000',
+      filledQuantityAtoms: '10000000000',
+      limitPriceMicros: '150000000',
+      status: OrderStatus.Filled,
+      observedAt,
+    }))
+    // Compute cold hash BEFORE interning any orders so fastBrokerStateHash cannot hit cache.
+    const coldHash = Result.getOrThrow(
+      reconciledStateHash({
+        ...baseBrokerState,
+        orders: structuredClone(rawOrders),
+      }),
+    )
+
+    const interned = Result.getOrThrow(decodeAndInternFrozenOrders(rawOrders))
+    expect(isVerifiedFrozenOrderArray(interned)).toBe(true)
+    expect(Result.getOrThrow(decodeAndInternFrozenOrders(structuredClone(rawOrders)))).toBe(interned)
+
+    // Both frozen interned array and unfrozen structuredClone must match coldHash byte-for-byte.
+    expect(
+      Result.getOrThrow(
+        reconciledStateHash({
+          ...baseBrokerState,
+          orders: interned,
+        }),
+      ),
+    ).toBe(coldHash)
+    expect(
+      Result.getOrThrow(
+        reconciledStateHash({
+          ...baseBrokerState,
+          orders: structuredClone(rawOrders),
+        }),
+      ),
+    ).toBe(coldHash)
+
+    // Mutated order never aliases the cached hash.
+    const mutatedOrders = structuredClone(rawOrders)
+    mutatedOrders[5] = { ...mutatedOrders[5]!, limitPriceMicros: '151000000' }
+    expect(
+      Result.getOrThrow(
+        reconciledStateHash({
+          ...baseBrokerState,
+          orders: mutatedOrders,
+        }),
+      ),
+    ).not.toBe(coldHash)
+
+    // Tampered / excess property / getter / Proxy orders fail closed in decodeAndInternFrozenOrders.
+    const withExtraProp = structuredClone(rawOrders)
+    ;(withExtraProp[0] as unknown as Record<string, unknown>)['extra'] = true
+    expect(Result.isFailure(decodeAndInternFrozenOrders(withExtraProp))).toBe(true)
+
+    const withGetter = structuredClone(rawOrders)
+    const getterOrder = { ...withGetter[0]! }
+    Object.defineProperty(getterOrder, 'symbol', {
+      enumerable: true,
+      get: () => 'MSFT',
+    })
+    withGetter[0] = getterOrder
+    // Getter still gets decoded via OrderSchema or rejected if invalid; verify hash never aliases AAPL.
+    const decodedGetter = decodeAndInternFrozenOrders(withGetter)
+    if (Result.isSuccess(decodedGetter)) {
+      expect(decodedGetter.success).not.toBe(interned)
+      expect(decodedGetter.success[0]?.symbol).toBe('MSFT')
+    }
+
+    const proxyArray = new Proxy(structuredClone(rawOrders), {})
+    const decodedProxy = Result.getOrThrow(decodeAndInternFrozenOrders(proxyArray))
+    expect(decodedProxy).not.toBe(proxyArray)
+    expect(isVerifiedFrozenOrderArray(proxyArray)).toBe(false)
+  })
+
+  test('detachCanonicalValue normalizes -0 inside shallow-frozen objects without mutating caller', async () => {
+    const fixture = await Effect.runPromise(decisionConstructionFixture)
+    const { contentHash: _hash, ...material } = fixture.expected
+    const baseline = Result.getOrThrow(
+      makeExecutionDecisionDocument({ ...structuredClone(material), entryLimitSlippageBps: 0 }),
+    )
+    const shallowFrozenWithNegZero = Object.freeze({
+      ...structuredClone(material),
+      entryLimitSlippageBps: -0,
+    })
+    const normalized = Result.getOrThrow(makeExecutionDecisionDocument(shallowFrozenWithNegZero))
+    expect(Object.is(normalized.entryLimitSlippageBps, 0)).toBe(true)
+    expect(Object.is(shallowFrozenWithNegZero.entryLimitSlippageBps, -0)).toBe(true)
+    expect(normalized.contentHash).toBe(baseline.contentHash)
   })
 })

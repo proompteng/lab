@@ -30,6 +30,16 @@ export interface CashSettlementAccounting {
   readonly cashDeltaMicros: string
 }
 
+export interface PendingCashSettlementPlan {
+  readonly settlementId: string
+  readonly plan: LedgerPlan
+}
+
+export interface PreparedCashSettlementState {
+  readonly accounting: CashSettlementAccounting
+  readonly pending: readonly PendingCashSettlementPlan[]
+}
+
 type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never
 type VerifiedCashSettlement = ResultValue<ReturnType<typeof verifyCashSettlement>>
 
@@ -210,14 +220,12 @@ export const prepareCashSettlementsTracked = (
 export const prepareCashSettlements = (sql: PgClient.PgClient, snapshot: BrokerSnapshot, identity: Identity) =>
   prepareCashSettlementsTracked(sql, snapshot, identity).pipe(Effect.asVoid)
 
-export const postCashSettlements = (
+export const readCashSettlementState = (
   sql: PgClient.PgClient,
-  journal: JournalService,
   accountId: string,
   identity: Identity,
-  mode: 'post' | 'verify-only' = 'post',
   fingerprints?: ReconciliationTableFingerprints,
-): Effect.Effect<CashSettlementAccounting, ReconciliationStoreError> =>
+): Effect.Effect<PreparedCashSettlementState, ReconciliationStoreError> =>
   Effect.gen(function* () {
     const clientCache = fingerprints === undefined ? undefined : getClientCache(sql)
     const cacheKey =
@@ -228,9 +236,12 @@ export const postCashSettlements = (
       const cached = clientCache.postedSettlements.get(accountId)
       if (cached !== undefined && cached.key === cacheKey) {
         return {
-          plans: [...cached.result.plans],
-          settlements: [...cached.result.settlements],
-          cashDeltaMicros: cached.result.cashDeltaMicros,
+          accounting: {
+            plans: [...cached.result.plans],
+            settlements: [...cached.result.settlements],
+            cashDeltaMicros: cached.result.cashDeltaMicros,
+          },
+          pending: [],
         }
       }
     }
@@ -239,11 +250,39 @@ export const postCashSettlements = (
     const verified = yield* Effect.forEach(records, (record) =>
       fromResult(verifyCashSettlementCached(record, accountId, identity)),
     )
-    const posted: string[] = []
+    const pending: PendingCashSettlementPlan[] = []
     for (const settlement of verified) {
-      if (settlement.posted) continue
-      if (mode === 'verify-only')
-        return yield* invariant('Cash settlement posting requires an independently committed preparation')
+      if (!settlement.posted) {
+        pending.push({ settlementId: settlement.settlementId, plan: settlement.plan })
+      }
+    }
+    const accounting: CashSettlementAccounting = {
+      plans: verified.map((settlement) => settlement.plan),
+      settlements: verified.map((settlement) => settlement.data),
+      cashDeltaMicros: verified
+        .reduce((sum, settlement) => sum + BigInt(settlement.roundingDeltaMicros), 0n)
+        .toString(),
+    }
+    if (clientCache !== undefined && cacheKey !== undefined && pending.length === 0) {
+      clientCache.postedSettlements.set(accountId, {
+        key: cacheKey,
+        result: {
+          plans: Object.freeze([...accounting.plans]),
+          settlements: Object.freeze([...accounting.settlements]),
+          cashDeltaMicros: accounting.cashDeltaMicros,
+        },
+      })
+    }
+    return { accounting, pending }
+  }).pipe(Effect.mapError(queryFailure))
+
+export const postPendingCashSettlementPlans = (
+  journal: JournalService,
+  pending: readonly PendingCashSettlementPlan[],
+): Effect.Effect<readonly string[], ReconciliationStoreError> =>
+  Effect.gen(function* () {
+    const posted: string[] = []
+    for (const settlement of pending) {
       yield* journal.post(settlement.plan).pipe(
         Effect.mapError(
           (cause) =>
@@ -257,25 +296,37 @@ export const postCashSettlements = (
       )
       posted.push(settlement.settlementId)
     }
-    if (posted.length > 0)
-      yield* sql`UPDATE broker_cash_settlements SET posted_at=clock_timestamp()
-      WHERE account_id=${accountId} AND settlement_id IN ${sql.in(posted)} AND posted_at IS NULL`
-    const result = {
-      plans: verified.map((settlement) => settlement.plan),
-      settlements: verified.map((settlement) => settlement.data),
-      cashDeltaMicros: verified
-        .reduce((sum, settlement) => sum + BigInt(settlement.roundingDeltaMicros), 0n)
-        .toString(),
+    return posted
+  })
+
+export const markCashSettlementsPosted = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  settlementIds: readonly string[],
+): Effect.Effect<void, ReconciliationStoreError> =>
+  settlementIds.length === 0
+    ? Effect.void
+    : sql`UPDATE broker_cash_settlements SET posted_at=clock_timestamp()
+        WHERE account_id=${accountId} AND settlement_id IN ${sql.in(settlementIds)} AND posted_at IS NULL`.pipe(
+        Effect.asVoid,
+        Effect.mapError(queryFailure),
+      )
+
+export const postCashSettlements = (
+  sql: PgClient.PgClient,
+  journal: JournalService,
+  accountId: string,
+  identity: Identity,
+  mode: 'post' | 'verify-only' = 'post',
+  fingerprints?: ReconciliationTableFingerprints,
+): Effect.Effect<CashSettlementAccounting, ReconciliationStoreError> =>
+  Effect.gen(function* () {
+    const { accounting, pending } = yield* readCashSettlementState(sql, accountId, identity, fingerprints)
+    if (pending.length > 0) {
+      if (mode === 'verify-only')
+        return yield* invariant('Cash settlement posting requires an independently committed preparation')
+      const posted = yield* postPendingCashSettlementPlans(journal, pending)
+      yield* markCashSettlementsPosted(sql, accountId, posted)
     }
-    if (clientCache !== undefined && cacheKey !== undefined && posted.length === 0) {
-      clientCache.postedSettlements.set(accountId, {
-        key: cacheKey,
-        result: {
-          plans: Object.freeze([...result.plans]),
-          settlements: Object.freeze([...result.settlements]),
-          cashDeltaMicros: result.cashDeltaMicros,
-        },
-      })
-    }
-    return result
+    return accounting
   }).pipe(Effect.mapError(queryFailure))

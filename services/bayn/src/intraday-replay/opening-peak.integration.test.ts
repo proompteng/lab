@@ -537,7 +537,7 @@ postgresTest(
         )(
           yield* sql`
             SELECT
-              d.document,
+              cycle_decision_document(d.document) AS document,
               (
                 SELECT max(v.equity_micros)::text
                 FROM valuations AS v

@@ -8,7 +8,12 @@ import {
   makeV8PaperExecutionRiskPolicy,
 } from '../execution/risk-policy'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { candidateJevProtocolV59Document, activeJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import {
+  candidateJevProtocolV59Document,
+  activeJevProtocolDocument,
+  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
+} from '../jev/protocol'
 import { nativeArrivalCaptureId } from '../market-data/streaming/native-arrival'
 import { validateBacktestSourceReceipt } from './source'
 import { prepareControlStudy } from './control-study'
@@ -368,7 +373,7 @@ test('v60 control binding accepts only V8 Sandbox policy and rejects V7, v6, Liv
   const v4Live = Result.getOrThrow(makeExecutionRiskPolicy(accountId, universe, BrokerEnvironment.Live))
   const v60Build = {
     ...base.plan.controlTemplate.backtest.build,
-    strategyBehaviorHash: jevBehaviorHash,
+    strategyBehaviorHash: jevBehaviorHashForProtocol(activeJevProtocolDocument),
     strategyParameterHash: Result.getOrThrow(canonicalHashV1Result(activeJevProtocolDocument)),
   }
   const v59Build = {

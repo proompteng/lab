@@ -2,7 +2,8 @@ import { evaluateRecordedJevBatch, verifyJevBatchAdmission } from '../jev/batch-
 import { makePostgresFixture } from '../testing/postgres-fixture.test-support'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
+import * as zlib from 'node:zlib'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Exit, Logger, References, Result } from 'effect'
 import { Reactivity } from 'effect/reactivity'
@@ -23,8 +24,10 @@ import {
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
 import { JevEvaluationStore } from '../jev/evaluation'
-import { makeJevTradingSignalBatch } from '../jev/trading-signals'
+import { makeJevTradingSignalBatch, prepareJevTradingSignalBatch } from '../jev/trading-signals'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { makeScaleFixture, OBSERVED_TRIPLE_RISK_FLAGS } from '../jev/xenon-risk.test-support'
+import { streamingSnapshotReference } from '../market-data/streaming/reference'
 import { utcInstantFromEpochMillis } from '../time'
 import {
   makeJevBatchStore,
@@ -65,8 +68,10 @@ test.each(['success', 'validation', 'lock', 'receipts', 'evidence', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts')) return phase('receipts')
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed([])
+              if (query.includes('INSERT INTO jev_evaluation_receipts'))
+                return phase('receipts').pipe(
+                  Effect.as([{ all_fresh: false, result_inserted: false, result_matches: true }]),
+                )
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))
@@ -128,15 +133,13 @@ test.each(['success', 'validation', 'lock', 'receipts', 'evidence', 'result'])(
   },
 )
 
-test.each(['success', 'result'])(
-  'fresh-insert completion skips redundant evidence check and retains outcome at %s',
+test.each(['success', 'receipts'])(
+  'fresh-insert completion collapses receipts, resolutions, and batch result into one CTE and retains outcome at %s',
   async (interrupted) => {
     const fixture = nativeJevFixture()
     const { batchPlan: plan, batchResult: result } = nativeJevDecisionEvidence(fixture)
-    const requestIds = plan.candidates.flatMap((candidate) =>
-      candidate.status === JevCandidatePlanStatus.Requested ? [{ request_id: candidate.request.requestId }] : [],
-    )
     const order: string[] = []
+    const completionQueries: string[] = []
     const phase = (name: string) =>
       Effect.sync(() => order.push(name)).pipe(Effect.andThen(name === interrupted ? Effect.interrupt : Effect.void))
     const exit = await Effect.runPromiseExit(
@@ -153,9 +156,12 @@ test.each(['success', 'result'])(
               const [query] = statement.compile()
               if (query.includes('WITH locked_plan AS MATERIALIZED'))
                 return phase('lock').pipe(Effect.as([{ matches: true }]))
-              if (query.includes('INSERT INTO jev_evaluation_receipts'))
-                return phase('receipts').pipe(Effect.as(requestIds))
-              if (query.includes('INSERT INTO jev_evaluation_resolutions')) return Effect.succeed(requestIds)
+              if (query.includes('INSERT INTO jev_evaluation_receipts')) {
+                completionQueries.push(query)
+                return phase('receipts').pipe(
+                  Effect.as([{ all_fresh: true, result_inserted: true, result_matches: true }]),
+                )
+              }
               if (query.includes('SELECT NOT EXISTS')) return phase('evidence').pipe(Effect.as([{ matches: true }]))
               if (query.includes('INSERT INTO jev_batch_results'))
                 return phase('result').pipe(Effect.as([{ matches: true }]))
@@ -180,10 +186,72 @@ test.each(['success', 'result'])(
       ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Reactivity.layer)),
     )
     expect(Exit.isSuccess(exit)).toBe(interrupted === 'success')
-    expect(order).toEqual(['begin', 'lock', 'receipts', 'result', interrupted === 'success' ? 'commit' : 'rollback'])
+    expect(order).toEqual(['begin', 'lock', 'receipts', interrupted === 'success' ? 'commit' : 'rollback'])
+    expect(completionQueries).toHaveLength(1)
+    expect(completionQueries[0]).toContain('INSERT INTO jev_evaluation_receipts')
+    expect(completionQueries[0]).toContain('INSERT INTO jev_evaluation_resolutions')
+    expect(completionQueries[0]).toContain('INSERT INTO jev_batch_results')
     if (Exit.isFailure(exit)) expect(exit.cause.reasons.every((reason) => reason._tag === 'Interrupt')).toBe(true)
   },
 )
+
+test('fresh-insert completion falls back to read when a competing batch result already committed', async () => {
+  const fixture = nativeJevFixture()
+  const { batchPlan: plan, batchResult: result } = nativeJevDecisionEvidence(fixture)
+  const order: string[] = []
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('Competing result completion test must not connect to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            const [query] = statement.compile()
+            if (query.includes('WITH locked_plan AS MATERIALIZED')) {
+              order.push('lock')
+              return Effect.succeed([{ matches: true }])
+            }
+            if (query.includes('INSERT INTO jev_evaluation_receipts')) {
+              order.push('receipts')
+              return Effect.succeed([{ all_fresh: true, result_inserted: false, result_matches: true }])
+            }
+            if (query.includes('FROM jev_batch_plans AS plan')) {
+              order.push('read')
+              return Effect.succeed([
+                {
+                  plan,
+                  plan_pg_sha256: 'a'.repeat(64),
+                  plan_tuple_version: '1:1:(0,1):1:0',
+                  plan_matches: false,
+                  result: null,
+                },
+              ])
+            }
+            return statement
+          },
+          get(target, property, receiver) {
+            if (property === 'withTransaction')
+              return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                Effect.sync(() => order.push('begin')).pipe(
+                  Effect.andThen(effect),
+                  Effect.onExit((exit) => Effect.sync(() => order.push(Exit.isSuccess(exit) ? 'commit' : 'rollback'))),
+                )
+            if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+            return Reflect.get(target, property, receiver)
+          },
+        })
+        const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+        return yield* store.complete(plan, fixture.observation.payload, result)
+      }),
+    ).pipe(Effect.provide(TestClock.layer()), Effect.provide(Reactivity.layer)),
+  )
+  expect(Exit.isFailure(exit)).toBe(true)
+  expect(order).toEqual(['begin', 'lock', 'receipts', 'read', 'rollback'])
+})
 
 test.each([
   { commitDelayMs: 0, sourceMatches: true, usable: true },
@@ -311,19 +379,17 @@ test.each([
 test.each([
   {
     cycleMatches: true,
-    portfolioMatches: true,
     admitted: true,
-    checks: 2,
+    checks: 1,
     source: 'stored',
     mutate: false,
     readDelayMs: 250,
   },
-  { cycleMatches: false, portfolioMatches: true, admitted: false, checks: 1, source: 'stored', mutate: false },
-  { cycleMatches: true, portfolioMatches: false, admitted: false, checks: 2, source: 'stored', mutate: false },
-  { cycleMatches: true, portfolioMatches: true, admitted: true, checks: 2, source: 'supplied', mutate: true },
-  { cycleMatches: true, portfolioMatches: true, admitted: true, checks: 2, source: 'stored', mutate: true },
-  { cycleMatches: true, portfolioMatches: true, admitted: false, checks: 0, source: 'copied proof', mutate: false },
-])('admission $source mutate=$mutate cycle=$cycleMatches portfolio=$portfolioMatches', async (scenario) => {
+  { cycleMatches: false, admitted: false, checks: 1, source: 'stored', mutate: false },
+  { cycleMatches: true, admitted: true, checks: 1, source: 'supplied', mutate: true },
+  { cycleMatches: true, admitted: true, checks: 1, source: 'stored', mutate: true },
+  { cycleMatches: true, admitted: false, checks: 0, source: 'copied proof', mutate: false },
+])('admission $source mutate=$mutate cycle=$cycleMatches', async (scenario) => {
   const fixture = nativeJevFixture()
   const suppliedObservation = structuredClone(fixture.observation.payload)
   const storedObservation = structuredClone(fixture.observation.payload)
@@ -338,7 +404,6 @@ test.each([
   const statements: string[] = []
   let admitted = false
   let mutatedStored = false
-  let sourceChecks = 0
   let recordedObservation: unknown
   await Effect.runPromise(
     Effect.scoped(
@@ -399,9 +464,7 @@ test.each([
                 if (typeof quote !== 'object' || quote === null) throw new Error('Expected a fixture quote to mutate')
                 Object.assign(quote, { ask_price: 999999 })
               }
-              const matches = sourceChecks === 0 ? scenario.cycleMatches : scenario.portfolioMatches
-              sourceChecks += 1
-              return Effect.succeed([{ matches }])
+              return Effect.succeed([{ matches: scenario.cycleMatches }])
             }
             if (query.includes('INSERT INTO intraday_candidate_observations')) {
               const encoded = parameters.at(-1)
@@ -1031,4 +1094,296 @@ test('terminal settlement progress is isolated by account', async () => {
       Effect.provide(Logger.layer([])),
     ),
   )
+})
+
+test.each([
+  {
+    label: 'flat deferred admission skips duplicate reconciliation check and visual claims',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'Success' as const,
+    expectedChecks: 1,
+  },
+  {
+    label: 'concurrent open protective order still enforces external-intent check (valid)',
+    held: true,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'Success' as const,
+    expectedChecks: 2,
+  },
+  {
+    label: 'concurrent open protective order fails closed when external-intent check fails',
+    held: true,
+    cycleMatches: true,
+    externalIntentsMatch: false,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 2,
+  },
+  {
+    label: 'deferred Xenon admission fails closed when cycle+reconciliation check fails',
+    held: false,
+    cycleMatches: false,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 1,
+  },
+  {
+    label: 'deferred Xenon admission fails closed on expired claim window',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: false,
+    elapsedMs: 10_000,
+    expectedTag: 'JevBatchExpired' as const,
+    expectedChecks: 0,
+  },
+  {
+    label: 'deferred Xenon admission fails closed on mismatched sourceReference manifest',
+    held: false,
+    cycleMatches: true,
+    externalIntentsMatch: true,
+    corruptReference: true,
+    elapsedMs: 0,
+    expectedTag: 'OperationalError' as const,
+    expectedChecks: 1,
+  },
+])('deferred V60 Xenon admission: $label', async (scenario) => {
+  const fixture = makeScaleFixture({
+    minute: 120,
+    shortAllowed: true,
+    trending: true,
+    ...(scenario.held
+      ? {
+          heldPositions: [
+            {
+              symbol: 'AAPL',
+              quantityAtoms: '100000000000',
+              marketPriceMicros: '100200000',
+              stopPriceMicros: '99500000',
+              stopLimitPriceMicros: '99400000',
+              profitLimitPriceMicros: '101500000',
+            },
+          ],
+        }
+      : {}),
+  })
+  const observed = Date.parse(fixture.observedAt)
+  const expiresAt = utcInstantFromEpochMillis(observed + fixture.protocol.inferenceValidityMs)
+  const prepared = Result.getOrThrow(
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+      featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+    }),
+  )
+  const requested = prepared.plan.candidates.flatMap((candidate) =>
+    candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+  )
+  expect(requested.length).toBeGreaterThanOrEqual(2)
+  const baseReference = streamingSnapshotReference(fixture.snapshot)
+  const sourceReference = scenario.corruptReference
+    ? {
+        ...baseReference,
+        manifest: { ...baseReference.manifest, snapshotId: '0'.repeat(64) },
+      }
+    : baseReference
+
+  const statements: string[] = []
+  let sourceChecks = 0
+  let recordedDispatches: unknown
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('Deferred V60 admission test must not connect to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            if (typeof statement?.compile !== 'function') return statement
+            const [query, parameters] = statement.compile()
+            statements.push(query)
+            if (query.includes('AS observation_payload') && query.includes('AS batch_exists')) {
+              return Effect.succeed([
+                {
+                  observation_payload: null,
+                  observation_tuple_matches: false,
+                  batch_exists: false,
+                },
+              ])
+            }
+            if (query.includes('AS matches')) {
+              const matches = sourceChecks === 0 ? scenario.cycleMatches : scenario.externalIntentsMatch
+              sourceChecks += 1
+              return Effect.succeed([{ matches }])
+            }
+            if (query.includes('INSERT INTO intraday_candidate_observations')) {
+              return Effect.succeed([{ content_hash: prepared.plan.observationHash }])
+            }
+            if (query.includes('INSERT INTO jev_batch_plans')) {
+              return Effect.succeed([{ batch_id: prepared.plan.batchId }])
+            }
+            if (query.includes('INSERT INTO jev_evaluation_requests')) return Effect.succeed([])
+            if (query.includes('INSERT INTO') && query.includes('streaming_snapshot_references')) {
+              return Effect.succeed([{ snapshot_id: prepared.plan.snapshotId }])
+            }
+            if (query.includes('INSERT INTO jev_inference_work')) {
+              const jsonParam = parameters.find(
+                (parameter): parameter is string => typeof parameter === 'string' && parameter.startsWith('['),
+              )
+              if (jsonParam !== undefined) recordedDispatches = JSON.parse(jsonParam)
+              return Effect.succeed([
+                {
+                  notified: null,
+                  observation_pg_sha256: 'a'.repeat(64),
+                  observation_tuple_version: '1:1:(0,1):1:0',
+                  plan_tuple_version: '2:2:(0,1):1:0',
+                  plan_pg_sha256: 'b'.repeat(64),
+                },
+              ])
+            }
+            throw new Error(`Unexpected deferred V60 admission query: ${query}`)
+          },
+          get(target, property, receiver) {
+            if (property === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+            if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+            return Reflect.get(target, property, receiver)
+          },
+        })
+        yield* TestClock.setTime(observed + scenario.elapsedMs)
+        const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+        const outcome = yield* store
+          .begin(prepared, { deferProviderDispatch: true, sourceReference })
+          .pipe(Effect.result)
+        if (scenario.expectedTag === 'Success') {
+          expect(Result.isSuccess(outcome)).toBe(true)
+          if (Result.isSuccess(outcome)) {
+            expect(outcome.success.dispatches).toBeNull()
+            expect(outcome.success.plan.batchId).toBe(prepared.plan.batchId)
+          }
+          expect(recordedDispatches).toEqual(
+            requested.map((req) => ({
+              requestId: req.requestId,
+              claimedAt: fixture.observedAt,
+              visualClaim: null,
+            })),
+          )
+        } else {
+          expect(Result.isFailure(outcome)).toBe(true)
+          if (Result.isFailure(outcome)) {
+            expect(outcome.failure).toMatchObject({ _tag: scenario.expectedTag })
+          }
+        }
+      }),
+    ).pipe(
+      Effect.provide(entryInferenceFixtureLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Reactivity.layer),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
+  expect(statements.filter((query) => query.includes('AS matches'))).toHaveLength(scenario.expectedChecks)
+  expect(statements.some((query) => query.includes('jev_staged_dispatch_claims'))).toBe(false)
+})
+
+test('deferred V60 Xenon prepareJevTradingSignalBatch + begin(..., { deferProviderDispatch: true }) perform zero PNG renders', async () => {
+  const deflateSyncSpy = spyOn(zlib, 'deflateSync')
+  const deflateSpy = spyOn(zlib, 'deflate')
+  try {
+    // Minute 150 is unused by earlier tests so xenonChartCache is cold for these bars.
+    const fixture = makeScaleFixture({ minute: 150, shortAllowed: true, trending: true })
+    const observed = Date.parse(fixture.observedAt)
+    const expiresAt = utcInstantFromEpochMillis(observed + fixture.protocol.inferenceValidityMs)
+    const prepared = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      }),
+    )
+    const requested = prepared.plan.candidates.flatMap((candidate) =>
+      candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+    )
+    expect(requested.length).toBeGreaterThanOrEqual(2)
+    expect(deflateSyncSpy).not.toHaveBeenCalled()
+    expect(deflateSpy).not.toHaveBeenCalled()
+
+    const sourceReference = streamingSnapshotReference(fixture.snapshot)
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makePostgresFixture({
+            acquirer: Effect.die('Zero-PNG deferred admission test must not connect to PostgreSQL'),
+            compiler: PgClient.makeCompiler(undefined, false),
+            spanAttributes: [],
+          })
+          const sql = new Proxy(client, {
+            apply(target, receiver, args) {
+              const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+              if (typeof statement?.compile !== 'function') return statement
+              const [query] = statement.compile()
+              if (query.includes('AS observation_payload') && query.includes('AS batch_exists')) {
+                return Effect.succeed([
+                  { observation_payload: null, observation_tuple_matches: false, batch_exists: false },
+                ])
+              }
+              if (query.includes('AS matches')) return Effect.succeed([{ matches: true }])
+              if (query.includes('INSERT INTO intraday_candidate_observations')) {
+                return Effect.succeed([{ content_hash: prepared.plan.observationHash }])
+              }
+              if (query.includes('INSERT INTO jev_batch_plans')) {
+                return Effect.succeed([{ batch_id: prepared.plan.batchId }])
+              }
+              if (query.includes('INSERT INTO jev_evaluation_requests')) return Effect.succeed([])
+              if (query.includes('INSERT INTO') && query.includes('streaming_snapshot_references')) {
+                return Effect.succeed([{ snapshot_id: prepared.plan.snapshotId }])
+              }
+              if (query.includes('INSERT INTO jev_inference_work')) {
+                return Effect.succeed([
+                  {
+                    notified: null,
+                    observation_pg_sha256: 'a'.repeat(64),
+                    observation_tuple_version: '1:1:(0,1):1:0',
+                    plan_tuple_version: '2:2:(0,1):1:0',
+                    plan_pg_sha256: 'b'.repeat(64),
+                  },
+                ])
+              }
+              throw new Error(`Unexpected deferred zero-PNG query: ${query}`)
+            },
+            get(target, property, receiver) {
+              if (property === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+              if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+              return Reflect.get(target, property, receiver)
+            },
+          })
+          yield* TestClock.setTime(observed)
+          const store = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+          const admitted = yield* store.begin(prepared, { deferProviderDispatch: true, sourceReference })
+          expect(admitted.dispatches).toBeNull()
+          expect(admitted.plan.batchId).toBe(prepared.plan.batchId)
+          expect(admitted.plan.questionSetHash).toBe(prepared.plan.questionSetHash)
+        }),
+      ).pipe(
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provide(TestClock.layer()),
+        Effect.provide(Reactivity.layer),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+
+    expect(deflateSyncSpy).not.toHaveBeenCalled()
+    expect(deflateSpy).not.toHaveBeenCalled()
+  } finally {
+    deflateSyncSpy.mockRestore()
+    deflateSpy.mockRestore()
+  }
 })

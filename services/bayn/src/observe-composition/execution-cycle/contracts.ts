@@ -204,7 +204,7 @@ export const readFreshBoundMutationDocument = (
   CycleStore.pipe(
     Effect.flatMap((store) => {
       const read = rawReadDecisionDocumentSlot.get(store) ?? store.readDecisionDocument
-      return unwrapBoundDocument(read(cycle.identity.cycleId, { includeStoreEvidence: true }))
+      return unwrapBoundDocument(read(cycle.identity.cycleId, { includeStoreEvidence: 'completion-only' }))
     }),
   )
 
@@ -221,7 +221,7 @@ export const withPassCycleDecisionDocumentRead = <A, E, R>(effect: Effect.Effect
     const cachedStore: typeof store = {
       ...store,
       readDecisionDocument: (cycleId, options) => {
-        if (options?.includeStoreEvidence === true) {
+        if (options?.includeStoreEvidence === true || options?.includeStoreEvidence === 'completion-only') {
           return rawRead(cycleId, options)
         }
         if (options?.includeStoreEvidence === false) {

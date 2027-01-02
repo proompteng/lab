@@ -7,7 +7,7 @@ import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import { AccountProtectionInputsSchema } from '../jev/account-protection'
 import {
   defaultJevProtocolDocument,
-  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
   jevDocumentsByVersion,
   candidateJevProtocolV60Document,
   retainedMorningV59Document,
@@ -115,9 +115,11 @@ export const verifyControlStudyOpening = (
     const { inputs } = opening
     const { brokerState } = inputs.portfolio
     const policyHash = yield* canonicalHashV1Result(candidate.riskPolicy)
+    const candidateProtocol = sourceJevProtocolsByParameterHash.get(opening.build.strategyParameterHash)
     const matchedProtocol =
-      opening.build.strategyBehaviorHash === jevBehaviorHash
-        ? sourceJevProtocolsByParameterHash.get(opening.build.strategyParameterHash)
+      candidateProtocol !== undefined &&
+      opening.build.strategyBehaviorHash === jevBehaviorHashForProtocol(candidateProtocol)
+        ? candidateProtocol
         : undefined
     const descriptor = matchedProtocol === undefined ? undefined : jevProtocolDescriptor(matchedProtocol)
     const envelope = jevProtocolExecutionRiskEnvelope(matchedProtocol)

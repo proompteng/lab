@@ -5,7 +5,7 @@ import {
   xenonP2ExitMinute,
   xenonWaveBaseHoldMinutes,
 } from '../strategy/xenon-intraday-core/policy'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { xenonOrders } from './xenon-signals'
 import { xenonEntryWindow } from './xenon-window'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from './observation-query'
@@ -46,8 +46,8 @@ import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-r
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 
+import { resolveExitControlsForExitPlanSource } from './setups/incumbent'
 import {
-  exitAdviceStillApplies,
   JevExitAdviceEvidenceSchema,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
   verifyJevExitAdviceTrigger,
@@ -284,7 +284,7 @@ export const validXenonPlanHoldForSession = (
   )
     return true
   const baseHold = xenonWaveBaseHoldMinutes(source.tag)
-  if (!isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })) {
+  if (!isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion })) {
     return plan.levels.maximumHoldingMinutes === baseHold
   }
   if (calendar === undefined || sessionDate === undefined || isContinuousMarket(calendar)) {
@@ -329,7 +329,8 @@ export const jevBasketExitReason = (
       // Keep current reconciled inventory and replay only the opening half hour, even after recovery.
       const orders = yield* xenonOrders(
         {
-          ...(protocol.schemaVersion !== undefined && isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion })
+          ...(protocol.schemaVersion !== undefined &&
+          isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion })
             ? {
                 protocol: {
                   schemaVersion: protocol.schemaVersion,
@@ -675,7 +676,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const { facts } = advice
         if (
           protocol.schemaVersion === undefined ||
-          !isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion }) ||
+          !isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion }) ||
           protocol.decisionDelaySeconds === undefined ||
           inferenceValidityMs === undefined ||
           firstFill === undefined ||
@@ -696,11 +697,12 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const phase = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, evidence.sessionDate)
         const mandatoryAt = Math.min(Date.parse(exitAt), phase ?? Infinity)
         const price = short ? ask : bid
+        const exitControls = resolveExitControlsForExitPlanSource(entryPlan.levels.source)
         if (
           !validXenonPlanHoldForSession(protocol, entryPlan, calendar, evidence.sessionDate) ||
           mandatoryAt - Date.parse(advice.factsObservedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
           now >= mandatoryAt ||
-          !exitAdviceStillApplies(facts, quote) ||
+          !exitControls.management.stillApplies(facts, quote) ||
           jevProtectiveStopCrossed(price, entryPlan.levels, portfolio) ||
           (yield* jevProfitTargetCrossed(portfolio, price, position.symbol))
         )
@@ -715,6 +717,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           decisionDelaySeconds: protocol.decisionDelaySeconds,
           inferenceValidityMs,
           advice: trigger.advice,
+          exitRule: exitControls.exit,
         })
         const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
         const inferenceDeadlineMs = Date.parse(advice.factsObservedAt) + inferenceValidityMs

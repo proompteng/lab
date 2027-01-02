@@ -15,24 +15,41 @@ import {
   hasEquityShortProtocol,
   isJevProtocolV58,
   isJevProtocolV59,
-  isJevProtocolV60,
+  isJevProtocolV60OrNewer,
+  usesSetupPolicyBinding,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
   hasCompositeEntryProtocol,
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
+import { incumbentJevServingPolicy } from './serving-policy'
+import {
+  hashRecordedEntryFlags,
+  hashXenonCompanionSet,
+  hashXenonSetupProposal,
+  makeJevSetupProposalBinding,
+} from './setup-binding'
+import { v60OrderFlowXenonJevPolicyHash } from './v59-xenon-prompt'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
+  evaluateXenonPlanWithFullBasket,
   originatingXenonDecisionMinute,
   xenonDecisionWindow,
   xenonEntryOrdersWithFeatures,
   type XenonCandidateFeatureContext,
   type XenonSignalOptions,
 } from './xenon-signals'
+import type {
+  ObservedP2ExclusionCategory,
+  ObservedP2SelectionExclusion,
+} from '../strategy/xenon-intraday-core/observed-ranking'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { boundAdmittedSetupGroups, requireSetupByTag } from './setups/registry'
+import type { ProposalBatch } from './setups/types'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import {
   defaultXenonIntradayCorePolicy,
@@ -1063,7 +1080,7 @@ const hasOpeningHistoryForSymbol = (
 }
 
 export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
-  if (!isV60PaperXenonProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
+  if (!isPaperXenonV60OrNewerProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
     return false
   const window = xenonDecisionWindow(observation.snapshot.manifest, observation.protocol, 2)
   return (
@@ -1240,7 +1257,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
     const observedW1b =
-      isV60PaperXenonProtocol(protocol) &&
+      isPaperXenonV60OrNewerProtocol(protocol) &&
       options?.featureFlags?.xenonObservedRanking === true &&
       originatingMinute === 29
     const openNanos = observedW1b ? intradayInstantNanos(regularSession.openAt) : 0n
@@ -1275,7 +1292,7 @@ export const resolveXenonV59LiveSignalOptions = (
       if (sides.size > 0) marketEligible.set(symbol, sides)
     }
 
-    const isV60 = isJevProtocolV60(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol)
     const cooldownWindow =
       isV60 && hasPostStopCooldownProtocol(protocol) && portfolio.purpose === JevPurpose.Entry
         ? postStopCooldownWindowForProtocol(protocol, manifest.observedAt)
@@ -1371,11 +1388,71 @@ export const resolveXenonV59LiveSignalOptions = (
       }
     })()
 
+    const classifySymbolSideIneligible = (
+      symbol: string,
+      side: XenonOrderSide,
+    ): { readonly category: ObservedP2ExclusionCategory; readonly detail: string } | undefined => {
+      if (filledSet.has(symbol)) return undefined
+      if (concurrentCapacityReached) {
+        return { category: 'OCCUPIED_SYMBOL', detail: 'Concurrent position capacity is already filled' }
+      }
+      if (heldSymbols?.has(symbol) === true) {
+        return { category: 'OCCUPIED_SYMBOL', detail: 'Symbol is already held in an open concurrent position' }
+      }
+      if (index.exclusionsBySymbol.has(symbol)) {
+        return { category: 'EXECUTION_CONSTRAINT', detail: 'Symbol excluded by snapshot candidate exclusions' }
+      }
+      if (snapshot.latestQuotes[symbol] === undefined) {
+        return { category: 'MISSING_DATA', detail: 'Missing latest quote at cutoff' }
+      }
+      if (marketEligible.get(symbol)?.has(side) !== true) {
+        return {
+          category: structuralSymbols.has(symbol) ? 'EXECUTION_CONSTRAINT' : 'MISSING_DATA',
+          detail: structuralSymbols.has(symbol)
+            ? 'Quote or observed bar eligibility rejected this candidate'
+            : 'Missing required opening history',
+        }
+      }
+      if (isV60) {
+        if (
+          cooldownWindow !== undefined &&
+          isSideInPostStopCooldown(sessionStoppedSides, symbol, side, cooldownWindow)
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: `Post-stop cooldown active for ${side}` }
+        }
+        if (
+          history !== undefined &&
+          !evaluateResolvedSessionReentryGate({
+            history,
+            symbol,
+            side,
+            evaluatedAt: manifest.observedAt,
+            evaluatedMinute: signalMinute,
+            policy: defaultSessionReentryPolicy,
+          }).admitted
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: `Session reentry gate blocked ${side}` }
+        }
+      }
+      if (side === 'SHORT') {
+        if (!isRegularSession) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: 'Short entry unavailable outside regular session' }
+        }
+        if (
+          (shortEligibility !== undefined || (isV60 && stage === 'verified')) &&
+          !equityShortIsEligible(shortEligibility?.[symbol], accountId, symbol, manifest.observedAt)
+        ) {
+          return { category: 'EXECUTION_CONSTRAINT', detail: 'Short borrow eligibility unavailable' }
+        }
+      }
+      return undefined
+    }
+
     return {
       graceMinutes: 2 as const,
       ...history,
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-      ...(isV60PaperXenonProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+      ...(isPaperXenonV60OrNewerProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
         ? {
             peerIndexFor: (signalLookbackStartMinute: number) =>
               indexedXenonPeers(snapshot, { signalLookbackStartMinute, signalMinute }, index),
@@ -1387,6 +1464,7 @@ export const resolveXenonV59LiveSignalOptions = (
           : side === undefined
             ? !observedP2 && marketEligible.has(symbol)
             : isSymbolSideEligible(symbol, side),
+      classifyIneligible: classifySymbolSideIneligible,
       eligibleF1Hedge: (order) =>
         pinnedMega !== undefined ? order.symbol === pinnedMega : isSymbolSideEligible(order.symbol, order.side),
       ...(observedP2OrderEligibility === undefined ? {} : { eligibleObservedP2Order: observedP2OrderEligibility }),
@@ -1418,12 +1496,20 @@ export const xenonV59RequestFromObservation = (
 
 type V60EntrySemanticsMode = 'active' | 'retained_pre_economics'
 
+interface SetupBindingBuildContext {
+  readonly protocolHash: string
+  readonly expiresAt: string
+  readonly companionSetHash: string
+  readonly recordedFlagsHash: string
+}
+
 const indexedXenonRequest = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
   v60SemanticsMode: V60EntrySemanticsMode = 'active',
+  setupBindingContext?: SetupBindingBuildContext,
 ) =>
   Result.gen(function* () {
     const { symbol } = ctx.order
@@ -1439,7 +1525,7 @@ const indexedXenonRequest = (
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
-    const isV60 = isV60PaperXenonProtocol(observation.protocol)
+    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
     const useV60Economics = isV60 && v60SemanticsMode === 'active'
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
     const baselineCap = entryPolicy.baselineFlatSpreadCapBps ?? 5
@@ -1737,6 +1823,34 @@ const indexedXenonRequest = (
           featureInputs: { ...built.context.featureInputs, ...supplemental },
           ...(openingHistory === undefined ? {} : { openingHistory }),
           ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
+          ...(setupBindingContext === undefined
+            ? {}
+            : {
+                setupBinding: makeJevSetupProposalBinding({
+                  protocolHash: setupBindingContext.protocolHash,
+                  authorityGenerationHash: observation.authorityGenerationHash,
+                  observationHash: observation.contentHash,
+                  availableAt: snapshot.manifest.observedAt,
+                  expiresAt: setupBindingContext.expiresAt,
+                  proposalHash: yield* hashXenonSetupProposal({
+                    symbol,
+                    side: built.context.side,
+                    tag: built.context.tag,
+                    stopBps: built.context.stopBps,
+                    entryPriceMicros: built.context.entryPriceMicros,
+                    stopPriceMicros: built.context.stopPriceMicros,
+                    originatingMinute: built.context.originatingMinute,
+                    signalMinute: built.context.signalMinute,
+                    originatingBarCloseMicros: built.context.originatingBarCloseMicros,
+                  }),
+                  companionSetHash: setupBindingContext.companionSetHash,
+                  questionSetHash: v60OrderFlowXenonJevPolicyHash,
+                  recordedFlagsHash: setupBindingContext.recordedFlagsHash,
+                  symbol,
+                  side: built.context.side,
+                  groupTag: built.context.tag,
+                }),
+              }),
         },
       },
     })
@@ -1951,6 +2065,7 @@ const xenonV59RequestForSymbol = (
   mode: XenonV59PlanningMode = 'live',
   options?: JevTradingSignalOptions,
   v60SemanticsMode: V60EntrySemanticsMode = 'active',
+  expiresAt?: string,
 ) => {
   const index = signalIndexFor(observation.snapshot)
   return (
@@ -1964,11 +2079,40 @@ const xenonV59RequestForSymbol = (
         mode === 'legacy' ? { ...xenonOptions, ...pickJevTradingSignalOptions(options) } : xenonOptions,
       ),
     ),
-    Result.flatMap((contexts) => {
-      const ctx = contexts.find((entry) => entry.order.symbol === symbol)
-      if (ctx === undefined) return unavailable(`No Xenon v2d candidate leg for ${symbol}`)
-      return indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode)
-    }),
+    Result.flatMap((contexts) =>
+      Result.gen(function* () {
+        const ctx = contexts.find((entry) => entry.order.symbol === symbol)
+        if (ctx === undefined) return yield* unavailable(`No Xenon v2d candidate leg for ${symbol}`)
+        const setupBindingContext: SetupBindingBuildContext | undefined = usesSetupPolicyBinding(observation.protocol)
+          ? {
+              protocolHash: yield* canonicalHashV1Result(observation.protocol).pipe(
+                Result.mapError(
+                  (cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause }),
+                ),
+              ),
+              expiresAt:
+                expiresAt ??
+                utcInstantFromEpochMillis(
+                  Date.parse(observation.observedAt) + observation.protocol.inferenceValidityMs,
+                ),
+              companionSetHash: yield* hashXenonCompanionSet(
+                contexts.map((entry) => ({
+                  symbol: entry.order.symbol,
+                  side: entry.order.side,
+                  tag: entry.order.tag,
+                  originatingMinute: entry.originatingMinute,
+                })),
+              ),
+              recordedFlagsHash: hashRecordedEntryFlags(
+                hasEnabledBaynFeatureFlag(options?.featureFlags)
+                  ? formatRecordedEntryFeatureFlags(options.featureFlags)
+                  : undefined,
+              ),
+            }
+          : undefined
+        return yield* indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode, setupBindingContext)
+      }),
+    ),
   )
 }
 
@@ -1997,7 +2141,7 @@ export const reproduceJevRequestFromVerifiedObservation = (
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
-    const request = isV60PaperXenonProtocol(observation.protocol)
+    const request = isPaperXenonV60OrNewerProtocol(observation.protocol)
       ? yield* decodeJevEvaluationRequest(inputRequest)
       : inputRequest
     if (
@@ -2011,12 +2155,19 @@ export const reproduceJevRequestFromVerifiedObservation = (
     const isXenonEntry =
       usesXenonJevSystemOneFilter(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
     if (isXenonEntry) {
-      if (isV60PaperXenonProtocol(observation.protocol)) {
+      if (isPaperXenonV60OrNewerProtocol(observation.protocol)) {
         const semantics = classifyV60EntrySemantics(request.request)
         if (semantics === 'invalid') {
           return yield* unavailable('Jev request carries invalid or mixed V60 entry economics semantics')
         }
-        const rebuilt = xenonV59RequestForSymbol(observation, request.symbol, 'live', options, semantics)
+        const rebuilt = xenonV59RequestForSymbol(
+          observation,
+          request.symbol,
+          'live',
+          options,
+          semantics,
+          request.expiresAt,
+        )
         if (Result.isSuccess(rebuilt) && rebuilt.success.requestHash === request.requestHash) return rebuilt.success
         return yield* unavailable('Jev request payload differs from the reproduced trading signals and questions')
       }
@@ -2114,19 +2265,98 @@ const batchFromObservation = (
       planVersion === JevBatchPlanVersion.V8 &&
       observation.portfolio.purpose === JevPurpose.Entry &&
       usesXenonJevSystemOneFilter(protocol)
-    const isV60 = isJevProtocolV60(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol)
+    const protocolHash = yield* canonicalHashV1Result(protocol).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
+    )
     const resolvedLiveOptions =
       xenonJevFilter && xenonMode !== 'legacy'
         ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
         : undefined
-    const xenonV59Contexts = xenonJevFilter
-      ? new Map(
-          (yield* xenonEntryOrdersWithFeatures(
-            observation,
-            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
-          )).map((ctx) => [ctx.order.symbol, ctx]),
+    const evaluatedXenonPlan = xenonJevFilter
+      ? yield* evaluateXenonPlanWithFullBasket(
+          observation,
+          resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
         )
       : undefined
+    const xenonV59Contexts =
+      evaluatedXenonPlan === undefined
+        ? undefined
+        : (() => {
+            // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
+            const grouped = new Map<string, ProposalBatch['legs'][number][]>()
+            const metaByGroup = new Map<
+              string,
+              {
+                readonly setup: ReturnType<
+                  typeof requireSetupByTag<(typeof incumbentXenonServingPolicy)['setups'][number]>
+                >
+                readonly requiresCompletePair: boolean
+              }
+            >()
+            for (const ctx of evaluatedXenonPlan.featureContexts) {
+              const setup = requireSetupByTag(incumbentXenonServingPolicy, ctx.order.tag)
+              const groupKey = setup.requiresCompletePair
+                ? setup.ref.setupId
+                : `${setup.ref.setupId}:${ctx.order.symbol}`
+              const existing = grouped.get(groupKey)
+              const proposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
+              if (existing === undefined) {
+                grouped.set(groupKey, [proposalLeg])
+                metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
+              } else {
+                existing.push(proposalLeg)
+              }
+            }
+            const proposalGroups: ProposalBatch[] = [...grouped.entries()].map(([groupKey, legs]) => {
+              const meta = metaByGroup.get(groupKey)!
+              return {
+                kind: 'PROPOSAL',
+                setupRef: meta.setup.ref,
+                groupKey,
+                priority: meta.setup.priority,
+                requiresCompletePair: meta.requiresCompletePair,
+                legs,
+              }
+            })
+            const bounded = boundAdmittedSetupGroups(proposalGroups, incumbentXenonServingPolicy)
+            const admittedSymbols = new Set<string>()
+            for (const group of bounded.admitted) {
+              for (const leg of group.legs) admittedSymbols.add(leg.symbol)
+            }
+            return new Map(
+              evaluatedXenonPlan.featureContexts
+                .filter((ctx) => admittedSymbols.has(ctx.order.symbol))
+                .map((ctx) => [ctx.order.symbol, ctx]),
+            )
+          })()
+    const xenonSelectionExclusions = evaluatedXenonPlan?.selectionExclusions
+    const activeFlags =
+      includePlanFeatureFlags &&
+      xenonJevFilter &&
+      xenonMode !== 'legacy' &&
+      isPaperXenonV60OrNewerProtocol(protocol) &&
+      hasEnabledBaynFeatureFlag(validatedOptions?.featureFlags)
+        ? validatedOptions.featureFlags
+        : undefined
+    const recordedFlags = activeFlags === undefined ? undefined : formatRecordedEntryFeatureFlags(activeFlags)
+    const setupPolicyBound = xenonJevFilter && usesSetupPolicyBinding(protocol)
+    const setupBindingContext: SetupBindingBuildContext | undefined =
+      setupPolicyBound && xenonV59Contexts !== undefined
+        ? {
+            protocolHash,
+            expiresAt,
+            companionSetHash: yield* hashXenonCompanionSet(
+              [...xenonV59Contexts.values()].map((entry) => ({
+                symbol: entry.order.symbol,
+                side: entry.order.side,
+                tag: entry.order.tag,
+                originatingMinute: entry.originatingMinute,
+              })),
+            ),
+            recordedFlagsHash: hashRecordedEntryFlags(recordedFlags),
+          }
+        : undefined
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = index.exclusionsBySymbol.get(symbol)
@@ -2288,7 +2518,14 @@ const batchFromObservation = (
       }
       const finalPrepared =
         xenonJevFilter && xenonV59Context !== undefined
-          ? yield* indexedXenonRequest(observation, xenonV59Context, index, openingHistory, v60SemanticsMode)
+          ? yield* indexedXenonRequest(
+              observation,
+              xenonV59Context,
+              index,
+              openingHistory,
+              v60SemanticsMode,
+              setupBindingContext,
+            )
           : prepared
       if (finalPrepared === undefined) {
         candidates.push({
@@ -2314,17 +2551,10 @@ const batchFromObservation = (
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
     const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } = resolvedLiveOptions ?? {}
-    const activeFlags =
-      includePlanFeatureFlags &&
-      xenonJevFilter &&
-      xenonMode !== 'legacy' &&
-      isV60PaperXenonProtocol(protocol) &&
-      hasEnabledBaynFeatureFlag(validatedOptions?.featureFlags)
-        ? validatedOptions.featureFlags
-        : undefined
     const prepared = yield* prepareJevBatchPlan(
       {
-        ...(activeFlags === undefined ? {} : { featureFlags: formatRecordedEntryFeatureFlags(activeFlags) }),
+        ...(recordedFlags === undefined ? {} : { featureFlags: recordedFlags }),
+        ...(setupPolicyBound ? { setupPolicyHash: incumbentJevServingPolicy.policyHash } : {}),
         ...(sessionClosedRoundTrips.length > 0 || sessionIncompleteSymbols.length > 0
           ? { sessionReentry: { sessionClosedRoundTrips, sessionIncompleteSymbols } }
           : {}),
@@ -2332,9 +2562,7 @@ const batchFromObservation = (
         cycleId: observation.cycleId,
         authorityGenerationHash: observation.authorityGenerationHash,
         observationHash: observation.contentHash,
-        protocolHash: yield* canonicalHashV1Result(protocol).pipe(
-          Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
-        ),
+        protocolHash,
         snapshotId: manifest.snapshotId,
         observedAt: manifest.observedAt,
         expiresAt,
@@ -2343,6 +2571,9 @@ const batchFromObservation = (
     )
     if (resolvedLiveOptions !== undefined) {
       preparedBatchXenonLiveOptions.set(prepared, resolvedLiveOptions)
+    }
+    if (xenonSelectionExclusions !== undefined && xenonSelectionExclusions.length > 0) {
+      preparedBatchSelectionExclusions.set(prepared, xenonSelectionExclusions)
     }
     return prepared
   })
@@ -2373,9 +2604,21 @@ export interface PreparedJevBatch {
 // on a retry. Keep their original binding private to the in-memory preparation.
 const preparedBatchInputs = createInternalSlot<string | null>('bayn.jev.preparedBatch')
 const preparedBatchXenonLiveOptions = new WeakMap<PreparedJevBatchPlan, XenonSignalOptions>()
+const preparedBatchSelectionExclusions = new WeakMap<PreparedJevBatchPlan, readonly ObservedP2SelectionExclusion[]>()
 
 export const xenonLiveSignalOptionsForPreparedBatch = (batch: PreparedJevBatch): XenonSignalOptions | undefined =>
   preparedBatchXenonLiveOptions.get(batch.preparedPlan)
+
+/**
+ * Returns in-memory first-decisive selection exclusions emitted during batch preparation
+ * without mutating `JevBatchPlan` bytes/hashes or issuing extra DB writes.
+ */
+export const selectionExclusionsForPreparedBatch = (
+  batch: PreparedJevBatch | PreparedJevBatchPlan,
+): readonly ObservedP2SelectionExclusion[] => {
+  const plan = 'preparedPlan' in batch ? batch.preparedPlan : batch
+  return preparedBatchSelectionExclusions.get(plan) ?? []
+}
 
 export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 
@@ -2400,7 +2643,7 @@ export const prepareJevTradingSignalBatch = (
       source,
     }
     const bindInputs =
-      isV60PaperXenonProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
+      isPaperXenonV60OrNewerProtocol(source.verified.protocol) && source.verified.portfolio.purpose === JevPurpose.Entry
     // Warm decisions resume from the admitted cut, not the account's entire fill ledger.
     const admittedInputs = bindInputs
       ? yield* signalInputsHash({
@@ -2462,7 +2705,7 @@ const reproduceXenonCompatibleBatch = (
     if (recordedFlags !== undefined) {
       const planFlags = recordedEntryFeatureFlagsToSnapshot(recordedFlags)
       if (
-        !isV60PaperXenonProtocol(observation.protocol) ||
+        !isPaperXenonV60OrNewerProtocol(observation.protocol) ||
         observation.portfolio.purpose !== JevPurpose.Entry ||
         !hasEnabledBaynFeatureFlag(planFlags)
       ) {
@@ -2483,7 +2726,7 @@ const reproduceXenonCompatibleBatch = (
       }
     }
     const v60SemanticsMode =
-      isV60PaperXenonProtocol(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
+      isPaperXenonV60OrNewerProtocol(observation.protocol) && observation.portfolio.purpose === JevPurpose.Entry
         ? yield* resolveV60BatchSemanticsMode(plan, allowRetainedV60Semantics)
         : 'active'
     const live = yield* batchFromObservation(

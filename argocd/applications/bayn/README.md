@@ -362,8 +362,9 @@ prior resource values through a reviewed commit and the same Kargo path. Infrast
 claims use 500Gi Ceph RBD volumes in the `ssd` pool. Each instance has a separate 32Gi WAL volume in
 the same pool. Required host anti-affinity, synchronous `ANY 1`, TLS, checksums and backups remain enabled.
 
-The [November 9 migration record](../../../docs/bayn/unified-nvme-migration.md) documents the bulk archive copy
-into this database. Live Kafka projection now runs in memory and application startup owns financial schema migrations.
+Live Kafka projection runs in memory. Application startup owns financial schema migrations.
+Use the [CNPG restore drill](../../../docs/bayn/cnpg-backup-restore.md#isolated-restore-drill) to check recovery.
+For planned cache maintenance, follow the [Valkey role transfer procedure](../bayn-valkey/README.md#transfer-the-primary-role).
 
 ### Dedicated experiment ledger writer
 
@@ -526,7 +527,8 @@ Changing the storage class on a cluster does not move existing claims. Each inst
 data and WAL devices. Monitor free space on both, including the WAL volume during archive outages.
 Keep `synchronous_commit=on` and verify a streaming quorum standby has replayed a captured primary LSN.
 
-Bayn uses bounded memory for small scratch directories and disposable SSD volumes for larger ones.
+Bayn uses size-limited memory for scratch space. Application pods create no temporary PVCs.
+Alloy writes its queue files under `/tmp/alloy`. Squid sends logs to stdout and stderr with disk caching disabled.
 The Bayn operator scratch policy handles the CNPG runtime and plugin directories and Valkey's helper files.
 The Barman and research buckets have separate RGW placement. Changing an RBD class leaves those buckets unchanged.
 

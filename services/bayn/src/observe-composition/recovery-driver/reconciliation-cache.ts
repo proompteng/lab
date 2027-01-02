@@ -29,6 +29,7 @@ import {
   reconstructBoundIntradaySnapshot,
   type CycleDecisionDocument,
 } from '../../shadow-decision-contract'
+import { verifiedExecutionMarketDataRowsSnapshot } from '../../shadow-decision-contract/market-data-binding'
 import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
 import { reconciliationObservationCut } from '../../reconciliation/broker-reconciler-program'
 import { currentUtcInstant, newYorkDateFromEpochMillis } from '../../time'
@@ -82,7 +83,7 @@ export const reconciliationReusableUntil = (
   return Math.min(...observations.map((at) => Date.parse(at ?? ''))) + maximumAgeMs
 }
 
-export const sourceWaitReconciliationVersion = (
+export const unchangedCutReconciliationVersion = (
   previous: ReconciliationPassResult,
   now: number,
   maximumAgeMs: number,
@@ -93,11 +94,8 @@ export const sourceWaitReconciliationVersion = (
     authority === null ||
     freshUntil === undefined ||
     now >= freshUntil ||
-    previous.brokerState.positions.length !== 0 ||
     previous.brokerState.unknownOrderCount !== 0 ||
-    previous.brokerState.orders.some((order) =>
-      [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
-    )
+    previous.brokerState.orders.some((order) => order.status === OrderStatus.PartiallyFilled)
   )
     return undefined
   const { reconciliationId, reconciledAt } = previous.report.reconciliation
@@ -107,6 +105,21 @@ export const sourceWaitReconciliationVersion = (
     authorityGenerationHash: authority.generationHash,
     authorityVersion: authority.version,
   }
+}
+
+export const sourceWaitReconciliationVersion = (
+  previous: ReconciliationPassResult,
+  now: number,
+  maximumAgeMs: number,
+): BrokerStateVersion | undefined => {
+  if (
+    previous.brokerState.positions.length !== 0 ||
+    previous.brokerState.orders.some((order) =>
+      [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
+    )
+  )
+    return undefined
+  return unchangedCutReconciliationVersion(previous, now, maximumAgeMs)
 }
 
 /** Owned by one serialized pass, discarded before its post-mutation continuation. */
@@ -138,6 +151,10 @@ export const reconciliationForPreparation = <R>(
     return {
       refresh: refreshAndRemember,
       read: Effect.gen(function* () {
+        const currentBefore = yield* Ref.get(state)
+        if (!currentBefore.matches('PreflightFresh') && !currentBefore.matches('ConfirmedFresh')) {
+          return yield* refreshAndRemember
+        }
         const now = yield* Clock.currentTimeMillis
         const authority = yield* readAuthority
         const current = yield* Ref.get(state)
@@ -159,20 +176,23 @@ export const reconciliationForPreparation = <R>(
       }),
       readForPricing: (minimumRemainingMs: number) =>
         Effect.gen(function* () {
-          // Verify authority before retiring the first-use preflight exemption; pricing always proves prospective coverage.
-          const authority = yield* readAuthority
-          const now = yield* Clock.currentTimeMillis
-          const current = yield* Ref.modify(state, (snapshot) => {
-            const next = snapshot.matches('PreflightFresh')
-              ? getNextSnapshot(reconciliationPreparationCacheMachine, snapshot, { type: 'USE_FOR_PRICING' })
-              : snapshot
-            return [next, next] as const
-          })
-          const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
-          const freshUntil =
-            cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
-          if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
-            return { reconciliation: cached, freshUntil }
+          const currentBefore = yield* Ref.get(state)
+          if (currentBefore.matches('PreflightFresh') || currentBefore.matches('ConfirmedFresh')) {
+            // Verify authority before retiring the first-use preflight exemption; pricing always proves prospective coverage.
+            const authority = yield* readAuthority
+            const now = yield* Clock.currentTimeMillis
+            const current = yield* Ref.modify(state, (snapshot) => {
+              const next = snapshot.matches('PreflightFresh')
+                ? getNextSnapshot(reconciliationPreparationCacheMachine, snapshot, { type: 'USE_FOR_PRICING' })
+                : snapshot
+              return [next, next] as const
+            })
+            const cached = current.matches('ConfirmedFresh') ? current.context.cached : undefined
+            const freshUntil =
+              cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
+            if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
+              return { reconciliation: cached, freshUntil }
+          }
           const reconciliation = yield* refreshAndRemember
           const refreshedAuthority = yield* readAuthority
           const refreshedAt = yield* Clock.currentTimeMillis
@@ -236,27 +256,30 @@ export const verifyDecisionBindingEvidence = (
       : undefined
   const retainedDecisionSnapshot =
     retainedObservation === undefined ? undefined : verifiedObservationSnapshot(retainedObservation)
+  const retainedPricingRows = document.executionMarketDataRows
+  const retainedPricingSnapshot =
+    retainedPricingRows === undefined ? undefined : verifiedExecutionMarketDataRowsSnapshot(retainedPricingRows)
   return Effect.forEach(inputs, ({ binding: source, rows }, index) => {
     const expectedSnapshotSchema =
       source.schemaVersion === 'bayn.execution-market-data-binding.v4'
         ? 'bayn.simulated-market-snapshot.v2'
         : 'bayn.streaming-market-snapshot.v1'
     const { schemaVersion: _bindingVersion, snapshotSchemaVersion, ...sourceMaterial } = source
-    const snapshot =
-      index === 0 &&
-      retainedObservation !== undefined &&
-      retainedDecisionSnapshot !== undefined &&
-      rows === retainedObservation.rows &&
-      snapshotSchemaVersion === expectedSnapshotSchema &&
-      retainedDecisionSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
-      retainedDecisionSnapshot.manifest.snapshotId === source.snapshotId &&
-      retainedDecisionSnapshot.manifest.contentHash === source.contentHash &&
-      retainedDecisionSnapshot.manifest.observedAt === source.observedAt &&
-      canonicalJsonEqualV1(
-        { ...sourceMaterial, schemaVersion: snapshotSchemaVersion },
-        retainedDecisionSnapshot.manifest,
-      )
+    const retainedSnapshot =
+      index === 0 && retainedObservation !== undefined && rows === retainedObservation.rows
         ? retainedDecisionSnapshot
+        : index === 1 && retainedPricingRows !== undefined && rows === retainedPricingRows
+          ? retainedPricingSnapshot
+          : undefined
+    const snapshot =
+      retainedSnapshot !== undefined &&
+      snapshotSchemaVersion === expectedSnapshotSchema &&
+      retainedSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
+      retainedSnapshot.manifest.snapshotId === source.snapshotId &&
+      retainedSnapshot.manifest.contentHash === source.contentHash &&
+      retainedSnapshot.manifest.observedAt === source.observedAt &&
+      canonicalJsonEqualV1({ ...sourceMaterial, schemaVersion: snapshotSchemaVersion }, retainedSnapshot.manifest)
+        ? retainedSnapshot
         : rows === undefined
           ? undefined
           : reconstructBoundIntradaySnapshot(source, rows)
@@ -421,7 +444,7 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
     if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
       const freshnessLimit = Math.min(maximumAgeMs, input.reconciliationIntervalMs)
       const now = yield* Clock.currentTimeMillis
-      const version = sourceWaitReconciliationVersion(previous, now, freshnessLimit)
+      const version = unchangedCutReconciliationVersion(previous, now, freshnessLimit)
       if (version !== undefined) {
         const current = yield* projection.isReconciliationCurrent(cut, version).pipe(
           Effect.mapError(reconciliationRunnerError),
@@ -433,7 +456,7 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
         )
         if (
           current &&
-          sourceWaitReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
+          unchangedCutReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
         )
           return previous
       }

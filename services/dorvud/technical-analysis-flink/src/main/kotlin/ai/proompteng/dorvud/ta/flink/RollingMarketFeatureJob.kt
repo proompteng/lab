@@ -1,6 +1,5 @@
 package ai.proompteng.dorvud.ta.flink
 
-import kotlinx.serialization.json.Json
 import org.apache.flink.api.common.eventtime.WatermarkStrategy
 import org.apache.flink.api.common.functions.OpenContext
 import org.apache.flink.api.common.state.ValueState
@@ -71,25 +70,32 @@ internal data class RollingMarketFeatureConfig(
   }
 }
 
-internal fun configureRollingMarketFeatures(
-  env: StreamExecutionEnvironment,
+internal fun rollingMarketFeatureSink(
   ta: FlinkTaConfig,
-  config: RollingMarketFeatureConfig,
-): StreamGraph? {
+  topic: String,
+): KafkaSink<RollingMarketFeature> {
   val sink =
     KafkaSink
       .builder<RollingMarketFeature>()
       .setBootstrapServers(ta.bootstrapServers)
       .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
-      .setRecordSerializer(RollingMarketFeatureSerializer(config.topic))
+      .setRecordSerializer(RollingMarketFeatureSerializer(topic))
   sink.setKafkaSecurity(ta)
+  return sink.build()
+}
+
+internal fun configureRollingMarketFeatures(
+  env: StreamExecutionEnvironment,
+  ta: FlinkTaConfig,
+  config: RollingMarketFeatureConfig,
+): StreamGraph? {
   val bars = marketFeatureBars(env, ta, config, technical = false)
   bars
     .keyBy(::rollingFeatureKey)
     .process(RollingMarketFeatureFunction(config.producerRevision))
     .name("rolling-market-features")
     .uid("rolling-market-features-v1")
-    .sinkTo(sink.build())
+    .sinkTo(rollingMarketFeatureSink(ta, config.topic))
     .name("market-features-kafka")
     .uid("market-features-kafka-v1")
   return config.technicalTopic?.let { topic ->
@@ -133,10 +139,16 @@ internal class RollingMarketFeatureFunction(
   private lateinit var emitted: Counter
   private lateinit var rejected: Counter
 
+  @Transient
+  private var inputMemo: MarketFeatureInputMemo? = null
+
+  internal fun inputMemoForTest(): MarketFeatureInputMemo? = inputMemo
+
   override fun open(openContext: OpenContext) {
     state = runtimeContext.getState(ValueStateDescriptor("rolling-market-feature-state-v1", RollingFeatureState::class.java))
     emitted = runtimeContext.metricGroup.counter("market_features_emitted_total")
     rejected = runtimeContext.metricGroup.counter("market_features_rejected_total")
+    inputMemo = MarketFeatureInputMemo(ROLLING_INPUT_MEMO_MAX_ENTRIES)
   }
 
   override fun processElement(
@@ -145,7 +157,13 @@ internal class RollingMarketFeatureFunction(
     out: Collector<RollingMarketFeature>,
   ) {
     val transition =
-      processRollingFeature(state.value() ?: RollingFeatureState(), value, ctx.timerService().currentProcessingTime(), producerRevision)
+      processRollingFeature(
+        state.value() ?: RollingFeatureState(),
+        value,
+        ctx.timerService().currentProcessingTime(),
+        producerRevision,
+        inputMemo,
+      )
     if (transition.rejection != null) {
       rejected.inc()
       LoggerFactory.getLogger("rolling-market-features").warn(
@@ -172,14 +190,13 @@ internal class RollingMarketFeatureSerializer(
     context: KafkaRecordSerializationSchema.KafkaSinkContext,
     timestamp: Long?,
   ): ProducerRecord<ByteArray, ByteArray> {
-    val key = with(element.material) { listOf(provider, feed, delayClass, universeId, universeSymbolHash, symbol).joinToString("|") }
-    val json = Json { encodeDefaults = true }
+    val key = with(element.material) { "$provider|$feed|$delayClass|$universeId|$universeSymbolHash|$symbol" }
     return ProducerRecord(
       topic,
       null,
       element.computedAtMs,
-      key.toByteArray(),
-      json.encodeToString(RollingMarketFeature.serializer(), element).toByteArray(),
+      key.toByteArray(Charsets.UTF_8),
+      marketFeatureJson.encodeToString(RollingMarketFeature.serializer(), element).toByteArray(Charsets.UTF_8),
     )
   }
 }

@@ -144,8 +144,11 @@ export const runEarlyRuntimeScenario = (ctx: RuntimeScenarioContext) =>
       expect(
         yield* sql`SELECT (SELECT count(*)::int FROM autonomous_cycle_shadow_decisions) AS decisions,
         (SELECT count(*)::int FROM intents) AS intents,
-        ((SELECT count(*)::int FROM streaming_snapshot_references)+(SELECT count(*)::int FROM simulated_snapshot_references)) AS references`,
-      ).toEqual([{ decisions: 0, intents: 0, references: 0 }])
+        ((SELECT count(*)::int FROM streaming_snapshot_references)+(SELECT count(*)::int FROM simulated_snapshot_references)) AS references,
+        (SELECT count(*)::int FROM intraday_candidate_observations o JOIN simulated_snapshot_references s
+          ON o.manifest_snapshot_id=s.snapshot_id AND o.payload #>> '{manifest,contentHash}'=s.content_hash
+          WHERE s.manifest=candidate_manifest(o.payload)) AS observed`,
+      ).toEqual([{ decisions: 0, intents: 0, references: 1, observed: 1 }])
       return { _tag: 'Coverage' as const }
     }
 

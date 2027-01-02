@@ -29,6 +29,7 @@ import org.apache.flink.api.common.state.ValueState
 import org.apache.flink.api.common.state.ValueStateDescriptor
 import org.apache.flink.api.common.typeinfo.TypeHint
 import org.apache.flink.api.common.typeinfo.TypeInformation
+import org.apache.flink.configuration.ExecutionOptions
 import org.apache.flink.connector.base.DeliveryGuarantee
 import org.apache.flink.connector.jdbc.JdbcConnectionOptions
 import org.apache.flink.connector.jdbc.JdbcExecutionOptions
@@ -50,6 +51,7 @@ import org.apache.flink.streaming.api.graph.StreamGraph
 import org.apache.flink.streaming.api.graph.StreamGraphHasherV2
 import org.apache.flink.util.Collector
 import org.apache.kafka.clients.consumer.OffsetResetStrategy
+import org.apache.kafka.clients.producer.ProducerConfig
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -98,7 +100,7 @@ internal fun configureTechnicalAnalysisJob(
       .assignTimestampsAndWatermarks(
         tradeWatermarkStrategy(
           maxOutOfOrderMs = config.maxOutOfOrderMs,
-          idleTimeoutMs = config.watermarkIdleTimeoutMs,
+          idleTimeoutMs = normalizeWatermarkIdleTimeoutMs(config.watermarkIdleTimeoutMs),
         ),
       )
 
@@ -454,11 +456,17 @@ private fun clickhouseAdminUrl(url: String): String {
   }
 }
 
-private fun configureEnvironment(
+internal fun configureEnvironment(
   env: StreamExecutionEnvironment,
   config: FlinkTaConfig,
 ) {
   env.setParallelism(config.parallelism)
+  val configuredBufferTimeout = config.bufferTimeoutMs
+  if (configuredBufferTimeout != null) {
+    env.setBufferTimeout(normalizeBufferTimeoutMs(configuredBufferTimeout))
+  } else if (env.configuration.getOptional(ExecutionOptions.BUFFER_TIMEOUT).isEmpty) {
+    env.setBufferTimeout(DEFAULT_TA_BUFFER_TIMEOUT_MS)
+  }
   env.enableCheckpointing(config.checkpointIntervalMs)
   val checkpointConfig = env.checkpointConfig
   checkpointConfig.checkpointTimeout = config.checkpointTimeoutMs
@@ -479,7 +487,7 @@ private fun applyS3SystemProperties(config: FlinkTaConfig) {
 private fun <T> watermarkStrategy(config: FlinkTaConfig): WatermarkStrategy<Envelope<T>> =
   WatermarkStrategy
     .forBoundedOutOfOrderness<Envelope<T>>(Duration.ofMillis(config.maxOutOfOrderMs))
-    .withIdleness(Duration.ofMillis(config.watermarkIdleTimeoutMs))
+    .withIdleness(Duration.ofMillis(normalizeWatermarkIdleTimeoutMs(config.watermarkIdleTimeoutMs)))
     .withTimestampAssigner(SerializableTimestampAssigner<Envelope<T>> { event, _ -> event.eventTs.toEpochMilli() })
 
 private fun <T> emptyWatermarks(): WatermarkStrategy<T> = WatermarkStrategy.noWatermarks()
@@ -545,7 +553,7 @@ internal fun <T> applyKafkaSecurity(
   }
 }
 
-private fun microBarSink(
+internal fun microBarSink(
   config: FlinkTaConfig,
   serde: AvroSerde,
 ): KafkaSink<Envelope<MicroBarPayload>> {
@@ -565,7 +573,7 @@ private fun microBarSink(
   return sinkBuilder.build()
 }
 
-private fun signalSink(
+internal fun signalSink(
   config: FlinkTaConfig,
   serde: AvroSerde,
 ): KafkaSink<Envelope<TaSignalsPayload>> {
@@ -585,7 +593,7 @@ private fun signalSink(
   return sinkBuilder.build()
 }
 
-private fun statusSink(
+internal fun statusSink(
   config: FlinkTaConfig,
   serde: AvroSerde,
 ): KafkaSink<Envelope<TaStatusPayload>> {
@@ -1005,6 +1013,7 @@ internal fun <T> KafkaSinkBuilder<T>.setKafkaSecurity(config: FlinkTaConfig): Ka
   }
   setProperty("enable.idempotence", "true")
   setProperty("acks", "all")
+  setProperty(ProducerConfig.LINGER_MS_CONFIG, "0")
   return this
 }
 

@@ -40,9 +40,10 @@ import {
   discardedRejectionsOverlap,
   observedBarsAt,
   observedQuoteAt,
-  type StreamingProjection,
+  type LiveReadableProjection,
   type ObservedMarketValue,
 } from './projection'
+import type { HistorySequence } from './ring-buffer'
 import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
 import { taSignalsSnapshotEvidence } from './ta-signals-projection'
@@ -66,7 +67,7 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
 
 const tickUnavailable = (
   evictedThroughMs: number | undefined,
-  history: readonly ObservedMarketValue<unknown>[] | undefined,
+  history: HistorySequence<ObservedMarketValue<unknown>> | undefined,
   observedAtMs: number,
 ): boolean =>
   evictedThroughMs !== undefined &&
@@ -75,7 +76,7 @@ const tickUnavailable = (
     (history !== undefined && !history.some((entry) => observedWithin(entry, observedAtMs))))
 
 const hasEvictedObservation = (
-  state: StreamingProjection,
+  state: LiveReadableProjection,
   request: IntradaySnapshotQuery,
   symbols: readonly string[],
   observedAtMs: number,
@@ -110,7 +111,7 @@ const hasEvictedObservation = (
 }
 
 /** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */
-export const hasObservedEntryFeature = (state: StreamingProjection, query: IntradaySnapshotQuery): boolean => {
+export const hasObservedEntryFeature = (state: LiveReadableProjection, query: IntradaySnapshotQuery): boolean => {
   const verified = verifyIntradaySnapshotQuery(query)
   if (Result.isFailure(verified)) return false
   const request = verified.success
@@ -252,7 +253,7 @@ export const hasObservedEntryFeature = (state: StreamingProjection, query: Intra
 }
 
 const rejectedStreamingInput = (
-  state: StreamingProjection,
+  state: LiveReadableProjection,
   request: IntradaySnapshotQuery,
   rangeStartMs: number,
   observedAtMs: number,
@@ -293,7 +294,7 @@ const loadSnapshotQuoteState: ObservedPricingQuoteState = { _tag: 'LoadSnapshot'
  * so the strict snapshot stage still records and alerts on the outage.
  */
 export const inspectObservedPricingQuote = (
-  state: StreamingProjection,
+  state: LiveReadableProjection,
   query: IntradaySnapshotQuery,
   sustainedStaleAfterMs: number,
 ): ObservedPricingQuoteState => {
@@ -359,7 +360,7 @@ export const inspectObservedPricingQuote = (
 }
 
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
-export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
+export const selectStreamingInputs = (state: LiveReadableProjection, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
     const request = yield* verifyIntradaySnapshotQuery(query)
     const observedAtMs = Date.parse(request.observedAt)
@@ -672,7 +673,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     }
   })
 
-export const diagnoseStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
+export const diagnoseStreamingInputs = (state: LiveReadableProjection, query: IntradaySnapshotQuery) =>
   Result.map(selectStreamingInputs(state, query), (selected) => {
     const observedAtMs = Date.parse(query.observedAt)
     const candidates = (query.candidateSymbols ?? []).map((symbol) => {

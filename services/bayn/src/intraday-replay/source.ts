@@ -25,6 +25,7 @@ import {
   matchesLegacyQuoteLotSizes,
 } from '../market-data/alpaca-history/model'
 import { MarketSourcesSchema, type MarketSource } from '../market-data/streaming/raw-events'
+import { createMultiFrameZstdDecompress } from '../market-data/streaming/zstd-stream'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
 import {
@@ -34,6 +35,7 @@ import {
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
+  isOriginalMarketArrival,
   type HistoricalMarketArrival,
   type HistoricalMarketCursor,
 } from '../market-data/streaming/historical'
@@ -66,7 +68,7 @@ const UnobservedArchivePartitionSchema = Schema.Struct({
 })
 export const BacktestSourceManifestSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest-source.v2'),
-  encoding: Schema.Literal('ndjson-gzip'),
+  encoding: Schema.Literals(['ndjson-gzip', 'ndjson-zstd']),
   transport: Schema.Literals(['captured-kafka', 'alpaca-rest', 'archive-reconstruction', 'original-capture']),
   dataSha256: Sha256Schema,
   recordCount: PositiveIntegerSchema,
@@ -400,7 +402,7 @@ export const validateBacktestSourceManifest = (input: unknown) =>
 
 const decodeArrival = Schema.decodeUnknownEffect(HistoricalMarketArrivalSchema, strictParseOptions)
 
-const verifyBacktestSource = (path: string, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
+const verifySourceFile = (snapshot: FileSystem.File, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
   Effect.gen(function* () {
     const manifest = yield* Effect.fromResult(validateBacktestSourceManifest(input))
     yield* Effect.fromResult(validateBacktestSourceCuts(manifest, capture))
@@ -417,13 +419,6 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
         { ...position, start: BigInt(position.startOffset), end: BigInt(position.endOffsetExclusive) },
       ]),
     )
-    const fs = yield* FileSystem.FileSystem
-    // Keep a private, unlinked snapshot open through preflight and execution. Replacing or
-    // changing the caller's path cannot substitute bytes after validation.
-    const snapshotPath = yield* fs.makeTempFileScoped({ prefix: 'bayn-replay-source-' })
-    const snapshot = yield* fs.open(snapshotPath, { flag: 'r+' })
-    yield* fs.remove(snapshotPath)
-    yield* Stream.runForEach(fs.stream(path), (chunk) => snapshot.writeAll(chunk))
     yield* snapshot.seek(0n, 'start')
     const source = {
       runId,
@@ -464,7 +459,7 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
           }),
         ),
         NodeStream.pipeThroughDuplex({
-          evaluate: () => createGunzip(),
+          evaluate: () => (manifest.encoding === 'ndjson-zstd' ? createMultiFrameZstdDecompress() : createGunzip()),
           onError: (cause) => fail('Invalid compressed backtest source', cause),
         }),
         Stream.decodeText({ encoding: 'utf-8' }),
@@ -479,10 +474,10 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
                 catch: (cause) => fail('Invalid arrival JSON', cause),
               })
               const event = yield* decodeArrival(json)
-              if ('receipt' in event && (!original || event.schemaVersion !== 'bayn.original-market-arrival.v2'))
+              if ('receipt' in event && (!original || !isOriginalMarketArrival(event)))
                 return yield* fail('Original receipt export requires a separately qualified capture manifest')
               if (original) {
-                if (!('schemaVersion' in event) || event.schemaVersion !== 'bayn.original-market-arrival.v2')
+                if (!isOriginalMarketArrival(event))
                   return yield* fail('Original capture cannot contain legacy arrival records')
                 if (event.receipt.tombstone || event.receipt.reason === 'assignment-invalidated')
                   return yield* fail('Original replay source includes termination of its native consumer epoch')
@@ -555,6 +550,29 @@ const verifyBacktestSource = (path: string, input: unknown, runId: string, captu
       inUse = false
     }
     return { manifest, source, bounds, snapshot, newCursor, read, reserve, release }
+  })
+
+export const verifyExportedSource = (
+  path: string,
+  input: BacktestSourceManifest,
+  runId: string,
+  capture: BacktestSourceReceipt,
+) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const file = yield* fs.open(path, { flag: 'r' })
+    yield* verifySourceFile(file, input, runId, capture)
+  }).pipe(Effect.mapError((cause) => fail('Cannot verify exported replay source', cause)))
+
+const verifyBacktestSource = (path: string, input: unknown, runId: string, capture: BacktestSourceReceipt) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    // Replay needs an unlinked snapshot so the caller cannot replace the bytes between verification and execution.
+    const snapshotPath = yield* fs.makeTempFileScoped({ prefix: 'bayn-replay-source-' })
+    const snapshot = yield* fs.open(snapshotPath, { flag: 'r+' })
+    yield* fs.remove(snapshotPath)
+    yield* Stream.runForEach(fs.stream(path), (chunk) => snapshot.writeAll(chunk))
+    return yield* verifySourceFile(snapshot, input, runId, capture)
   }).pipe(Effect.mapError((cause) => fail('Cannot verify retained replay source', cause)))
 
 const openReplay = (tape: Effect.Success<ReturnType<typeof verifyBacktestSource>>) =>

@@ -1,3 +1,4 @@
+import { types } from 'node:util'
 import { Result } from 'effect'
 
 import {
@@ -8,6 +9,7 @@ import {
   type Fill,
   type Order,
 } from '../execution/contracts'
+import { createBoundedLruMap } from '../lru'
 import {
   absent,
   compareValue,
@@ -201,9 +203,122 @@ const compareExpectedIntent = (
   return Result.succeed(undefined)
 }
 
+const MAX_COMPARISON_CACHE_ENTRIES = 32
+
+interface CachedIntentSnapshot {
+  readonly intentId: string
+  readonly clientOrderId: string
+  readonly symbol: string
+  readonly side: IntentExpectation['side']
+  readonly submittedOrderType: IntentExpectation['submittedOrderType']
+  readonly timeInForce: IntentExpectation['timeInForce']
+  readonly submittedQuantityAtoms: string | undefined
+  readonly submittedNotionalMicros: string | undefined
+  readonly submittedLimitPriceMicros: string | undefined
+  readonly submittedStopPriceMicros: string | undefined
+  readonly parentBrokerOrderId: string | undefined
+  readonly state: IntentState
+  readonly terminalOutcome: TerminalOutcome | undefined
+  readonly expectsBrokerOrder: boolean
+  readonly brokerOrderId: string | undefined
+  readonly unknownSince: string | undefined
+}
+
+interface CachedOrderCompareSnapshot {
+  readonly frozenRef: Order | undefined
+  readonly brokerOrderId: string
+  readonly clientOrderId: string
+  readonly symbol: string
+  readonly side: Order['side']
+  readonly orderType: Order['orderType']
+  readonly timeInForce: Order['timeInForce']
+  readonly quantityAtoms: string | undefined
+  readonly notionalMicros: string | undefined
+  readonly limitPriceMicros: string | undefined
+  readonly stopPriceMicros: string | undefined
+  readonly parentBrokerOrderId: string | undefined
+  readonly status: OrderStatus
+}
+
+interface CachedOrderComparison {
+  readonly frozenIntents: readonly IntentExpectation[] | undefined
+  readonly intents: readonly CachedIntentSnapshot[]
+  readonly orders: readonly CachedOrderCompareSnapshot[]
+  readonly discrepancies: readonly DiscrepancyInput[]
+}
+
+const orderComparisonCache = createBoundedLruMap<string, CachedOrderComparison>(MAX_COMPARISON_CACHE_ENTRIES)
+
+const isPlainArray = (value: readonly unknown[]): boolean => Array.isArray(value) && !types.isProxy(value)
+
+const isDeeplyFrozenFlatRecords = <A extends object>(items: readonly A[]): boolean => {
+  if (!Object.isFrozen(items) || !isPlainArray(items)) return false
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    if (item === undefined || !Object.isFrozen(item) || types.isProxy(item)) return false
+  }
+  return true
+}
+
+const intentMatchesSnapshot = (intent: IntentExpectation, cached: CachedIntentSnapshot): boolean =>
+  intent.intentId === cached.intentId &&
+  intent.clientOrderId === cached.clientOrderId &&
+  intent.symbol === cached.symbol &&
+  intent.side === cached.side &&
+  intent.submittedOrderType === cached.submittedOrderType &&
+  intent.timeInForce === cached.timeInForce &&
+  intent.submittedQuantityAtoms === cached.submittedQuantityAtoms &&
+  intent.submittedNotionalMicros === cached.submittedNotionalMicros &&
+  intent.submittedLimitPriceMicros === cached.submittedLimitPriceMicros &&
+  intent.submittedStopPriceMicros === cached.submittedStopPriceMicros &&
+  intent.parentBrokerOrderId === cached.parentBrokerOrderId &&
+  intent.state === cached.state &&
+  intent.terminalOutcome === cached.terminalOutcome &&
+  intent.expectsBrokerOrder === cached.expectsBrokerOrder &&
+  intent.brokerOrderId === cached.brokerOrderId &&
+  intent.unknownSince === cached.unknownSince
+
+const orderMatchesCompareSnapshot = (order: Order, cached: CachedOrderCompareSnapshot): boolean =>
+  (cached.frozenRef !== undefined && order === cached.frozenRef) ||
+  (order.brokerOrderId === cached.brokerOrderId &&
+    order.clientOrderId === cached.clientOrderId &&
+    order.symbol === cached.symbol &&
+    order.side === cached.side &&
+    order.orderType === cached.orderType &&
+    order.timeInForce === cached.timeInForce &&
+    order.quantityAtoms === cached.quantityAtoms &&
+    order.notionalMicros === cached.notionalMicros &&
+    order.limitPriceMicros === cached.limitPriceMicros &&
+    order.stopPriceMicros === cached.stopPriceMicros &&
+    order.parentBrokerOrderId === cached.parentBrokerOrderId &&
+    order.status === cached.status)
+
+const orderComparisonCacheMatches = (snapshot: ReconciliationSnapshot, cached: CachedOrderComparison): boolean => {
+  if (!isPlainArray(snapshot.intents) || !isPlainArray(snapshot.orders)) return false
+  if (snapshot.orders.length !== cached.orders.length) return false
+  if (cached.frozenIntents === undefined || snapshot.intents !== cached.frozenIntents) {
+    if (snapshot.intents.length !== cached.intents.length) return false
+    for (let index = 0; index < snapshot.intents.length; index += 1) {
+      if (!intentMatchesSnapshot(snapshot.intents[index]!, cached.intents[index]!)) return false
+    }
+  }
+  for (let index = 0; index < snapshot.orders.length; index += 1) {
+    if (!orderMatchesCompareSnapshot(snapshot.orders[index]!, cached.orders[index]!)) return false
+  }
+  return true
+}
+
+const freezeDiscrepancies = (discrepancies: readonly DiscrepancyInput[]): readonly DiscrepancyInput[] =>
+  Object.freeze(discrepancies.map((item) => Object.freeze({ ...item })))
+
 export const compareOrders = (
   snapshot: ReconciliationSnapshot,
 ): ReconciliationDecision<readonly DiscrepancyInput[]> => {
+  const cached = orderComparisonCache.get(snapshot.accountId)
+  if (cached !== undefined && orderComparisonCacheMatches(snapshot, cached)) {
+    return Result.succeed(cached.discrepancies)
+  }
+
   const intents = indexUniqueMap(snapshot.intents, (intent) => intent.clientOrderId, 'intent-client-order')
   if (Result.isFailure(intents)) return Result.fail(intents.failure)
   const ordersByClient = indexUniqueMap(snapshot.orders, (order) => order.clientOrderId, 'broker-client-order')
@@ -223,7 +338,47 @@ export const compareOrders = (
     const compared = compareExpectedIntent(snapshot, ordersByClient.success, intent, discrepancies)
     if (Result.isFailure(compared)) return Result.fail(compared.failure)
   }
-  return Result.succeed(discrepancies)
+  const frozenDiscrepancies = freezeDiscrepancies(discrepancies)
+  if (isPlainArray(snapshot.intents) && isPlainArray(snapshot.orders)) {
+    orderComparisonCache.set(snapshot.accountId, {
+      frozenIntents: isDeeplyFrozenFlatRecords(snapshot.intents) ? snapshot.intents : undefined,
+      intents: snapshot.intents.map((intent) => ({
+        intentId: intent.intentId,
+        clientOrderId: intent.clientOrderId,
+        symbol: intent.symbol,
+        side: intent.side,
+        submittedOrderType: intent.submittedOrderType,
+        timeInForce: intent.timeInForce,
+        submittedQuantityAtoms: intent.submittedQuantityAtoms,
+        submittedNotionalMicros: intent.submittedNotionalMicros,
+        submittedLimitPriceMicros: intent.submittedLimitPriceMicros,
+        submittedStopPriceMicros: intent.submittedStopPriceMicros,
+        parentBrokerOrderId: intent.parentBrokerOrderId,
+        state: intent.state,
+        terminalOutcome: intent.terminalOutcome,
+        expectsBrokerOrder: intent.expectsBrokerOrder,
+        brokerOrderId: intent.brokerOrderId,
+        unknownSince: intent.unknownSince,
+      })),
+      orders: snapshot.orders.map((order) => ({
+        frozenRef: Object.isFrozen(order) && !types.isProxy(order) ? order : undefined,
+        brokerOrderId: order.brokerOrderId,
+        clientOrderId: order.clientOrderId,
+        symbol: order.symbol,
+        side: order.side,
+        orderType: order.orderType,
+        timeInForce: order.timeInForce,
+        quantityAtoms: order.quantityAtoms,
+        notionalMicros: order.notionalMicros,
+        limitPriceMicros: order.limitPriceMicros,
+        stopPriceMicros: order.stopPriceMicros,
+        parentBrokerOrderId: order.parentBrokerOrderId,
+        status: order.status,
+      })),
+      discrepancies: frozenDiscrepancies,
+    })
+  }
+  return Result.succeed(frozenDiscrepancies)
 }
 
 const fillQuantities = (fills: readonly Fill[]): ReconciliationDecision<ReadonlyMap<string, bigint>> => {
@@ -287,7 +442,79 @@ const compareOrderFillQuantity = (
   )
 }
 
+interface CachedFillSnapshot {
+  readonly frozenRef: Fill | undefined
+  readonly fillId: string
+  readonly brokerOrderId: string
+  readonly quantityAtoms: string
+}
+
+interface CachedDurableFillSnapshot {
+  readonly fillId: string
+  readonly brokerOrderId: string
+  readonly accounted: boolean
+}
+
+interface CachedOrderFillQtySnapshot {
+  readonly frozenRef: Order | undefined
+  readonly brokerOrderId: string
+  readonly filledQuantityAtoms: string
+}
+
+interface CachedFillComparison {
+  readonly fills: readonly CachedFillSnapshot[]
+  readonly frozenDurableFills: readonly DurableFill[] | undefined
+  readonly durableFills: readonly CachedDurableFillSnapshot[]
+  readonly orders: readonly CachedOrderFillQtySnapshot[]
+  readonly discrepancies: readonly DiscrepancyInput[]
+}
+
+const fillComparisonCache = createBoundedLruMap<string, CachedFillComparison>(MAX_COMPARISON_CACHE_ENTRIES)
+
+const fillComparisonCacheMatches = (snapshot: ReconciliationSnapshot, cached: CachedFillComparison): boolean => {
+  if (!isPlainArray(snapshot.fills) || !isPlainArray(snapshot.durableFills) || !isPlainArray(snapshot.orders))
+    return false
+  if (snapshot.fills.length !== cached.fills.length || snapshot.orders.length !== cached.orders.length) return false
+  if (cached.frozenDurableFills === undefined || snapshot.durableFills !== cached.frozenDurableFills) {
+    if (snapshot.durableFills.length !== cached.durableFills.length) return false
+    for (let index = 0; index < snapshot.durableFills.length; index += 1) {
+      const current = snapshot.durableFills[index]!
+      const prior = cached.durableFills[index]!
+      if (
+        current.fillId !== prior.fillId ||
+        current.brokerOrderId !== prior.brokerOrderId ||
+        current.accounted !== prior.accounted
+      )
+        return false
+    }
+  }
+  for (let index = 0; index < snapshot.fills.length; index += 1) {
+    const current = snapshot.fills[index]!
+    const prior = cached.fills[index]!
+    if (prior.frozenRef !== undefined && current === prior.frozenRef) continue
+    if (
+      current.fillId !== prior.fillId ||
+      current.brokerOrderId !== prior.brokerOrderId ||
+      current.quantityAtoms !== prior.quantityAtoms
+    )
+      return false
+  }
+  for (let index = 0; index < snapshot.orders.length; index += 1) {
+    const current = snapshot.orders[index]!
+    const prior = cached.orders[index]!
+    if (prior.frozenRef !== undefined && current === prior.frozenRef) continue
+    if (current.brokerOrderId !== prior.brokerOrderId || current.filledQuantityAtoms !== prior.filledQuantityAtoms)
+      return false
+  }
+  return true
+}
+
 export const compareFills = (snapshot: ReconciliationSnapshot): ReconciliationDecision<readonly DiscrepancyInput[]> => {
+  const cached = fillComparisonCache.get(snapshot.accountId)
+  if (cached !== undefined && fillComparisonCacheMatches(snapshot, cached)) {
+    return Result.succeed(cached.discrepancies)
+  }
+
   const observed = indexUniqueMap(snapshot.fills, (fill) => fill.fillId, 'broker-fill')
   if (Result.isFailure(observed)) return Result.fail(observed.failure)
   const durable = indexUniqueMap(snapshot.durableFills, (fill) => fill.fillId, 'durable-fill')
@@ -312,5 +539,28 @@ export const compareFills = (snapshot: ReconciliationSnapshot): ReconciliationDe
     const compared = compareOrderFillQuantity(snapshot, filledByOrder.success, order, discrepancies)
     if (Result.isFailure(compared)) return Result.fail(compared.failure)
   }
-  return Result.succeed(discrepancies)
+  const frozenDiscrepancies = freezeDiscrepancies(discrepancies)
+  if (isPlainArray(snapshot.fills) && isPlainArray(snapshot.durableFills) && isPlainArray(snapshot.orders)) {
+    fillComparisonCache.set(snapshot.accountId, {
+      fills: snapshot.fills.map((fill) => ({
+        frozenRef: Object.isFrozen(fill) && !types.isProxy(fill) ? fill : undefined,
+        fillId: fill.fillId,
+        brokerOrderId: fill.brokerOrderId,
+        quantityAtoms: fill.quantityAtoms,
+      })),
+      frozenDurableFills: isDeeplyFrozenFlatRecords(snapshot.durableFills) ? snapshot.durableFills : undefined,
+      durableFills: snapshot.durableFills.map((fill) => ({
+        fillId: fill.fillId,
+        brokerOrderId: fill.brokerOrderId,
+        accounted: fill.accounted,
+      })),
+      orders: snapshot.orders.map((order) => ({
+        frozenRef: Object.isFrozen(order) && !types.isProxy(order) ? order : undefined,
+        brokerOrderId: order.brokerOrderId,
+        filledQuantityAtoms: order.filledQuantityAtoms,
+      })),
+      discrepancies: frozenDiscrepancies,
+    })
+  }
+  return Result.succeed(frozenDiscrepancies)
 }

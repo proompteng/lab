@@ -68,6 +68,7 @@ export interface NativeArrivalJournalBounds {
   readonly finalizerTimeoutMs?: number | undefined
   readonly bootstrapProgressTimeoutMs?: number | undefined
   readonly coalesceLingerMs?: number | undefined
+  readonly flushIntervalMs?: number | undefined
 }
 
 export type NativeArrivalCaptureFactory = (
@@ -87,6 +88,7 @@ const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const maxUncompressedStagedBytes = 16 * 1024 * 1024
 const asyncCompressionConcurrency = 4
 const defaultCoalesceLingerMs = 0
+const defaultFlushIntervalMs = 1_000
 const coalesceBatchChunkThreshold = 32
 const defaultDrainMaxChunks = 256
 const defaultDrainMaxBytes = 8 * 1024 * 1024
@@ -147,6 +149,7 @@ export const makeNativeArrivalJournal = (
     const finalizerTimeoutMs = Math.max(1, Math.floor(bounds.finalizerTimeoutMs ?? 5_000))
     const bootstrapProgressTimeoutMs = Math.max(1, Math.floor(bounds.bootstrapProgressTimeoutMs ?? 15_000))
     const coalesceLingerMs = Math.max(0, Math.floor(bounds.coalesceLingerMs ?? defaultCoalesceLingerMs))
+    const flushIntervalMs = Math.max(1, Math.floor(bounds.flushIntervalMs ?? defaultFlushIntervalMs))
     const bootstrapHighWaterBytes = Math.max(1, Math.floor(bounds.queueBytes * 0.5))
     const bootstrapStagingHighWaterBytes = Math.max(1, Math.floor(maxStagedBytes * 0.5))
     const wake = yield* Queue.dropping<void>(1)
@@ -490,7 +493,7 @@ export const makeNativeArrivalJournal = (
         )
       : []
     const ticker = yield* Effect.forever(
-      Effect.sleep('1 second').pipe(
+      Effect.sleep(Duration.millis(flushIntervalMs)).pipe(
         Effect.andThen(buffer.withPermit(failIncomplete ? flushStaged(false) : flushBackpressure())),
       ),
     ).pipe(Effect.forkScoped)

@@ -26,6 +26,22 @@ import jevBatchPlansUnresolvedMetadata from '../../migrations/0283_jev_batch_pla
 import reconciliationAccountRevisions from '../../migrations/0284_reconciliation_account_revisions'
 import controllerStatusFastPath from '../../migrations/0285_controller_status_fast_path'
 import completeHistoryRevisions from '../../migrations/0286_complete_history_revisions'
+import baynCriticalPathPerformance from '../../migrations/0287_bayn_critical_path_performance'
+import brokerFeeViewsLeftJoin from '../../migrations/0288_broker_fee_views_left_join'
+import nativeArrivalChunkV2 from '../../migrations/0289_native_arrival_chunk_v2'
+import brokerOrderTails from '../../migrations/0290_broker_order_tails'
+import jevDirectMetadataColumns from '../../migrations/0291_jev_direct_metadata_columns'
+import controllerObservationsSlimmingAndPartitioning from '../../migrations/0292_controller_observations_slimming_and_partitioning'
+import coldArchiveReceipts from '../../migrations/0293_cold_archive_receipts'
+import brokerOrderVersions from '../../migrations/0294_broker_order_versions'
+import cycleEvidenceReferences from '../../migrations/0295_cycle_evidence_references'
+import compactControllerStatus from '../../migrations/0296_compact_controller_status'
+import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
+import jevExitAdviceRecovery from '../../migrations/0298_jev_exit_advice_recovery'
+import v60ProtocolObserveSettlement from '../../migrations/0299_v60_protocol_observe_settlement'
+import jevSetupPolicyCutover from '../../migrations/0300_jev_setup_policy_cutover'
+import closeRecoveryCompletionEvidence from '../../migrations/0301_close_recovery_completion_evidence'
+import toastPreguardAndTriggerOrder from '../../migrations/0302_toast_preguard_and_trigger_order'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -320,6 +336,22 @@ export const migrationLoader = PgMigrator.fromRecord({
   '284_reconciliation_account_revisions': reconciliationAccountRevisions,
   '285_controller_status_fast_path': controllerStatusFastPath,
   '286_complete_history_revisions': completeHistoryRevisions,
+  '287_bayn_critical_path_performance': baynCriticalPathPerformance,
+  '288_broker_fee_views_left_join': brokerFeeViewsLeftJoin,
+  '289_native_arrival_chunk_v2': nativeArrivalChunkV2,
+  '290_broker_order_tails': brokerOrderTails,
+  '291_jev_direct_metadata_columns': jevDirectMetadataColumns,
+  '292_controller_observations_slimming_and_partitioning': controllerObservationsSlimmingAndPartitioning,
+  '293_cold_archive_receipts': coldArchiveReceipts,
+  '294_broker_order_versions': brokerOrderVersions,
+  '295_cycle_evidence_references': cycleEvidenceReferences,
+  '296_compact_controller_status': compactControllerStatus,
+  '297_jev_exit_advice_v2': jevExitAdviceV2,
+  '298_jev_exit_advice_recovery': jevExitAdviceRecovery,
+  '299_v60_protocol_observe_settlement': v60ProtocolObserveSettlement,
+  '300_jev_setup_policy_cutover': jevSetupPolicyCutover,
+  '301_close_recovery_completion_evidence': closeRecoveryCompletionEvidence,
+  '302_toast_preguard_and_trigger_order': toastPreguardAndTriggerOrder,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

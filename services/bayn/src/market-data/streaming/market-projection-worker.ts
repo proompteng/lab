@@ -28,19 +28,15 @@ import {
   KafkaMarketFailure,
   makeKafkaMarketProjection,
   type KafkaProjectionTransportFactory,
-  type NativeArrivalCaptureDeadline,
   type NativeArrivalCaptureWindowSchedule,
 } from './kafka'
-import { IntradaySnapshotFailure, IntradaySnapshotPurpose, type ObservedPricingQuoteState } from '../intraday/model'
-import { compactStreamingProjection } from './query-cut'
-import { inspectStreamingPricingQuote } from './snapshot'
-import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
+import { IntradaySnapshotFailure } from '../intraday/model'
 import { NativeArrivalCaptureError, nativeArrivalCaptureId, type NativeArrivalEpoch } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCaptureFactory } from './native-arrival-journal'
 import {
   activeNativeArrivalCaptureWindow,
   hasRemainingNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
+  validateNativeArrivalCaptureWindows,
 } from './native-arrival-schedule'
 import { makeMarketHints } from './readiness'
 import type { ProjectionWorkerOptions, ProjectionWorkerRequest, ProjectionWorkerResponse } from './worker'
@@ -91,32 +87,19 @@ export const serveProjectionWorker = (
                   } satisfies ProjectionWorkerResponse
                 case 'pricing-quote': {
                   if (stopping) return yield* stoppedFailure()
-                  const cut = yield* projection.readForLiquidation.pipe(Effect.result)
                   return {
                     _tag: 'PricingQuote',
                     id: request.id,
-                    state: Result.isSuccess(cut)
-                      ? inspectStreamingPricingQuote(cut.success, request.query, request.sustainedStaleAfterMs)
-                      : ({ _tag: 'LoadSnapshot' } satisfies ObservedPricingQuoteState),
+                    state: yield* projection.inspectPricingQuote(request.query, request.sustainedStaleAfterMs),
                   } satisfies ProjectionWorkerResponse
                 }
                 case 'read': {
                   if (stopping) return yield* stoppedFailure()
-                  const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
-                    ? projection.readForLiquidation
-                    : projection.read
-                  const bounded = yield* Effect.fromResult(compactStreamingProjection(cut, request.query)).pipe(
-                    Effect.tapError((cause) =>
-                      Effect.logWarning('Streaming market snapshot rejected').pipe(
-                        Effect.annotateLogs(snapshotFailureMeasurement(cause, request.query, cut.projection)),
-                        Effect.annotateLogs({ inputCut: snapshotCutMeasurement(cut, request.query) }),
-                      ),
-                    ),
-                  )
+                  const value = yield* projection.readCompact(request.query)
                   return {
                     _tag: 'Read',
                     id: request.id,
-                    value: { ...cut, projection: bounded },
+                    value,
                     status: yield* projection.status,
                   } satisfies ProjectionWorkerResponse
                 }
@@ -256,7 +239,7 @@ export const projectionWorkerProgram = (
     ).pipe(Effect.forkIn(scope))
     const parent = yield* Effect.context<never>()
     let captureFactory: NativeArrivalCaptureFactory | undefined
-    let captureDeadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule | undefined
+    let captureSchedule: NativeArrivalCaptureWindowSchedule | undefined
     if (options.nativeArrivalCapture !== undefined) {
       const captureConfig = options.nativeArrivalCapture
       if (captureConfig.build.sourceRevision !== options.sourceRevision)
@@ -264,10 +247,7 @@ export const projectionWorkerProgram = (
           operation: 'bootstrap',
           message: 'Native arrival capture build differs from projection worker source revision',
         })
-      const resolvedSchedule = resolveNativeArrivalCaptureWindows({
-        until: captureConfig.until,
-        windows: captureConfig.windows,
-      })
+      const resolvedSchedule = validateNativeArrivalCaptureWindows(captureConfig.windows)
       if (Result.isFailure(resolvedSchedule))
         return yield* new KafkaMarketFailure({
           operation: 'bootstrap',
@@ -275,9 +255,9 @@ export const projectionWorkerProgram = (
         })
       const resolvedWindows = resolvedSchedule.success
       const observedAtMs = yield* Clock.currentTimeMillis
-      if (resolvedWindows !== undefined && !hasRemainingNativeArrivalCaptureWindows(resolvedWindows, observedAtMs)) {
+      if (!hasRemainingNativeArrivalCaptureWindows(resolvedWindows, observedAtMs)) {
         yield* Effect.logInfo('Native arrival capture deadline already reached; starting projection without capture', {
-          captureUntil: captureConfig.until ?? captureConfig.windows?.at(-1)?.until,
+          captureUntil: captureConfig.windows.at(-1)?.until,
           observedAtMs,
         })
       } else {
@@ -295,8 +275,7 @@ export const projectionWorkerProgram = (
             ).pipe(Layer.provide(NodeServices.layer)),
             targetScope,
           ).pipe(Effect.map((captureContext) => Context.get(captureContext, PgClient.PgClient)))
-        const activeAtBoot =
-          resolvedWindows === undefined || activeNativeArrivalCaptureWindow(resolvedWindows, observedAtMs) !== undefined
+        const activeAtBoot = activeNativeArrivalCaptureWindow(resolvedWindows, observedAtMs) !== undefined
         let initialPool: { readonly scope: Scope.Closeable; readonly sql: PgClient.PgClient } | undefined
         if (activeAtBoot) {
           const initialPoolScope = yield* Scope.fork(scope)
@@ -343,22 +322,18 @@ export const projectionWorkerProgram = (
               sources,
             }
             return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
-              chunkBytes: 256 * 1024,
+              chunkBytes: 512 * 1024,
               queueBytes: 256 * 1024 * 1024,
               overflow: 'fail-incomplete',
-              coalesceLingerMs: 50,
+              coalesceLingerMs: 200,
+              flushIntervalMs: 5_000,
               finalizerTimeoutMs: Math.min(30_000, Math.max(10_000, captureConfig.database.operationTimeoutMs)),
             })
           })
-        if (resolvedWindows !== undefined) {
-          captureDeadline = {
-            windows: resolvedWindows.map((window) => ({
-              ...(window.startMs === undefined ? {} : { startMs: window.startMs }),
-              untilMs: window.untilMs,
-            })),
-            onWindowClosed: releaseUnusedInitialPool,
-            onAllExpired: releaseUnusedInitialPool,
-          }
+        captureSchedule = {
+          windows: resolvedWindows,
+          onWindowClosed: releaseUnusedInitialPool,
+          onAllExpired: releaseUnusedInitialPool,
         }
       }
     }
@@ -369,7 +344,7 @@ export const projectionWorkerProgram = (
       undefined,
       captureFactory,
       hints,
-      captureDeadline,
+      captureSchedule,
     ).pipe(Effect.provideContext(Context.add(parent, Scope.Scope, scope)))
     const publish = hints.serve((event) =>
       Effect.gen(function* () {

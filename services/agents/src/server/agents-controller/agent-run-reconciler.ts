@@ -6,6 +6,7 @@ import {
 import { SWARM_LABEL } from '../../swarm/schema'
 import { asRecord, asString, readNested } from '../primitives'
 import {
+  DISPATCHED_BY,
   durableAttemptJobSuffix,
   durableJobReference,
   isRetryableRestateDispatchError,
@@ -37,6 +38,7 @@ import {
   resolveRunOutputArtifacts,
   verifyJobConfigMaps,
 } from './job-runtime'
+import { hasJobCondition, isJobTerminallyFailed } from './job-status'
 import type { AgentsPrimitivesStoreRef } from './mutable-state'
 import { resolveMemory } from './namespace-state'
 import { isAgentRunTemplate, reconcileAgentRunDeletion, reconcileAgentRunTemplate } from './agent-run-template'
@@ -231,6 +233,16 @@ type AgentRunReconcilerDependencies = {
 const MAX_SUBMIT_STATUS_CONFLICT_RETRIES = 5
 const MAX_TRANSIENT_SUBMIT_RETRIES = 5
 const MAX_TRANSIENT_SUBMIT_WINDOW_MS = 60_000
+// Give the signed Restate handler several normal reconciliation intervals before
+// surfacing an interrupted run. A timeout never authorizes a dispatch or a replay.
+const DURABLE_ORCHESTRATION_GRACE_MS = 5 * 60_000
+
+const parseTimestampMs = (value: unknown): number | null => {
+  const timestamp = asString(value)
+  if (!timestamp) return null
+  const parsed = Date.parse(timestamp)
+  return Number.isNaN(parsed) ? null : parsed
+}
 
 const TRANSIENT_SUBMIT_HTTP_STATUS_CODES = new Set([429, 500, 502, 503, 504])
 const PERMANENT_KUBE_STATUS_REASONS = new Set([
@@ -2418,8 +2430,52 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const expectedJobUid = asString(runtimeRef.uid)
       const job = expectedJobUid && readNested(existingJob, ['metadata', 'uid']) !== expectedJobUid ? null : existingJob
       const jobObservedAt = asString(runtimeRef.jobObservedAt)
+      const awaitDurableOrchestration = async (since: number, detail: string) => {
+        const remainingMs = since + DURABLE_ORCHESTRATION_GRACE_MS - (parseTimestampMs(nowIso()) ?? Date.now())
+        if (remainingMs > 0) return Date.now() + remainingMs
+        await commitDurableNeedsReconciliation(
+          'InterruptedTurnNeedsReconciliation',
+          `${detail}. Restate orchestration did not advance within five minutes. Check the pinned invocation before resuming.`,
+        )
+      }
+      const reconcileStandaloneDurableRecoveryPending = async (input: {
+        baseConditions: Condition[]
+        reason: string
+        message: string
+        startedAt: string | undefined
+        nextRuntimeRef: RuntimeRef
+        adoptedSpecHash: string | undefined
+      }): Promise<number | void> => {
+        const existingRecoveryPending = conditions.find(
+          (condition) => condition.type === 'RecoveryPending' && condition.status === 'True',
+        )
+        const since = parseTimestampMs(existingRecoveryPending?.lastTransitionTime)
+        if (!existingRecoveryPending || existingRecoveryPending.reason !== input.reason || since === null) {
+          const pendingConditions = upsertCondition(
+            input.baseConditions,
+            {
+              type: 'RecoveryPending',
+              status: 'True',
+              reason: input.reason,
+              message: `${input.message}; awaiting durable recovery orchestration`,
+            },
+            nowIso,
+          )
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: 'Running',
+            startedAt: input.startedAt,
+            runtimeRef: input.nextRuntimeRef,
+            conditions: pendingConditions,
+            vcs: asRecord(status.vcs) ?? undefined,
+            ...(input.adoptedSpecHash ? { specHash: input.adoptedSpecHash } : {}),
+          })
+          return Date.now() + DURABLE_ORCHESTRATION_GRACE_MS
+        }
+        return awaitDurableOrchestration(since, input.message)
+      }
       if (!job) {
-        if (jobObservedAt || phase !== 'Running') {
+        if (isDurableRestate || jobObservedAt || phase !== 'Running') {
           const message = `job ${jobName || 'unknown'} not found`
           const warningConditions = upsertCondition(conditions, {
             type: 'Warning',
@@ -2461,22 +2517,14 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             return
           }
           if (isDurableRestate) {
-            const pendingConditions = upsertCondition(warningConditions, {
-              type: 'RecoveryPending',
-              status: 'True',
+            return reconcileStandaloneDurableRecoveryPending({
+              baseConditions: warningConditions,
               reason: 'JobMissing',
-              message: `${message}; awaiting durable recovery orchestration`,
-            })
-            await setStatus(kube, agentRun, {
-              observedGeneration,
-              phase: 'Running',
+              message,
               startedAt: asString(status.startedAt) ?? undefined,
-              runtimeRef,
-              conditions: pendingConditions,
-              vcs: asRecord(status.vcs) ?? undefined,
-              ...(storedSpecHash ? { specHash: storedSpecHash } : {}),
+              nextRuntimeRef: runtimeRef,
+              adoptedSpecHash: storedSpecHash ?? undefined,
             })
-            return
           }
           logAgentsControllerWarn('reconcile_runtime_orphaned', {
             ...logContext,
@@ -2551,7 +2599,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             : {}),
         })
         await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
-      } else if (isJobFailed(job)) {
+      } else if (isJobFailed(job) || (await isJobTerminallyFailed(kube, jobNamespace, job))) {
         if (isDurableRestate) {
           const classification = await classifyDurableAttemptFailure(
             kube,
@@ -2561,25 +2609,17 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             parseRunnerTerminalStatus(status.runner),
           )
           if (classification.kind === 'infrastructure_loss') {
-            const pendingConditions = upsertCondition(conditions, {
-              type: 'RecoveryPending',
-              status: 'True',
+            return reconcileStandaloneDurableRecoveryPending({
+              baseConditions: conditions,
               reason: classification.reason,
-              message: `${classification.message}; awaiting durable recovery orchestration`,
-            })
-            await setStatus(kube, agentRun, {
-              observedGeneration,
-              phase: 'Running',
+              message: classification.message,
               startedAt: asString(status.startedAt) ?? asString(jobStatus.startTime) ?? undefined,
-              runtimeRef: {
+              nextRuntimeRef: {
                 ...runtimeRef,
                 jobObservedAt: jobObservedAt ?? nowIso(),
               },
-              conditions: pendingConditions,
-              vcs: asRecord(status.vcs) ?? undefined,
-              ...(adoptedSpecHash ? { specHash: adoptedSpecHash } : {}),
+              adoptedSpecHash,
             })
-            return
           }
           if (classification.kind === 'needs_reconciliation') {
             const runnerStatus = classification.runnerStatus
@@ -2683,6 +2723,18 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             : {}),
         })
         await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
+      } else if (isDurableRestate && Boolean(readNested(job, ['metadata', 'deletionTimestamp']))) {
+        return reconcileStandaloneDurableRecoveryPending({
+          baseConditions: conditions,
+          reason: 'JobDeleted',
+          message: `job ${jobName || 'unknown'} is being deleted while AgentRun is active`,
+          startedAt: asString(status.startedAt) ?? asString(jobStatus.startTime) ?? undefined,
+          nextRuntimeRef: {
+            ...runtimeRef,
+            jobObservedAt: jobObservedAt ?? nowIso(),
+          },
+          adoptedSpecHash,
+        })
       } else {
         if (phase !== 'Running' && acceptedCondition?.status !== 'True') {
           conditions = upsertCondition(conditions, { type: 'Accepted', status: 'True', reason: 'JobAdopted' })
@@ -2717,7 +2769,14 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           })
           return
         }
-        if (phase !== 'Running' || recoveredJob || !jobObservedAt || (!storedSpecHash && adoptedSpecHash)) {
+        const recovered =
+          isDurableRestate && conditions.some((item) => item.type === 'RecoveryPending' && item.status === 'True')
+        if (recovered) {
+          conditions = upsertCondition(conditions, { type: 'RecoveryPending', status: 'False', reason: 'JobObserved' })
+        }
+        const wroteStatus =
+          recovered || phase !== 'Running' || recoveredJob || !jobObservedAt || (!storedSpecHash && adoptedSpecHash)
+        if (wroteStatus) {
           await setStatus(kube, agentRun, {
             observedGeneration,
             phase: 'Running',
@@ -2732,6 +2791,22 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
             vcs: asRecord(status.vcs) ?? undefined,
             ...(adoptedSpecHash ? { specHash: adoptedSpecHash } : {}),
           })
+        }
+        if (hasJobCondition(job, 'FailureTarget')) {
+          return Date.now() + 2_000
+        }
+        if (
+          isDurableRestate &&
+          readNested(job, ['spec', 'suspend']) === true &&
+          !asString(readNested(job, ['metadata', 'annotations', DISPATCHED_BY]))
+        ) {
+          // A deliberately suspended, previously dispatched Job keeps its dispatch annotation.
+          if (wroteStatus) return Date.now() + DURABLE_ORCHESTRATION_GRACE_MS
+          const since =
+            parseTimestampMs(jobObservedAt) ??
+            parseTimestampMs(readNested(job, ['metadata', 'creationTimestamp'])) ??
+            Date.now()
+          return awaitDurableOrchestration(since, `Job ${jobName} is still waiting for signed dispatch`)
         }
       }
     }

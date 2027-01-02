@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { Effect, Exit, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
+import { Clock, Effect, Exit, Fiber, HashSet, Ref, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
@@ -816,18 +816,135 @@ const readFillPages = (
     }
   })
 
+export const IMMUTABLE_FEE_TAIL_SETTLE_AGE_MS = 48 * 60 * 60 * 1_000
+export const IMMUTABLE_FEE_TAIL_MAX_AGE_MS = 10 * 60 * 1_000
+
+export interface ImmutableFeeTail {
+  readonly accountId: string
+  readonly cutoffDate: string
+  readonly anchorActivityId: string
+  readonly stopPageIndex: number
+  readonly rows: readonly Observed<FeeActivity>[]
+  readonly rowIds: ReadonlySet<string>
+  readonly verifiedAtMs: number
+}
+
+export interface FeePageReadOptions {
+  readonly immutableTail?: ImmutableFeeTail
+  readonly onTailUsed?: () => void
+  readonly onFullAudit?: () => void
+}
+
+export const isImmutableFeeTailFresh = (tail: ImmutableFeeTail, nowMs: number): boolean =>
+  Number.isFinite(nowMs) && nowMs >= tail.verifiedAtMs && nowMs - tail.verifiedAtMs < IMMUTABLE_FEE_TAIL_MAX_AGE_MS
+
+const isSettledFeeActivity = (fee: FeeActivity, cutoffDate: string, cutoffMs: number): boolean =>
+  fee.date < cutoffDate && isTimestampStrictlyBefore(fee.sourceCreatedAt, cutoffMs)
+
+export const buildImmutableFeeTail = (input: {
+  readonly accountId: string
+  readonly fees: readonly Observed<FeeActivity>[]
+  readonly verifiedAtIso: string
+  readonly settleAgeMs?: number
+}): ImmutableFeeTail | undefined => {
+  const verifiedAtMs = Date.parse(input.verifiedAtIso)
+  const settleAgeMs = input.settleAgeMs ?? IMMUTABLE_FEE_TAIL_SETTLE_AGE_MS
+  if (!Number.isFinite(verifiedAtMs) || !Number.isFinite(settleAgeMs) || settleAgeMs < 0) return undefined
+  if (input.fees.length < fillsPageSize) return undefined
+
+  const cutoffMs = verifiedAtMs - settleAgeMs
+  const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10)
+  const seenIds = new Set<string>()
+  for (const row of input.fees) {
+    if (
+      row.value.accountId !== input.accountId ||
+      seenIds.has(row.value.activityId) ||
+      row.evidence.observedAt > input.verifiedAtIso
+    ) {
+      return undefined
+    }
+    seenIds.add(row.value.activityId)
+  }
+
+  let firstSettledSuffixIndex = input.fees.length
+  while (
+    firstSettledSuffixIndex > 0 &&
+    isSettledFeeActivity(input.fees[firstSettledSuffixIndex - 1]!.value, cutoffDate, cutoffMs)
+  ) {
+    firstSettledSuffixIndex -= 1
+  }
+  const lastPageIndex = Math.floor(input.fees.length / fillsPageSize)
+  const stopPageIndex = Math.floor(firstSettledSuffixIndex / fillsPageSize)
+  if (firstSettledSuffixIndex >= input.fees.length || stopPageIndex >= lastPageIndex) return undefined
+
+  const tailRows = input.fees.slice(firstSettledSuffixIndex)
+  const anchor = tailRows[0]
+  if (anchor === undefined) return undefined
+  const rowIds = new Set<string>()
+  for (const row of tailRows) rowIds.add(row.value.activityId)
+
+  return Object.freeze({
+    accountId: input.accountId,
+    cutoffDate,
+    anchorActivityId: anchor.value.activityId,
+    stopPageIndex,
+    rows: Object.freeze(tailRows),
+    rowIds,
+    verifiedAtMs,
+  })
+}
+
 export const makeFeePageReader = () => {
   const hints = Ref.makeUnsafe<readonly string[]>([])
-  return (read: BrokerReadShape) =>
+  return (read: BrokerReadShape, options?: FeePageReadOptions) =>
     Effect.gen(function* () {
       const currentHints = yield* Ref.get(hints)
+      const tail = options?.immutableTail
+      const readNowMs = tail === undefined ? Number.NaN : yield* Clock.currentTimeMillis
+      const tailActive = tail !== undefined && isImmutableFeeTailFresh(tail, readNowMs)
+      const activeHints = tailActive ? currentHints.slice(0, tail.stopPageIndex) : currentHints
       const rows: Observed<FeeActivity>[] = []
       const ids = new Set<string>()
       const cursors: string[] = []
+      let tailUsed = false
+
+      const trySpliceTail = (
+        page: ReadResult<{ readonly items: readonly FeeActivity[]; readonly nextPageToken?: string }>,
+      ): boolean => {
+        if (!tailActive || tail === undefined) return false
+        if (!isImmutableFeeTailFresh(tail, Date.parse(page.evidence.observedAt))) return false
+        const items = page.value.items
+        const start = items.findIndex((fee) => fee.activityId === tail.anchorActivityId)
+        if (start < 0) return false
+        // Every overlapping row on the live page must match the cached settled suffix verbatim.
+        for (let i = start; i < items.length; i += 1) {
+          const cached = tail.rows[i - start]
+          if (cached === undefined || !isDeepStrictEqual(items[i], cached.value)) return false
+        }
+        const conflicts = (fee: FeeActivity) => fee.accountId !== tail.accountId || tail.rowIds.has(fee.activityId)
+        for (const existing of rows) {
+          if (conflicts(existing.value)) return false
+        }
+        for (let i = 0; i < start; i += 1) {
+          if (conflicts(items[i]!)) return false
+        }
+        for (let i = 0; i < start; i += 1) {
+          const fee = items[i]!
+          ids.add(fee.activityId)
+          rows.push({ value: fee, evidence: page.evidence })
+        }
+        for (const tailRow of tail.rows) {
+          ids.add(tailRow.value.activityId)
+          rows.push(tailRow)
+        }
+        tailUsed = true
+        return true
+      }
+
       yield* readCursorPages(
         (cursor) =>
           read.feeActivities({
-            direction: SortDirection.Ascending,
+            direction: SortDirection.Descending,
             pageSize: fillsPageSize,
             ...(cursor === undefined ? {} : { pageToken: cursor }),
           }),
@@ -835,30 +952,47 @@ export const makeFeePageReader = () => {
           Effect.gen(function* () {
             if (page.value.items.length > fillsPageSize)
               return yield* paginationFailure('InvalidFeeHistory', 'fee history page exceeded its requested size')
+            const pageIds = new Set<string>()
             for (const fee of page.value.items) {
               if (fee.date > page.evidence.observedAt.slice(0, 10))
                 return yield* paginationFailure(
                   'InvalidFeeHistory',
                   'fee history contains a date after its UTC capture cut',
                 )
-              if (ids.has(fee.activityId))
+              if (ids.has(fee.activityId) || pageIds.has(fee.activityId))
                 return yield* paginationFailure('InvalidFeeHistory', 'fee history repeated an activity identity')
-              ids.add(fee.activityId)
-              rows.push({ value: fee, evidence: page.evidence })
+              pageIds.add(fee.activityId)
             }
             const next = page.value.nextPageToken
             if (next !== undefined) {
               if (next === cursor || next !== page.value.items.at(-1)?.activityId)
                 return yield* paginationFailure('InvalidFeeHistory', 'fee history cursor did not advance')
+              if (trySpliceTail(page)) return undefined
               cursors.push(next)
+            }
+            for (const fee of page.value.items) {
+              ids.add(fee.activityId)
+              rows.push({ value: fee, evidence: page.evidence })
             }
             return next
           }),
-        currentHints,
+        activeHints,
         feePageConcurrency,
         true,
       )
-      yield* Ref.set(hints, cursors)
+      if (tailUsed) {
+        // Recompute shifted page boundaries from the spliced history so the next full audit
+        // prefetches valid cursors in parallel without wasting speculative requests.
+        const nextHints: string[] = []
+        for (let index = fillsPageSize - 1; index < rows.length; index += fillsPageSize) {
+          nextHints.push(rows[index]!.value.activityId)
+        }
+        yield* Ref.set(hints, nextHints)
+        options?.onTailUsed?.()
+      } else {
+        yield* Ref.set(hints, cursors)
+        options?.onFullAudit?.()
+      }
       return rows
     })
 }

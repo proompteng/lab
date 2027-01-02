@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Schema } from 'effect'
+import { Context, Effect, Result, Schema } from 'effect'
 
+import type { PreparedAccounting } from '../../accounting/model'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../../config/model'
 import {
@@ -16,11 +17,20 @@ import {
   isEquityShortProtection,
   isStopProtection,
   type AccountingReceipt,
+  type Discrepancy,
   type Fill,
 } from '../../execution/contracts'
 import { MutationEventType } from '../../execution/mutations/model'
+import {
+  decideAccountingReceipt,
+  decideAccountingReceiptReplay,
+  planAccountingReceipt,
+  type ExecutionStoreDecisionFailure,
+} from '../../execution/store-decisions'
+import { decodeReceipt, decodeReceiptRows } from '../../execution/store-rows'
 import { projectSessionFills } from '../../jev/session-reentry-policy'
 import type { JournalService } from '../../ledger'
+import type { LedgerPlan } from '../../ledger-plan'
 import {
   AccountingReceiptRowSchema,
   AccountingTransactionRowSchema,
@@ -38,6 +48,7 @@ import {
   type IntentProjectionRow,
 } from '../../reconciliation/algebra'
 import {
+  MAX_ACCOUNT_CACHE_ENTRIES,
   MAX_ROW_CACHE_ENTRIES,
   createBoundedLruMap,
   fillsEqual,
@@ -56,6 +67,7 @@ import {
 } from '../../schemas'
 import type { IntentExpectation } from '../../reconciliation/broker-model'
 import { withObservedStage } from '../../telemetry'
+import { currentUtcInstant } from '../../time'
 import type { BrokerFeeAccounting } from '../broker-fees'
 import type { CashSettlementAccounting } from '../cash-settlements'
 import { cashAccrualReportingOffsetMicros } from '../fee-accruals'
@@ -356,6 +368,65 @@ export const readAccountingHistory = (
     }),
   )
 
+const observedFillMatchesCached = (observedFill: Fill, cachedFill: Fill): boolean => {
+  if (observedFill === cachedFill) return true
+  if (
+    observedFill.schemaVersion !== cachedFill.schemaVersion ||
+    observedFill.accountId !== cachedFill.accountId ||
+    observedFill.fillId !== cachedFill.fillId ||
+    observedFill.brokerOrderId !== cachedFill.brokerOrderId ||
+    observedFill.clientOrderId !== cachedFill.clientOrderId ||
+    observedFill.intentId !== cachedFill.intentId ||
+    observedFill.symbol !== cachedFill.symbol ||
+    observedFill.side !== cachedFill.side ||
+    observedFill.quantityAtoms !== cachedFill.quantityAtoms ||
+    observedFill.priceAtoms !== cachedFill.priceAtoms ||
+    observedFill.feeMicros !== cachedFill.feeMicros ||
+    observedFill.occurredAt !== cachedFill.occurredAt
+  ) {
+    return false
+  }
+  const cachedHasIntentId = Object.hasOwn(cachedFill, 'intentId')
+  if (Object.hasOwn(observedFill, 'intentId') !== cachedHasIntentId) return false
+  const expectedKeys = cachedHasIntentId ? 12 : 11
+  let keyCount = 0
+  for (const key in observedFill) {
+    if (Object.hasOwn(observedFill, key)) keyCount += 1
+  }
+  return keyCount === expectedKeys
+}
+
+const deepFreezePlain = <A>(value: A): A => {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index += 1) deepFreezePlain(value[index])
+    } else {
+      for (const entry of Object.values(value as Record<string, unknown>)) deepFreezePlain(entry)
+    }
+    Object.freeze(value)
+  }
+  return value
+}
+
+const emptyFrozenFees = Object.freeze([] as readonly import('../../broker/alpaca/model').FeeActivity[])
+const emptyFrozenAccruals = Object.freeze([] as readonly import('../../accounting/fee-accrual').FeeAccrual[])
+const emptyFrozenSettlements = Object.freeze(
+  [] as readonly import('../../accounting/cash-settlement').CashSettlementData[],
+)
+
+const sameReferenceElements = <A>(left: readonly A[], right: readonly A[]): boolean => {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false
+  }
+  return true
+}
+
+export interface PreparedAccountingPhase {
+  readonly expectedPlans: readonly LedgerPlan[]
+  readonly phaseWithoutLedger: Omit<AccountingReadPhase, 'ledgerExact' | 'previousDiscrepancies'>
+}
+
 export const makeAccountingPhaseReader = (
   sql: PgClient.PgClient,
   journal: JournalService,
@@ -368,6 +439,45 @@ export const makeAccountingPhaseReader = (
     string,
     { readonly row: IntentProjectionRow; readonly expectation: IntentExpectation }
   >(MAX_ROW_CACHE_ENTRIES)
+  const transactionsCache = createBoundedLruMap<
+    string,
+    {
+      readonly prepared: readonly import('../../accounting/model').PreparedAccounting[]
+      readonly transactions: readonly import('../../accounting/schema').AccountingTransaction[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const combinedIntentsCache = createBoundedLruMap<
+    string,
+    {
+      readonly projected: readonly IntentExpectation[]
+      readonly children: readonly IntentExpectation[]
+      readonly combined: readonly IntentExpectation[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenFeesCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../broker/alpaca/model').FeeActivity[]
+      readonly frozen: readonly import('../../broker/alpaca/model').FeeActivity[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenAccrualsCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+      readonly frozen: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
+  const frozenSettlementsCache = createBoundedLruMap<
+    string,
+    {
+      readonly key: string
+      readonly sourceRefs: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+      readonly frozen: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+    }
+  >(MAX_ACCOUNT_CACHE_ENTRIES)
 
   const projectIntentsMemoized = (rows: readonly IntentProjectionRow[]) =>
     Effect.gen(function* () {
@@ -405,12 +515,13 @@ export const makeAccountingPhaseReader = (
       return { intents: Object.freeze(intents), unknownMutationCount }
     })
 
-  return (
+  const readPhase = (
     snapshot: BrokerSnapshot,
     feeAccounting: BrokerFeeAccounting,
     cashSettlements: CashSettlementAccounting,
     fingerprints: ReconciliationTableFingerprints,
-  ): Effect.Effect<AccountingReadPhase, ReconciliationStoreError> =>
+    be30CommandsFp = '',
+  ): Effect.Effect<PreparedAccountingPhase, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
@@ -480,7 +591,7 @@ export const makeAccountingPhaseReader = (
           }
         }
 
-        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}`
+        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}|${be30CommandsFp}`
         let childExpectations: readonly IntentExpectation[]
         if (cache.children !== undefined && cache.children.key === childrenKey && !cache.children.hasNonUniform) {
           childExpectations = cache.children.expectations
@@ -589,18 +700,32 @@ export const makeAccountingPhaseReader = (
             cache.children = undefined
           }
         }
-        const intents: readonly IntentExpectation[] = [...projectedIntents, ...childExpectations]
+        let intents: readonly IntentExpectation[]
+        const cachedCombinedIntents = combinedIntentsCache.get(accountId)
+        if (
+          cachedCombinedIntents !== undefined &&
+          cachedCombinedIntents.projected === projectedIntents &&
+          cachedCombinedIntents.children === childExpectations
+        ) {
+          intents = cachedCombinedIntents.combined
+        } else {
+          intents = Object.freeze([...projectedIntents, ...childExpectations])
+          combinedIntentsCache.set(accountId, {
+            projected: projectedIntents,
+            children: childExpectations,
+            combined: intents,
+          })
+        }
 
         const historyKey = `${fingerprints.txFp}|${fingerprints.fillsFp}|${fingerprints.fillEventsFp}|${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}`
         const { prepared, reentryFills } = yield* Effect.gen(function* () {
-          const observed = new Map<string, Fill>()
-          for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
           const cachedHistory = cache.accountingHistory
           if (cachedHistory !== undefined && cachedHistory.key === historyKey) {
             let observedMatchesCached = true
-            for (const [fillId, observedFill] of observed) {
-              const cachedFill = cachedHistory.fillsByFillId.get(fillId)
-              if (cachedFill !== undefined && !fillsEqual(observedFill, cachedFill)) {
+            for (let index = 0; index < snapshot.fills.length; index += 1) {
+              const observedFill = snapshot.fills[index]!
+              const cachedFill = cachedHistory.fillsByFillId.get(observedFill.fillId)
+              if (cachedFill !== undefined && !observedFillMatchesCached(observedFill, cachedFill)) {
                 observedMatchesCached = false
                 break
               }
@@ -608,6 +733,8 @@ export const makeAccountingPhaseReader = (
             if (observedMatchesCached) return cachedHistory
           }
 
+          const observed = new Map<string, Fill>()
+          for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
           const baseRows =
             cachedHistory?.key === historyKey
               ? cachedHistory.baseRows
@@ -633,19 +760,28 @@ export const makeAccountingPhaseReader = (
               Object.freeze(row.fill)
               fillsByFillId.set(row.fill.fillId, row.fill)
             }
+            const frozenPrepared = Object.freeze([...verified])
+            transactionsCache.set(accountId, {
+              prepared: frozenPrepared,
+              transactions: Object.freeze(frozenPrepared.map(({ transaction }) => transaction)),
+            })
             cache.accountingHistory = {
               key: historyKey,
               baseRows,
               reentryFills,
               fillsByFillId,
-              prepared: Object.freeze([...verified]),
+              prepared: frozenPrepared,
             }
             return cache.accountingHistory
           }
           return { prepared: verified, reentryFills }
         }).pipe(withObservedStage('bayn.reconciliation.accounting-history'))
 
-        const transactions = prepared.map(({ transaction }) => transaction)
+        const cachedTransactions = transactionsCache.get(accountId)
+        const transactions =
+          cachedTransactions !== undefined && cachedTransactions.prepared === prepared
+            ? cachedTransactions.transactions
+            : Object.freeze(prepared.map(({ transaction }) => transaction))
 
         const receiptsKey = `${fingerprints.receiptsFp}|${fingerprints.txFp}`
         const receipts = yield* Effect.gen(function* () {
@@ -717,53 +853,292 @@ export const makeAccountingPhaseReader = (
           )
         }).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
 
-        const verifyLedger = journal
-          .verifyAccount(accountId, [
-            ...plans,
-            ...cashSettlements.plans,
-            ...feeAccounting.plans,
-            ...accruals.map((accrual) => accrual.plan),
-          ])
-          .pipe(
-            withObservedStage('bayn.reconciliation.accounting-ledger-verify', { dependency: 'tigerbeetle' }),
-            Effect.mapError((cause) =>
-              storeError('reconcile', 'ledger', 'TigerBeetle account verification failed during reconciliation', cause),
-            ),
-          )
+        const expectedPlans: readonly LedgerPlan[] = [
+          ...plans,
+          ...cashSettlements.plans,
+          ...feeAccounting.plans,
+          ...accruals.map((accrual) => accrual.plan),
+        ]
+        let frozenFees: readonly import('../../broker/alpaca/model').FeeActivity[]
+        if (feeAccounting.fees.length === 0) {
+          frozenFees = emptyFrozenFees
+        } else {
+          const cachedFees = frozenFeesCache.get(accountId)
+          if (
+            cachedFees !== undefined &&
+            cachedFees.key === fingerprints.feesFp &&
+            sameReferenceElements(feeAccounting.fees, cachedFees.sourceRefs)
+          ) {
+            frozenFees = cachedFees.frozen
+          } else {
+            frozenFees = deepFreezePlain(structuredClone(feeAccounting.fees))
+            frozenFeesCache.set(accountId, {
+              key: fingerprints.feesFp,
+              sourceRefs: [...feeAccounting.fees],
+              frozen: frozenFees,
+            })
+          }
+        }
 
-        // The writer already excludes competing reconciliations. Overlap this independent
-        // read with the ledger RPCs, but join both before comparing or writing anything.
-        const [ledgerExact, [previous]] = yield* Effect.all(
-          [
-            verifyLedger,
-            sql`
-              SELECT discrepancies
-              FROM reconciliations
-              WHERE account_id = ${accountId}
-              ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
-              LIMIT 1
-            `.pipe(Effect.flatMap(decodePreviousReconciliation)),
-          ],
-          { concurrency: 2 },
-        )
+        let frozenAccruals: readonly import('../../accounting/fee-accrual').FeeAccrual[]
+        if (accruals.length === 0) {
+          frozenAccruals = emptyFrozenAccruals
+        } else {
+          const accrualData = accruals.map((accrual) => accrual.data)
+          const cachedAccruals = frozenAccrualsCache.get(accountId)
+          if (
+            cachedAccruals !== undefined &&
+            cachedAccruals.key === fingerprints.accrualsFp &&
+            sameReferenceElements(accrualData, cachedAccruals.sourceRefs)
+          ) {
+            frozenAccruals = cachedAccruals.frozen
+          } else {
+            frozenAccruals = deepFreezePlain(structuredClone(accrualData))
+            frozenAccrualsCache.set(accountId, {
+              key: fingerprints.accrualsFp,
+              sourceRefs: accrualData,
+              frozen: frozenAccruals,
+            })
+          }
+        }
+
+        let frozenSettlements: readonly import('../../accounting/cash-settlement').CashSettlementData[]
+        if (cashSettlements.settlements.length === 0) {
+          frozenSettlements = emptyFrozenSettlements
+        } else {
+          const cachedSettlements = frozenSettlementsCache.get(accountId)
+          if (
+            cachedSettlements !== undefined &&
+            cachedSettlements.key === fingerprints.settlementsFp &&
+            sameReferenceElements(cashSettlements.settlements, cachedSettlements.sourceRefs)
+          ) {
+            frozenSettlements = cachedSettlements.frozen
+          } else {
+            frozenSettlements = deepFreezePlain(structuredClone(cashSettlements.settlements))
+            frozenSettlementsCache.set(accountId, {
+              key: fingerprints.settlementsFp,
+              sourceRefs: [...cashSettlements.settlements],
+              frozen: frozenSettlements,
+            })
+          }
+        }
+
         return {
-          intents,
-          unknownMutationCount,
-          reentryFills,
-          transactions,
-          receipts,
-          exactReceipts,
-          ledgerExact,
-          previousDiscrepancies: previous?.discrepancies ?? [],
-          fees: feeAccounting.fees,
-          accruals: accruals.map((accrual) => accrual.data),
-          cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
-          cashSettlements,
-          brokerFeeCashDeltaMicros: (
-            BigInt(feeAccounting.cashDeltaMicros) -
-            accruals.reduce((sum, accrual) => sum + BigInt(accrual.cashDebitMicros ?? '0'), 0n)
-          ).toString(),
+          expectedPlans,
+          phaseWithoutLedger: {
+            intents,
+            unknownMutationCount,
+            reentryFills,
+            transactions,
+            receipts,
+            exactReceipts,
+            fees: frozenFees,
+            accruals: frozenAccruals,
+            cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
+            cashSettlements: {
+              ...cashSettlements,
+              settlements: frozenSettlements,
+            },
+            brokerFeeCashDeltaMicros: (
+              BigInt(feeAccounting.cashDeltaMicros) -
+              accruals.reduce((sum, accrual) => sum + BigInt(accrual.cashDebitMicros ?? '0'), 0n)
+            ).toString(),
+          },
         }
       }),
     )
+
+  const verifyLedger = (
+    accountId: string,
+    expectedPlans: readonly LedgerPlan[],
+  ): Effect.Effect<boolean, ReconciliationStoreError> =>
+    journal.verifyAccount(accountId, expectedPlans).pipe(
+      withObservedStage('bayn.reconciliation.accounting-ledger-verify', { dependency: 'tigerbeetle' }),
+      Effect.mapError((cause) =>
+        storeError('reconcile', 'ledger', 'TigerBeetle account verification failed during reconciliation', cause),
+      ),
+    )
+
+  const readPreviousDiscrepancies = (
+    accountId: string,
+  ): Effect.Effect<readonly Discrepancy[], ReconciliationStoreError> =>
+    runStore(
+      'reconcile',
+      sql`
+        SELECT discrepancies
+        FROM reconciliations
+        WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+        LIMIT 1
+      `.pipe(
+        Effect.flatMap(decodePreviousReconciliation),
+        Effect.map(([previous]) => previous?.discrepancies ?? []),
+      ),
+    )
+
+  const assembleAccountingPhase = (
+    prepared: PreparedAccountingPhase,
+    ledgerExact: boolean,
+    previousDiscrepancies: readonly Discrepancy[],
+  ): AccountingReadPhase => ({
+    ...prepared.phaseWithoutLedger,
+    ledgerExact,
+    previousDiscrepancies,
+  })
+
+  return {
+    readPhase,
+    verifyLedger,
+    readPreviousDiscrepancies,
+    assembleAccountingPhase,
+  }
 }
+
+export interface DeferredFillLedgerScope {
+  readonly transaction: unknown
+  readonly accountId: string
+  readonly defer: (items: readonly PreparedAccounting[]) => void
+}
+
+export const CurrentDeferredFillLedgerPost = Context.Reference<DeferredFillLedgerScope | undefined>(
+  '@proompteng/bayn/db/reconciliation/accounting-phase/CurrentDeferredFillLedgerPost',
+  { defaultValue: () => undefined },
+)
+
+export const recordAccountingReceiptsInTransaction = <E>(
+  sql: PgClient.PgClient,
+  tigerBeetle: Pick<RuntimeConfig['tigerBeetle'], 'clusterId' | 'ledger'>,
+  preparedItems: readonly PreparedAccounting[],
+  liftDecision: <A>(decision: Result.Result<A, ExecutionStoreDecisionFailure>) => Effect.Effect<A, E>,
+) =>
+  preparedItems.length === 0
+    ? Effect.succeed<readonly AccountingReceipt[]>([])
+    : Effect.gen(function* () {
+        const plannedItems = yield* Effect.forEach(preparedItems, (prepared) =>
+          liftDecision(planAccountingReceipt(prepared, tigerBeetle.clusterId.toString(), tigerBeetle.ledger)),
+        )
+        const recordedAt = yield* currentUtcInstant
+        const candidates = yield* Effect.forEach(plannedItems, (planned) => decodeReceipt({ ...planned, recordedAt }))
+        const uniqueCandidates: AccountingReceipt[] = []
+        const seenBrokerEventIds = new Set<string>()
+        for (const candidate of candidates) {
+          if (seenBrokerEventIds.has(candidate.brokerEventId)) continue
+          seenBrokerEventIds.add(candidate.brokerEventId)
+          uniqueCandidates.push(candidate)
+        }
+
+        const insertPayload = uniqueCandidates.map((candidate) => ({
+          receipt_id: candidate.receiptId,
+          schema_version: candidate.schemaVersion,
+          intent_id: candidate.intentId ?? null,
+          broker_event_id: candidate.brokerEventId,
+          tigerbeetle_cluster_id: candidate.tigerBeetleClusterId,
+          tigerbeetle_ledger: candidate.tigerBeetleLedger,
+          account_ids: [...candidate.accountIds],
+          transfer_ids: [...candidate.transferIds],
+          debit_micros: candidate.debitMicros,
+          credit_micros: candidate.creditMicros,
+          content_hash: candidate.contentHash,
+          recorded_at: candidate.recordedAt,
+        }))
+
+        const inserted = yield* sql<Record<string, unknown>>`
+          INSERT INTO accounting_receipts (
+            receipt_id, schema_version, intent_id, broker_event_id, tigerbeetle_cluster_id, tigerbeetle_ledger,
+            account_ids, transfer_ids, debit_micros, credit_micros, content_hash, recorded_at
+          )
+          SELECT
+            r.receipt_id,
+            r.schema_version,
+            r.intent_id,
+            r.broker_event_id,
+            r.tigerbeetle_cluster_id::numeric,
+            r.tigerbeetle_ledger,
+            r.account_ids::numeric[],
+            r.transfer_ids::numeric[],
+            r.debit_micros::numeric,
+            r.credit_micros::numeric,
+            r.content_hash,
+            r.recorded_at::timestamptz
+          FROM jsonb_to_recordset(${JSON.stringify(insertPayload)}::jsonb) AS r(
+            receipt_id text,
+            schema_version text,
+            intent_id text,
+            broker_event_id text,
+            tigerbeetle_cluster_id text,
+            tigerbeetle_ledger bigint,
+            account_ids text[],
+            transfer_ids text[],
+            debit_micros text,
+            credit_micros text,
+            content_hash text,
+            recorded_at text
+          )
+          ON CONFLICT (broker_event_id) DO NOTHING
+          RETURNING
+            schema_version, receipt_id, intent_id, broker_event_id,
+            tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+            tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+            ARRAY(
+              SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
+            ) AS account_ids,
+            ARRAY(
+              SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
+            ) AS transfer_ids,
+            debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
+            content_hash, recorded_at
+        `.pipe(
+          Effect.flatMap(decodeReceiptRows),
+          Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
+        )
+
+        const storedByEventId = new Map<string, AccountingReceipt>()
+        for (const receipt of inserted) {
+          storedByEventId.set(receipt.brokerEventId, receipt)
+        }
+
+        const missingEventIds: string[] = []
+        for (const candidate of uniqueCandidates) {
+          if (!storedByEventId.has(candidate.brokerEventId)) missingEventIds.push(candidate.brokerEventId)
+        }
+        if (missingEventIds.length > 0) {
+          const existing = yield* sql<Record<string, unknown>>`
+            SELECT
+              schema_version, receipt_id, intent_id, broker_event_id,
+              tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+              tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+              ARRAY(
+                SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
+              ) AS account_ids,
+              ARRAY(
+                SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
+              ) AS transfer_ids,
+              debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
+              content_hash, recorded_at
+            FROM accounting_receipts
+            WHERE broker_event_id = ANY(${missingEventIds}::text[])
+          `.pipe(
+            Effect.flatMap(decodeReceiptRows),
+            Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
+          )
+          const grouped = new Map<string, AccountingReceipt[]>()
+          for (const receipt of existing) {
+            const list = grouped.get(receipt.brokerEventId)
+            if (list !== undefined) list.push(receipt)
+            else grouped.set(receipt.brokerEventId, [receipt])
+          }
+          for (const [brokerEventId, group] of grouped) {
+            const decided = yield* liftDecision(decideAccountingReceipt(group))
+            if (decided !== undefined) storedByEventId.set(brokerEventId, decided)
+          }
+        }
+
+        const receipts: AccountingReceipt[] = []
+        for (const candidate of candidates) {
+          const verified = yield* liftDecision(
+            decideAccountingReceiptReplay(storedByEventId.get(candidate.brokerEventId), candidate),
+          )
+          receipts.push(verified)
+        }
+        return receipts as readonly AccountingReceipt[]
+      })

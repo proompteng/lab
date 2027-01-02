@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import {
   defaultBaynFeatureFlags,
   entryFeatureFlagsVersion,
@@ -38,7 +39,12 @@ import { IntentState, OrderSide, OrderType, RiskOutcome, TimeInForce, type Inten
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
 import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '../execution/runtime-program'
 import { canonicalHashV1Result } from '../hash'
-import { v59EquityPolicyHash, v60EquityPolicyHash, v60OrderFlowEquityPolicyHash } from '../jev/protocol-schema'
+import {
+  v59EquityPolicyHash,
+  v60EquityPolicyHash,
+  v60OrderFlowEquityPolicyHash,
+  v61EquityPolicyHash,
+} from '../jev/protocol-schema'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { createUnprojectedCloseMetadata } from './close-metadata.test-support'
 import { postedOpeningCashFees } from './fee-posting'
@@ -118,6 +124,7 @@ describePostgres('native risk valuation index coverage', () => {
               valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
               equity_micros numeric NOT NULL
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`INSERT INTO valuations
               SELECT md5(i::text), 'fixture-account',
                 '2026-01-01T00:00Z'::timestamptz + i * interval '1 minute', 100
@@ -260,6 +267,7 @@ describePostgres('native risk valuation index coverage', () => {
           valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
           equity_micros numeric NOT NULL
         ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`INSERT INTO valuations VALUES
           ('prior', 'paper', '2026-12-29T04:59Z', 999999999999),
           ('open', 'paper', '2026-12-29T14:30Z', 100000000000),
@@ -330,6 +338,7 @@ describePostgres('native risk valuation index coverage', () => {
               account_id text NOT NULL,
               decision_hash text NOT NULL
             ) ON COMMIT DROP`
+            yield* Effect.provideService(cycleEvidenceReaders, SqlClient.SqlClient, sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text NOT NULL,
               decision_hash text NOT NULL,
@@ -468,6 +477,31 @@ describePostgres('native risk valuation index coverage', () => {
               committedXenonTripleRisk: true,
               committedEntryReferencePriceMicros: '100000000',
             })
+
+            // Valid v61 paired with v61EquityPolicyHash returns true; cross-paired hashes return false.
+            const v61Doc = validDocument()
+            v61Doc.strategyDecision.evidence.observation.protocol = {
+              schemaVersion: 'bayn.jev.protocol.v61',
+              equityPolicyHash: v61EquityPolicyHash,
+            }
+            yield* setDocument(v61Doc)
+            expect((yield* readFlag()).committedXenonTripleRisk, 'v61 with v61EquityPolicyHash').toBe(true)
+
+            const v61WithV60Hash = validDocument()
+            v61WithV60Hash.strategyDecision.evidence.observation.protocol = {
+              schemaVersion: 'bayn.jev.protocol.v61',
+              equityPolicyHash: v60OrderFlowEquityPolicyHash,
+            }
+            yield* setDocument(v61WithV60Hash)
+            expect((yield* readFlag()).committedXenonTripleRisk, 'v61 with v60 hash rejected').toBe(false)
+
+            const v60WithV61Hash = validDocument()
+            v60WithV61Hash.strategyDecision.evidence.observation.protocol = {
+              schemaVersion: 'bayn.jev.protocol.v60',
+              equityPolicyHash: v61EquityPolicyHash,
+            }
+            yield* setDocument(v60WithV61Hash)
+            expect((yield* readFlag()).committedXenonTripleRisk, 'v60 with v61 hash rejected').toBe(false)
 
             // A discounted sell limit does not erase the approved bid, including at 1x.
             const secondLeg = validDocument()
@@ -1273,6 +1307,7 @@ describePostgres('native risk valuation index coverage', () => {
               valuation_id text PRIMARY KEY, account_id text NOT NULL, as_of timestamptz NOT NULL,
               equity_micros numeric NOT NULL
             ) ON COMMIT DROP`
+            yield* createUnprojectedCloseMetadata(sql)
             yield* sql`CREATE TEMP TABLE accounting_transactions (
               account_id text NOT NULL, occurred_at timestamptz NOT NULL, notional_micros numeric NOT NULL
             ) ON COMMIT DROP`

@@ -32,7 +32,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { CandidateObservationStoreLive } from './candidate-observation-postgres'
 import { JevBatchStoreLive } from './jev-batch-postgres'
 import { JevEvaluationStoreLive } from './jev-evaluation-postgres'
-import { JevInferenceWorkStoreLive } from './jev-inference-work-postgres'
+import { JevInferenceDispatchListenerLive, JevInferenceWorkStoreLive } from './jev-inference-work-postgres'
 import { PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
 
@@ -128,6 +128,7 @@ const makeRuntime = (url: string) =>
       CandidateObservationStoreLive,
       JevBatchStoreLive,
       EntryInferenceJournalLive,
+      JevInferenceDispatchListenerLive,
       JevInferenceWorkStoreLive,
     ).pipe(
       Layer.provideMerge(JevEvaluationStoreLive),

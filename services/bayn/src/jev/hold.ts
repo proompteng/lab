@@ -16,7 +16,7 @@ import {
   xenonExitCheckpoint,
   xenonPhaseCloseAtMs,
 } from './exit'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { JevObservationSchema } from './observation-contract'
 import { jevProfitTargetCrossed } from './profit-target'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -77,7 +77,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
       return yield* Result.fail(new JevContractError({ message: 'Position quote has an invalid timestamp' }))
     const phaseCloseMs =
       evidence.protocol.schemaVersion !== undefined &&
-      isV60PaperXenonProtocol({ schemaVersion: evidence.protocol.schemaVersion })
+      isPaperXenonV60OrNewerProtocol({ schemaVersion: evidence.protocol.schemaVersion })
         ? xenonPhaseCloseAtMs(evidence.protocol, entryPlan, snapshot.manifest.calendar, evidence.sessionDate)
         : undefined
     return {

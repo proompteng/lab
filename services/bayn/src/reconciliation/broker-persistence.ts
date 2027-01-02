@@ -36,8 +36,9 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
       { discard: true },
     )
     const incompleteFills = normalized.fillEvents.filter((event) => !complete.has(event.sourceEventId))
-    // Preparation always retains and verifies precision in this transaction. Only a fill
-    // that could post to TigerBeetle needs the binding checked earlier, before posting.
+    // Retain cash precision before preparing fill transactions. Inside reconciliation,
+    // accountMany commits accounting_transactions in TX 1 and defers TigerBeetle posting
+    // and receipt recording until after TX 1 releases the writer fence.
     if (incompleteFills.length > 0) {
       yield* store.reconciliation.retainCashReporting({
         account: normalized.account.account,
@@ -81,6 +82,8 @@ export const buildReconciliationPass = (
         asOf: snapshot.reconciledAt,
         asOfInclusive: true,
       })
+  const orders = persisted.brokerOrders ?? snapshot.orders
+  // Validate cumulative fills against the full cut before publishing the compact decision state.
   const sessionStoppedSides = deriveSessionStoppedSides({
     orders: snapshot.orders,
     fills: Result.isSuccess(extracted) ? extracted.success.sessionFills : snapshot.fills,
@@ -113,11 +116,12 @@ export const buildReconciliationPass = (
       account: snapshot.account,
       positions: snapshot.positions,
       positionsObservedAt: snapshot.positionsObservedAt,
-      orders: snapshot.orders,
+      orders,
       ordersObservedAt: snapshot.ordersObservedAt,
+      ...(persisted.settledOrderTail === undefined ? {} : { settledOrderTail: persisted.settledOrderTail }),
       accountingHash: persisted.accountingHash,
       reconciliation: persisted.reconciliation,
-      unknownOrderCount: snapshot.orders.filter((order) => order.intentId === undefined).length,
+      unknownOrderCount: orders.filter((order) => order.intentId === undefined).length,
     },
     riskContext: persisted.riskContext,
     protectionGroups,
@@ -159,6 +163,9 @@ const writeReconciliation = (
     const orders = normalized.orderEvents
       .map((event) => event.order)
       .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId))
+    const orderOccurredAtById = new Map(
+      normalized.orderEvents.map((event) => [event.order.brokerOrderId, event.occurredAt] as const),
+    )
     const fills = normalized.fillEvents.map((event) => event.fill)
     const { snapshot, persisted } = yield* store.reconciliation.reconcile(
       normalized.account.accountId,
@@ -170,6 +177,7 @@ const writeReconciliation = (
           positions,
           positionsObservedAt: normalized.positions.observedAt,
           orders,
+          orderOccurredAtById,
           ordersObservedAt,
           fills,
           fees: normalized.fees,

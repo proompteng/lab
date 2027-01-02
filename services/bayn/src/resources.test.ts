@@ -217,6 +217,119 @@ describe('Bayn resource lifecycle', () => {
     expect(finalizations).toBe(1)
   })
 
+  test('isolates dedicated Alpaca mutation HTTP client from session read pool when provided separately', async () => {
+    const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+    const connection = Result.getOrThrow(
+      decodeBrokerConnection({
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        baseUrl: 'https://paper-api.alpaca.markets',
+        expectedAccountId: accountId,
+        key: Redacted.make('paper-key'),
+        secret: Redacted.make('paper-secret'),
+        proxyUrl: 'http://bayn-egress-proxy:3128',
+        operationTimeoutMs: 1_000,
+        retryAttempts: 0,
+      }),
+    ) as BrokerConnection
+    let readAcquisitions = 0
+    let readFinalizations = 0
+    let mutationAcquisitions = 0
+    let mutationFinalizations = 0
+    let readRequests = 0
+    let mutationRequests = 0
+    const responseHeaders = {
+      'content-type': 'application/json',
+      'x-request-id': 'resource-lifecycle-dedicated',
+      'x-ratelimit-limit': '200',
+      'x-ratelimit-remaining': '199',
+      'x-ratelimit-reset': '1784664000',
+    }
+    const accountResponse = {
+      id: accountId,
+      account_number: '010203ABCD',
+      status: 'ACTIVE',
+      currency: 'USD',
+      cash: '1000',
+      equity: '1000',
+      last_equity: '1000',
+      buying_power: '1000',
+      account_blocked: false,
+      trading_blocked: false,
+      trade_suspended_by_user: false,
+      options_buying_power: '0',
+    }
+    const readClient = HttpClient.make((request, target) => {
+      readRequests += 1
+      const url = new URL(target)
+      const body =
+        url.pathname === '/v2/account'
+          ? accountResponse
+          : url.pathname === '/v2/account/configurations'
+            ? { fractional_trading: true, no_shorting: true, suspend_trade: false }
+            : url.pathname === '/v2/orders' ||
+                url.pathname === '/v2/positions' ||
+                url.pathname === '/v2/account/activities/FILL' ||
+                url.pathname === '/v2/account/activities' ||
+                url.pathname === '/v2/calendar'
+              ? []
+              : { code: 40410000, message: 'order not found' }
+      const status =
+        url.pathname.startsWith('/v2/orders/') || url.pathname === '/v2/orders:by_client_order_id' ? 404 : 200
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body), { status, headers: responseHeaders })),
+      )
+    })
+    const mutationClient = HttpClient.make((request) => {
+      mutationRequests += 1
+      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response('{}', { status: 200 })))
+    })
+    const readHttp = Layer.effect(
+      HttpClient.HttpClient,
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          readAcquisitions += 1
+          return readClient
+        }),
+        () => Effect.sync(() => void (readFinalizations += 1)),
+      ),
+    )
+    const mutationHttp = Layer.effect(
+      HttpClient.HttpClient,
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          mutationAcquisitions += 1
+          return mutationClient
+        }),
+        () => Effect.sync(() => void (mutationFinalizations += 1)),
+      ),
+    )
+
+    const services = await Effect.runPromise(
+      Effect.scoped(
+        Effect.all({ session: BrokerSession, httpClient: AlpacaHttpClient }).pipe(
+          Effect.provide(AlpacaBrokerResourcesLive(connection, readHttp, mutationHttp)),
+          Effect.provideService(BrokerObservations, {
+            read: Effect.die('not read by acquisition'),
+            readForReconciliation: Effect.die('not reconciled by acquisition'),
+            readState: Effect.die('not read by acquisition'),
+            readForSubmit: () => Effect.die('not submitted by acquisition'),
+            invalidate: Effect.void,
+          }),
+        ),
+      ),
+    )
+
+    expect(services.httpClient).toBe(mutationClient)
+    expect(services.httpClient).not.toBe(readClient)
+    expect(readRequests).toBeGreaterThan(0)
+    expect(mutationRequests).toBe(0)
+    expect(readAcquisitions).toBe(1)
+    expect(readFinalizations).toBe(1)
+    expect(mutationAcquisitions).toBe(1)
+    expect(mutationFinalizations).toBe(1)
+  })
+
   test('finalizes the shared Alpaca HTTP layer once when session acquisition is interrupted', async () => {
     const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
     const connectionResult = decodeBrokerConnection({

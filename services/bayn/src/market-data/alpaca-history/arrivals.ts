@@ -1,7 +1,7 @@
 import { Data, Result, Schema } from 'effect'
 import { Sha256Schema } from '../../schemas'
 import { intradayInstantNanos } from '../intraday/time'
-import type { HistoricalMarketArrival } from '../streaming/historical'
+import type { SuppliedMarketArrival } from '../streaming/historical'
 import type { StreamingUniverse } from '../streaming/raw-events'
 import {
   alpacaHistoricalQuoteSharesCutoverMs,
@@ -85,7 +85,7 @@ export const restCaptureArrivals = (input: {
     return {
       count: pending.length,
       arrivals: {
-        *[Symbol.iterator](): Generator<HistoricalMarketArrival> {
+        *[Symbol.iterator](): Generator<SuppliedMarketArrival> {
           for (const [offset, { row, ordinal, availableAtMs }] of pending.entries()) {
             const payload =
               'open' in row

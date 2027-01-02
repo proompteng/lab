@@ -1,6 +1,6 @@
 import { entryProviderFixture } from './entry-inference.test-support'
 import { entryInferenceFixtureLayer } from './entry-inference.test-support'
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { Clock, Effect, Fiber, Logger, Metric, Option, References, Result, Schema, Tracer } from 'effect'
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
@@ -9,7 +9,12 @@ import { NodeServices } from '@effect/platform-node'
 import { canonicalHashV1Result } from '../hash'
 import { CycleState, type AutonomousCycle } from '../cycle/model'
 import { retryableOperationalError, type OperationalError } from '../errors'
-import { IntradaySnapshotFailure, type IntradayMarketDataService } from '../market-data/intraday/model'
+import {
+  IntradaySnapshotFailure,
+  IntradaySnapshotPurpose,
+  type IntradayMarketDataService,
+} from '../market-data/intraday/model'
+import * as intradayVerification from '../market-data/intraday/verification'
 import { constructStreamingSnapshot, inspectStreamingPricingQuote } from '../market-data/streaming/snapshot'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
@@ -23,15 +28,19 @@ import { JevOutcome, makeJevEvaluationReceipt } from './evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { JevClient } from './client'
 import { JevEvaluationStore } from './evaluation'
+import { decideJevEntry } from './decision'
 import { decideJevExit, JevExitReason, JevExitTargetSchema } from './exit'
 import { decideJevPositionHold, JevPositionHoldSchema } from './hold'
-import { nativeJevFixture } from './native.test-support'
+import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { JevPositionStore, decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
+  compileJevEntry,
   evaluateJevObservation,
   evaluateJevObservationFromSnapshot,
   evaluateJevPositionManagement,
+  jevPricingQuery,
   loadNativeEntryObservation,
+  materializeCompiledJevEntryBindings,
 } from './runtime'
 import { xenonEntryFixture } from './xenon-entry.test-support'
 import { xenonEntryOrdersWithFeatures } from './xenon-signals'
@@ -1012,5 +1021,53 @@ describe('loadNativeEntryObservation short eligibility scoping', () => {
         { symbol: longLeg, side: 'SHORT', stoppedAt: observedAt },
       ]),
     ).toEqual(expectedF1HedgePeers)
+  })
+
+  test('compileJevEntry skipMarketDataBindings omits market-data bindings and materializes byte-identical output', () => {
+    const fixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:30:32.000Z')
+    const evidence = nativeJevDecisionEvidence(fixture)
+    const decision = Result.getOrThrow(decideJevEntry(evidence))
+    const pricingQuery = Result.getOrThrow(
+      jevPricingQuery(
+        fixture.draft,
+        fixture.protocol,
+        fixture.snapshot.manifest.calendar,
+        fixture.snapshot.manifest.observedAt,
+        decision.selectedSymbols,
+        IntradaySnapshotPurpose.EntryPricing,
+      ),
+    )
+    const pricingSnapshot = streamingFixtureFromRaw(
+      {
+        bars: [],
+        quotes: decision.selectedSymbols.map((symbol) => fixture.snapshot.latestQuotes[symbol]!),
+        trades: fixture.snapshot.trades.filter((trade) => decision.selectedSymbols.includes(trade.symbol)),
+      },
+      pricingQuery,
+    ).snapshot
+
+    const persistSpy = spyOn(intradayVerification, 'persistIntradayRecordRows')
+    try {
+      const unbound = Result.getOrThrow(
+        compileJevEntry(decision, fixture.snapshot, pricingSnapshot, { skipMarketDataBindings: true }),
+      )
+      expect(persistSpy).toHaveBeenCalledTimes(0)
+      expect('executionMarketData' in unbound).toBe(false)
+      expect('decisionMarketData' in unbound).toBe(false)
+      expect('executionMarketDataRows' in unbound).toBe(false)
+
+      const materialized = Result.getOrThrow(
+        materializeCompiledJevEntryBindings(unbound, fixture.snapshot, pricingSnapshot),
+      )
+      expect(persistSpy).toHaveBeenCalledTimes(1)
+
+      const eager = Result.getOrThrow(compileJevEntry(decision, fixture.snapshot, pricingSnapshot))
+      expect(materialized).toEqual(eager)
+      expect(Result.getOrThrow(canonicalHashV1Result(materialized))).toBe(
+        Result.getOrThrow(canonicalHashV1Result(eager)),
+      )
+    } finally {
+      persistSpy.mockRestore()
+    }
   })
 })

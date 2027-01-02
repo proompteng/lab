@@ -34,7 +34,7 @@ import { BrokerReadError, BrokerReadErrorKind } from './alpaca/failures'
 import { BrokerAccountPreflightError, verifyReadAccess } from './alpaca/preflight'
 import { BrokerProvider, alpacaSandboxBaseUrl, decodeBrokerConnection, type BrokerConnection } from './connection'
 import { BrokerSession, BrokerSessionAcquisitionError, BrokerSessionAcquisitionStage, layer } from './alpaca/session'
-import { make, alpacaHttpLayer } from './alpaca/http'
+import { make, alpacaHttpLayer, fastAccountReadersFor } from './alpaca/http'
 import { fillActivityIdentity } from './activities'
 import { decodeOrder } from './alpaca/model'
 import { assetId, clientOrderId, orderId, orderResponse } from './alpaca/order-response.fixture'
@@ -1215,6 +1215,148 @@ describe('Alpaca paper reads', () => {
           expect(resumed.value.symbol).toBe('NVDA')
           expect(calls).toBe(3)
         }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('fast entry-eligibility account and configuration readers stall-split at 2s, cap at 4s, and never touch assetReadNotBefore', async () => {
+    let calls = 0
+    let mode: 'recover' | 'timeout' | 'rate-limit' | 'reserve-floor' = 'recover'
+    const client = HttpClient.make((request, url) => {
+      calls += 1
+      if (url.pathname.startsWith('/v2/assets/')) {
+        return Effect.succeed(jsonResponse(request, assetResponse))
+      }
+      const body = url.pathname === '/v2/account' ? accountResponse : { fractional_trading: true, no_shorting: false }
+      if (mode === 'recover') {
+        return calls === 2 ? Effect.sleep(200).pipe(Effect.as(jsonResponse(request, body))) : Effect.never
+      }
+      if (mode === 'timeout') return Effect.never
+      if (mode === 'rate-limit') {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limited' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': `req-rl-${calls}`,
+            'retry-after': '30',
+          }),
+        )
+      }
+      return Effect.succeed(
+        jsonResponse(request, body, 200, {
+          'content-type': 'application/json',
+          'x-request-id': `req-res-${calls}`,
+          'x-ratelimit-limit': '200',
+          'x-ratelimit-remaining': '10',
+          'x-ratelimit-reset': '60',
+        }),
+      )
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+            const fast = fastAccountReadersFor(read)
+            expect(fast).toBeDefined()
+            if (fast === undefined) return
+
+            // 1. Entry-eligibility account stall-splits at 2s and recovers on attempt 2.
+            calls = 0
+            mode = 'recover'
+            const acctFiber = yield* fast.entryEligibilityAccount.pipe(Effect.forkChild({ startImmediately: true }))
+            yield* TestClock.adjust(2_000)
+            yield* TestClock.adjust(200)
+            expect((yield* Fiber.join(acctFiber)).value.id).toBe(accountId)
+            expect(calls).toBe(2)
+
+            // 2. Entry-eligibility accountConfiguration caps at 4s even under 30s operationTimeoutMs.
+            calls = 0
+            mode = 'timeout'
+            const cfgFiber = yield* Effect.result(fast.entryEligibilityAccountConfiguration).pipe(
+              Effect.forkChild({ startImmediately: true }),
+            )
+            yield* TestClock.adjust(4_000)
+            expect(yield* Fiber.join(cfgFiber)).toMatchObject({
+              failure: { kind: BrokerReadErrorKind.Timeout, operation: 'account-configuration' },
+            })
+            expect(calls).toBe(2)
+
+            // 3. 429 or reserve-floor 200 on entry-eligibility account/config never arms assetReadNotBefore.
+            calls = 0
+            mode = 'rate-limit'
+            const rl = yield* Effect.result(fast.entryEligibilityAccount)
+            expect(rl).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+            if (Result.isFailure(rl)) expect(rl.failure.retryNotBefore).toBeUndefined()
+            expect(calls).toBe(1)
+
+            calls = 0
+            mode = 'reserve-floor'
+            yield* fast.entryEligibilityAccountConfiguration
+            const asset = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(asset.value.symbol).toBe('AAPL')
+          }),
+        { ...options, operationTimeoutMs: 30_000, retryAttempts: 2 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('submit-authorization asset, account, and configuration stall-split at 2s while preserving full operationTimeoutMs', async () => {
+    let calls = 0
+    let secondAttemptDelayMs = 4_500
+    const client = HttpClient.make((request, url) => {
+      calls += 1
+      if (calls === 1) return Effect.never
+      const body =
+        url.pathname === '/v2/account'
+          ? accountResponse
+          : url.pathname === '/v2/account/configurations'
+            ? { fractional_trading: true, no_shorting: false }
+            : assetResponse
+      return Effect.sleep(secondAttemptDelayMs).pipe(Effect.as(jsonResponse(request, body)))
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+            const fast = fastAccountReadersFor(read)
+            expect(fast).toBeDefined()
+            if (fast === undefined) return
+
+            // ExecutionAuthorization asset splits at 2s and succeeds at 6.5s (> 4s entry-asset cap) under 10s operationTimeoutMs.
+            calls = 0
+            const assetFiber = yield* read
+              .assetBySymbol('AAPL', AssetReadPurpose.ExecutionAuthorization)
+              .pipe(Effect.forkChild({ startImmediately: true }))
+            yield* TestClock.adjust(2_000)
+            expect(calls).toBe(2)
+            yield* TestClock.adjust(4_500)
+            expect((yield* Fiber.join(assetFiber)).value.symbol).toBe('AAPL')
+
+            // Submit-authorization account splits at 2s and succeeds at 6.5s.
+            calls = 0
+            const acctFiber = yield* fast.submitAuthorizationAccount.pipe(Effect.forkChild({ startImmediately: true }))
+            yield* TestClock.adjust(2_000)
+            expect(calls).toBe(2)
+            yield* TestClock.adjust(4_500)
+            expect((yield* Fiber.join(acctFiber)).value.id).toBe(accountId)
+
+            // Submit-authorization configuration splits at 2s and recovers quickly on attempt 2.
+            calls = 0
+            secondAttemptDelayMs = 250
+            const cfgFiber = yield* fast.submitAuthorizationAccountConfiguration.pipe(
+              Effect.forkChild({ startImmediately: true }),
+            )
+            yield* TestClock.adjust(2_000)
+            expect(calls).toBe(2)
+            yield* TestClock.adjust(250)
+            expect((yield* Fiber.join(cfgFiber)).value.noShorting).toBe(false)
+          }),
+        { ...options, operationTimeoutMs: 10_000, retryAttempts: 1 },
       ).pipe(Effect.provide(TestClock.layer())),
     )
   })

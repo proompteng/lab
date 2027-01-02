@@ -572,6 +572,7 @@ describe('durable broker observations', () => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
               return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
+            existsAll: () => Effect.die('unexpected existsAll'),
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
             remove: () => Effect.die('read-only probe'),
@@ -5159,6 +5160,278 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         expect(recovered.snapshot.history.orders.rows).toHaveLength(1_211)
         expect(counts.pages).toBe(6)
         expect(counts.predecessors).toBe(2)
+      }),
+    )
+  })
+
+  test('caches settled >48h fee tail across generation gaps, catches live REST corrections, expires at 10m, and clears on pending/failure', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const settledDate = '2026-12-24'
+    const recentDate = '2026-12-28'
+    const fees: FeeActivity[] = [
+      ...Array.from({ length: 8 }, (_, index) => ({
+        accountId,
+        activityId: `recent-fee-${String(8 - index).padStart(4, '0')}`,
+        date: recentDate,
+        netAmountMicros: '-10000',
+      })),
+      ...Array.from({ length: 420 }, (_, index) => ({
+        accountId,
+        activityId: `settled-fee-${String(420 - index).padStart(4, '0')}`,
+        date: settledDate,
+        netAmountMicros: '-20000',
+      })),
+    ]
+    const recentKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'recent-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: recentDate },
+      }),
+    ).key
+    const settledKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'settled-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.02',
+        details: { system_date: settledDate },
+      }),
+    ).key
+    const feeCounts = new Map<string, number>([
+      [recentKey, 8],
+      [settledKey, 420],
+    ])
+    const source = fixture({ fees: [] })
+    let feePageCalls = 0
+    const read: BrokerReadShape = {
+      ...source.read,
+      fillActivities: () => Effect.die('unexpected REST fill read'),
+      feeActivities: (query) => {
+        feePageCalls += 1
+        return source.read.feeActivities(query).pipe(
+          Effect.map((result) => {
+            const cursor = query?.pageToken
+            const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+            const pageSize = query?.pageSize ?? 100
+            const items = fees.slice(start, start + pageSize)
+            const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+            return {
+              ...result,
+              value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            }
+          }),
+        )
+      },
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: JSON.stringify([...feeCounts]),
+          feeVersion: JSON.stringify([...feeCounts]),
+          fills: [],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        // Generation 1 cold audit fetches all 5 fee pages and retains settled tail.
+        const first = yield* observe(1)
+        expect(first.snapshot.history.fees).toHaveLength(428)
+        expect(feePageCalls).toBe(5)
+
+        // Retained fee rows are frozen and cannot be mutated through previously returned snapshots.
+        const retainedRow = first.snapshot.history.fees[20]!
+        Reflect.set(retainedRow.value, 'netAmountMicros', '-999999')
+        expect(retainedRow.value.netAmountMicros).toBe('-20000')
+
+        // Generation 2 (continuous) hits verifiedFees with 0 REST fee reads.
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        yield* observe(2)
+        expect(feePageCalls).toBe(0)
+
+        // Generation 4 (generation gap!) clears verifiedFees, hits REST page 1, and splices settled tail (1 call vs 5!).
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const afterGap = yield* observe(4)
+        expect(afterGap.snapshot.history.fees).toHaveLength(428)
+        expect(feePageCalls).toBe(1)
+
+        // A new head fee arrives: still splices settled tail in 1 page read.
+        fees.unshift({ accountId, activityId: 'recent-fee-0009', date: recentDate, netAmountMicros: '-10000' })
+        feeCounts.set(recentKey, 9)
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const withNewFee = yield* observe(5)
+        expect(withNewFee.snapshot.history.fees).toHaveLength(429)
+        expect(feePageCalls).toBe(1)
+
+        // At 10m TTL expiry, generation gap forces a full 5-page fee audit.
+        feePageCalls = 0
+        yield* TestClock.setTime(nowMs + 600_000)
+        const audited = yield* observe(7)
+        expect(audited.snapshot.history.fees).toHaveLength(429)
+        expect(feePageCalls).toBe(5)
+
+        // A REST fee correction on a generation gap is still caught immediately via page 1.
+        fees[0] = { ...fees[0]!, netAmountMicros: '-50000' }
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const correction = yield* observe(9).pipe(Effect.result)
+        expect(correction).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
+        expect(feePageCalls).toBe(1)
+
+        // Restore valid fee; previous capture failed so retainedFeeTail was cleared -> next capture runs full 5-page audit.
+        fees[0] = { ...fees[0]!, netAmountMicros: '-10000' }
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        yield* observe(10)
+        expect(feePageCalls).toBe(5)
+
+        // Pending cash fee clears retainedFeeTail -> next settled capture runs full 5-page audit.
+        feeCounts.set(recentKey, 10)
+        const pending = yield* observe(11)
+        expect(pending.pendingCashFeeCount).toBe(1)
+        fees.unshift({ accountId, activityId: 'recent-fee-0010', date: recentDate, netAmountMicros: '-10000' })
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const resettled = yield* observe(12)
+        expect(resettled.pendingCashFeeCount).toBe(0)
+        expect(resettled.snapshot.history.fees).toHaveLength(430)
+        // Pending cash fee cleared retainedFeeTail; adding recent-fee-0010 shifted the 4 prefetched page cursors (1 + 4 + 4 = 9).
+        expect(feePageCalls).toBe(9)
+      }),
+    )
+  })
+
+  test('RetainedFees mode reuses settled fee tail across captures while keeping live after-bracket reads to detect unwitnessed REST fees', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees: FeeActivity[] = [
+      ...Array.from({ length: 5 }, (_, index) => ({
+        accountId,
+        activityId: `rf-recent-${5 - index}`,
+        date: '2026-12-28',
+        netAmountMicros: '-10000',
+      })),
+      ...Array.from({ length: 250 }, (_, index) => ({
+        accountId,
+        activityId: `rf-settled-${250 - index}`,
+        date: '2026-12-24',
+        netAmountMicros: '-20000',
+      })),
+    ]
+    const recentKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'rf-recent',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const feeCounts = new Map([[recentKey, 5]])
+    let feeVersion = 'rf-v1'
+    let driftAfterBefore = false
+    let injectUnwitnessedFeeOnAccountRead = false
+    let witnessReads = 0
+    let feePageCalls = 0
+    const source = fixture({ fees: [] })
+    const read: BrokerReadShape = {
+      ...source.read,
+      account: Effect.suspend(() => {
+        if (injectUnwitnessedFeeOnAccountRead) {
+          injectUnwitnessedFeeOnAccountRead = false
+          fees.unshift({
+            accountId,
+            activityId: 'rf-unwitnessed-mid-bracket',
+            date: '2026-12-28',
+            netAmountMicros: '-15000',
+          })
+        }
+        return source.read.account
+      }),
+      feeActivities: (query) => {
+        feePageCalls += 1
+        return source.read.feeActivities(query).pipe(
+          Effect.map((result) => {
+            const cursor = query?.pageToken
+            const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+            const pageSize = query?.pageSize ?? 100
+            const items = fees.slice(start, start + pageSize)
+            const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+            return {
+              ...result,
+              value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            }
+          }),
+        )
+      },
+      retainedFeeWitnesses: Effect.suspend(() => {
+        witnessReads += 1
+        const version = driftAfterBefore && witnessReads === 3 ? `${feeVersion}-drifted` : feeVersion
+        return Effect.succeed({ feeVersion: version, feeCounts })
+      }),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        // Cold capture reads both before and after brackets (3 + 3 = 6 pages) and retains the settled >48h fee tail.
+        const first = yield* observe(1)
+        expect(first.snapshot.history.fees).toHaveLength(255)
+        expect(feePageCalls).toBe(6)
+
+        // Subsequent continuous capture reuses previous before-cut and splices settled tail on after in 1 page read.
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const second = yield* observe(2)
+        expect(second.snapshot.history.fees).toHaveLength(255)
+        expect(feePageCalls).toBe(1)
+
+        // Generation-gap cold capture with an unwitnessed REST fee arriving during the account read MUST detect
+        // HistoryChanged (using 1 page before + 1 page after via settled tail), never accepting stale before-fees.
+        feePageCalls = 0
+        injectUnwitnessedFeeOnAccountRead = true
+        yield* TestClock.adjust(1_000)
+        const midBracketFee = yield* observe(4).pipe(Effect.result)
+        expect(midBracketFee).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+        })
+        expect(feePageCalls).toBe(2)
+
+        // Mid-capture witness drift between before and after still fails closed with FeeWitnessVersionChanged.
+        driftAfterBefore = true
+        witnessReads = 0
+        feeVersion = 'rf-v2'
+        yield* TestClock.adjust(1_000)
+        const drifted = yield* observe(6).pipe(Effect.flip)
+        expect(drifted.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(drifted)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeWitnessVersionChanged',
+        })
       }),
     )
   })

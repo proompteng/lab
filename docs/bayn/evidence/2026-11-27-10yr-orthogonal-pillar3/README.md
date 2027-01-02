@@ -26,7 +26,7 @@ The two pinned daily archives contained no TIP. Wave 13C authenticated the appro
 the receipts. TIP matched all 2,741 registered sessions; XLC's 619 sessions before its first captured bar and XLRE's
 two development gaps remain missing, not backfilled. The raw bar payload was not committed.
 
-The [protocol](protocol.md) and [development receipt](freeze.json) lock the selection. The receipt was
+The [protocol](protocol.md) and [development receipt](../archived-results.md#november-27-research-files) lock the selection. The receipt was
 [committed and pushed](https://github.com/proompteng/lab/commit/5f603389b87e56f5a41aea87a7e24f1a336fea7d)
 before opening Holdout. It covers 2,012 Train and Validation dates only and binds the input identities, source
 hashes, 34 trials, and two ensemble weight vectors. Its formatted SHA-256 is

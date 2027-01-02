@@ -405,7 +405,9 @@ export const readControllerObservationRefs = (
 
 /**
  * Pass 2 (bounded PK chunk): fetch and aggregate executionBuild for one byte-budgeted slice of observation_ids
- * using execution_controller_observations_pkey while double-checking xmin immutability, controller_key, and interval.
+ * using the partitioned (observation_id, recorded_at) primary key and promoted direct columns (zero TOAST on
+ * trusted rows, falling back to status JSONB on legacy/untrusted rows) while double-checking xmin immutability,
+ * controller_key, recorded_at, and interval.
  */
 const readControllerBuildChunk = (
   sql: PgClient.PgClient,
@@ -421,26 +423,37 @@ const readControllerBuildChunk = (
   )(
     Effect.gen(function* () {
       const ids = chunk.map((ref) => ref.observationId)
+      const recordedAts = chunk.map((ref) => ref.recordedAt)
       const versions = chunk.map((ref) => ref.version)
       const groups = yield* sql`
-        WITH expected(observation_id, version) AS (
-          SELECT * FROM unnest(${ids}::bigint[], ${versions}::text[])
+        WITH expected(observation_id, recorded_at, version) AS (
+          SELECT * FROM unnest(${ids}::bigint[], ${recordedAts}::timestamptz[], ${versions}::text[])
         ),
         matched AS (
           SELECT
             o.recorded_at,
-            o.status->'last_pass'->'executionBuild' AS build
+            CASE
+              WHEN o.inserted_xid IS NOT NULL AND o.xmin <> '2'::xid AND o.xmin = o.inserted_xid::xid
+              THEN o.execution_build_source_revision
+              ELSE o.status #>> '{last_pass,executionBuild,sourceRevision}'
+            END AS source_revision,
+            CASE
+              WHEN o.inserted_xid IS NOT NULL AND o.xmin <> '2'::xid AND o.xmin = o.inserted_xid::xid
+              THEN o.execution_build_image_digest
+              ELSE o.status #>> '{last_pass,executionBuild,imageDigest}'
+            END AS image_digest
           FROM expected e
           JOIN public.execution_controller_observations o
             ON o.observation_id = e.observation_id
+           AND o.recorded_at = e.recorded_at
            AND o.xmin::text = e.version
            AND o.controller_key = ANY(${controllerKeys}::text[])
            AND o.recorded_at >= ${startAt}::timestamptz
            AND o.recorded_at <  ${endAtExclusive}::timestamptz
         )
         SELECT
-          COALESCE(build->>'sourceRevision', 'MISSING') AS rev,
-          COALESCE(build->>'imageDigest', 'MISSING') AS digest,
+          COALESCE(source_revision, 'MISSING') AS rev,
+          COALESCE(image_digest, 'MISSING') AS digest,
           count(*)::integer AS n,
           to_char(min(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS lo,
           to_char(max(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS hi

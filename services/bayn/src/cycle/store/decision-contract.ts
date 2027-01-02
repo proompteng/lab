@@ -8,7 +8,7 @@ export interface CycleStoreDecisionFailure {
 
 export interface CycleDecisionStoreEvidence {
   readonly executionCompletionEvidenceMatches: boolean
-  readonly executionGenerationIsSuperseded: boolean
+  readonly executionGenerationIsSuperseded?: boolean
 }
 
 const decisionStoreEvidenceSlot = createInternalSlot<CycleDecisionStoreEvidence>('bayn.cycle.decisionStoreEvidence')

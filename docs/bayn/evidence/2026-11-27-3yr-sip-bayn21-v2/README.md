@@ -57,7 +57,7 @@ This corroborates completeness relative to the frozen provider aggregation, not 
 trade completeness, or historical NBBO execution.
 
 See [results.json][archived-results] for the full engine, portfolio, execution and coverage matrices, and
-[freeze.json](freeze.json) for the development-only design ranking and bindings. No raw data is committed.
+[freeze.json](../archived-results.md#november-27-research-files) for the development-only design ranking and bindings. No raw data is committed.
 
 ## Live v2: 10 bp entry / 10 bp stop limit
 
@@ -143,9 +143,9 @@ Holdout. The study uses today's live symbol list retrospectively, not an ex ante
 ### Development-only sleeve, sizing, pair, and bracket comparisons
 
 All rows use the 25/50 bp execution anchor and the primary clock/cost. The full 116-design matrix, including
-the other sleeve combinations and cases, is in the original [freeze.json](freeze.json). Review found that the
+the other sleeve combinations and cases, is in the original [freeze.json](../archived-results.md#november-27-research-files). Review found that the
 three-pair implementation could pick the alphabetically first remaining legs instead of the third-ranked pair.
-The fix and [development-only correction receipt](development-correction.json) supersede the 16 three-pair rows.
+The fix and [development-only correction receipt](../archived-results.md#november-27-research-files) supersede the 16 three-pair rows.
 The other 100 designs reproduced exactly; the nominee and its failed development gate did not change. The
 one-time holdout score ran only two-pair designs, so it was not regenerated.
 

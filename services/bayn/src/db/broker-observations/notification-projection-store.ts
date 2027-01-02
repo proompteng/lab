@@ -174,7 +174,7 @@ export const makeNotificationProjectionStore = (ctx: BrokerObservationStoreConte
   const recordProjection = (projection: BrokerSourceProjectionReceipt) =>
     runBrokerObservationStore(
       Effect.gen(function* () {
-        yield* sql`INSERT INTO broker_source_event_projections(
+        const inserted = yield* sql`INSERT INTO broker_source_event_projections(
           account_id,event_id,source_revision,outcome,reason,order_event_id,fill_event_id,observed_at
         ) VALUES (
           ${accountId},${projection.eventId},${sourceRevision},
@@ -183,12 +183,94 @@ export const makeNotificationProjectionStore = (ctx: BrokerObservationStoreConte
           ${projection._tag === 'Projected' ? projection.orderEventId : null},
           ${projection._tag === 'Projected' ? (projection.fillEventId ?? null) : null},
           ${projection.observedAt}::timestamptz
-        ) ON CONFLICT (account_id,event_id) DO NOTHING`
+        ) ON CONFLICT (account_id,event_id) DO NOTHING
+        RETURNING CASE
+          WHEN outcome = 'PROJECTED' THEN jsonb_strip_nulls(jsonb_build_object(
+            '_tag', 'Projected',
+            'eventId', event_id,
+            'observedAt', to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'orderEventId', order_event_id,
+            'fillEventId', fill_event_id
+          ))
+          WHEN outcome = 'CANONICALLY_COVERED' THEN jsonb_build_object(
+            '_tag', 'CanonicallyCovered',
+            'eventId', event_id,
+            'observedAt', to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          )
+          ELSE jsonb_build_object(
+            '_tag', 'ReconcileRequired',
+            'eventId', event_id,
+            'observedAt', to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'reason', reason
+          )
+        END AS receipt`.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ receipt: BrokerSourceProjectionReceiptSchema })).check(
+                Schema.isMaxLength(1),
+              ),
+              strictParseOptions,
+            ),
+          ),
+        )
+        const recorded = inserted[0]?.receipt
+        if (recorded !== undefined) return recorded
         const retained = yield* readSourceProjection(projection.eventId)
         if (retained === undefined)
           return yield* observationUnavailable('Durable broker source projection receipt is absent')
         return retained
       }),
+    )
+
+  const readProjectionGuards = (eventId: string, sessionId: string | null) =>
+    runBrokerObservationStore(
+      sql`SELECT
+        EXISTS (
+          SELECT 1 FROM broker_observations AS observation
+          WHERE observation.account_id = event.account_id AND observation.available
+            AND observation.notification_fence_at >= event.recorded_at
+        ) AS notification_covered,
+        CASE
+          WHEN ${sessionId}::text IS NULL THEN true
+          ELSE EXISTS (
+            SELECT 1 FROM broker_source_events AS boundary
+            JOIN broker_observations AS observation ON observation.account_id = boundary.account_id
+              AND observation.financial_reconciliation_fence_at >= boundary.recorded_at
+            WHERE boundary.account_id = ${accountId} AND boundary.session_id = ${sessionId}
+              AND boundary.event_kind = 'SessionReady'
+          )
+        END AS session_boundary_covered,
+        CASE
+          WHEN ${sessionId}::text IS NULL THEN false
+          ELSE EXISTS (
+            SELECT 1 FROM broker_source_event_projections AS projection
+            JOIN broker_source_events AS session_event USING (account_id,event_id)
+            WHERE projection.account_id = ${accountId} AND session_event.source_revision = ${sourceRevision}
+              AND session_event.session_id = ${sessionId} AND projection.outcome = 'RECONCILE_REQUIRED'
+              AND NOT (projection.reason = 'SESSION_BOUNDARY' AND session_event.event_kind = 'SessionReady')
+              AND NOT (projection.reason = 'PROTECTION_BINDING_PENDING' AND session_event.event_kind = 'TradeUpdate')
+          )
+        END AS has_session_gap
+      FROM broker_source_events AS event
+      WHERE event.account_id = ${accountId} AND event.event_id = ${eventId}`.pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(
+            Schema.Tuple([
+              Schema.Struct({
+                notification_covered: Schema.Boolean,
+                session_boundary_covered: Schema.Boolean,
+                has_session_gap: Schema.Boolean,
+              }),
+            ]),
+            strictParseOptions,
+          ),
+        ),
+        Effect.map(([row]) => ({
+          notificationCovered: row.notification_covered,
+          sessionBoundaryCovered: row.session_boundary_covered,
+          hasSessionGap: row.has_session_gap,
+        })),
+      ),
     )
 
   const hasSessionProjectionGap = (sessionId: string) =>
@@ -217,6 +299,7 @@ export const makeNotificationProjectionStore = (ctx: BrokerObservationStoreConte
     readSourceProjection,
     readProjectionBacklog,
     recordProjection,
+    readProjectionGuards,
     hasSessionProjectionGap,
   }
 }

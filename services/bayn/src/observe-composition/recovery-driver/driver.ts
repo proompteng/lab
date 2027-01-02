@@ -447,12 +447,54 @@ export const makeRecoveryFirstCycleDriverEffect = (
         reconcile,
         requirePreflight,
       )
+    const tryRecoverExpiredEntries = (cycles: readonly AutonomousCycle[], boundCloseAt: string | undefined) =>
+      Effect.gen(function* () {
+        const skipOrderIds = new Set((yield* Ref.get(confirmedTerminalExpiredEntries)).keys())
+        const newlyConfirmed = new Map<string, string>()
+        for (const candidate of cycles) {
+          const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability, {
+            skipOrderIds,
+            onConfirmedTerminal: (orderKey) => {
+              newlyConfirmed.set(orderKey, candidate.identity.cycleId)
+            },
+          }).pipe(Effect.result)
+          if (newlyConfirmed.size > 0) {
+            yield* Ref.update(confirmedTerminalExpiredEntries, (current) => {
+              const next = new Map(current)
+              for (const [orderKey, cycleId] of newlyConfirmed) next.set(orderKey, cycleId)
+              return next
+            })
+            newlyConfirmed.clear()
+          }
+          if (Result.isFailure(containment)) return yield* observeCycleFailure(containment.failure, boundCloseAt)
+          if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
+        }
+        return undefined
+      })
     const reconcileAndAdvance = (unfinished?: { readonly cycles: readonly AutonomousCycle[] }) => {
       const boundCloseAt = latestBoundCloseAt(unfinished)
+      const boundUnfinishedCycles = (unfinished?.cycles ?? []).filter(mutationBound)
       return Ref.set(preflightInterrupt, 'Preflight').pipe(
-        Effect.andThen(reconciliationPreflight(unfinished?.cycles.some(mutationBound) === true)),
+        Effect.andThen(reconciliationPreflight(boundUnfinishedCycles.length > 0)),
         Effect.matchEffect({
-          onFailure: (error) => observeReconciliationFailure(error, boundCloseAt),
+          onFailure: (error) =>
+            Ref.set(preflightInterrupt, 'Idle').pipe(
+              Effect.andThen(
+                Effect.gen(function* () {
+                  if (boundUnfinishedCycles.length > 0) {
+                    const broker = yield* BrokerRead
+                    if (broker.projection?.healthSnapshot !== undefined) {
+                      const projectionReady = Result.isSuccess(yield* Effect.result(broker.projection.healthSnapshot))
+                      if (!projectionReady) {
+                        const recovered = yield* tryRecoverExpiredEntries(boundUnfinishedCycles, boundCloseAt)
+                        if (recovered !== undefined) return recovered
+                      }
+                    }
+                  }
+                  return yield* observeReconciliationFailure(error, boundCloseAt)
+                }),
+              ),
+            ),
           onSuccess: (preflight) =>
             Ref.set(preflightInterrupt, 'Idle').pipe(
               Effect.andThen(advanceCycle(preflight, unfinished, boundCloseAt)),
@@ -565,33 +607,15 @@ export const makeRecoveryFirstCycleDriverEffect = (
               )
         }
       }
-      const unfinishedCycles = unfinished?.cycles ?? []
-      if (unfinishedCycles.length > 0) {
+      const boundUnfinishedCycles = (unfinished?.cycles ?? []).filter(mutationBound)
+      if (boundUnfinishedCycles.length > 0) {
         const broker = yield* BrokerRead
-        const projectionReady =
-          broker.projection?.healthSnapshot !== undefined &&
-          Result.isSuccess(yield* Effect.result(broker.projection.healthSnapshot))
-        if (!projectionReady) {
-          const skipOrderIds = new Set((yield* Ref.get(confirmedTerminalExpiredEntries)).keys())
-          const newlyConfirmed = new Map<string, string>()
-          for (const candidate of unfinishedCycles) {
-            const containment = yield* recoverExpiredEntryBeforeReconciliation(input, candidate, policy, capability, {
-              skipOrderIds,
-              onConfirmedTerminal: (orderKey) => {
-                newlyConfirmed.set(orderKey, candidate.identity.cycleId)
-              },
-            }).pipe(Effect.result)
-            if (newlyConfirmed.size > 0) {
-              yield* Ref.update(confirmedTerminalExpiredEntries, (current) => {
-                const next = new Map(current)
-                for (const [orderKey, cycleId] of newlyConfirmed) next.set(orderKey, cycleId)
-                return next
-              })
-              newlyConfirmed.clear()
-            }
-            if (Result.isFailure(containment)) return yield* observeCycleFailure(containment.failure, boundCloseAt)
-            if (containment.success !== undefined) return yield* completeCycleAdvance(containment.success)
-          }
+        // Direct broker reads check expired-entry containment before full-history reconciliation.
+        // Projected broker reads defer healthSnapshot + containment until preflight fails so
+        // steady-state passes avoid a redundant upfront broker observation fence query.
+        if (broker.projection?.healthSnapshot === undefined) {
+          const recovered = yield* tryRecoverExpiredEntries(boundUnfinishedCycles, boundCloseAt)
+          if (recovered !== undefined) return recovered
         }
       }
       return yield* reconcileAndAdvance(unfinished)
@@ -599,9 +623,9 @@ export const makeRecoveryFirstCycleDriverEffect = (
       Effect.map((advanced): RecoveryFirstCycleAdvance => advanced),
       Effect.tap((advanced) => {
         const result = 'result' in advanced ? advanced.result : undefined
-        // Only an unbound source wait or an unbound unused-entry expiry handoff may reuse a flat,
-        // exact preflight after its next wake. Every mutation, bound cycle, authority block, failure,
-        // or other recovery path discards it.
+        // Only an unbound source wait, an unbound unused-entry expiry handoff, or a passive held
+        // position wait may retain an exact preflight for unchanged-cut revalidation on the next wake.
+        // Every mutation, active recovery wait, authority block, failure, or other recovery path discards it.
         const retainUnboundSourceWait =
           result?.outcome === 'RECOVERED' &&
           result.action === 'WAITING' &&
@@ -627,7 +651,15 @@ export const makeRecoveryFirstCycleDriverEffect = (
           result.cycle.terminalReason === CycleTerminalReason.UnusedEntryExpired &&
           result.cycle.bindings.snapshotId === undefined &&
           result.cycle.bindings.decisionHash === undefined
-        if (advanced.observation.result !== 'FAILURE' && (retainUnboundSourceWait || retainUnboundExpiredHandoff))
+        const retainPassiveHeldWait =
+          result?.outcome === 'RECOVERED' &&
+          result.action === 'WAITING' &&
+          result.waitReason === 'JEV_POSITION_HELD' &&
+          result.cycle.state === CycleState.Active
+        if (
+          advanced.observation.result !== 'FAILURE' &&
+          (retainUnboundSourceWait || retainUnboundExpiredHandoff || retainPassiveHeldWait)
+        )
           return Effect.void
         return Ref.update(cadence, ({ lastResult: _lastResult, ...state }) => state)
       }),

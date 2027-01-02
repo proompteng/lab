@@ -186,7 +186,7 @@ const verifyJevPortfolioSourcesWithOptions = (
         doc."orderedIntentIds" AS ordered_intent_ids
       FROM autonomous_cycle_shadow_decisions AS decision
       JOIN autonomous_cycles AS cycle ON cycle.cycle_id = decision.cycle_id
-      CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+      CROSS JOIN LATERAL jsonb_to_record(cycle_decision_document(decision.document)) AS doc(
         "bindings" jsonb,
         "strategyDecision" jsonb,
         "createdAt" text,
@@ -466,6 +466,12 @@ export const readProtectionEvidence = (
     const [request] = yield* Schema.decodeUnknownEffect(
       Schema.Array(
         Schema.Struct({
+          usedMeta: Schema.Boolean,
+          hasTarget: Schema.Boolean,
+          targetCycleId: Schema.NullOr(Schema.String),
+          targetEntryDecisionHash: Schema.NullOr(Schema.String),
+          targetObservedAt: Schema.NullOr(UtcInstantSchema),
+          targetProfitExitRequested: Schema.Boolean,
           target: Schema.NullOr(JevExitTargetSchema),
           requestedAt: UtcInstantSchema,
           bound: Schema.Literal(true),
@@ -474,46 +480,100 @@ export const readProtectionEvidence = (
       strictParseOptions,
     )(
       yield* sql`
-      SELECT c.exit_target AS target,
+      SELECT
+        (cm.intent_id IS NOT NULL) AS "usedMeta",
+        CASE WHEN cm.intent_id IS NOT NULL THEN cm.has_exit_target ELSE fb.exit_target IS NOT NULL END AS "hasTarget",
+        cm.exit_target_cycle_id AS "targetCycleId",
+        cm.exit_target_entry_decision_hash AS "targetEntryDecisionHash",
+        cm.exit_target_observed_at AS "targetObservedAt",
+        COALESCE(cm.exit_target_profit_exit_requested, false) AS "targetProfitExitRequested",
+        fb.exit_target AS target,
         to_char(c.requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "requestedAt",
-        (c.exit_target IS NULL OR (c.exit_target ->> 'cycleId' = i.cycle_id
-          AND c.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
-          AND (
-            EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
-              AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
-              AND m.metadata_version >= 2
-              AND m.strategy_exit_policy = c.exit_target #> '{evidence,portfolio,exitPolicy}'
-              AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
-                OR m.strategy_feature_flags = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
-            OR (
-              NOT EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
-                AND m.decision_hash = c.exit_target ->> 'entryDecisionHash'
-                AND m.metadata_version >= 2)
-              AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
-                AND d.decision_hash = c.exit_target ->> 'entryDecisionHash'
-                AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = c.exit_target #> '{evidence,portfolio,exitPolicy}'
-                AND (c.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
-                  OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = c.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
-            )))) AS bound
-      FROM native_protection_cancel_commands c JOIN intents i USING (intent_id)
+        CASE
+          WHEN cm.intent_id IS NOT NULL THEN (
+            NOT cm.has_exit_target OR (
+              cm.exit_target_cycle_id = i.cycle_id
+              AND cm.exit_target_account_id = c.account_id
+              AND (
+                EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+                  AND m.decision_hash = cm.exit_target_entry_decision_hash
+                  AND m.metadata_version >= 2
+                  AND m.strategy_exit_policy = cm.exit_target_exit_policy
+                  AND (cm.exit_target_entry_feature_flags IS NULL
+                    OR m.strategy_feature_flags = cm.exit_target_entry_feature_flags))
+                OR (
+                  NOT EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+                    AND m.decision_hash = cm.exit_target_entry_decision_hash
+                    AND m.metadata_version >= 2)
+                  AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
+                    AND d.decision_hash = cm.exit_target_entry_decision_hash
+                    AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = cm.exit_target_exit_policy
+                    AND (cm.exit_target_entry_feature_flags IS NULL
+                      OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = cm.exit_target_entry_feature_flags))
+                )
+              )
+            )
+          )
+          ELSE (
+            fb.exit_target IS NULL OR (fb.exit_target ->> 'cycleId' = i.cycle_id
+              AND fb.exit_target #>> '{evidence,portfolio,brokerState,account,accountId}' = c.account_id
+              AND (
+                EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+                  AND m.decision_hash = fb.exit_target ->> 'entryDecisionHash'
+                  AND m.metadata_version >= 2
+                  AND m.strategy_exit_policy = fb.exit_target #> '{evidence,portfolio,exitPolicy}'
+                  AND (fb.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
+                    OR m.strategy_feature_flags = fb.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
+                OR (
+                  NOT EXISTS (SELECT 1 FROM execution_shadow_decision_metadata m WHERE m.cycle_id = i.cycle_id
+                    AND m.decision_hash = fb.exit_target ->> 'entryDecisionHash'
+                    AND m.metadata_version >= 2)
+                  AND EXISTS (SELECT 1 FROM autonomous_cycle_shadow_decisions d WHERE d.cycle_id = i.cycle_id
+                    AND d.decision_hash = fb.exit_target ->> 'entryDecisionHash'
+                    AND ${jsonbValue('d.document', DecisionDocumentPaths.strategyExitPolicy)} = fb.exit_target #> '{evidence,portfolio,exitPolicy}'
+                    AND (fb.exit_target #> '{evidence,portfolio,entryFeatureFlags}' IS NULL
+                      OR ${jsonbValue('d.document', DecisionDocumentPaths.strategyFeatureFlags)} = fb.exit_target #> '{evidence,portfolio,entryFeatureFlags}'))
+                )
+              ))
+          )
+        END AS bound
+      FROM native_protection_cancel_commands c
+      JOIN intents i USING (intent_id)
+      LEFT JOIN native_protection_cancel_command_metadata cm
+        ON to_regclass('pg_temp.native_protection_cancel_commands') IS NULL
+       AND cm.intent_id = c.intent_id
+       AND cm.broker_order_id = c.broker_order_id
+       AND cm.requested_at = c.requested_at
+      LEFT JOIN LATERAL (
+        SELECT c.exit_target
+        WHERE cm.intent_id IS NULL
+        OFFSET 0
+      ) fb ON cm.intent_id IS NULL
       WHERE i.cycle_id = ${cycleId} AND NOT c.reanchor
         AND (${managedSymbol ?? null}::text IS NULL OR i.symbol = ${managedSymbol ?? null})
         AND (${cutoff}::timestamptz IS NULL OR c.requested_at < ${cutoff}::timestamptz)
       ORDER BY c.requested_at, c.broker_order_id COLLATE "C" LIMIT 1
     `,
     )
-    if (
-      request?.target !== undefined &&
-      request.target !== null &&
-      (request.target.cycleId !== cycleId ||
-        request.target.entryDecisionHash !== entryDecisionHash ||
-        request.target.observedAt > request.requestedAt)
-    )
-      return yield* operationalError({
-        component: 'database',
-        operation: 'jev-position',
-        message: 'Protection cancellation exit evidence differs from its durable entry binding',
-      })
+    if (request !== undefined && request.hasTarget) {
+      const targetCycleId = request.usedMeta ? request.targetCycleId : request.target?.cycleId
+      const targetEntryDecisionHash = request.usedMeta
+        ? request.targetEntryDecisionHash
+        : request.target?.entryDecisionHash
+      const targetObservedAt = request.usedMeta ? request.targetObservedAt : request.target?.observedAt
+      if (
+        targetCycleId !== cycleId ||
+        targetEntryDecisionHash !== entryDecisionHash ||
+        targetObservedAt === null ||
+        targetObservedAt === undefined ||
+        targetObservedAt > request.requestedAt
+      )
+        return yield* operationalError({
+          component: 'database',
+          operation: 'jev-position',
+          message: 'Protection cancellation exit evidence differs from its durable entry binding',
+        })
+    }
     const [disposals] = yield* Schema.decodeUnknownEffect(
       Schema.Tuple([JevInventoryDebitSchema]),
       strictParseOptions,
@@ -573,11 +633,14 @@ export const readProtectionEvidence = (
         (version === currentProtectionEvidenceVersion
           ? latch.commandOnlyAtEarliest && !latch.stopDisposalSeen
           : request.requestedAt === latch.exitRequestedAt) &&
-        request.target !== null &&
-        (request.target.reason === JevExitReason.ProfitTarget ||
-          (request.target.reason === JevExitReason.ProtectionReleased &&
-            request.target.evidence.portfolio.purpose === JevPurpose.Manage &&
-            request.target.evidence.portfolio.profitExitRequested)),
+        request.hasTarget &&
+        (request.usedMeta
+          ? request.targetProfitExitRequested
+          : request.target !== null &&
+            (request.target.reason === JevExitReason.ProfitTarget ||
+              (request.target.reason === JevExitReason.ProtectionReleased &&
+                request.target.evidence.portfolio.purpose === JevPurpose.Manage &&
+                request.target.evidence.portfolio.profitExitRequested))),
       protectionDisposals: disposals,
     }
   })
@@ -625,7 +688,7 @@ export const makeJevPositionStore = Effect.gen(function* () {
             doc."strategyDecision" #>> '{evidence,observation,protocol,schemaVersion}' AS "protocolVersion",
             doc."strategyDecision" #>> '{evidence,observation,protocol,equityPolicyHash}' AS "equityPolicyHash"
           FROM autonomous_cycle_shadow_decisions AS decision
-          CROSS JOIN LATERAL jsonb_to_record(decision.document) AS doc(
+          CROSS JOIN LATERAL jsonb_to_record(cycle_decision_document(decision.document)) AS doc(
             "orderedIntentIds" jsonb,
             "strategyDecision" jsonb
           )

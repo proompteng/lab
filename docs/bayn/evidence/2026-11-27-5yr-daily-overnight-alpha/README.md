@@ -21,7 +21,7 @@ were flattened at the last close before its SanDisk distribution, and return win
   structurally rejected. The 12 survivors-only ensemble slots had fewer than two eligible family incumbents;
   the 12 diagnostic ensembles were measured, not substituted for those slots.
 - The [development-only commit](https://github.com/proompteng/lab/commit/5cb855efb189ce62eecb04453d2cbddbabb281c5)
-  contains [the freeze receipt](freeze.json) and the ledger before any Holdout scoring. It pins two Train-ranked,
+  contains [the freeze receipt](../archived-results.md#november-27-research-files) and the ledger before any Holdout scoring. It pins two Train-ranked,
   Validation-vetoed diagnostics and exactly 24 Holdout evaluations, including cohort and one-step plateau
   probes. The [final ledger][archived-results] retains all variants and failures. Null Holdout entries were not scored.
 

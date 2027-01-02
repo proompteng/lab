@@ -187,8 +187,9 @@ test('rejects conflicting ticks, out-of-window observations, wrong routes and pa
     expect(JSON.stringify(result)).not.toContain('private-secret')
   }
 })
-test('accepts JEV_V60 episodes and rejects JEV_V58 before opening a request', async () => {
+test('accepts JEV_V60 and JEV_V61 episodes and rejects JEV_V58 before opening a request', async () => {
   const v60Episode: ClosedEpisode = { ...episode(), entry: { ...episode().entry, sleeve: 'JEV_V60' } }
+  const v61Episode: ClosedEpisode = { ...episode(), entry: { ...episode().entry, sleeve: 'JEV_V61' } }
   const v58Episode: ClosedEpisode = { ...episode(), entry: { ...episode().entry, sleeve: 'JEV_V58' } }
   let calls = 0
   const ok = await Effect.runPromise(
@@ -199,6 +200,14 @@ test('accepts JEV_V60 episodes and rejects JEV_V58 before opening a request', as
   )
   expect(Result.isSuccess(ok)).toBe(true)
   expect(calls).toBe(1)
+  const okV61 = await Effect.runPromise(
+    run([v61Episode], () => {
+      calls++
+      return body(quote('02'))
+    }),
+  )
+  expect(Result.isSuccess(okV61)).toBe(true)
+  expect(calls).toBe(2)
   const rejected = await Effect.runPromise(
     run([v58Episode], () => {
       calls++
@@ -206,7 +215,7 @@ test('accepts JEV_V60 episodes and rejects JEV_V58 before opening a request', as
     }),
   )
   expect(Result.isFailure(rejected) && rejected.failure.reason).toBe('invalid-input')
-  expect(calls).toBe(1)
+  expect(calls).toBe(2)
 })
 
 test('skips empty windows and limits the entire day before opening a request', async () => {

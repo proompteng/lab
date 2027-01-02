@@ -45,15 +45,26 @@ data class WebullPayload(
   val barRequests: List<WebullBarRequest> = emptyList(),
 )
 
+const val MAX_WEBULL_MQTT_PEEK_BASE64_LENGTH = 4096
+
+fun isValidWebullSymbol(value: String): Boolean = value.isNotBlank() && value.length <= 64 && value.none { it.isISOControl() }
+
 private fun protobufFields(bytes: ByteArray): Map<Int, List<ByteArray>> {
   val input = CodedInputStream.newInstance(bytes)
   val fields = mutableMapOf<Int, MutableList<ByteArray>>()
   while (!input.isAtEnd) {
     val tag = input.readTag()
     require(tag != 0) { "unexpected protobuf end tag" }
-    if (WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+    require(WireFormat.getTagFieldNumber(tag) > 0) { "invalid protobuf field number" }
+    val wireType = WireFormat.getTagWireType(tag)
+    if (wireType == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
       fields.getOrPut(WireFormat.getTagFieldNumber(tag)) { mutableListOf() }.add(input.readByteArray())
     } else {
+      require(
+        wireType == WireFormat.WIRETYPE_VARINT ||
+          wireType == WireFormat.WIRETYPE_FIXED64 ||
+          wireType == WireFormat.WIRETYPE_FIXED32,
+      ) { "unsupported protobuf wire type" }
       require(input.skipField(tag)) { "unsupported protobuf group" }
     }
   }
@@ -81,8 +92,19 @@ private fun decimal(
 }
 
 private fun symbol(value: String): String {
-  require(value.isNotBlank() && value.length <= 64 && value.none { it.isISOControl() }) { "invalid Webull symbol" }
+  require(isValidWebullSymbol(value)) { "invalid Webull symbol" }
   return value
+}
+
+fun peekWebullMqttSymbol(capture: WebullCapture): String? {
+  val source = capture.source as? WebullSource.Mqtt ?: return null
+  if (source.topic != "quote" && source.topic != "tick") return null
+  if (capture.payloadBase64.isEmpty() || capture.payloadBase64.length > MAX_WEBULL_MQTT_PEEK_BASE64_LENGTH) return null
+  return runCatching {
+    val payload = protobufFields(capture.bytes())
+    val basic = protobufFields(payload[1]?.singleOrNull() ?: return null)
+    symbol(basic.text(1))
+  }.getOrNull()
 }
 
 private fun JsonObject.text(key: String): String = (get(key) as? JsonPrimitive)?.content ?: error("missing Webull $key")

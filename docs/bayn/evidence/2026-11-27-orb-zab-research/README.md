@@ -108,7 +108,7 @@ scoring any later session. The two commands exclusively create their output file
 
 The [original development freeze](https://github.com/proompteng/lab/commit/028118b64f5911e33c731d54c910a68e19465acf)
 was pushed before Holdout scoring. Review moved I/O into the Effect runtime and corrected the VWAP-only
-exit to work even when a historical band is unavailable. The regenerated [receipt](freeze.json)
+exit to work even when a historical band is unavailable. The regenerated [receipt](../archived-results.md#november-27-research-files)
 rebinds the source hashes; dates, trial parameters, selection and qualification rules did not change.
 Neither sleeve had an upgrade
 eligible for selection under the Train coverage/support rule, so the receipt records diagnostic fallbacks, not

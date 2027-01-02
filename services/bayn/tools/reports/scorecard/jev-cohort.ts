@@ -5,7 +5,8 @@ import { canonicalHashV1Result } from '@/src/hash'
 import {
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
-  jevBehaviorHash,
+  candidateJevProtocolV61Document,
+  jevBehaviorHashForProtocol,
   jevDocumentsByVersion,
   retainedMorningV59Document,
   retainedRollingV59Document,
@@ -35,7 +36,12 @@ const validXenonHoldMinutes = (
   if (!XENON_ORDER_TAGS.includes(xenonTag)) return false
   const baseHold = xenonWaveBaseHoldMinutes(xenonTag)
   if (holdMinutes === baseHold) return true
-  if (cohort !== 'JEV_V60' || holdMinutes > baseHold || calendar === null || entry.barCloseAt === undefined)
+  if (
+    (cohort !== 'JEV_V60' && cohort !== 'JEV_V61') ||
+    holdMinutes > baseHold ||
+    calendar === null ||
+    entry.barCloseAt === undefined
+  )
     return false
   const openMs = Date.parse(calendar.openAt)
   const closeMs = Date.parse(calendar.closeAt)
@@ -61,7 +67,7 @@ const validXenonHoldMinutes = (
   return holdMinutes === effectiveXenonHoldMinutes({ tag: xenonTag, effectiveMinute: sourceMinute, totalMinutes })
 }
 
-const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60>(
+const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60 | 61>(
   version: V,
   protocol = jevDocumentsByVersion[`bayn.jev.protocol.v${version}` as const],
 ) => {
@@ -72,7 +78,7 @@ const jevProgram = <V extends 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 
     strategyProtocol: Result.getOrThrow(
       makeStrategyProtocolHashResult({
         name: 'jev',
-        behaviorHash: jevBehaviorHash,
+        behaviorHash: jevBehaviorHashForProtocol(protocol),
         parameterHash: Result.getOrThrow(canonicalHashV1Result(protocol)),
         parameterSchemaVersion: protocol.schemaVersion,
       }),
@@ -92,6 +98,7 @@ export const jevPrograms = {
   JEV_V58: jevProgram(58),
   JEV_V59: jevProgram(59),
   JEV_V60: jevProgram(60, candidateJevProtocolV60Document),
+  JEV_V61: jevProgram(61, candidateJevProtocolV61Document),
 }
 export type JevProgram = (typeof jevPrograms)[keyof typeof jevPrograms]
 
@@ -104,11 +111,14 @@ const rollingV59Programs = [
 ]
 export const orderFlowV60 = jevProgram(60, candidateJevProtocolV60OrderFlowDocument)
 const rollingV60Programs = [jevPrograms.JEV_V60, orderFlowV60]
-const rollingPrograms = [...rollingV59Programs, ...rollingV60Programs]
+const rollingV61Programs = [jevPrograms.JEV_V61]
+const rollingPrograms = [...rollingV59Programs, ...rollingV60Programs, ...rollingV61Programs]
 export const rollingXenonProgram = (hash: string | null) =>
   rollingPrograms.find((program) => program.strategyProtocol === hash)
 export const xenonV59Protocols = [morningV59, ...rollingV59Programs].map((program) => program.strategyProtocol)
-export const xenonV60Protocols = rollingV60Programs.map((program) => program.strategyProtocol)
+export const xenonV60Protocols = [...rollingV60Programs, ...rollingV61Programs].map(
+  (program) => program.strategyProtocol,
+)
 export const xenonSystemOneProtocols = [...xenonV59Protocols, ...xenonV60Protocols]
 export const xenonStrategyProtocols = [jevPrograms.JEV_V58.strategyProtocol, ...xenonSystemOneProtocols]
 
@@ -334,7 +344,7 @@ const matchesTrading = (
 ) => {
   const matchesPolicy = (policy: XenonPolicy) =>
     policy.strategyProtocol === strategyProtocol &&
-    (cohort === 'JEV_V60' || (policy.riskMultiplier === 1 && !policy.observedRanking))
+    (cohort === 'JEV_V60' || cohort === 'JEV_V61' || (policy.riskMultiplier === 1 && !policy.observedRanking))
   if (
     entries.some(
       ({ xenonTag, xenonPolicy }) =>

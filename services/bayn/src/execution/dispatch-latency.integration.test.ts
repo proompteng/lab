@@ -24,6 +24,7 @@ import { postgresMigrations } from '../db/postgres-migrations'
 import { readFinalExecutionRiskContext } from '../db/reconciliation/risk-context'
 import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result, sha256 } from '../hash'
+import { candidateJevProtocolV61Identity } from '../jev/protocol'
 import { v60EquityPolicyHashes } from '../jev/protocol-schema'
 import { BrokerMode, type Policy } from '../risk'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
@@ -50,12 +51,14 @@ import {
   OrderSide,
   OrderType,
   RiskOutcome,
+  TerminalOutcome,
   TimeInForce,
   type Intent,
   type RiskDecision,
 } from './contracts'
-import { IntentStore, planExecutionIntent, type StoredIntent } from './intents/domain'
+import { IntentStore, IntentStoreError, planExecutionIntent, type StoredIntent } from './intents/domain'
 import { IntentStoreLive } from './intents/postgres'
+import { ExpiredIntentRiskDecision } from './risk-clock'
 import { MutationEventType } from './mutations/model'
 import { makeMutationEventPostgres } from './mutations/postgres/events'
 import { makeMutationOutcomePostgres } from './mutations/postgres/outcome'
@@ -237,8 +240,8 @@ const seedLargeShadowDecisionFixture = (
         ${genHash}, 'bayn.authority-generation-history.v1',
         'bayn.paper-authority-generation.v3', ${parentGenHash}, 'PAPER', 2,
         ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
-        ${strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-        ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${accountId},
+        ${strategyName}, ${candidateJevProtocolV61Identity.behaviorHash},
+        ${'6'.repeat(64)}, 'bayn.jev.protocol.v61', ${'c'.repeat(64)}, ${accountId},
         'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${policyHash},
         ${'9'.repeat(64)}, ${recId}, ${recHash}, ${'b'.repeat(64)},
         ${new Date(nowMs - 59_000).toISOString()}
@@ -841,8 +844,8 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
             ${successorGenHash}, 'bayn.authority-generation-history.v1',
             'bayn.paper-authority-generation.v3', ${fixture.genHash}, 'PAPER', 3,
             ${'3'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'4'.repeat(64)}`},
-            ${fixture.strategyName}, '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
-            ${'6'.repeat(64)}, 'bayn.jev.protocol.v50', ${'c'.repeat(64)}, ${fixture.accountId},
+            ${fixture.strategyName}, ${candidateJevProtocolV61Identity.behaviorHash},
+            ${'6'.repeat(64)}, 'bayn.jev.protocol.v61', ${'c'.repeat(64)}, ${fixture.accountId},
             'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${fixture.policyHash},
             ${'9'.repeat(64)}, ${rec2Id}, ${rec2Hash}, ${'b'.repeat(64)},
             ${t4}
@@ -1284,7 +1287,8 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
               }),
             ),
           )
-          // The conflict check is the only intent SELECT. The risk transition returns the complete record.
+          // The conflict check is the only intent SELECT. Authority + inserts are 1 CTE. Transition returns the complete record.
+          expect(statements).toHaveLength(3)
           expect(statements.filter((query) => /^SELECT[\s\S]*\bFROM intents\b/i.test(query))).toHaveLength(1)
           expect(statements.filter((query) => /^UPDATE intents\b[\s\S]*\bRETURNING\b/i.test(query))).toHaveLength(1)
           expect(receipt.deduplicated).toBe(false)
@@ -1299,6 +1303,337 @@ describePostgres('PostgreSQL dispatch latency invariants', () => {
       )
     },
   )
+
+  test('commitBatch commits a 3-intent basket in 3 SQL queries, replays in 1 query, and preserves input order', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'commit-batch-3leg',
+          bigRowCount: 5,
+        })
+        const nowMs = Date.now()
+        const createdAt = new Date(nowMs - 1_000).toISOString()
+        const expiresAt = new Date(nowMs + 60_000).toISOString()
+        const authority = {
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1' as const,
+            generationHash: fixture.genHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 2,
+            updatedAt: fixture.now,
+          },
+        }
+        const buildLeg = (
+          symbol: string,
+          outcome: RiskOutcome,
+          priceMicros: string,
+          decidedAt: string,
+          side: OrderSide = OrderSide.Buy,
+        ) =>
+          Effect.gen(function* () {
+            const intent = yield* planExecutionIntent(
+              {
+                schemaVersion: intentPlanSchemaVersion,
+                strategyName: fixture.strategyName,
+                cycleId: fixture.cycleId,
+                decisionHash: fixture.stratDecHash,
+                policyHash: fixture.policyHash,
+                accountId: fixture.accountId,
+                symbol,
+                side,
+                orderType: OrderType.Limit,
+                timeInForce: TimeInForce.Day,
+                quantityAtoms: '1000000000',
+                notionalLimitMicros: priceMicros,
+                limitPriceMicros: priceMicros,
+                createdAt,
+              },
+              authority,
+            )
+            const material: Omit<RiskDecision, 'decisionId'> = {
+              schemaVersion: 'bayn.paper-risk-decision.v1',
+              inputHash: sha256(`batch-risk-${intent.intentId}`),
+              intentId: intent.intentId,
+              policyHash: fixture.policyHash,
+              outcome,
+              reasonCodes: outcome === RiskOutcome.Approved ? [] : ['RISK_LIMIT'],
+              decidedAt,
+              expiresAt,
+            }
+            const decision: RiskDecision = {
+              ...material,
+              decisionId: Result.getOrThrow(canonicalHashV1Result(material)),
+            }
+            return { intent, decision }
+          })
+
+        const leg1 = yield* buildLeg('MSFT', RiskOutcome.Approved, '400000000', createdAt)
+        const leg2 = yield* buildLeg('NVDA', RiskOutcome.Blocked, '150000000', new Date(nowMs - 500).toISOString())
+        const leg3 = yield* buildLeg('AMD', RiskOutcome.Approved, '180000000', createdAt)
+        const entries = [leg1, leg2, leg3] as const
+
+        const store = yield* IntentStore.pipe(
+          Effect.provide(IntentStoreLive),
+          Effect.provideService(PgClient.PgClient, sql),
+          Effect.provideService(WriterFence, yield* WriterFence),
+        )
+        if (store.commitBatch === undefined) throw new Error('Expected commitBatch on IntentStoreLive')
+
+        const statements: string[] = []
+        const receipts = yield* store.commitBatch(entries).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              statements.push(statement.compile()[0].trim())
+              return statement
+            }),
+          ),
+        )
+
+        expect(statements).toHaveLength(3)
+        expect(statements.filter((q) => /^SELECT[\s\S]*\bFROM intents\b/i.test(q))).toHaveLength(1)
+        expect(
+          statements.filter((q) =>
+            /^WITH\b[\s\S]*\bauthority_check\b[\s\S]*\bINSERT INTO intents\b[\s\S]*\bINSERT INTO risk_decisions\b/i.test(
+              q,
+            ),
+          ),
+        ).toHaveLength(1)
+        expect(statements.filter((q) => /^UPDATE intents\b[\s\S]*\bRETURNING\b/i.test(q))).toHaveLength(1)
+
+        expect(receipts.map((r) => r.record.intent.intentId)).toEqual(entries.map((e) => e.intent.intentId))
+        expect(receipts.map((r) => r.deduplicated)).toEqual([false, false, false])
+        expect(receipts[0]?.record.intent.state).toBe(IntentState.Approved)
+        expect(receipts[0]?.record.updatedAt).toBe(new Date(Date.parse(createdAt) + 1).toISOString())
+        expect(receipts[1]?.record.intent.state).toBe(IntentState.Terminal)
+        expect(receipts[1]?.record.intent.terminalOutcome).toBe(TerminalOutcome.Blocked)
+        expect(receipts[1]?.record.updatedAt).toBe(leg2.decision.decidedAt)
+        expect(receipts[2]?.record.intent.state).toBe(IntentState.Approved)
+        for (const receipt of receipts) {
+          expect(yield* store.read(receipt.record.intent.intentId)).toEqual(Option.some(receipt.record))
+        }
+
+        // Exact replay of the whole basket executes in 1 conflict SELECT with zero writes.
+        const replayStatements: string[] = []
+        const replayReceipts = yield* store.commitBatch(entries).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              replayStatements.push(statement.compile()[0].trim())
+              return statement
+            }),
+          ),
+        )
+        expect(replayStatements).toHaveLength(1)
+        expect(replayReceipts).toEqual(receipts.map((r) => ({ record: r.record, deduplicated: true })))
+
+        // Mixed batch: 1 exact replay + 1 pre-existing PLANNED intent completion + 1 new intent + 1 intra-batch duplicate.
+        const leg4 = yield* buildLeg('GOOG', RiskOutcome.Approved, '210000000', createdAt)
+        const leg5 = yield* buildLeg('META', RiskOutcome.Approved, '520000000', createdAt)
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+            decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+            time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros,
+            state, created_at, updated_at
+          ) VALUES (
+            ${leg4.intent.intentId}, ${leg4.intent.schemaVersion}, ${leg4.intent.authorityGenerationHash},
+            ${leg4.intent.strategyName}, ${leg4.intent.cycleId}, ${leg4.intent.decisionHash},
+            ${leg4.intent.policyHash}, ${leg4.intent.accountId}, ${leg4.intent.clientOrderId},
+            ${leg4.intent.symbol}, ${leg4.intent.side}, ${leg4.intent.orderType},
+            ${leg4.intent.timeInForce}, ${leg4.intent.quantityAtoms}, ${leg4.intent.notionalLimitMicros},
+            ${leg4.intent.limitPriceMicros}, ${leg4.intent.state}, ${leg4.intent.createdAt}, ${leg4.intent.createdAt}
+          )
+        `
+        const mixedStatements: string[] = []
+        const mixedReceipts = yield* store.commitBatch([leg1, leg4, leg5, leg5]).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              mixedStatements.push(statement.compile()[0].trim())
+              return statement
+            }),
+          ),
+        )
+        expect(mixedStatements).toHaveLength(3)
+        expect(mixedReceipts.map((r) => r.record.intent.intentId)).toEqual([
+          leg1.intent.intentId,
+          leg4.intent.intentId,
+          leg5.intent.intentId,
+          leg5.intent.intentId,
+        ])
+        expect(mixedReceipts.map((r) => r.deduplicated)).toEqual([true, false, false, true])
+        expect(mixedReceipts[1]?.record.intent.state).toBe(IntentState.Approved)
+        expect(mixedReceipts[2]?.record.intent.state).toBe(IntentState.Approved)
+      }),
+    )
+  })
+
+  test('commitBatch rolls back cleanly on conflict, authority rejection, and risk-clock expiry', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = yield* seedLargeShadowDecisionFixture(sql, {
+          label: 'commit-batch-rollback',
+          bigRowCount: 5,
+        })
+        const nowMs = Date.now()
+        const createdAt = new Date(nowMs - 1_000).toISOString()
+        const expiresAt = new Date(nowMs + 60_000).toISOString()
+        const authority = {
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1' as const,
+            generationHash: fixture.genHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 2,
+            updatedAt: fixture.now,
+          },
+        }
+        const buildLeg = (
+          symbol: string,
+          priceMicros: string,
+          side: OrderSide = OrderSide.Buy,
+          legExpiresAt: string = expiresAt,
+        ) =>
+          Effect.gen(function* () {
+            const intent = yield* planExecutionIntent(
+              {
+                schemaVersion: intentPlanSchemaVersion,
+                strategyName: fixture.strategyName,
+                cycleId: fixture.cycleId,
+                decisionHash: fixture.stratDecHash,
+                policyHash: fixture.policyHash,
+                accountId: fixture.accountId,
+                symbol,
+                side,
+                orderType: OrderType.Limit,
+                timeInForce: TimeInForce.Day,
+                quantityAtoms: '1000000000',
+                notionalLimitMicros: priceMicros,
+                limitPriceMicros: priceMicros,
+                createdAt,
+              },
+              authority,
+            )
+            const material: Omit<RiskDecision, 'decisionId'> = {
+              schemaVersion: 'bayn.paper-risk-decision.v1',
+              inputHash: sha256(`rollback-risk-${intent.intentId}`),
+              intentId: intent.intentId,
+              policyHash: fixture.policyHash,
+              outcome: RiskOutcome.Approved,
+              reasonCodes: [],
+              decidedAt: createdAt,
+              expiresAt: legExpiresAt,
+            }
+            const decision: RiskDecision = {
+              ...material,
+              decisionId: Result.getOrThrow(canonicalHashV1Result(material)),
+            }
+            return { intent, decision }
+          })
+
+        const store = yield* IntentStore.pipe(
+          Effect.provide(IntentStoreLive),
+          Effect.provideService(PgClient.PgClient, sql),
+          Effect.provideService(WriterFence, yield* WriterFence),
+        )
+        if (store.commitBatch === undefined || store.commitClosing === undefined) {
+          throw new Error('Expected commitBatch and commitClosing on IntentStoreLive')
+        }
+
+        const countIntents = () =>
+          sql<{ readonly count: number }>`
+            SELECT count(*)::integer AS count FROM intents WHERE intent_id <> ${fixture.intentId}
+          `.pipe(Effect.map((rows) => rows[0]?.count ?? -1))
+        const countDecisions = () =>
+          sql<{ readonly count: number }>`
+            SELECT count(*)::integer AS count FROM risk_decisions WHERE intent_id <> ${fixture.intentId}
+          `.pipe(Effect.map((rows) => rows[0]?.count ?? -1))
+
+        // 1. Intra-batch conflict rolls back with 0 rows written.
+        const msftA = yield* buildLeg('MSFT', '400000000')
+        const msftConflict = yield* buildLeg('MSFT', '401000000')
+        const intraConflict = yield* store.commitBatch([msftA, msftConflict]).pipe(Effect.result)
+        expect(Result.isFailure(intraConflict)).toBe(true)
+        if (Result.isFailure(intraConflict)) {
+          expect(intraConflict.failure).toBeInstanceOf(IntentStoreError)
+          expect(intraConflict.failure.failure).toBe('conflict')
+        }
+        expect(yield* countIntents()).toBe(0)
+        expect(yield* countDecisions()).toBe(0)
+
+        // 2. Risk-clock expiry on leg 2 rejects with ExpiredIntentRiskDecision for leg 2 and rolls back all legs.
+        const expiredLegAt = new Date(nowMs - 500).toISOString()
+        const nvdaExpired = yield* buildLeg('NVDA', '150000000', OrderSide.Buy, expiredLegAt)
+        const nvda = yield* buildLeg('NVDA', '150000000')
+        const amd = yield* buildLeg('AMD', '180000000')
+        const expiredResult = yield* store.commitBatch([msftA, nvdaExpired, amd]).pipe(Effect.result)
+        expect(Result.isFailure(expiredResult)).toBe(true)
+        if (Result.isFailure(expiredResult)) {
+          expect(expiredResult.failure).toBeInstanceOf(IntentStoreError)
+          expect(expiredResult.failure.failure).toBe('invariant')
+          expect(expiredResult.failure.cause).toBeInstanceOf(ExpiredIntentRiskDecision)
+          if (expiredResult.failure.cause instanceof ExpiredIntentRiskDecision) {
+            expect(expiredResult.failure.cause.evidence.intentId).toBe(nvdaExpired.intent.intentId)
+            expect(expiredResult.failure.cause.evidence.decisionId).toBe(nvdaExpired.decision.decisionId)
+          }
+        }
+        expect(yield* countIntents()).toBe(0)
+        expect(yield* countDecisions()).toBe(0)
+
+        // 3. Existing DB conflict on one leg rolls back the entire batch (no new leg persisted).
+        yield* store.commit(msftA.intent, msftA.decision)
+        expect(yield* countIntents()).toBe(1)
+        const dbConflict = yield* store.commitBatch([nvda, msftConflict]).pipe(Effect.result)
+        expect(Result.isFailure(dbConflict)).toBe(true)
+        if (Result.isFailure(dbConflict)) {
+          expect(dbConflict.failure).toBeInstanceOf(IntentStoreError)
+          expect(dbConflict.failure.failure).toBe('conflict')
+        }
+        expect(yield* countIntents()).toBe(1)
+        expect(yield* countDecisions()).toBe(1)
+
+        // 4. Authority rejection (kill_state = ACTIVE) writes 0 rows for commitBatch, while commitClosing still succeeds in 3 queries.
+        const killUpdatedAt = new Date(Date.parse(fixture.now) + 1_000).toISOString()
+        yield* sql`
+          UPDATE authority_state
+          SET effective = ${Authority.Observe},
+              kill_state = ${KillState.Active},
+              reason = 'kill-test',
+              version = version + 1,
+              updated_at = ${killUpdatedAt}
+          WHERE singleton
+        `
+        const killedResult = yield* store.commitBatch([nvda, amd]).pipe(Effect.result)
+        expect(Result.isFailure(killedResult)).toBe(true)
+        if (Result.isFailure(killedResult)) {
+          expect(killedResult.failure).toBeInstanceOf(IntentStoreError)
+          expect(killedResult.failure.failure).toBe('invariant')
+          expect(killedResult.failure.cause).toEqual({ _tag: 'AuthorityKillNotClear', observed: KillState.Active })
+        }
+        expect(yield* countIntents()).toBe(1)
+        expect(yield* countDecisions()).toBe(1)
+
+        const closingLeg = yield* buildLeg('GOOG', '210000000', OrderSide.Sell)
+        const closingStatements: string[] = []
+        const closingReceipt = yield* store.commitClosing(closingLeg.intent, closingLeg.decision).pipe(
+          Effect.provideService(CurrentTransformer, (statement) =>
+            Effect.sync(() => {
+              closingStatements.push(statement.compile()[0].trim())
+              return statement
+            }),
+          ),
+        )
+        expect(closingStatements).toHaveLength(3)
+        expect(closingReceipt.deduplicated).toBe(false)
+        expect(closingReceipt.record.intent.state).toBe(IntentState.Approved)
+        expect(yield* countIntents()).toBe(2)
+        expect(yield* countDecisions()).toBe(2)
+      }),
+    )
+  })
 })
 
 describe('execution program close-only query deduplication', () => {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { Effect, Logger, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
@@ -43,6 +43,7 @@ import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { shortEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { provenance } from '../testing/runtime-fixtures'
+import * as sessionReentryPolicy from './session-reentry-policy'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, JevCandidateResultStatus, makeJevBatchResult } from './batch'
 import { JevBatchStore } from './batch-evaluation'
@@ -895,5 +896,176 @@ describe('V60 causal fee-aware reentry ledger cross-layer agreement', () => {
     if (Result.isFailure(staleSignalResult)) {
       expect(staleSignalResult.failure.message).toContain('Stale terminal order status')
     }
+  })
+
+  test('compileObserveStrategyDecision deduplicates resolveCausalSessionReentry and gate when reconciliation is unchanged with no post-initialCut activity, and re-evaluates when a late fill exists', async () => {
+    const fx = makeFixture({ minute: 90, shortAllowed: false })
+    const options = { featureFlags: resolveBaynFeatureFlagsOverride({ xenonTripleRisk: true }) }
+    const baseline = runBatchAndEvidence(fx, options)
+    const selectedTarget = Result.getOrThrow(decideJevEntry(baseline.evidence, options))
+    const selectedSymbol = selectedTarget.selectedSymbols[0]!
+    const selectedPlan = selectedTarget.exitPolicy.plans[selectedSymbol]!
+    const selectedSide: 'LONG' | 'SHORT' = isShortExitPlan(selectedPlan) ? 'SHORT' : 'LONG'
+    const strategy = makeJevStrategyRuntime(fx.protocol, provenance)
+    const policy = Result.getOrThrow(strategyExecutionRiskPolicy(harnessAccountId, strategy, BrokerEnvironment.Sandbox))
+    const evaluatedAt = fx.observedAt
+    const evaluatedAtMs = Date.parse(evaluatedAt)
+    const pricingAt = new Date(evaluatedAtMs + 250).toISOString()
+
+    const runUnchangedReconciliation = async (sessionFills: readonly Fill[]) => {
+      const testCycle = Schema.decodeUnknownSync(
+        AutonomousCycleSchema,
+        strictParseOptions,
+      )({
+        ...nativeJevCycleDraft(candidateJevProtocolV60Document, calendar, harnessAccountId, 'a'.repeat(64)),
+        state: CycleState.Active,
+        bindings: {},
+        stateVersion: 1,
+        createdAt: evaluatedAt,
+        updatedAt: evaluatedAt,
+      })
+      const baseRec = reconciliationResultAt(evaluatedAt, 0, 0, [], [], Authority.Execution)
+      const sharedRec = {
+        ...baseRec,
+        riskContext: { ...baseRec.riskContext, tradingDate: sessionDate },
+        sessionFills,
+      }
+      const input = {
+        authorityGenerationHash: 'a'.repeat(64),
+        cycle: testCycle,
+        executionModel: candidateJevProtocolV60Document.executionModel,
+        policy,
+        strategy,
+        reconcile: Effect.succeed(sharedRec),
+        reconcileForPricing: () =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust('250 millis')
+            return { reconciliation: sharedRec, freshUntil: evaluatedAtMs + 30_000 }
+          }),
+        intradayMarketData: {
+          check: Effect.void,
+          loadSnapshot: () => Effect.succeed(fx.snapshot),
+          verifyReference: () => Effect.die('unused'),
+        },
+      }
+      const prep = Result.getOrThrow(prepareObserveDecisionReads(input))
+      const resolveSpy = spyOn(sessionReentryPolicy, 'resolveCausalSessionReentry')
+      const gateSpy = spyOn(sessionReentryPolicy, 'evaluateResolvedSessionReentryGate')
+      try {
+        const outcome = await Effect.runPromise(
+          TestClock.setTime(evaluatedAtMs).pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                const read = yield* readObserveDecisionFacts(input, prep, Authority.Execution)
+                const sessionBinding = yield* Effect.fromResult(prepareExecutionSessionBinding(input, read.facts))
+                return yield* compileObserveStrategyDecision(
+                  input,
+                  read.facts,
+                  sessionBinding,
+                  Authority.Execution,
+                  read.portfolio,
+                  () => Effect.succeed({ snapshot: fx.snapshot, decision: selectedTarget }),
+                )
+              }),
+            ),
+            Effect.result,
+            Effect.provideService(BrokerRead, {
+              ...(shortEntryBrokerReads(
+                fx.portfolio.brokerState.account,
+                evaluatedAt,
+              ) as unknown as BrokerRead['Service']),
+              marketCalendar: (query) =>
+                Effect.succeed({
+                  value: calendar,
+                  evidence: {
+                    requestId: 'cal',
+                    status: 200,
+                    contentHash: 'f'.repeat(64),
+                    observedAt: evaluatedAt,
+                    query,
+                  },
+                }),
+            }),
+            Effect.provideService(CandidateObservationStore, {
+              record: () => Effect.die('unexpected write'),
+              latestJevWindowEnd: () => Effect.succeed(Option.none()),
+            }),
+            Effect.provide(entryInferenceFixtureLayer),
+            Effect.provideService(JevBatchStore, {
+              read: () => Effect.succeed(null),
+              pending: () => Effect.succeed([]),
+              begin: () => Effect.die('unexpected'),
+              finish: () => Effect.die('unexpected'),
+              complete: () => Effect.die('unexpected'),
+            }),
+            Effect.provideService(JevEvaluationStore, {
+              read: () => Effect.succeed(null),
+              recordAll: () => Effect.die('unexpected'),
+              abandon: () => Effect.die('unexpected'),
+            }),
+            Effect.provideService(JevClient, { evaluate: () => Effect.die('unexpected') }),
+            Effect.provideService(BaynFeatureFlagsService, {
+              evaluateBoolean: (flagKey) =>
+                Effect.succeed(featureFlagValueFromSnapshot(defaultBaynFeatureFlags, flagKey)),
+              snapshot: Effect.succeed(defaultBaynFeatureFlags),
+            }),
+            Effect.provide(TestClock.layer()),
+            Effect.provide(Logger.layer([])),
+          ),
+        )
+        return {
+          outcome,
+          resolveCalls: resolveSpy.mock.calls.length,
+          gateCalls: gateSpy.mock.calls.length,
+        }
+      } finally {
+        resolveSpy.mockRestore()
+        gateSpy.mockRestore()
+      }
+    }
+
+    // 1. Unchanged reconciliation with no post-initialCut fills -> resolves once and evaluates gate once per symbol.
+    const clean = await runUnchangedReconciliation([])
+    expect(clean.resolveCalls).toBe(1)
+    expect(clean.gateCalls).toBe(selectedTarget.selectedSymbols.length)
+
+    // 2. Prior loss before initialCut on unchanged reconciliation -> resolves once and still blocks reentry.
+    const priorLoss = makeLossRoundTrip({
+      symbol: selectedSymbol,
+      side: selectedSide,
+      accountId: harnessAccountId,
+      openedAt: minuteIso(75),
+      closedAt: minuteIso(85),
+      suffix: 'prior-loss-dedup',
+    })
+    const blockedPrior = await runUnchangedReconciliation(priorLoss)
+    expect(blockedPrior.resolveCalls).toBe(1)
+    expect(blockedPrior.gateCalls).toBe(1)
+    expect(blockedPrior.outcome).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      },
+    })
+
+    // 3. Synthetic round trip timestamped strictly between initialCut and pricingAt -> must NOT deduplicate and still blocks at pricingAt.
+    const lateLoss = makeLossRoundTrip({
+      symbol: selectedSymbol,
+      side: selectedSide,
+      accountId: harnessAccountId,
+      openedAt: new Date(evaluatedAtMs + 100).toISOString(),
+      closedAt: pricingAt,
+      suffix: 'late-between-cuts',
+    })
+    const blockedLate = await runUnchangedReconciliation(lateLoss)
+    expect(blockedLate.resolveCalls).toBe(2)
+    expect(blockedLate.outcome).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        _tag: 'ObserveDecisionAwaitingSignal',
+        readiness: { reason: DecisionReadinessReason.NoEligibleCandidate },
+      },
+    })
   })
 })

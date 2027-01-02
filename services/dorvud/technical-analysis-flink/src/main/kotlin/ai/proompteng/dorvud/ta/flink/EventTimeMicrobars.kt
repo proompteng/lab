@@ -25,6 +25,9 @@ internal data class RecordedTrade(
   val offset: Long,
 ) : Serializable
 
+private val ACCEPTED_TRADE_SOURCES: Set<String> = setOf("ws", "rest", LATEST_REST_SOURCE, "latest_rest")
+private val FAILOVER_TRADE_SOURCES: Set<String> = setOf(LATEST_REST_SOURCE, "latest_rest")
+
 internal class ParseRecordedTrade : RichFlatMapFunction<ArchiveKafkaRecord, RecordedTrade>() {
   private lateinit var rejected: Counter
 
@@ -46,7 +49,11 @@ internal class ParseRecordedTrade : RichFlatMapFunction<ArchiveKafkaRecord, Reco
         rejected.inc()
         return
       }
-    if (envelope.source == LATEST_REST_SOURCE) return
+    val normalizedSource = envelope.source.trim().lowercase()
+    if (!envelope.isFinal || normalizedSource !in ACCEPTED_TRADE_SOURCES) {
+      rejected.inc()
+      return
+    }
     val trade = envelope.payload
     if (!trade.p.isFinite() || trade.p <= 0 || !trade.s.isFinite() || trade.s <= 0 || envelope.eventTs != trade.t) {
       rejected.inc()
@@ -83,7 +90,7 @@ internal data class EventTimeTradeBucket(
 
   fun payload(): MicroBarPayload {
     require(trades.isNotEmpty()) { "empty microbar bucket" }
-    val ordered = trades.sortedWith(compareBy({ it.envelope.payload.t }, { it.topic }, { it.partition }, { it.offset }))
+    val ordered = deduplicatedOrderedTrades()
     val values = ordered.map { it.envelope.payload }
     val volume = values.sumOf { it.s }
     return MicroBarPayload(
@@ -97,6 +104,50 @@ internal data class EventTimeTradeBucket(
       t = Instant.ofEpochSecond(values.first().t.epochSecond + 1),
     )
   }
+
+  private fun deduplicatedOrderedTrades(): List<RecordedTrade> {
+    val sorted = trades.sortedWith(compareBy({ it.envelope.payload.t }, { it.topic }, { it.partition }, { it.offset }))
+    if (sorted.none { it.isFailoverLatestRest() }) return sorted
+    val continuous = ArrayList<RecordedTrade>(sorted.size)
+    val failover = ArrayList<RecordedTrade>()
+    for (trade in sorted) {
+      if (trade.isFailoverLatestRest()) {
+        failover.add(trade)
+      } else {
+        continuous.add(trade)
+      }
+    }
+    val seen = HashSet<TradeFingerprint>(sorted.size)
+    for (trade in continuous) {
+      seen.add(trade.fingerprint())
+    }
+    val kept = ArrayList<RecordedTrade>(sorted.size)
+    kept.addAll(continuous)
+    for (trade in failover) {
+      if (seen.add(trade.fingerprint())) {
+        kept.add(trade)
+      }
+    }
+    return kept.sortedWith(compareBy({ it.envelope.payload.t }, { it.topic }, { it.partition }, { it.offset }))
+  }
+}
+
+private data class TradeFingerprint(
+  val eventAt: Instant,
+  val priceBits: Long,
+  val sizeBits: Long,
+)
+
+private fun RecordedTrade.isFailoverLatestRest(): Boolean = envelope.source.trim().lowercase() in FAILOVER_TRADE_SOURCES
+
+private fun RecordedTrade.fingerprint(): TradeFingerprint {
+  val price = if (envelope.payload.p == 0.0) 0.0 else envelope.payload.p
+  val size = if (envelope.payload.s == 0.0) 0.0 else envelope.payload.s
+  return TradeFingerprint(
+    eventAt = envelope.payload.t,
+    priceBits = price.toRawBits(),
+    sizeBits = size.toRawBits(),
+  )
 }
 
 private data class TradeSourceKey(

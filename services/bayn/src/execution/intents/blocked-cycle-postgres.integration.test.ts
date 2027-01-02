@@ -57,10 +57,10 @@ import { WriterFence, WriterFenceLive, type WriterFenceService } from '../writer
 import { recoverTerminalGenerationToObserve } from '../../blocked-generation-recovery'
 import { operationalError } from '../../errors'
 import { intradayMomentumExecutionModel } from '../../strategy/intraday-momentum/protocol'
-import { defaultJevProtocolDocument } from '../../jev/protocol'
+import { candidateJevProtocolV61Identity } from '../../jev/protocol'
 import { BlockedCycleIntentStore } from './blocked-cycle'
 import { BlockedCycleIntentStoreLive } from './blocked-cycle-postgres'
-import { resetPublicSchema } from '../../testing/postgres-schema.test-support'
+import { resetAndMigratePostgresSchemaWhere, resetPublicSchema } from '../../testing/postgres-schema.test-support'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
 const describePostgres = baynTestPostgresUrl === undefined ? describe.skip : describe
@@ -196,7 +196,8 @@ const seedExecutionAuthority = (
     | 'bayn.jev.protocol.v46'
     | 'bayn.jev.protocol.v47'
     | 'bayn.jev.protocol.v49'
-    | 'bayn.jev.protocol.v50' = defaultJevProtocolDocument.schemaVersion,
+    | 'bayn.jev.protocol.v50'
+    | 'bayn.jev.protocol.v61' = candidateJevProtocolV61Identity.schemaVersion,
 ) => {
   const observeGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'observe' }))
   const executionGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'execution' }))
@@ -205,6 +206,8 @@ const seedExecutionAuthority = (
   const stateHash = Result.getOrThrow(canonicalHashV1Result({ state: 'flat' }))
   const observeActivatedAt = instant(Date.parse(fixture.generationActivatedAt) - 2_000)
   const activationReconciledAt = instant(Date.parse(fixture.generationActivatedAt) - 1_000)
+  const behaviorHash =
+    protocolVersion === 'bayn.jev.protocol.v61' ? candidateJevProtocolV61Identity.behaviorHash : '4'.repeat(64)
   return Effect.gen(function* () {
     yield* sql`
       INSERT INTO reconciliations (
@@ -237,7 +240,7 @@ const seedExecutionAuthority = (
         ${executionGenerationHash}, 'bayn.authority-generation-history.v1',
         'bayn.paper-authority-generation.v3', ${observeGenerationHash}, 'PAPER', 2,
         ${'2'.repeat(40)}, 'registry.example.test/lab/bayn', ${`sha256:${'3'.repeat(64)}`},
-        'jev', ${'4'.repeat(64)}, ${'5'.repeat(64)},
+        'jev', ${behaviorHash}, ${'5'.repeat(64)},
         ${protocolVersion}, ${fixture.cycle.identity.strategyProtocolHash}, ${accountId},
         'bayn.broker-identity.v2', ${brokerIdentity.identityHash}, 'alpaca', 'sandbox', ${'7'.repeat(64)},
         ${planHash}, ${reconciliationId}, ${reconciliationHash}, ${planHash},
@@ -334,6 +337,7 @@ const makeRuntime = (url: string) =>
 
 describePostgres('PostgreSQL authority cycle recovery', () => {
   let template: PostgresTestTemplate
+  let template296: PostgresTestTemplate
   let database: PostgresTestDatabase
   let runtime: ReturnType<typeof makeRuntime>
 
@@ -342,6 +346,14 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
       const migrated = makeRuntime(url)
       try {
         await migrated.runPromise(postgresMigrations)
+      } finally {
+        await migrated.dispose()
+      }
+    })
+    template296 = await prepareClonedPostgres(testUrl, async (url) => {
+      const migrated = makeRuntime(url)
+      try {
+        await migrated.runPromise(resetAndMigratePostgresSchemaWhere((id) => id <= 296))
       } finally {
         await migrated.dispose()
       }
@@ -360,7 +372,13 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
       await database?.dispose()
     }
   })
-  afterAll(async () => template?.dispose())
+  afterAll(async () => {
+    try {
+      await template?.dispose()
+    } finally {
+      await template296?.dispose()
+    }
+  })
 
   test('only both acknowledged fees and fresh exact cash can consume the approved hold, once', async () => {
     await runtime.runPromise(
@@ -594,46 +612,57 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         return { rows, locked }
       }),
     )
-    expect(result.rows[0]?.strategy_parameter_schema_version).toBe(defaultJevProtocolDocument.schemaVersion)
-    expect(result.locked.history.strategy_parameter_schema_version).toBe(defaultJevProtocolDocument.schemaVersion)
+    expect(result.rows[0]?.strategy_parameter_schema_version).toBe(candidateJevProtocolV61Identity.schemaVersion)
+    expect(result.locked.history.strategy_parameter_schema_version).toBe(candidateJevProtocolV61Identity.schemaVersion)
     expect(result.locked.current.generationHash).toBe(result.rows[0]?.generation_hash)
   })
 
   test.each(['retired-clear', 'operator-hold', 'current-clear'] as const)(
     'Webull cutover restricts only clear retired authority and is idempotent: %s',
-    async (scenario) =>
-      runtime.runPromise(
-        Effect.gen(function* () {
-          const sql = yield* PgClient.PgClient
-          yield* seedExecutionAuthority(
-            sql,
-            makeFixture(),
-            scenario === 'current-clear' ? 'bayn.jev.protocol.v38' : 'bayn.jev.protocol.v37',
-          )
-          if (scenario === 'operator-hold')
-            yield* sql`UPDATE authority_state SET effective='OBSERVE', kill_state='ACTIVE', reason='operator hold',
-              version=version+1, updated_at=clock_timestamp() WHERE singleton`
-          const before = yield* sql`SELECT * FROM authority_state`
-          const history = yield* sql`SELECT * FROM authority_generations ORDER BY authority_version`
-          yield* sql.withTransaction(webullObserveCutover)
-          const after = yield* sql`SELECT * FROM authority_state`
-          if (scenario === 'retired-clear') {
-            expect(after).toMatchObject([
-              {
-                generation_hash: before[0]?.['generation_hash'],
-                maximum: 'PAPER',
-                effective: 'OBSERVE',
-                kill_state: 'ACTIVE',
-                reason: strategyProtocolCutoverRestrictionReason,
-              },
-            ])
-            expect(Number(after[0]?.['version'])).toBe(Number(before[0]?.['version']) + 1)
-          } else expect(after).toEqual(before)
-          yield* sql.withTransaction(webullObserveCutover)
-          expect(yield* sql`SELECT * FROM authority_state`).toEqual(after)
-          expect(yield* sql`SELECT * FROM authority_generations ORDER BY authority_version`).toEqual(history)
-        }),
-      ),
+    async (scenario) => {
+      const pre300 = await template296.clone()
+      const pre300Runtime = makeRuntime(pre300.url)
+      try {
+        await pre300Runtime.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            yield* seedExecutionAuthority(
+              sql,
+              makeFixture(),
+              scenario === 'current-clear' ? 'bayn.jev.protocol.v38' : 'bayn.jev.protocol.v37',
+            )
+            if (scenario === 'operator-hold')
+              yield* sql`UPDATE authority_state SET effective='OBSERVE', kill_state='ACTIVE', reason='operator hold',
+                version=version+1, updated_at=clock_timestamp() WHERE singleton`
+            const before = yield* sql`SELECT * FROM authority_state`
+            const history = yield* sql`SELECT * FROM authority_generations ORDER BY authority_version`
+            yield* sql.withTransaction(webullObserveCutover)
+            const after = yield* sql`SELECT * FROM authority_state`
+            if (scenario === 'retired-clear') {
+              expect(after).toMatchObject([
+                {
+                  generation_hash: before[0]?.['generation_hash'],
+                  maximum: 'PAPER',
+                  effective: 'OBSERVE',
+                  kill_state: 'ACTIVE',
+                  reason: strategyProtocolCutoverRestrictionReason,
+                },
+              ])
+              expect(Number(after[0]?.['version'])).toBe(Number(before[0]?.['version']) + 1)
+            } else expect(after).toEqual(before)
+            yield* sql.withTransaction(webullObserveCutover)
+            expect(yield* sql`SELECT * FROM authority_state`).toEqual(after)
+            expect(yield* sql`SELECT * FROM authority_generations ORDER BY authority_version`).toEqual(history)
+          }),
+        )
+      } finally {
+        try {
+          await pre300Runtime.dispose()
+        } finally {
+          await pre300.dispose()
+        }
+      }
+    },
   )
 
   test.each(
@@ -653,93 +682,107 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
     async ({ reason, scenario }) => {
       const fixture = scenario === 'expired-unused-cycle' ? makeExpiredNativeFixture() : makeFixture()
       const generationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'execution' }))
-      await runtime.runPromise(
-        Effect.gen(function* () {
-          const sql = yield* PgClient.PgClient
-          const cycles = yield* CycleStore
-          const blocked = yield* BlockedCycleIntentStore
-          const fence = yield* WriterFence
-          const migratedCutover = reason === strategyProtocolCutoverRestrictionReason && scenario === 'no-cycle'
-          yield* seedExecutionAuthority(
-            sql,
-            fixture,
-            migratedCutover ? 'bayn.jev.protocol.v37' : defaultJevProtocolDocument.schemaVersion,
-          )
-          if (scenario !== 'no-cycle') {
-            yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-            yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
-          }
-          if (migratedCutover) yield* sql.withTransaction(webullObserveCutover)
-          else
-            yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
+      const migratedCutover = reason === strategyProtocolCutoverRestrictionReason && scenario === 'no-cycle'
+      const activeDb = migratedCutover ? await template296.clone() : undefined
+      const activeRuntime = activeDb === undefined ? runtime : makeRuntime(activeDb.url)
+      try {
+        await activeRuntime.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            const cycles = yield* CycleStore
+            const blocked = yield* BlockedCycleIntentStore
+            const fence = yield* WriterFence
+            yield* seedExecutionAuthority(
+              sql,
+              fixture,
+              migratedCutover ? 'bayn.jev.protocol.v37' : candidateJevProtocolV61Identity.schemaVersion,
+            )
+            if (scenario !== 'no-cycle') {
+              yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
+              yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
+            }
+            if (migratedCutover) yield* sql.withTransaction(webullObserveCutover)
+            else
+              yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
   reason = ${reason}, version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
-          const authority = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), brokerIdentity)
-          let reconciliations = 0
-          const reconcile = Effect.gen(function* () {
-            // Reaching here proves that settlement did not require the new reconciliation in advance.
-            reconciliations += 1
-            expect(yield* authority.readAuthorityState).toMatchObject({
-              generationHash,
-              effective: Authority.Observe,
-              kill: KillState.Active,
-            })
-            expect(yield* sql`SELECT count(*)::integer AS count FROM autonomous_forward_performance_receipts`).toEqual([
-              { count: 0 },
-            ])
-            const exactHash = Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'zero-expiry-current' }))
-            yield* sql`INSERT INTO position_snapshots (
+            const authority = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), brokerIdentity)
+            let reconciliations = 0
+            const reconcile = Effect.gen(function* () {
+              // Reaching here proves that settlement did not require the new reconciliation in advance.
+              reconciliations += 1
+              expect(yield* authority.readAuthorityState).toMatchObject({
+                generationHash,
+                effective: Authority.Observe,
+                kill: KillState.Active,
+              })
+              expect(
+                yield* sql`SELECT count(*)::integer AS count FROM autonomous_forward_performance_receipts`,
+              ).toEqual([{ count: 0 }])
+              const exactHash = Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'zero-expiry-current' }))
+              yield* sql`INSERT INTO position_snapshots (
     snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash
   ) VALUES (
     ${exactHash}, 'bayn.paper-position-snapshot.v1', ${accountId}, ${exactHash}, clock_timestamp(), 0, ${exactHash}
   )`
-            yield* sql`INSERT INTO reconciliations (
+              yield* sql`INSERT INTO reconciliations (
     reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
     content_hash, status, discrepancies, reconciled_at
   ) VALUES (
     ${exactHash}, 'bayn.paper-reconciliation.v1', ${accountId}, ${exactHash}, ${exactHash},
     ${exactHash}, 'EXACT', ${sql.json([])}, clock_timestamp()
   )`
-          }).pipe(
-            Effect.mapError((cause) =>
-              operationalError({
-                component: 'database',
-                operation: 'reconcile-test-fixture',
-                message: 'failed to reconcile test fixture',
-                cause,
-              }),
-            ),
-          )
-          const recover = recoverTerminalGenerationToObserve({
-            accountId,
-            blockedIntents: blocked,
-            authorityStore: authority,
-            writerFence: fence,
-            reconcileAfterSettlement: reconcile,
-          })
-          const result = yield* recover
-          expect(result).toMatchObject({
-            _tag: 'RolledOver',
-            previousGenerationHash: generationHash,
-            terminalIntentCount: 0,
-          })
-          const state = yield* authority.readAuthorityState
-          expect(state).toMatchObject({
-            maximum: Authority.Observe,
-            effective: Authority.Observe,
-            kill: KillState.Clear,
-          })
-          expect(Result.getOrThrow(observeCycleGenerationHash(state))).toBe(state.generationHash)
-          expect(state.generationHash).not.toBe(generationHash)
-          if (scenario !== 'no-cycle') {
-            expect(Option.getOrThrow(yield* cycles.read(fixture.cycle.identity.cycleId)).state).toBe(CycleState.Blocked)
+            }).pipe(
+              Effect.mapError((cause) =>
+                operationalError({
+                  component: 'database',
+                  operation: 'reconcile-test-fixture',
+                  message: 'failed to reconcile test fixture',
+                  cause,
+                }),
+              ),
+            )
+            const recover = recoverTerminalGenerationToObserve({
+              accountId,
+              blockedIntents: blocked,
+              authorityStore: authority,
+              writerFence: fence,
+              reconcileAfterSettlement: reconcile,
+            })
+            const result = yield* recover
+            expect(result).toMatchObject({
+              _tag: 'RolledOver',
+              previousGenerationHash: generationHash,
+              terminalIntentCount: 0,
+            })
+            const state = yield* authority.readAuthorityState
+            expect(state).toMatchObject({
+              maximum: Authority.Observe,
+              effective: Authority.Observe,
+              kill: KillState.Clear,
+            })
+            expect(Result.getOrThrow(observeCycleGenerationHash(state))).toBe(state.generationHash)
+            expect(state.generationHash).not.toBe(generationHash)
+            if (scenario !== 'no-cycle') {
+              expect(Option.getOrThrow(yield* cycles.read(fixture.cycle.identity.cycleId)).state).toBe(
+                CycleState.Blocked,
+              )
+            }
+            expect(yield* recover).toEqual({ _tag: 'NotRequired' })
+            expect(reconciliations).toBe(1)
+            expect(yield* sql`SELECT count(*)::integer AS count FROM autonomous_forward_performance_receipts`).toEqual([
+              { count: 0 },
+            ])
+          }).pipe(Effect.provide(WriterFenceLive)),
+        )
+      } finally {
+        if (activeDb !== undefined) {
+          try {
+            await activeRuntime.dispose()
+          } finally {
+            await activeDb.dispose()
           }
-          expect(yield* recover).toEqual({ _tag: 'NotRequired' })
-          expect(reconciliations).toBe(1)
-          expect(yield* sql`SELECT count(*)::integer AS count FROM autonomous_forward_performance_receipts`).toEqual([
-            { count: 0 },
-          ])
-        }).pipe(Effect.provide(WriterFenceLive)),
-      )
+        }
+      }
     },
   )
 

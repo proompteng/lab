@@ -424,7 +424,6 @@ export const decideExecutionPhaseCompletion = (
   let latestEvidenceAt = Date.parse(documentCreatedAt)
   for (const intent of intents) {
     if (
-      phase === 'ENTRY' &&
       intent.state === IntentState.Terminal &&
       intent.terminalOutcome === TerminalOutcome.Filled &&
       intent.reconciledTerminalRecoveryConfirmed === true &&
