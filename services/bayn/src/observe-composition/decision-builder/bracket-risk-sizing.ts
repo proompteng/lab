@@ -17,8 +17,9 @@ import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer, isJevProtocolV62OrNew
 import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import {
+  evaluateV62DualRiskBudgets,
   evaluateV62OpeningEquityDailyLossState,
-  netV62SleeveStopRiskMicros,
+  isV62HedgeNettingEligibleTag,
   v62PortfolioRiskPolicyForRiskScale,
   type V62SleeveStopRiskLeg,
 } from '../../jev/v62-risk-policy'
@@ -52,6 +53,10 @@ export interface BracketRiskAllocationInput {
   readonly maximumBuyQuantityAtoms: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms: Readonly<Record<string, string>>
   readonly entryLimitSlippageBps: number
+  /** Optional per-symbol entry limit slippage override (e.g. mixed trade-anchored + tight-quoted v62 baskets). */
+  readonly entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>
+  /** Optional explicit proven F1/F3 hedge-eligible held symbols under dormant v62. */
+  readonly heldHedgeEligibleSymbols?: ReadonlySet<string>
   readonly precision: {
     readonly quantityIncrementAtoms: string
     readonly priceIncrementMicros: string
@@ -73,6 +78,37 @@ interface SizedLeg {
   readonly quantityIncrementAtoms: string
 }
 
+const deriveProvenV62HeldHedgeEligibleSymbols = (
+  entryDecision: ProtectedEntryTarget,
+  explicit?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined => {
+  const result = new Set<string>(explicit)
+  const filledDirSymbols =
+    entryDecision.schemaVersion === 'bayn.jev-entry-target.v7'
+      ? entryDecision.evidence.observation.xenonFilledSymbols
+      : undefined
+  if (filledDirSymbols !== undefined && filledDirSymbols.length > 0) {
+    const hasF1HedgeCandidate = entryDecision.selectedSymbols.some((symbol) => {
+      const plan = entryDecision.exitPolicy.plans[symbol]
+      const tag =
+        plan !== undefined &&
+        typeof plan.levels.source === 'object' &&
+        plan.levels.source !== null &&
+        'tag' in plan.levels.source &&
+        typeof plan.levels.source.tag === 'string'
+          ? plan.levels.source.tag
+          : undefined
+      return tag !== undefined && incumbentLegByTag.get(tag)?.isHedgeLeg === true && isV62HedgeNettingEligibleTag(tag)
+    })
+    if (hasF1HedgeCandidate) {
+      for (const symbol of filledDirSymbols) {
+        result.add(symbol)
+      }
+    }
+  }
+  return result.size > 0 ? result : undefined
+}
+
 /**
  * Evaluates the single authoritative entry risk budget (open, daily, drawdown, and for V60/V61 PAPER
  * the 4% session high-water cap; for dormant V62 PAPER the opening-equity daily-loss halt decoupled
@@ -89,6 +125,7 @@ export const inspectBracketRiskBudget = (
     | 'maxDrawdownMicros'
     | 'reconciliation'
     | 'entryDecision'
+    | 'heldHedgeEligibleSymbols'
   >,
 ): Result.Result<EntryRiskBudgetEvaluation, string> => {
   const protocol = { schemaVersion: input.protocolSchemaVersion }
@@ -165,11 +202,15 @@ export const inspectBracketRiskBudget = (
     peakEquityMicros: BigInt(input.reconciliation.riskContext.peakEquityMicros),
     ...(sessionState === undefined ? {} : { sessionHeadroomMicros: sessionState.remainingHeadroomMicros }),
   })
+  const provenHedgeEligibleSymbols = isV62
+    ? deriveProvenV62HeldHedgeEligibleSymbols(input.entryDecision, input.heldHedgeEligibleSymbols)
+    : undefined
   const evaluation = evaluateEntryRiskBudget({
     positions,
     openOrders,
     ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
     protocol,
+    ...(provenHedgeEligibleSymbols === undefined ? {} : { hedgeEligibleSymbols: provenHedgeEligibleSymbols }),
     budgets,
     ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
     ...(paperLimits === undefined ? {} : { maxOrderRiskMicros: paperLimits.maxOrderRiskMicros }),
@@ -210,13 +251,17 @@ export const constrainAllocationCapitalByBracketRisk = (
     return Result.fail('Session drawdown halt is active; remaining session risk budget is exhausted')
   }
   const remainingBudget = budgetEval.remainingAggregateRiskMicros
-  const heldLongRiskMicros = budgetEval.heldLongRiskMicros ?? 0n
-  const heldShortRiskMicros = budgetEval.heldShortRiskMicros ?? 0n
+  const heldGrossRiskMicros = budgetEval.heldGrossRiskMicros ?? budgetEval.heldRiskMicros
+  const heldHedgedLongRiskMicros = budgetEval.heldHedgedLongRiskMicros ?? 0n
+  const heldHedgedShortRiskMicros = budgetEval.heldHedgedShortRiskMicros ?? 0n
+  const heldUnhedgedRiskMicros = budgetEval.heldUnhedgedRiskMicros ?? 0n
+  const v62AccountCapMicros =
+    budgetEval.aggregateBudgets.daily < budgetEval.aggregateBudgets.drawdown
+      ? budgetEval.aggregateBudgets.daily
+      : budgetEval.aggregateBudgets.drawdown
   if (
     isV62
-      ? budgetEval.bindingAggregateLimitMicros <= 0n ||
-        (heldLongRiskMicros >= budgetEval.bindingAggregateLimitMicros &&
-          heldShortRiskMicros >= budgetEval.bindingAggregateLimitMicros)
+      ? v62AccountCapMicros <= heldGrossRiskMicros || budgetEval.aggregateBudgets.open <= heldUnhedgedRiskMicros
       : remainingBudget <= 0n
   ) {
     return Result.fail(`Remaining ${budgetEval.bindingAggregateBudget} risk budget is exhausted`)
@@ -261,6 +306,7 @@ export const constrainAllocationCapitalByBracketRisk = (
     const maxQuantityAtoms = BigInt(maxQtyStr)
     const maximumBuyPriceMicros = buyCeilings[symbol]
     const minimumSellPriceMicros = sellFloors[symbol]
+    const legSlippageBps = input.entryLimitSlippageBpsBySymbol?.[symbol] ?? input.entryLimitSlippageBps
     const pricing = deriveExecutionIntentPricing({
       symbol,
       side,
@@ -268,7 +314,7 @@ export const constrainAllocationCapitalByBracketRisk = (
       timeInForce: cashSpotLimitTimeInForce(instrumentMarket(symbol)),
       quantityAtoms: quantityScale,
       referencePriceMicros: refPriceMicros,
-      limitSlippageBps: BigInt(input.entryLimitSlippageBps),
+      limitSlippageBps: BigInt(legSlippageBps),
       ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
       ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
     })
@@ -323,8 +369,15 @@ export const constrainAllocationCapitalByBracketRisk = (
     input.maximumSymbolWeight === undefined ? undefined : { maximumWeight: input.maximumSymbolWeight }
   const heldDirectionalLegs: readonly V62SleeveStopRiskLeg[] = isV62
     ? [
-        ...(heldLongRiskMicros > 0n ? [{ side: 'LONG' as const, riskMicros: heldLongRiskMicros }] : []),
-        ...(heldShortRiskMicros > 0n ? [{ side: 'SHORT' as const, riskMicros: heldShortRiskMicros }] : []),
+        ...(heldHedgedLongRiskMicros > 0n
+          ? [{ side: 'LONG' as const, riskMicros: heldHedgedLongRiskMicros, hedgeEligible: true }]
+          : []),
+        ...(heldHedgedShortRiskMicros > 0n
+          ? [{ side: 'SHORT' as const, riskMicros: heldHedgedShortRiskMicros, hedgeEligible: true }]
+          : []),
+        ...(heldUnhedgedRiskMicros > 0n
+          ? [{ side: 'LONG' as const, riskMicros: heldUnhedgedRiskMicros, hedgeEligible: false }]
+          : []),
       ]
     : []
 
@@ -387,8 +440,12 @@ export const constrainAllocationCapitalByBracketRisk = (
       }
     }
     const riskFits = isV62
-      ? netV62SleeveStopRiskMicros([...heldDirectionalLegs, ...candidateRiskLegs]).nettedRiskMicros <=
-        budgetEval.bindingAggregateLimitMicros
+      ? evaluateV62DualRiskBudgets({
+          legs: [...heldDirectionalLegs, ...candidateRiskLegs],
+          openLimitMicros: budgetEval.aggregateBudgets.open,
+          dailyLimitMicros: budgetEval.aggregateBudgets.daily,
+          drawdownLimitMicros: budgetEval.aggregateBudgets.drawdown,
+        }).fits
       : totalRisk <= remainingBudget
     const fits =
       riskFits &&

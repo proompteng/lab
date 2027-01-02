@@ -12,6 +12,7 @@ import {
   EXIT_PRICING_BPS_SCALE,
   guardEquityClosingQuote,
   type ExitPositionSide,
+  type ExitUrgency,
   type GuardedExitPricingPolicy,
   type GuardedExitTrade,
 } from '../execution/exit-pricing'
@@ -126,8 +127,14 @@ export const adverseQuotePrices = (
   })
 }
 
+export interface AdverseClosingQuotePrices extends AdverseQuotePrices {
+  /** Guarded closing limit prices per equity symbol (e.g. passive midpoint for `PASSIVE_TIMED`). */
+  readonly guardedLimitPriceMicros?: Readonly<Record<string, string>>
+}
+
 export interface AdverseClosingQuoteOptions {
   readonly positionSides?: Readonly<Record<string, ExitPositionSide>>
+  readonly urgency?: ExitUrgency
   readonly policy?: GuardedExitPricingPolicy
   readonly trades?: Readonly<Record<string, GuardedExitTrade>>
   readonly priorBarCloseMicros?: Readonly<Record<string, bigint>>
@@ -345,12 +352,15 @@ export const adverseClosingQuotePrices = (
   snapshot: StrategyMarketSnapshot,
   symbols: readonly string[],
   options?: AdverseClosingQuoteOptions,
-): Result.Result<AdverseQuotePrices, IntradayMarketDataFailure> => {
+): Result.Result<AdverseClosingQuotePrices, IntradayMarketDataFailure> => {
   const maximumQuoteAge = millisecondsAsNanos(snapshot.manifest.maximumQuoteAgeMs)
-  const effectivePolicy: GuardedExitPricingPolicy = options?.policy ?? {
-    ...defaultQuoteOnlyLiquidationExitPricingPolicy,
-    maximumQuoteAgeMs: Math.min(30_000, Math.max(100, snapshot.manifest.maximumQuoteAgeMs)),
+  const snapshotQuoteAgeMs = Math.min(30_000, Math.max(100, snapshot.manifest.maximumQuoteAgeMs))
+  const effectivePolicy: GuardedExitPricingPolicy = {
+    ...(options?.policy ?? defaultQuoteOnlyLiquidationExitPricingPolicy),
+    maximumQuoteAgeMs: snapshotQuoteAgeMs,
   }
+  const urgency = options?.urgency ?? 'URGENT_CLOSE'
+  const guardedLimitPriceMicros: Record<string, string> = {}
   const snapshotAnchors = extractSnapshotClosingAnchors(snapshot, symbols, {
     maximumTradeAgeMs: effectivePolicy.maximumTradeAgeMs,
     tightQuoteAnchorSpreadBps: effectivePolicy.tightSpreadThresholdBps,
@@ -404,7 +414,7 @@ export const adverseClosingQuotePrices = (
       const guarded = guardEquityClosingQuote({
         symbol,
         positionSide,
-        urgency: 'URGENT_CLOSE',
+        urgency,
         observedAt: snapshot.manifest.observedAt,
         quote: {
           bidPriceMicros: prices.success.bid,
@@ -431,6 +441,7 @@ export const adverseClosingQuotePrices = (
           }),
         )
       }
+      guardedLimitPriceMicros[symbol] = guarded.success.limitPriceMicros.toString()
       if (guarded.success.anchorSource === 'trade-anchored' || guarded.success.anchorSource === 'bar-anchored') {
         const executableQuoteMicros = positionSide === 'SHORT' ? prices.success.ask : prices.success.bid
         const anchorPriceMicros = guarded.success.anchorPriceMicros
@@ -465,5 +476,9 @@ export const adverseClosingQuotePrices = (
       }
     }
   }
-  return adverseQuotePrices(snapshot, symbols)
+  return Result.map(adverseQuotePrices(snapshot, symbols), (prices) =>
+    Object.keys(guardedLimitPriceMicros).length === 0
+      ? prices
+      : { ...prices, guardedLimitPriceMicros: Object.freeze(guardedLimitPriceMicros) },
+  )
 }

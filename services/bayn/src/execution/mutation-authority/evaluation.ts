@@ -485,6 +485,13 @@ export const validateExecutionCapitalLimits = <E>(
       const { maxAggregateOpenRiskBps } = isJevV62
         ? v62PortfolioRiskPolicyForRiskScale(tripleRiskActive)
         : portfolioRiskPolicyForProtocol(protocol, tripleRiskActive)
+      const v62HedgeEligibleSymbols = isJevV62
+        ? new Set([...(context.committedF1HedgeHeldDirSymbols ?? []), ...(context.committedHedgeEligibleSymbols ?? [])])
+        : undefined
+      const v62CandidateHedgeEligible =
+        isJevV62 &&
+        (context.committedCandidateHedgeEligible === true ||
+          (context.committedF1HedgeHeldDirSymbols !== undefined && context.committedF1HedgeHeldDirSymbols.length > 0))
       return validateBracketRisk(
         { ...snapshot, account: { ...snapshot.account, buyingPowerMicros } },
         intent,
@@ -504,6 +511,10 @@ export const validateExecutionCapitalLimits = <E>(
               openingFundingMicros: existingOpeningFunding,
               referencePriceMicros: bid,
               protocol,
+              ...(v62HedgeEligibleSymbols !== undefined && v62HedgeEligibleSymbols.size > 0
+                ? { hedgeEligibleSymbols: v62HedgeEligibleSymbols }
+                : {}),
+              ...(v62CandidateHedgeEligible ? { candidateHedgeEligible: true } : {}),
               ...(sessionState === undefined ? {} : { sessionDrawdown: sessionState }),
             }
           : undefined,

@@ -23,7 +23,12 @@ import { ProtectionCloseBasisSchema } from '../execution/protection-close-basis'
 import { canonicalHashV1Result } from '../hash'
 import { intradayAgeNanos } from '../market-data/intraday/time'
 import { SettledOrderTailSchema } from '../reconciliation/broker-model'
-import { Sha256Schema as Sha256, SymbolSchema as SymbolName, UtcInstantSchema as UtcInstant } from '../schemas'
+import {
+  Sha256Schema as Sha256,
+  StrictNonEmptyStringSchema as NonEmptyString,
+  SymbolSchema as SymbolName,
+  UtcInstantSchema as UtcInstant,
+} from '../schemas'
 import {
   BrokerMode,
   EntryQuoteFreshnessSchema,
@@ -67,6 +72,8 @@ const StateBase = Schema.Struct({
   closeOnly: Schema.optional(Schema.Boolean),
   closeOnlyExpiresAt: Schema.optional(UtcInstant),
   protectionClose: Schema.optionalKey(ProtectionCloseBasisSchema),
+  /** Optional protocol version bound only by dormant v62+ entries (omitted on v61 and earlier). */
+  protocolSchemaVersion: Schema.optionalKey(NonEmptyString),
 })
 
 const timeDoesNotFollow = (candidate: string, boundary: string): boolean => candidate > boundary

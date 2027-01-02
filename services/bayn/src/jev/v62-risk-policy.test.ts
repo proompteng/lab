@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'bun:test'
 import { Effect, Option, Result } from 'effect'
 
@@ -17,6 +18,7 @@ import {
   type Position as BrokerPosition,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { PRIOR_SESSION_HALT_DENIAL_REASONS } from '../db/reconciliation/risk-context'
 import {
   BrokerAccess,
   grantedCapitalAuthority,
@@ -34,6 +36,7 @@ import {
   type Intent,
   type NativeProtection,
 } from '../execution/contracts'
+import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { IntentStore } from '../execution/intents/domain'
 import {
   evaluateEntryRiskBudget,
@@ -44,15 +47,25 @@ import {
 } from '../execution/mutation-authority/bracket-risk'
 import { validateExecutionCapitalLimits } from '../execution/mutation-authority/evaluation'
 import type { ExecutionCapitalLimitContext, ExecutionCapitalSnapshot } from '../execution/mutation-authority/types'
+import { MutationEventType } from '../execution/mutations/model'
+import { resolveProtocolEntryBracketProtection } from '../execution/position-protection'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
+import { SubmissionDenialReason, submissionDenialReason } from '../execution/submission-denial'
 import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import {
   constrainAllocationCapitalByBracketRisk,
   inspectBracketRiskBudget,
 } from '../observe-composition/decision-builder/bracket-risk-sizing'
-import { resolveClosingPricingForProtocol } from '../observe-composition/decision-builder/closing'
-import { resolveExecutionEntryLimitSlippageBps } from '../observe-composition/decision-builder/planning'
+import {
+  applyV62PassiveClosingLimits,
+  resolveClosingPricingForProtocol,
+} from '../observe-composition/decision-builder/closing'
+import {
+  resolveExecutionEntryLimitSlippageBps,
+  resolveExecutionEntryLimitSlippageBpsBySymbol,
+} from '../observe-composition/decision-builder/planning'
+import { adverseClosingQuotePrices } from '../observe-composition/intraday-market-data'
 import {
   effectiveEntryOrderExpiresAt,
   effectiveRestingEntryOrderExpiresAt,
@@ -68,6 +81,7 @@ import {
 import { quantityScale } from '../quantity'
 import type { ReconciliationPassResult } from '../reconciler'
 import { reconciledStateHash } from '../reconciliation/broker-model'
+import { evaluate } from '../risk/entry-evaluation'
 import {
   deriveRiskExpiry,
   deriveV62BrokerRestingExpiry,
@@ -82,7 +96,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { entryCapacity } from './entry-capacity'
 import { evaluateJevEntryEvidenceDrift } from './entry-invalidation'
 import { JevExitReason } from './exit'
-import { heldStopRisk, heldStopRiskBreakdown } from './held-stop-risk'
+import { heldStopRisk } from './held-stop-risk'
 import { xenonOpeningPortfolioAt } from './native.test-support'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import { activeJevProtocolDocument, candidateJevProtocolV61Document, candidateJevProtocolV61Identity } from './protocol'
@@ -96,6 +110,7 @@ import {
   computeV62PartialFillCancelDueAt,
   computeV62PreSubmitApprovalExpiresAt,
   entryDriftLimitsForV62Symbol,
+  evaluateV62DualRiskBudgets,
   evaluateV62OpeningEquityDailyLossState,
   isV62HedgeNettingEligibleTag,
   isV62PassiveTimedEligibleClose,
@@ -103,8 +118,10 @@ import {
   netV62SleeveStopRiskMicros,
   resolveV62ClosingPricingPlan,
   v62AdaptiveStopCollarPolicyForProtocol,
+  v62AvailableRiskHeadroomMicros,
   v62EntryDriftPolicy,
   v62ExecutionTimingPolicy,
+  v62HedgeNettingPolicy,
   v62OpeningEquityDailyLossLimitMicros,
   v62PortfolioRiskPolicy,
   v62RiskPolicyHash,
@@ -895,22 +912,24 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     })
   })
 
-  test('F1 and F3 opposing hedged legs net stop risk under v62 while same-direction legs remain additive and v61 stays gross', () => {
+  test('F1 and F3 opposing hedged legs net open-stop risk with 25% residual under v62, never net untagged/P2_MID or daily/drawdown caps, and agree across all 3 risk layers', () => {
+    expect(v62HedgeNettingPolicy.opposingHedgeResidualRiskBps).toBe(2_500)
     expect(isV62HedgeNettingEligibleTag('F1_DIR_SEMI')).toBe(true)
     expect(isV62HedgeNettingEligibleTag('F1_MEGA_HEDGE')).toBe(true)
     expect(isV62HedgeNettingEligibleTag('F3_W1A_L')).toBe(true)
     expect(isV62HedgeNettingEligibleTag('F3_W1A_S')).toBe(true)
     expect(isV62HedgeNettingEligibleTag('P2_MID_SEMI')).toBe(false)
+    expect(isV62HedgeNettingEligibleTag(undefined)).toBe(false)
 
-    // Direct netting math: F3 opposing pair ($2,100 L + $2,100 S) -> netted $2,100 vs gross $4,200.
+    // 1) Proven F3 opposing pair ($2,100 L + $2,100 S): netted = $2,100 + 25% * $2,100 = $2,625 vs gross $4,200.
     const f3Net = netV62SleeveStopRiskMicros([
       { side: 'LONG', riskMicros: 2_100_000_000n, tag: 'F3_W1A_L' },
       { side: 'SHORT', riskMicros: 2_100_000_000n, tag: 'F3_W1A_S' },
     ])
     expect(f3Net.grossRiskMicros).toBe(4_200_000_000n)
-    expect(f3Net.nettedRiskMicros).toBe(2_100_000_000n)
+    expect(f3Net.nettedRiskMicros).toBe(2_625_000_000n)
 
-    // F1 basket: 3 LONG directionals ($6,300) + 1 SHORT F1_MEGA_HEDGE ($2,100) -> netted $6,300 vs gross $8,400.
+    // 2) Proven F1 basket: 3 LONG directionals ($6,300) + 1 SHORT F1_MEGA_HEDGE ($2,100) -> $6,300 + 25% * $2,100 = $6,825 vs gross $8,400.
     const f1Net = netV62SleeveStopRiskMicros([
       { side: 'LONG', riskMicros: 2_100_000_000n, tag: 'F1_DIR_SEMI' },
       { side: 'LONG', riskMicros: 2_100_000_000n, tag: 'F1_DIR_SEMI' },
@@ -918,17 +937,112 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       { side: 'SHORT', riskMicros: 2_100_000_000n, tag: 'F1_MEGA_HEDGE' },
     ])
     expect(f1Net.grossRiskMicros).toBe(8_400_000_000n)
-    expect(f1Net.nettedRiskMicros).toBe(6_300_000_000n)
+    expect(f1Net.nettedRiskMicros).toBe(6_825_000_000n)
 
-    // Same-side P2_MID legs remain strictly additive.
-    const p2SameSide = netV62SleeveStopRiskMicros([
-      { side: 'LONG', riskMicros: 2_100_000_000n, tag: 'P2_MID_SEMI' },
-      { side: 'LONG', riskMicros: 2_100_000_000n, tag: 'P2_MID_ETF' },
+    // 3) Untagged AND P2_MID opposing LONG + SHORT are STRICTLY ADDITIVE (ZERO netting!).
+    const untaggedOpposing = netV62SleeveStopRiskMicros([
+      { side: 'LONG', riskMicros: 2_900_000_000n },
+      { side: 'SHORT', riskMicros: 2_900_000_000n },
     ])
-    expect(p2SameSide.nettedRiskMicros).toBe(4_200_000_000n)
-    expect(netOpposingStopRiskMicros({ longRiskMicros: 3_000n, shortRiskMicros: 2_000n }).nettedRiskMicros).toBe(3_000n)
+    expect(untaggedOpposing.hedgedLongRiskMicros).toBe(0n)
+    expect(untaggedOpposing.hedgedShortRiskMicros).toBe(0n)
+    expect(untaggedOpposing.unhedgedRiskMicros).toBe(5_800_000_000n)
+    expect(untaggedOpposing.nettedRiskMicros).toBe(5_800_000_000n)
 
-    // Held opposing LONG NVDA + SHORT MSFT positions: heldStopRisk & heldBracketRisk net under v62, gross under v61.
+    const p2Opposing = netV62SleeveStopRiskMicros([
+      { side: 'LONG', riskMicros: 2_900_000_000n, tag: 'P2_MID_SEMI' },
+      { side: 'SHORT', riskMicros: 2_900_000_000n, tag: 'P2_MID_ETF' },
+    ])
+    expect(p2Opposing.nettedRiskMicros).toBe(5_800_000_000n)
+    expect(netOpposingStopRiskMicros({ longRiskMicros: 3_000n, shortRiskMicros: 2_000n }).nettedRiskMicros).toBe(3_500n)
+
+    // 4) P0 REGRESSION: Account down $9,000 ($3,000 remaining daily cap) holding $2,900 LONG MU
+    //    MUST REJECT $2,900 SHORT TSLA under binding daily cap (even if tagged F1/F3!), so double
+    //    stop-out can NEVER breach -$14,800 > $12,000 daily loss!
+    const down9kDailyLimit = 3_000_000_000n // $3,000 remaining daily loss budget
+    const dualDown9k = evaluateV62DualRiskBudgets({
+      legs: [
+        { side: 'LONG', riskMicros: 2_900_000_000n, tag: 'F3_W1A_L' },
+        { side: 'SHORT', riskMicros: 2_900_000_000n, tag: 'F3_W1A_S' },
+      ],
+      openLimitMicros: 11_250_000_000n,
+      dailyLimitMicros: down9kDailyLimit,
+      drawdownLimitMicros: 16_867_370_000n,
+    })
+    expect(dualDown9k.fitsOpen).toBe(true)
+    expect(dualDown9k.fitsDaily).toBe(false)
+    expect(dualDown9k.fits).toBe(false)
+    expect(dualDown9k.failedBudget).toBe('daily')
+    expect(dualDown9k.failedProjectedMicros).toBe(5_800_000_000n)
+
+    const muLongPos = makePosition('MU', 580n, 100_000_000n) // ~$2,900 stop risk (580 sh * $5)
+    const muLongOco = makeArmedOcoExit({
+      symbol: 'MU',
+      shares: 580n,
+      stopPriceMicros: 95_100_000n,
+      stopLimitMicros: 95_000_000n,
+      profitLimitMicros: 120_000_000n,
+    })
+    const tslaShortIntent = makeBracketIntent({
+      symbol: 'TSLA',
+      shares: 580n,
+      short: true,
+      entryLimitMicros: 100_000_000n,
+      stopPriceMicros: 104_900_000n,
+      stopLimitMicros: 105_000_000n,
+      profitLimitMicros: 80_000_000n,
+    })
+    const snapDown9k: ExecutionCapitalSnapshot = {
+      account: makeAccount({ equityMicros: '91000000000', lastEquityMicros: equity100k }), // -$9,000 loss -> $3,000 daily left
+      positions: [muLongPos],
+      openOrders: muLongOco,
+    }
+    const down9kBudgets = jevBracketRiskBudgets({
+      equityMicros: 91_000_000_000n,
+      maxAggregateOpenRiskBps: 1_125,
+      maxDailyLossMicros: 12_000_000_000n,
+      dailyAnchorEquityMicros: 100_000_000_000n,
+      maxDrawdownMicros: 16_867_370_000n,
+      peakEquityMicros: 100_000_000_000n,
+    })
+    expect(
+      validateBracketRisk(
+        snapDown9k,
+        tslaShortIntent,
+        tslaShortIntent.protection as Extract<NativeProtection, { _tag: 'EquityShortBracket' }>,
+        down9kBudgets,
+        {
+          maxOrderRiskMicros: 3_000_000_000n,
+          openingFundingMicros: 0n,
+          referencePriceMicros: 100_000_000n,
+          protocol: DORMANT_V62_SCHEMA_VERSION,
+          hedgeEligibleSymbols: new Set(['MU']),
+          candidateHedgeEligible: true,
+        },
+      ),
+    ).toMatchObject({ _tag: 'Failure', failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'daily' } })
+
+    // Also prove validateExecutionCapitalLimits rejects the exact same down-$9k MU+TSLA whipsaw pair!
+    expect(
+      validateExecutionCapitalLimits(
+        v62Authority,
+        v8Limits,
+        tslaShortIntent,
+        snapDown9k,
+        (s) => priceSnapshot(s, tslaShortIntent),
+        makeLimitContext({
+          dayStartEquityMicros: equity100k,
+          peakEquityMicros: equity100k,
+          committedShortBidMicros: 100_000_000n,
+          committedHedgeEligibleSymbols: ['MU'],
+          committedCandidateHedgeEligible: true,
+        }),
+      ),
+    ).toMatchObject({ _tag: 'Failure', failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'daily' } })
+
+    // 5) Held opposing LONG NVDA + SHORT MSFT:
+    //    - Untagged: strictly gross additive even under v62!
+    //    - Proven F1/F3 hedge-eligible: nets with 25% residual under v62, gross under v61 and omitted-protocol default (P2 #7)!
     const longPos = makePosition('NVDA', 500n, 100_000_000n) // ~$1,500 stop risk
     const longOco = makeArmedOcoExit({
       symbol: 'NVDA',
@@ -949,19 +1063,33 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     const v61Held = Result.getOrThrow(
       heldBracketRisk([longPos, shortPos], [...longOco, ...shortOco], activeAt, 'bayn.jev.protocol.v61'),
     )
-    const v62Breakdown = Result.getOrThrow(
+    const omittedProtocolHeld = Result.getOrThrow(
+      heldBracketRisk([longPos, shortPos], [...longOco, ...shortOco], activeAt),
+    )
+    expect(omittedProtocolHeld).toBe(v61Held) // P2 #7: omitting protocol preserves historical v60 gross behavior!
+
+    const v62UntaggedBreakdown = Result.getOrThrow(
       heldBracketRiskBreakdown([longPos, shortPos], [...longOco, ...shortOco], activeAt, DORMANT_V62_SCHEMA_VERSION),
     )
-    expect(v61Held).toBe(v62Breakdown.grossRiskMicros)
-    expect(v62Breakdown.effectiveRiskMicros).toBe(v62Breakdown.nettedRiskMicros)
-    expect(v62Breakdown.effectiveRiskMicros).toBeLessThan(v61Held)
-    expect(v62Breakdown.effectiveRiskMicros).toBe(
-      v62Breakdown.longRiskMicros > v62Breakdown.shortRiskMicros
-        ? v62Breakdown.longRiskMicros
-        : v62Breakdown.shortRiskMicros,
-    )
+    expect(v62UntaggedBreakdown.effectiveRiskMicros).toBe(v62UntaggedBreakdown.grossRiskMicros)
+    expect(v62UntaggedBreakdown.hedgedLongRiskMicros).toBe(0n)
+    expect(v62UntaggedBreakdown.hedgedShortRiskMicros).toBe(0n)
 
-    // Also verify heldStopRisk directly with protocolSchemaVersion override.
+    const v62HedgedBreakdown = Result.getOrThrow(
+      heldBracketRiskBreakdown([longPos, shortPos], [...longOco, ...shortOco], activeAt, DORMANT_V62_SCHEMA_VERSION, {
+        hedgeEligibleSymbols: new Set(['NVDA', 'MSFT']),
+      }),
+    )
+    expect(v61Held).toBe(v62HedgedBreakdown.grossRiskMicros)
+    expect(v62HedgedBreakdown.effectiveRiskMicros).toBe(v62HedgedBreakdown.nettedRiskMicros)
+    expect(v62HedgedBreakdown.effectiveRiskMicros).toBeLessThan(v61Held)
+    const expectedHedgedNet = netOpposingStopRiskMicros({
+      longRiskMicros: v62HedgedBreakdown.longRiskMicros,
+      shortRiskMicros: v62HedgedBreakdown.shortRiskMicros,
+    }).nettedRiskMicros
+    expect(v62HedgedBreakdown.effectiveRiskMicros).toBe(expectedHedgedNet)
+
+    // Also verify heldStopRisk directly with protocolSchemaVersion override + explicit hedgeEligibleSymbols.
     const contractOrders = [...longOco, ...shortOco].map((o) => ({
       brokerOrderId: o.brokerOrderId,
       ...(o.parentBrokerOrderId === undefined ? {} : { parentBrokerOrderId: o.parentBrokerOrderId }),
@@ -975,26 +1103,29 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       group: o.parentBrokerOrderId ?? o.brokerOrderId,
       activity: o.status === BrokerOrderStatus.Held ? ('HELD' as const) : ('WORKING' as const),
     }))
-    const directV62 = Result.getOrThrow(
+    const directV62Untagged = Result.getOrThrow(
       heldStopRisk([longPos, shortPos], contractOrders, {
         protocol: candidateJevProtocolV61Document,
         protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
         feeAt: activeAt,
       }),
     )
-    expect(directV62).toBe(v62Breakdown.nettedRiskMicros)
-    expect(
-      Result.getOrThrow(
-        heldStopRiskBreakdown([longPos, shortPos], contractOrders, {
-          protocol: candidateJevProtocolV61Document,
-          feeAt: activeAt,
-        }),
-      ).effectiveRiskMicros,
-    ).toBe(v62Breakdown.grossRiskMicros)
+    expect(directV62Untagged).toBe(v62HedgedBreakdown.grossRiskMicros)
+    const directV62Hedged = Result.getOrThrow(
+      heldStopRisk([longPos, shortPos], contractOrders, {
+        protocol: candidateJevProtocolV61Document,
+        protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+        feeAt: activeAt,
+        symbolTags: { NVDA: 'F1_DIR_SEMI', MSFT: 'F1_MEGA_HEDGE' },
+      }),
+    )
+    expect(directV62Hedged).toBe(v62HedgedBreakdown.nettedRiskMicros)
 
-    // Tight aggregate open-stop budget ($2,200) with $1,500 LONG held:
-    // - Adding an opposing SHORT F1 hedge ($1,500) FAILS under v61 ($3,000 > $2,200)
-    // - Adding the same opposing SHORT F1 hedge SUCCEEDS under v62 (max($1,500, $1,500) = $1,500 <= $2,200)!
+    // 6) Tight open-stop budget ($2,200) with $12,000 daily budget and $1,500 LONG held:
+    //    - Adding an opposing SHORT ($1,500):
+    //      * v61: FAILS ($3,000 > $2,200)
+    //      * v62 UNTAGGED / P2_MID: FAILS ($3,000 > $2,200)
+    //      * v62 PROVEN F1 HEDGE: SUCCEEDS ($1,500 + 25%*$1,500 = $1,875 <= $2,200; gross $3,000 <= $12,000 daily)!
     const shortHedgeIntent = makeBracketIntent({
       symbol: 'MSFT',
       shares: 500n,
@@ -1004,9 +1135,9 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       stopLimitMicros: 103_000_000n,
       profitLimitMicros: 85_000_000n,
     })
-    const tightBudgets = jevBracketRiskBudgets({
+    const tightOpenBudgets = jevBracketRiskBudgets({
       equityMicros: 100_000_000_000n,
-      maxAggregateOpenRiskBps: 220, // $2,200 aggregate cap
+      maxAggregateOpenRiskBps: 220, // $2,200 open cap
       maxDailyLossMicros: 12_000_000_000n,
       dailyAnchorEquityMicros: 100_000_000_000n,
       maxDrawdownMicros: 16_867_370_000n,
@@ -1022,7 +1153,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         snapLongOnly,
         shortHedgeIntent,
         shortHedgeIntent.protection as Extract<NativeProtection, { _tag: 'EquityShortBracket' }>,
-        tightBudgets,
+        tightOpenBudgets,
         {
           maxOrderRiskMicros: 2_100_000_000n,
           openingFundingMicros: 0n,
@@ -1032,23 +1163,43 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       ),
     ).toMatchObject({ _tag: 'Failure', failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'open' } })
     expect(
+      validateBracketRisk(
+        snapLongOnly,
+        shortHedgeIntent,
+        shortHedgeIntent.protection as Extract<NativeProtection, { _tag: 'EquityShortBracket' }>,
+        tightOpenBudgets,
+        {
+          maxOrderRiskMicros: 2_100_000_000n,
+          openingFundingMicros: 0n,
+          referencePriceMicros: 100_000_000n,
+          protocol: DORMANT_V62_SCHEMA_VERSION,
+          // No hedgeEligibleSymbols / candidateHedgeEligible -> treated as unhedged P2_MID -> REJECTED!
+        },
+      ),
+    ).toMatchObject({ _tag: 'Failure', failure: { _tag: 'ProjectedEntryRiskExceeded', budget: 'open' } })
+    expect(
       Result.isSuccess(
         validateBracketRisk(
           snapLongOnly,
           shortHedgeIntent,
           shortHedgeIntent.protection as Extract<NativeProtection, { _tag: 'EquityShortBracket' }>,
-          tightBudgets,
+          tightOpenBudgets,
           {
             maxOrderRiskMicros: 2_100_000_000n,
             openingFundingMicros: 0n,
             referencePriceMicros: 100_000_000n,
             protocol: DORMANT_V62_SCHEMA_VERSION,
+            hedgeEligibleSymbols: new Set(['NVDA']),
+            candidateHedgeEligible: true,
           },
         ),
       ),
     ).toBe(true)
 
-    // Pre-commit F3 pair sizing: $2,100 LONG + $2,100 SHORT fits inside a $2,500 remaining daily budget under v62!
+    // 7) Pre-commit F3 pair sizing under v62:
+    //    - When daily budget is tight ($2,500 left on -$9,500 loss), F3 pair ($1,800 L + $1,800 S = $3,600 gross)
+    //      MUST BE SIZED DOWN so gross <= $2,500 (never bypassing daily cap)!
+    //    - When daily budget is full ($12,000 left) and open cap is tight, F3 pair nets with 25% residual!
     const recTightDaily = makeReconciliation({
       account: makeAccount({ equityMicros: '90500000000', lastEquityMicros: equity100k }), // -$9,500 loss -> $2,500 daily left
       dayStartEquityMicros: equity100k,
@@ -1085,9 +1236,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       evidence: { observation: { protocol: dormantV62Protocol } },
       featureFlags: { schemaVersion: entryFeatureFlagsVersion, xenonTripleRisk: true, xenonObservedRanking: false },
     }
-    // Each leg $60k (600 sh @ $100) has ~$1,800 stop risk (< $1,900 210bp order cap on $90.5k equity).
-    // Gross = $3,600 > $2,500 remaining daily budget, but netted max($1,800, $1,800) = $1,800 <= $2,500 -> unclipped!
-    const f3Sized = Result.getOrThrow(
+    const f3TightDailySized = Result.getOrThrow(
       constrainAllocationCapitalByBracketRisk({
         allocationCapitalMicros: 120_000_000_000n,
         equityMicros: 90_500_000_000n,
@@ -1110,9 +1259,16 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         },
       }),
     )
-    expect(f3Sized).toBe(120_000_000_000n)
+    // Sized down cleanly so gross stop risk (L + S) <= $2,500 remaining daily cap!
+    expect(f3TightDailySized).toBeLessThan(85_000_000_000n)
+    expect(f3TightDailySized).toBeGreaterThan(75_000_000_000n)
 
-    // entryCapacity directional headroom: when LONG side holds risk, opposing SHORT hedge still gets full directional room!
+    // 8) Cross-layer agreement across entryCapacity, constrainAllocationCapitalByBracketRisk, and validateBracketRisk:
+    //    Account at $100k ($0 loss: $11,250 open cap, $12,000 daily cap) holding $9,500 LONG NVDA (F1_DIR_SEMI):
+    //    - Untagged / P2_MID opposing SHORT candidate gets only $1,750 open headroom (875 sh @ $2/sh stop).
+    //    - Proven F1 opposing SHORT hedge candidate gets min(gross headroom = $2,500, open headroom = $7,000) = $2,500,
+    //      capped by per-order 210bp ($2,100 -> 1,050 sh)!
+    //    - Same-direction LONG candidate gets only $1,750 open headroom (~872 sh after fees).
     const longHeldPortfolio = makeEntryPortfolio({
       equityMicros: equity100k,
       dayStartEquityMicros: equity100k,
@@ -1121,31 +1277,69 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       positions: [
         {
           symbol: 'NVDA',
-          shares: 1_000n,
+          shares: 950n,
           markMicros: 100_000_000n,
           stopPriceMicros: 90_100_000n,
-          stopLimitMicros: 90_000_000n, // $10,000 long stop risk (only $1,250 left for LONG)
+          stopLimitMicros: 90_000_000n, // ~$9,500 long stop risk ($1,750 open left; $2,500 daily left)
           profitLimitMicros: 120_000_000n,
         },
       ],
     })
-    const capWithLongHeld = entryCapacity(
+    const capHedged = entryCapacity(
       {
         protocol: dormantV62Protocol as unknown as typeof candidateJevProtocolV61Document,
         portfolio: longHeldPortfolio,
       },
       {
-        featureFlags: {
-          xenonTripleRisk: true,
-          xenonObservedRanking: false,
-        },
+        featureFlags: { xenonTripleRisk: true, xenonObservedRanking: false },
+        symbolTags: { NVDA: 'F1_DIR_SEMI' },
       },
     )!
-    const additionalLongShares = capWithLongHeld.availableSharesFor('LONG', 100_000_000n, 98_000_000n)
-    const opposingShortShares = capWithLongHeld.availableSharesFor('SHORT', 100_000_000n, 102_000_000n)
-    // Only ~$1,245 remains on LONG side (~622 sh), while opposing SHORT hedge gets full 210bp order budget ($2,100 -> 1,050 sh)!
-    expect(additionalLongShares).toBeLessThan(650n)
-    expect(opposingShortShares).toBe(1_050n)
+    const additionalLongShares = capHedged.availableSharesFor('LONG', 100_000_000n, 98_000_000n, 100_000_000n, true)
+    const untaggedShortShares = capHedged.availableSharesFor('SHORT', 100_000_000n, 102_000_000n, 100_000_000n, false)
+    const hedgedShortShares = capHedged.availableSharesFor('SHORT', 100_000_000n, 102_000_000n, 100_000_000n, true)
+    expect(additionalLongShares).toBeLessThan(880n)
+    expect(untaggedShortShares).toBe(additionalLongShares) // Unhedged SHORT gets NO netting!
+    expect(hedgedShortShares).toBe(1_050n) // Proven F1 hedge SHORT gets full 210bp order cap ($2,100 <= $2,500 daily gross)!
+
+    // Verify exact closed-form headroom matches evaluateV62DualRiskBudgets to the single micro!
+    const exactHeadroom = v62AvailableRiskHeadroomMicros({
+      held: {
+        grossRiskMicros: 9_500_000_000n,
+        hedgedLongRiskMicros: 9_500_000_000n,
+        hedgedShortRiskMicros: 0n,
+        unhedgedRiskMicros: 0n,
+        nettedRiskMicros: 9_500_000_000n,
+      },
+      openLimitMicros: 11_250_000_000n,
+      dailyLimitMicros: 20_000_000_000n,
+      drawdownLimitMicros: 20_000_000_000n,
+      candidateSide: 'SHORT',
+      candidateHedgeEligible: true,
+    })
+    expect(exactHeadroom).toBe(7_000_000_000n) // $9,500 + 25% * $7,000 = $11,250 exact!
+    expect(
+      evaluateV62DualRiskBudgets({
+        legs: [
+          { side: 'LONG', riskMicros: 9_500_000_000n, hedgeEligible: true },
+          { side: 'SHORT', riskMicros: exactHeadroom, hedgeEligible: true },
+        ],
+        openLimitMicros: 11_250_000_000n,
+        dailyLimitMicros: 20_000_000_000n,
+        drawdownLimitMicros: 20_000_000_000n,
+      }).fits,
+    ).toBe(true)
+    expect(
+      evaluateV62DualRiskBudgets({
+        legs: [
+          { side: 'LONG', riskMicros: 9_500_000_000n, hedgeEligible: true },
+          { side: 'SHORT', riskMicros: exactHeadroom + 1n, hedgeEligible: true },
+        ],
+        openLimitMicros: 11_250_000_000n,
+        dailyLimitMicros: 20_000_000_000n,
+        drawdownLimitMicros: 20_000_000_000n,
+      }).fits,
+    ).toBe(false)
 
     // Verify evaluateEntryRiskBudget exposes directional breakdown under v62 without altering v61 shape.
     const evalV61 = Result.getOrThrow(
@@ -1154,7 +1348,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         openOrders: longOco,
         v60FeeAt: activeAt,
         protocol: 'bayn.jev.protocol.v61',
-        budgets: tightBudgets,
+        budgets: tightOpenBudgets,
       }),
     )
     expect(evalV61.heldLongRiskMicros).toBeUndefined()
@@ -1164,7 +1358,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
         openOrders: longOco,
         v60FeeAt: activeAt,
         protocol: DORMANT_V62_SCHEMA_VERSION,
-        budgets: tightBudgets,
+        budgets: tightOpenBudgets,
       }),
     )
     expect(evalV62.heldLongRiskMicros).toBeGreaterThan(1_500_000_000n)
@@ -1819,7 +2013,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       }).limitSlippageBps,
     ).toBe(10)
 
-    // v61 closing pricing stays 100% unchanged (25 bp policy cap, no adaptive stop collar).
+    // v61 closing pricing stays 100% unchanged (25 bp policy cap, no v62Plan or guarded override).
     expect(
       resolveClosingPricingForProtocol({
         protocol: 'bayn.jev.protocol.v61',
@@ -1834,10 +2028,470 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
       }),
     ).toEqual({
       limitSlippageBps: 25,
-      adaptiveStopCollarPolicy: undefined,
       guardedExitPolicy: undefined,
       v62Plan: undefined,
     })
+
+    // P1 #6 Hook C: resolveProtocolEntryBracketProtection applies ATR14-scaled 8-35 bp collar under v62, static under v61.
+    const samplePlan = {
+      schemaVersion: 'bayn.jev-funded-exit-plan.v1' as const,
+      levels: {
+        symbol: 'NVDA',
+        stopPriceMicros: '100000000',
+        stopLimitPriceMicros: '99900000',
+        profitLimitPriceMicros: '110000000',
+      },
+    } as never
+    const v61Bracket = Result.getOrThrow(
+      resolveProtocolEntryBracketProtection({
+        protocol: 'bayn.jev.protocol.v61',
+        symbol: 'NVDA',
+        quantityAtoms: (10n * quantityScale).toString(),
+        observedAt: activeAt,
+        plan: samplePlan,
+        atr14Bps: 40,
+        displayedSpreadBps: 3,
+      }),
+    )
+    expect(v61Bracket?.stopLimitPriceMicros).toBe('99900000')
+    const v62Bracket = Result.getOrThrow(
+      resolveProtocolEntryBracketProtection({
+        protocol: DORMANT_V62_SCHEMA_VERSION,
+        symbol: 'NVDA',
+        quantityAtoms: (10n * quantityScale).toString(),
+        observedAt: activeAt,
+        plan: samplePlan,
+        atr14Bps: 40, // ceil(40 * 0.75) = 30 bp -> $99.70
+        displayedSpreadBps: 3,
+      }),
+    )
+    expect(v62Bracket?.stopPriceMicros).toBe('100000000')
+    expect(v62Bracket?.stopLimitPriceMicros).toBe('99700000')
+  })
+
+  test('P0 #2 + P1 #6A: v62 preserves 20 bp quote-only LIQUIDATION spread cap & snapshot maximumQuoteAgeMs, and rests PASSIVE_TIMED closes at midpoint', () => {
+    const exitStartMs = Date.parse('2026-12-30T18:00:00.000Z')
+    const exitStart = utcInstantFromEpochMillis(exitStartMs)
+    const quoteEventAt = utcInstantFromEpochMillis(exitStartMs - 12_000) // 12s old quote (> 10s default, <= 15s snapshot manifest!)
+    const makeQuoteOnlyLiquidationSnapshot = (bidPrice: number, askPrice: number) =>
+      ({
+        manifest: {
+          observedAt: exitStart,
+          maximumQuoteAgeMs: 15_000,
+          feed: 'iex',
+        },
+        latestQuotes: {
+          MU: {
+            symbol: 'MU',
+            bidPrice,
+            askPrice,
+            bidSize: 400,
+            askSize: 400,
+            eventAt: quoteEventAt,
+            ingestedAt: quoteEventAt,
+          },
+        },
+        trades: [],
+        bars: [],
+      }) as never
+
+    // 14 bp IEX spread ($100.00 x $100.14) with 12s quote age under 15s manifest limit:
+    const snap14bp = makeQuoteOnlyLiquidationSnapshot(100.0, 100.14)
+
+    // 1) EOD flatten succeeds under v62 (NOT blocked by 5 bp tightSpreadThresholdBps or 10s clamp!).
+    const eodPricing = resolveClosingPricingForProtocol({
+      protocol: DORMANT_V62_SCHEMA_VERSION,
+      policyMaxAdverseSlippageBps: 25,
+      exitTarget: {
+        reason: JevExitReason.MaximumHold,
+        observedAt: exitStart,
+        evidence: { portfolio: { purpose: JevPurpose.Manage, profitExitRequested: false } } as never,
+      },
+      evaluatedAt: exitStart,
+      isEodFlatten: true,
+    })
+    expect(eodPricing.guardedExitPolicy?.tightSpreadThresholdBps).toBe(20)
+    const eodQuotes = Result.getOrThrow(
+      adverseClosingQuotePrices(snap14bp, ['MU'], {
+        positionSides: { MU: 'LONG' },
+        urgency: eodPricing.v62Plan!.urgency,
+        policy: eodPricing.guardedExitPolicy!,
+      }),
+    )
+    expect(eodQuotes.bidPriceMicros['MU']).toBe('100000000')
+    expect(eodQuotes.askPriceMicros['MU']).toBe('100140000')
+
+    // 2) Stop-gap rescue succeeds under v62 on 14 bp quote-only LIQUIDATION snapshot!
+    const rescuePricing = resolveClosingPricingForProtocol({
+      protocol: DORMANT_V62_SCHEMA_VERSION,
+      policyMaxAdverseSlippageBps: 25,
+      exitTarget: {
+        reason: JevExitReason.ProtectiveStop,
+        observedAt: exitStart,
+        evidence: { portfolio: { purpose: JevPurpose.Manage, profitExitRequested: false } } as never,
+      },
+      evaluatedAt: exitStart,
+      isEodFlatten: false,
+    })
+    expect(rescuePricing.v62Plan?.urgency).toBe('URGENT_CLOSE')
+    const rescueQuotes = Result.getOrThrow(
+      adverseClosingQuotePrices(snap14bp, ['MU'], {
+        positionSides: { MU: 'SHORT' },
+        urgency: rescuePricing.v62Plan!.urgency,
+        policy: rescuePricing.guardedExitPolicy!,
+      }),
+    )
+    expect(rescueQuotes.askPriceMicros['MU']).toBe('100140000')
+
+    // 3) Wide 45 bp stub quote STILL fails closed with MISSING_VERIFIED_ANCHOR!
+    const snap45bp = makeQuoteOnlyLiquidationSnapshot(100.0, 100.45)
+    const wideResult = adverseClosingQuotePrices(snap45bp, ['MU'], {
+      positionSides: { MU: 'LONG' },
+      urgency: rescuePricing.v62Plan!.urgency,
+      policy: rescuePricing.guardedExitPolicy!,
+    })
+    expect(Result.isFailure(wideResult)).toBe(true)
+
+    // 4) Scheduled close in initial PASSIVE_TIMED window (step 0) actually submits at PASSIVE MIDPOINT ($100.07),
+    //    NOT crossing the spread at $100.00 bid / $100.14 ask!
+    const passivePricing = resolveClosingPricingForProtocol({
+      protocol: DORMANT_V62_SCHEMA_VERSION,
+      policyMaxAdverseSlippageBps: 25,
+      exitTarget: {
+        reason: JevExitReason.MaximumHold,
+        observedAt: exitStart,
+        evidence: { portfolio: { purpose: JevPurpose.Manage, profitExitRequested: false } } as never,
+      },
+      evaluatedAt: utcInstantFromEpochMillis(exitStartMs + 2_000),
+      isEodFlatten: false,
+    })
+    expect(passivePricing.v62Plan?.urgency).toBe('PASSIVE_TIMED')
+    expect(passivePricing.limitSlippageBps).toBe(0)
+
+    const passiveLongQuotes = Result.getOrThrow(
+      adverseClosingQuotePrices(snap14bp, ['MU'], {
+        positionSides: { MU: 'LONG' },
+        urgency: passivePricing.v62Plan!.urgency,
+        policy: passivePricing.guardedExitPolicy!,
+      }),
+    )
+    expect(passiveLongQuotes.guardedLimitPriceMicros?.['MU']).toBe('100070000') // exact midpoint!
+    const passiveLongBounds = applyV62PassiveClosingLimits({
+      closingPricing: passivePricing,
+      intentTargets: [{ symbol: 'MU', side: OrderSide.Sell }],
+      guardedLimitPriceMicros: passiveLongQuotes.guardedLimitPriceMicros!,
+      minimumSellPriceMicros: {},
+      maximumBuyPriceMicros: {},
+    })
+    const passiveLongOrder = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol: 'MU',
+        side: OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: 10n * quantityScale,
+        referencePriceMicros: BigInt(passiveLongQuotes.bidPriceMicros['MU']!),
+        limitSlippageBps: BigInt(passivePricing.limitSlippageBps),
+        minimumSellPriceMicros: passiveLongBounds.minimumSellPriceMicros['MU']!,
+      }),
+    )
+    expect(passiveLongOrder.expectedExecutionPriceMicros).toBe(100_070_000n) // rests passively at midpoint, not $100.00!
+
+    const passiveShortQuotes = Result.getOrThrow(
+      adverseClosingQuotePrices(snap14bp, ['MU'], {
+        positionSides: { MU: 'SHORT' },
+        urgency: passivePricing.v62Plan!.urgency,
+        policy: passivePricing.guardedExitPolicy!,
+      }),
+    )
+    expect(passiveShortQuotes.guardedLimitPriceMicros?.['MU']).toBe('100070000')
+    const passiveShortBounds = applyV62PassiveClosingLimits({
+      closingPricing: passivePricing,
+      intentTargets: [{ symbol: 'MU', side: OrderSide.Buy }],
+      guardedLimitPriceMicros: passiveShortQuotes.guardedLimitPriceMicros!,
+      minimumSellPriceMicros: {},
+      maximumBuyPriceMicros: {},
+    })
+    const passiveShortOrder = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        symbol: 'MU',
+        side: OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: 10n * quantityScale,
+        referencePriceMicros: BigInt(passiveShortQuotes.askPriceMicros['MU']!),
+        limitSlippageBps: BigInt(passivePricing.limitSlippageBps),
+        maximumBuyPriceMicros: passiveShortBounds.maximumBuyPriceMicros['MU']!,
+      }),
+    )
+    expect(passiveShortOrder.expectedExecutionPriceMicros).toBe(100_070_000n) // rests passively at midpoint, not $100.14!
+  })
+
+  test('P1 #3 + P1 #4 + P1 #5 + P1 #6B + P2 #8 + P2 #9: DB halt latch, lagging sessionFills, mixed 2-leg collar, evaluate 10s expiry, RecoveryFound anchor, and risk->jev layering', async () => {
+    // 1) P1 #3: DB halt latch covers DAILY_LOSS_EXCEEDED and persists across equity recovery.
+    expect(PRIOR_SESSION_HALT_DENIAL_REASONS).toEqual(['SESSION_DRAWDOWN_HALTED', 'DAILY_LOSS_EXCEEDED'])
+    expect(
+      submissionDenialReason({
+        _tag: 'DailyLossLimitExceeded',
+        limitMicros: '12000000000',
+        observedMicros: '12000000000',
+      }),
+    ).toBe(SubmissionDenialReason.DailyLossLimitExceeded)
+    const intentSmall = makeBracketIntent({
+      symbol: 'MSFT',
+      shares: 100n,
+      entryLimitMicros: 100_000_000n,
+      stopPriceMicros: 99_100_000n,
+      stopLimitMicros: 99_000_000n,
+      profitLimitMicros: 105_000_000n,
+    })
+    const recoveredSnap: ExecutionCapitalSnapshot = {
+      account: makeAccount({ equityMicros: '103000000000', lastEquityMicros: equity100k }), // recovered +$3k above open!
+      positions: [],
+      openOrders: [],
+    }
+    const latchedAfterRecovery = validateExecutionCapitalLimits(
+      v62Authority,
+      v8Limits,
+      intentSmall,
+      recoveredSnap,
+      (s) => priceSnapshot(s, intentSmall),
+      makeLimitContext({
+        dayStartEquityMicros: equity100k,
+        peakEquityMicros: '103000000000',
+        sessionDrawdown: { highWaterEquityMicros: '103000000000', maxDrawdownBpsFloor: 0, priorDenial: true },
+      }),
+    )
+    expect(latchedAfterRecovery).toMatchObject({ _tag: 'Failure', failure: { _tag: 'SessionDrawdownHalted' } })
+
+    // 2) P1 #5: Mixed 2-leg v62 basket (NVDA trade-anchored with wide 80 bp stub quote + MSFT tight-quoted 3 bp spread):
+    //    NVDA MUST get 0 bp extra slippage, and MSFT MUST get 3 bp unpolluted by NVDA's wide 80 bp quote!
+    const mixedTarget = {
+      schemaVersion: 'bayn.jev-entry-target.v7',
+      selectedSymbols: ['NVDA', 'MSFT'],
+      evidence: {
+        observation: {
+          protocol: {
+            ...candidateJevProtocolV61Document,
+            schemaVersion: DORMANT_V62_SCHEMA_VERSION,
+            maximumEntryLimitSlippageBps: 10,
+          },
+        },
+      },
+    } as never
+    const perSymbolSlippage = resolveExecutionEntryLimitSlippageBpsBySymbol({
+      documentMode: 'PAPER' as never,
+      maxAdverseSlippageBps: 25,
+      entryDecision: mixedTarget,
+      tradeAnchoredDecisions: { NVDA: { admitted: true, entryLimitPriceMicros: '100050000' } as never },
+      bidPriceMicros: { NVDA: '99500000', MSFT: '99985000' }, // NVDA has 55-80bp stub spread; MSFT has 3bp tight spread
+      askPriceMicros: { NVDA: '100050000', MSFT: '100015000' },
+    })
+    expect(perSymbolSlippage).toEqual({ NVDA: 0, MSFT: 3 })
+    expect(
+      resolveExecutionEntryLimitSlippageBps({
+        documentMode: 'PAPER' as never,
+        maxAdverseSlippageBps: 25,
+        entryDecision: mixedTarget,
+        tradeAnchoredDecisions: { NVDA: { admitted: true, entryLimitPriceMicros: '100050000' } as never },
+        bidPriceMicros: { NVDA: '99500000', MSFT: '99985000' },
+        askPriceMicros: { NVDA: '100050000', MSFT: '100015000' },
+      }),
+    ).toBe(3) // Scalar fallback ALSO unpolluted by NVDA's wide stub spread!
+
+    // 3) P1 #4 + P2 #8: Late T+10s partial fill with empty sessionFills gets full 4s grace (T+10s -> T+14s, NOT immediate cancel),
+    //    fractional vs whole-second timestamp ordering is exact, and RecoveryFound at T+12s does NOT stretch resting TTL to T+30s!
+    const baseFixture = await executionLifecycleFixture()
+    const baseDoc = baseFixture.document
+    const createdMs = Date.parse(baseDoc.createdAt)
+    const cutoff = baseFixture.boundCycle.window.submissionCutoffAt
+    const decisionExpiresAt = utcInstantFromEpochMillis(createdMs + 10_000)
+    const v62Doc: ExecutionDecisionDocument = {
+      ...baseDoc,
+      strategyDecision:
+        baseDoc.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7'
+          ? ({
+              ...baseDoc.strategyDecision,
+              evidence: {
+                ...baseDoc.strategyDecision.evidence,
+                observation: {
+                  ...baseDoc.strategyDecision.evidence.observation,
+                  protocol: {
+                    ...baseDoc.strategyDecision.evidence.observation.protocol,
+                    schemaVersion: DORMANT_V62_SCHEMA_VERSION,
+                  },
+                  manifest: {
+                    ...baseDoc.strategyDecision.evidence.observation.manifest,
+                    rangeEndAt: utcInstantFromEpochMillis(createdMs),
+                  },
+                },
+              },
+            } as unknown as NonNullable<ExecutionDecisionDocument['strategyDecision']>)
+          : baseDoc.strategyDecision!,
+      deltaRisk: baseDoc.deltaRisk.map((binding) => ({
+        ...binding,
+        evaluation: {
+          ...binding.evaluation,
+          decision: {
+            ...binding.evaluation.decision,
+            expiresAt: decisionExpiresAt,
+          },
+        },
+      })),
+    }
+
+    // P2 #8: RecoveryFound at T+12s must anchor to firstTransmitAt (or document.createdAt), NEVER T+12s + 18s = T+30s!
+    const recoveryAtT12 = utcInstantFromEpochMillis(createdMs + 12_000)
+    const restingAfterRecoveryNoFirstTransmit = effectiveRestingEntryOrderExpiresAt(v62Doc, cutoff, decisionExpiresAt, {
+      latestSubmit: { eventType: MutationEventType.RecoveryFound, occurredAt: recoveryAtT12 },
+    })
+    expect(restingAfterRecoveryNoFirstTransmit).toBe(utcInstantFromEpochMillis(createdMs + 18_000))
+    const restingAfterRecoveryWithFirstTransmit = effectiveRestingEntryOrderExpiresAt(
+      v62Doc,
+      cutoff,
+      decisionExpiresAt,
+      {
+        latestSubmit: { eventType: MutationEventType.RecoveryFound, occurredAt: recoveryAtT12 },
+        firstTransmitAt: utcInstantFromEpochMillis(createdMs + 1_000),
+      },
+    )
+    expect(restingAfterRecoveryWithFirstTransmit).toBe(utcInstantFromEpochMillis(createdMs + 19_000))
+
+    // P1 #4 Bug B: fractional vs whole-second ordering ('.' < 'Z' breaks raw string compare, compareIntradayInstants fixes it!).
+    const restingAtT20 = utcInstantFromEpochMillis(createdMs + 20_000)
+    const wholeSec = utcInstantFromEpochMillis(createdMs + 5_000).replace('.000Z', 'Z') // e.g. ...:07Z
+    const fracSec = utcInstantFromEpochMillis(createdMs + 5_500) // e.g. ...:07.500Z
+    const dueWithFractionalCompare = partialFillCancelDueAtForEntry({
+      document: v62Doc,
+      brokerOrderId: 'ord-frac',
+      symbol: 'MSFT',
+      orderObservedAt: utcInstantFromEpochMillis(createdMs + 6_000),
+      sessionFills: [
+        { brokerOrderId: 'ord-frac', symbol: 'MSFT', occurredAt: fracSec },
+        { brokerOrderId: 'ord-frac', symbol: 'MSFT', occurredAt: wholeSec },
+      ],
+      restingExpiresAt: restingAtT20,
+    })
+    expect(dueWithFractionalCompare).toBe(utcInstantFromEpochMillis(createdMs + 9_000)) // anchored to wholeSec (T+5s) + 4s = T+9s!
+
+    // P1 #4 Bug A: T+10s partial fill with empty sessionFills gets full 4s grace (T+10s -> T+14s), stays monotonic at T+12s, cancels at T+14s!
+    const intent = baseFixture.intent
+    const acceptedAtT0 = utcInstantFromEpochMillis(createdMs)
+    const submitAtT0 = acceptedSubmit(intent, 'broker-ord-lagging-fills', acceptedAtT0)
+    const stored = storedIntent(intent, IntentState.Acknowledged, acceptedAtT0)
+    const runLaggingPartialStep = (evaluatedAt: string) => {
+      const baseRec = reconciliationResultAt(evaluatedAt)
+      const openOrder = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: intent.accountId,
+        brokerOrderId: submitAtT0.brokerOrderId!,
+        clientOrderId: intent.clientOrderId,
+        intentId: intent.intentId,
+        symbol: intent.symbol,
+        side: intent.side,
+        orderType: intent.orderType,
+        timeInForce: intent.timeInForce,
+        quantityAtoms: intent.quantityAtoms,
+        filledQuantityAtoms: (1n * quantityScale).toString(),
+        limitPriceMicros: intent.limitPriceMicros,
+        status: OrderStatus.PartiallyFilled,
+        observedAt: evaluatedAt,
+      }
+      const reconciliation: ReconciliationPassResult = {
+        ...baseRec,
+        brokerState: { ...baseRec.brokerState, orders: [openOrder] },
+        // sessionFills intentionally omitted/empty to simulate lagging fill extraction!
+      }
+      return Effect.runPromise(
+        prepareMutationIntent(
+          { accountId: intent.accountId, authorityGenerationHash: v62Doc.bindings.authorityGenerationHash },
+          baseFixture.preparation,
+          baseFixture.policy,
+          baseFixture.boundCycle,
+          v62Doc,
+          Effect.succeed(reconciliation),
+          true,
+          false,
+          {
+            now: Effect.succeed(evaluatedAt),
+            readFacts: () =>
+              Effect.succeed({
+                snapshot: {
+                  contentHash: v62Doc.bindings.snapshotContentHash,
+                  finalizedAt: v62Doc.bindings.snapshotFinalizedAt,
+                },
+                reconciliation,
+                authority: baseRec.riskContext.authority!,
+                evaluatedAt,
+              }),
+            restrictAuthority: () => Effect.void,
+          },
+        ).pipe(
+          Effect.provideService(
+            IntentStore,
+            intentStoreFixture({
+              ...noProtection,
+              commit: () => Effect.succeed({ record: stored, deduplicated: true }),
+              read: (id) => Effect.succeed(id === stored.intent.intentId ? Option.some(stored) : Option.none()),
+            }),
+          ),
+          withFixtureMutationStore({
+            latest: (id, op) =>
+              Effect.succeed(id === intent.intentId && op === MutationOperation.Submit ? submitAtT0 : undefined),
+          }),
+        ),
+      )
+    }
+    const evalT10 = utcInstantFromEpochMillis(createdMs + 10_000)
+    const evalT12 = utcInstantFromEpochMillis(createdMs + 12_000)
+    const evalT14 = utcInstantFromEpochMillis(createdMs + 14_000)
+    expect(await runLaggingPartialStep(evalT10)).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalT14, // 4s grace from T+10s, NOT immediate cancel from T+0s + 4s!
+    })
+    expect(await runLaggingPartialStep(evalT12)).toMatchObject({
+      _tag: 'Wait',
+      waitReason: 'intent-nonterminal',
+      entryExpiryDueAt: evalT14, // monotonic anchor retained at T+10s -> still T+14s!
+    })
+    expect(await runLaggingPartialStep(evalT14)).toMatchObject({
+      _tag: 'Execute',
+      action: 'CANCEL',
+    })
+
+    // 4) P1 #6 Hook B: evaluate() in src/risk/entry-evaluation.ts enforces 10s pre-submit TTL when state.protocolSchemaVersion is v62,
+    //    while keeping v61 / omitted protocolSchemaVersion 100% byte-identical!
+    const riskBinding0 = baseDoc.deltaRisk[0]!
+    const state0 = riskBinding0.facts!.state
+    const plannerOrders = baseFixture.document.plannerInput?.brokerState?.orders ?? []
+    const fullState = { ...state0, orders: state0.orders === 'PLANNER' ? plannerOrders : state0.orders }
+    const v61Eval = Result.getOrThrow(
+      evaluate({
+        intent: { ...baseFixture.intent, state: IntentState.Planned },
+        state: fullState,
+        policy: baseFixture.policy,
+        proposedPositions: riskBinding0.facts!.proposedPositions,
+      }),
+    )
+    const v62Eval = Result.getOrThrow(
+      evaluate({
+        intent: { ...baseFixture.intent, state: IntentState.Planned },
+        state: { ...fullState, protocolSchemaVersion: DORMANT_V62_SCHEMA_VERSION },
+        policy: baseFixture.policy,
+        proposedPositions: riskBinding0.facts!.proposedPositions,
+      }),
+    )
+    expect(v61Eval.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(v62Eval.decision.outcome).toBe(RiskOutcome.Approved)
+    expect(Date.parse(v62Eval.decision.expiresAt) - Date.parse(fullState.evaluatedAt)).toBeLessThanOrEqual(10_000)
+    expect(v61Eval.decision.decisionId).toBe(riskBinding0.evaluation.decision.decisionId)
+
+    // 5) P2 #9: Verify zero src/risk/ -> src/jev/ back-edge in risk/exposure.ts and risk/v62-timing.ts!
+    const exposureSrc = readFileSync(new URL('../risk/exposure.ts', import.meta.url), 'utf8')
+    const timingSrc = readFileSync(new URL('../risk/v62-timing.ts', import.meta.url), 'utf8')
+    expect(exposureSrc).not.toContain('../jev/')
+    expect(timingSrc).not.toContain('../jev/')
   })
 
   test('xenonPaperEntryLimits preserves v61 limits identically and binds v62 3x policy when v62 protocol is passed', () => {

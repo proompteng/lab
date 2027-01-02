@@ -2,7 +2,7 @@ import { Result, Schema } from 'effect'
 
 import {
   defaultAdaptiveStopCollarPolicy,
-  defaultGuardedExitPricingPolicy,
+  defaultQuoteOnlyLiquidationExitPricingPolicy,
   deriveAdaptiveStopLimitCollar,
   type AdaptiveStopCollarDecision,
   type AdaptiveStopCollarPolicy,
@@ -14,10 +14,22 @@ import {
 import { canonicalHashV1Result } from '../hash'
 import { divideUp, positiveDifference } from '../risk/account-protection'
 import { v8PaperLimits } from '../risk/paper-limits'
+import {
+  computeV62BrokerRestingExpiresAt,
+  computeV62PartialFillCancelDueAt,
+  computeV62PreSubmitApprovalExpiresAt,
+  v62ExecutionTimingPolicy,
+} from '../risk/v62-timing'
 import { PositiveMicrosSchema, SignedMicrosSchema } from '../schemas'
-import { utcInstantFromEpochMillis } from '../time'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskPolicy } from './portfolio-risk-allocator'
 import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from './protocol-features'
+
+export {
+  computeV62BrokerRestingExpiresAt,
+  computeV62PartialFillCancelDueAt,
+  computeV62PreSubmitApprovalExpiresAt,
+  v62ExecutionTimingPolicy,
+}
 
 const BPS_SCALE = 10_000n
 
@@ -143,9 +155,13 @@ export const evaluateV62OpeningEquityDailyLossState = (input: {
 }
 
 export const v62HedgeNettingPolicy = Object.freeze({
-  schemaVersion: 'bayn.v62-hedge-netting-policy.v1' as const,
-  /** Residual bps charged on matched opposing long/short hedged stop risk (0 = full directional netting max(L, S)). */
-  opposingHedgeResidualRiskBps: 0 as const,
+  schemaVersion: 'bayn.v62-hedge-netting-policy.v2' as const,
+  /**
+   * Conservative 25% residual basis risk charged on matched opposing proven F1/F3 hedged stop risk
+   * under the open-stop budget (`netted = max(L, S) + ceil(0.25 * min(L, S))`).
+   * Account-protection budgets (`daily`, `drawdown`) NEVER net and always enforce gross `L + S`.
+   */
+  opposingHedgeResidualRiskBps: 2_500 as const,
   eligibleTagPrefixes: Object.freeze(['F1_', 'F3_'] as const),
 })
 
@@ -161,9 +177,9 @@ export interface V62OpposingStopRiskNettingResult {
 }
 
 /**
- * Nets opposing LONG and SHORT stop-limit risks instead of summing gross stop risk.
- * With `residualBps = 0` (v62 default): `netted = max(longRisk, shortRisk)`, guaranteeing that
- * adding an opposing hedge leg never exceeds the dominant directional stop-risk envelope.
+ * Nets proven opposing LONG and SHORT F1/F3 hedged stop-limit risks with a conservative residual
+ * basis factor (default `2_500 bp` = 25% of the matched smaller side) so cross-symbol whipsaw risk
+ * is never zeroed out.
  */
 export const netOpposingStopRiskMicros = (input: {
   readonly longRiskMicros: bigint
@@ -196,6 +212,8 @@ export interface V62SleeveStopRiskLeg {
   readonly side: 'LONG' | 'SHORT'
   readonly riskMicros: bigint
   readonly tag?: string
+  /** Explicit proven F1/F3 hedge eligibility (required alongside or instead of an `F1_`/`F3_` tag). */
+  readonly hedgeEligible?: boolean
 }
 
 export interface V62SleeveStopRiskSummary {
@@ -209,8 +227,10 @@ export interface V62SleeveStopRiskSummary {
 }
 
 /**
- * Computes netted stop-risk across F1/F3 hedged sleeves (or untagged broker-level opposing legs)
- * while leaving explicitly non-hedged sleeves (e.g., P2_MID) additive.
+ * Single-source-of-truth `v62` sleeve stop-risk accounting:
+ * - Only legs with explicit proven F1/F3 hedge eligibility (`hedgeEligible === true` or `F1_`/`F3_` tag)
+ *   net opposing LONG vs SHORT risk with `opposingHedgeResidualRiskBps` (25% residual basis floor).
+ * - All untagged legs, `P2_MID` legs, and single-sided legs remain strictly additive in `unhedgedRiskMicros`.
  */
 export const netV62SleeveStopRiskMicros = (
   legs: readonly V62SleeveStopRiskLeg[],
@@ -228,7 +248,7 @@ export const netV62SleeveStopRiskMicros = (
     } else {
       shortRiskMicros += risk
     }
-    const eligibleForNetting = leg.tag === undefined || isV62HedgeNettingEligibleTag(leg.tag)
+    const eligibleForNetting = leg.hedgeEligible === true || isV62HedgeNettingEligibleTag(leg.tag)
     if (eligibleForNetting) {
       if (leg.side === 'LONG') {
         hedgedLongRiskMicros += risk
@@ -253,6 +273,131 @@ export const netV62SleeveStopRiskMicros = (
     unhedgedRiskMicros,
     nettedRiskMicros: hedged.nettedRiskMicros + unhedgedRiskMicros,
   }
+}
+
+export interface V62DualRiskBudgetEvaluation {
+  readonly summary: V62SleeveStopRiskSummary
+  readonly openLimitMicros: bigint
+  readonly dailyLimitMicros: bigint
+  readonly drawdownLimitMicros: bigint
+  readonly accountProtectionLimitMicros: bigint
+  readonly bindingAccountProtectionBudget: 'daily' | 'drawdown'
+  readonly fitsOpen: boolean
+  readonly fitsDaily: boolean
+  readonly fitsDrawdown: boolean
+  readonly fits: boolean
+  readonly failedBudget: 'open' | 'daily' | 'drawdown' | null
+  readonly failedLimitMicros: bigint | null
+  readonly failedProjectedMicros: bigint | null
+}
+
+/**
+ * Single-source-of-truth `v62` dual-budget evaluator shared by `entryCapacity`,
+ * `constrainAllocationCapitalByBracketRisk`, and `validateBracketRisk`:
+ * - Account-protection budgets (`daily`, `drawdown`) ALWAYS enforce **gross unnetted** stop risk (`L + S`)
+ *   so simultaneous double stop-outs can never breach the `$12,000` daily loss limit or `maxDrawdown`.
+ * - The simultaneous open-stop budget (`1_125 bp`) enforces `nettedRiskMicros`, where only proven
+ *   `F1`/`F3` opposing hedged legs net with the conservative `25%` residual basis floor.
+ */
+export const evaluateV62DualRiskBudgets = (input: {
+  readonly legs: readonly V62SleeveStopRiskLeg[]
+  readonly openLimitMicros: bigint
+  readonly dailyLimitMicros: bigint
+  readonly drawdownLimitMicros: bigint
+  readonly residualBps?: number
+}): V62DualRiskBudgetEvaluation => {
+  const summary = netV62SleeveStopRiskMicros(input.legs, input.residualBps)
+  const bindingAccountProtectionBudget = input.dailyLimitMicros <= input.drawdownLimitMicros ? 'daily' : 'drawdown'
+  const accountProtectionLimitMicros =
+    bindingAccountProtectionBudget === 'daily' ? input.dailyLimitMicros : input.drawdownLimitMicros
+  const fitsDaily = summary.grossRiskMicros <= input.dailyLimitMicros
+  const fitsDrawdown = summary.grossRiskMicros <= input.drawdownLimitMicros
+  const fitsOpen = summary.nettedRiskMicros <= input.openLimitMicros
+  let failedBudget: 'open' | 'daily' | 'drawdown' | null = null
+  let failedLimitMicros: bigint | null = null
+  let failedProjectedMicros: bigint | null = null
+  if (!fitsDaily || !fitsDrawdown) {
+    failedBudget = bindingAccountProtectionBudget
+    failedLimitMicros = accountProtectionLimitMicros
+    failedProjectedMicros = summary.grossRiskMicros
+  } else if (!fitsOpen) {
+    failedBudget = 'open'
+    failedLimitMicros = input.openLimitMicros
+    failedProjectedMicros = summary.nettedRiskMicros
+  }
+  return {
+    summary,
+    openLimitMicros: input.openLimitMicros,
+    dailyLimitMicros: input.dailyLimitMicros,
+    drawdownLimitMicros: input.drawdownLimitMicros,
+    accountProtectionLimitMicros,
+    bindingAccountProtectionBudget,
+    fitsOpen,
+    fitsDaily,
+    fitsDrawdown,
+    fits: failedBudget === null,
+    failedBudget,
+    failedLimitMicros,
+    failedProjectedMicros,
+  }
+}
+
+/**
+ * Exact closed-form maximum additional stop-risk headroom (in micros) for a candidate leg
+ * matching `evaluateV62DualRiskBudgets` to the single micro.
+ */
+export const v62AvailableRiskHeadroomMicros = (input: {
+  readonly held: Pick<
+    V62SleeveStopRiskSummary,
+    'grossRiskMicros' | 'hedgedLongRiskMicros' | 'hedgedShortRiskMicros' | 'unhedgedRiskMicros' | 'nettedRiskMicros'
+  >
+  readonly openLimitMicros: bigint
+  readonly dailyLimitMicros: bigint
+  readonly drawdownLimitMicros: bigint
+  readonly candidateSide: 'LONG' | 'SHORT'
+  readonly candidateHedgeEligible: boolean
+  readonly residualBps?: number
+}): bigint => {
+  const accountCap =
+    input.dailyLimitMicros < input.drawdownLimitMicros ? input.dailyLimitMicros : input.drawdownLimitMicros
+  const grossHeadroom = accountCap > input.held.grossRiskMicros ? accountCap - input.held.grossRiskMicros : 0n
+  if (grossHeadroom <= 0n || input.openLimitMicros <= 0n) return 0n
+  if (!input.candidateHedgeEligible) {
+    const openHeadroom =
+      input.openLimitMicros > input.held.nettedRiskMicros ? input.openLimitMicros - input.held.nettedRiskMicros : 0n
+    return grossHeadroom < openHeadroom ? grossHeadroom : openHeadroom
+  }
+  const openBudgetForHedged = input.openLimitMicros - input.held.unhedgedRiskMicros
+  if (openBudgetForHedged <= 0n) return 0n
+  const same = input.candidateSide === 'LONG' ? input.held.hedgedLongRiskMicros : input.held.hedgedShortRiskMicros
+  const opp = input.candidateSide === 'LONG' ? input.held.hedgedShortRiskMicros : input.held.hedgedLongRiskMicros
+  const residualBps = Math.max(
+    0,
+    Math.min(10_000, Math.floor(input.residualBps ?? v62HedgeNettingPolicy.opposingHedgeResidualRiskBps)),
+  )
+  let openHeadroom: bigint
+  if (same >= opp) {
+    const oppResidual = residualBps === 0 || opp === 0n ? 0n : divideUp(opp * BigInt(residualBps), BPS_SCALE)
+    const maxSame = openBudgetForHedged - oppResidual
+    openHeadroom = maxSame > same ? maxSame - same : 0n
+  } else {
+    const remAboveOpp = openBudgetForHedged - opp
+    if (remAboveOpp < 0n) {
+      openHeadroom = 0n
+    } else if (residualBps === 0) {
+      openHeadroom = openBudgetForHedged > same ? openBudgetForHedged - same : 0n
+    } else {
+      const maxMatched = (remAboveOpp * BPS_SCALE) / BigInt(residualBps)
+      if (maxMatched >= opp) {
+        const oppResidual = divideUp(opp * BigInt(residualBps), BPS_SCALE)
+        const maxSame = openBudgetForHedged - oppResidual
+        openHeadroom = maxSame > same ? maxSame - same : 0n
+      } else {
+        openHeadroom = maxMatched > same ? maxMatched - same : 0n
+      }
+    }
+  }
+  return grossHeadroom < openHeadroom ? grossHeadroom : openHeadroom
 }
 
 /**
@@ -298,94 +443,6 @@ export const computeV62AdaptiveEntryCollarBps = (input: {
 }
 
 /**
- * Decoupled `v62` order timing policy:
- * - Pre-submit quote approval TTL: `10s` (prevents submitting on stale quotes).
- * - Post-acceptance broker resting TTL: `15–20s` (default `18s`, prevents premature 6s cancels).
- * - Partial-fill completion grace window: `3–5s` (default `4s`, stops 1-share full-basket cancels).
- */
-export const v62ExecutionTimingPolicy = Object.freeze({
-  schemaVersion: 'bayn.v62-execution-timing-policy.v1' as const,
-  preSubmitQuoteApprovalTtlMs: 10_000 as const,
-  minBrokerRestingTtlMs: 15_000 as const,
-  defaultBrokerRestingTtlMs: 18_000 as const,
-  maxBrokerRestingTtlMs: 20_000 as const,
-  minPartialFillGraceMs: 3_000 as const,
-  defaultPartialFillGraceMs: 4_000 as const,
-  maxPartialFillGraceMs: 5_000 as const,
-})
-
-const earliestFiniteMillis = (timestamps: readonly (string | undefined)[]): number | undefined => {
-  let earliest: number | undefined
-  for (const value of timestamps) {
-    if (value === undefined) continue
-    const ms = Date.parse(value)
-    if (!Number.isFinite(ms)) continue
-    earliest = earliest === undefined || ms < earliest ? ms : earliest
-  }
-  return earliest
-}
-
-export const computeV62PreSubmitApprovalExpiresAt = (input: {
-  readonly evaluatedAt: string
-  readonly quoteExpiresAt?: string
-  readonly submissionCutoffAt: string
-  readonly rolloverAt?: string
-}): string => {
-  const evaluatedMs = Date.parse(input.evaluatedAt)
-  const approvalCapAt = Number.isFinite(evaluatedMs)
-    ? utcInstantFromEpochMillis(evaluatedMs + v62ExecutionTimingPolicy.preSubmitQuoteApprovalTtlMs)
-    : undefined
-  const earliest = earliestFiniteMillis([
-    approvalCapAt,
-    input.quoteExpiresAt,
-    input.submissionCutoffAt,
-    input.rolloverAt,
-  ])
-  return earliest === undefined ? input.submissionCutoffAt : utcInstantFromEpochMillis(earliest)
-}
-
-export const computeV62BrokerRestingExpiresAt = (input: {
-  readonly acceptedAt: string
-  readonly submissionCutoffAt: string
-  readonly rolloverAt?: string
-  readonly restingTtlMs?: number
-}): string => {
-  const clampedRestingTtlMs = Math.min(
-    v62ExecutionTimingPolicy.maxBrokerRestingTtlMs,
-    Math.max(
-      v62ExecutionTimingPolicy.minBrokerRestingTtlMs,
-      Math.floor(input.restingTtlMs ?? v62ExecutionTimingPolicy.defaultBrokerRestingTtlMs),
-    ),
-  )
-  const acceptedMs = Date.parse(input.acceptedAt)
-  const restingCapAt = Number.isFinite(acceptedMs)
-    ? utcInstantFromEpochMillis(acceptedMs + clampedRestingTtlMs)
-    : undefined
-  const earliest = earliestFiniteMillis([restingCapAt, input.submissionCutoffAt, input.rolloverAt])
-  return earliest === undefined ? input.submissionCutoffAt : utcInstantFromEpochMillis(earliest)
-}
-
-export const computeV62PartialFillCancelDueAt = (input: {
-  readonly anchorObservedAt: string
-  readonly restingExpiresAt: string
-  readonly graceMs?: number
-}): string => {
-  const clampedGraceMs = Math.min(
-    v62ExecutionTimingPolicy.maxPartialFillGraceMs,
-    Math.max(
-      v62ExecutionTimingPolicy.minPartialFillGraceMs,
-      Math.floor(input.graceMs ?? v62ExecutionTimingPolicy.defaultPartialFillGraceMs),
-    ),
-  )
-  const anchorMs = Date.parse(input.anchorObservedAt)
-  const restingMs = Date.parse(input.restingExpiresAt)
-  if (!Number.isFinite(anchorMs)) return input.restingExpiresAt
-  const graceDueMs = anchorMs + clampedGraceMs
-  const effectiveMs = Number.isFinite(restingMs) ? Math.min(graceDueMs, restingMs) : graceDueMs
-  return utcInstantFromEpochMillis(effectiveMs)
-}
-
-/**
  * Semi-calibrated `v62` post-observation entry drift policy (`15–20 bp`):
  * `15 bp` for broad-index / megacap symbols and `20 bp` for higher-volatility semiconductors.
  */
@@ -424,6 +481,8 @@ export const entryDriftLimitsForV62Symbol = (symbol: string): V62SymbolEntryDrif
 /**
  * ATR14-scaled `8–35 bp` adaptive protective stop-limit collar policy for `v62`,
  * reusing the canonical `bayn.execution-adaptive-stop-collar-policy.v1` contract.
+ * Wired via `resolveProtocolEntryBracketProtection` in `execution/position-protection.ts`;
+ * exit-plan origination wiring in `jev/xenon-orders.ts` lands after PR #18063 merges.
  */
 export const v62AdaptiveStopCollarPolicy: AdaptiveStopCollarPolicy = defaultAdaptiveStopCollarPolicy
 
@@ -478,13 +537,13 @@ export const v62SteppedPassiveExitPolicy = Object.freeze({
   ] as const),
   escalationSlippageBps: 15 as const,
   passiveGuardedExitPolicy: Object.freeze({
-    ...defaultGuardedExitPricingPolicy,
+    ...defaultQuoteOnlyLiquidationExitPricingPolicy,
     urgentCloseSlippageBps: 10,
     maximumExitCollarBps: 25,
     maxPassiveWindowMs: 30_000,
   }) satisfies GuardedExitPricingPolicy,
   rescueGuardedExitPolicy: Object.freeze({
-    ...defaultGuardedExitPricingPolicy,
+    ...defaultQuoteOnlyLiquidationExitPricingPolicy,
     urgentCloseSlippageBps: 25,
     maximumExitCollarBps: 25,
   }) satisfies GuardedExitPricingPolicy,

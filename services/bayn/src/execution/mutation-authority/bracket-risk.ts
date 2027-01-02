@@ -9,7 +9,7 @@ import { heldStopRiskBreakdown, type HeldStopRiskBreakdown } from '../../jev/hel
 import { activeJevProtocolDocument, jevDocumentsByVersion, type JevProtocolMaterial } from '../../jev/protocol'
 import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from '../../jev/protocol-features'
 import { isRegisteredJevProtocolVersion } from '../../jev/protocol-registry'
-import { netOpposingStopRiskMicros } from '../../jev/v62-risk-policy'
+import { evaluateV62DualRiskBudgets, type V62SleeveStopRiskLeg } from '../../jev/v62-risk-policy'
 import { conservativeXenonEntryEconomics } from '../../jev/xenon-economics'
 import { quantityScale } from '../../quantity'
 import { divideUp, type SessionDrawdown } from '../../risk/account-protection'
@@ -25,7 +25,12 @@ const resolveBracketFeeProtocol = (
   protocol?: ProtocolVersionInput,
 ): { readonly material: JevProtocolMaterial; readonly schemaVersion: string } => {
   if (protocol === undefined) {
-    return { material: activeJevProtocolDocument, schemaVersion: activeJevProtocolDocument.schemaVersion }
+    // Preserve historical non-netting v60 material when callers omit `protocol`, so flipping
+    // `activeJevProtocolDocument` to v62 in the future never retroactively enables v62 behavior.
+    return {
+      material: jevDocumentsByVersion['bayn.jev.protocol.v60'],
+      schemaVersion: 'bayn.jev.protocol.v60',
+    }
   }
   const schemaVersion = typeof protocol === 'string' ? protocol : protocol.schemaVersion
   if (isRegisteredJevProtocolVersion(schemaVersion)) {
@@ -120,6 +125,10 @@ export interface EntryRiskBudgetEvaluation {
   readonly heldRiskMicros: bigint
   readonly heldLongRiskMicros?: bigint
   readonly heldShortRiskMicros?: bigint
+  readonly heldGrossRiskMicros?: bigint
+  readonly heldHedgedLongRiskMicros?: bigint
+  readonly heldHedgedShortRiskMicros?: bigint
+  readonly heldUnhedgedRiskMicros?: bigint
   readonly remainingAggregateRiskMicros: bigint
   readonly maxOrderRiskMicros?: bigint
   readonly effectiveSingleOrderBudgetMicros: bigint
@@ -201,6 +210,10 @@ export const heldBracketRiskBreakdown = (
   openOrders: readonly Order[],
   v60FeeAt?: string,
   protocol?: ProtocolVersionInput,
+  options?: {
+    readonly hedgeEligibleSymbols?: ReadonlySet<string>
+    readonly symbolTags?: Readonly<Record<string, string>>
+  },
 ): Result.Result<HeldStopRiskBreakdown, Unverified> => {
   const feeProtocol = resolveBracketFeeProtocol(protocol)
   return heldStopRiskBreakdown(
@@ -214,7 +227,15 @@ export const heldBracketRiskBreakdown = (
     })),
     v60FeeAt === undefined
       ? undefined
-      : { protocol: feeProtocol.material, protocolSchemaVersion: feeProtocol.schemaVersion, feeAt: v60FeeAt },
+      : {
+          protocol: feeProtocol.material,
+          protocolSchemaVersion: feeProtocol.schemaVersion,
+          feeAt: v60FeeAt,
+          ...(options?.hedgeEligibleSymbols === undefined
+            ? {}
+            : { hedgeEligibleSymbols: options.hedgeEligibleSymbols }),
+          ...(options?.symbolTags === undefined ? {} : { symbolTags: options.symbolTags }),
+        },
   )
 }
 
@@ -223,7 +244,15 @@ export const heldBracketRisk = (
   openOrders: readonly Order[],
   v60FeeAt?: string,
   protocol?: ProtocolVersionInput,
-) => Result.map(heldBracketRiskBreakdown(positions, openOrders, v60FeeAt, protocol), (risk) => risk.effectiveRiskMicros)
+  options?: {
+    readonly hedgeEligibleSymbols?: ReadonlySet<string>
+    readonly symbolTags?: Readonly<Record<string, string>>
+  },
+) =>
+  Result.map(
+    heldBracketRiskBreakdown(positions, openOrders, v60FeeAt, protocol, options),
+    (risk) => risk.effectiveRiskMicros,
+  )
 
 export const jevBracketRiskBudgets = (input: {
   readonly equityMicros: bigint
@@ -264,12 +293,25 @@ export const evaluateEntryRiskBudget = (input: {
   readonly openOrders: readonly Order[]
   readonly v60FeeAt?: string
   readonly protocol?: ProtocolVersionInput
+  readonly hedgeEligibleSymbols?: ReadonlySet<string>
+  readonly symbolTags?: Readonly<Record<string, string>>
   readonly budgets: BracketRiskBudgets
   readonly sessionDrawdown?: SessionDrawdownEvaluation
   readonly maxOrderRiskMicros?: bigint
 }): Result.Result<EntryRiskBudgetEvaluation, Unverified> => {
   const isV62 = input.protocol !== undefined && isJevProtocolV62OrNewer(input.protocol)
-  const held = heldBracketRiskBreakdown(input.positions, input.openOrders, input.v60FeeAt, input.protocol)
+  const held = heldBracketRiskBreakdown(
+    input.positions,
+    input.openOrders,
+    input.v60FeeAt,
+    input.protocol,
+    input.hedgeEligibleSymbols === undefined && input.symbolTags === undefined
+      ? undefined
+      : {
+          ...(input.hedgeEligibleSymbols === undefined ? {} : { hedgeEligibleSymbols: input.hedgeEligibleSymbols }),
+          ...(input.symbolTags === undefined ? {} : { symbolTags: input.symbolTags }),
+        },
+  )
   if (Result.isFailure(held)) return Result.fail(held.failure)
   const aggregateBudgets: BracketRiskBudgets =
     input.sessionDrawdown !== undefined && input.budgets.session === undefined
@@ -277,7 +319,15 @@ export const evaluateEntryRiskBudget = (input: {
       : input.budgets
   const binding = bindingAggregateRiskBudget(aggregateBudgets)
   const heldRiskMicros = held.success.effectiveRiskMicros
-  const remainingAggregateRiskMicros = binding.limitMicros - heldRiskMicros
+  const remainingAggregateRiskMicros = isV62
+    ? (() => {
+        const openRemaining = aggregateBudgets.open - held.success.nettedRiskMicros
+        const dailyRemaining = aggregateBudgets.daily - held.success.grossRiskMicros
+        const drawdownRemaining = aggregateBudgets.drawdown - held.success.grossRiskMicros
+        const accountRemaining = dailyRemaining < drawdownRemaining ? dailyRemaining : drawdownRemaining
+        return openRemaining < accountRemaining ? openRemaining : accountRemaining
+      })()
+    : binding.limitMicros - heldRiskMicros
   const clampedRemaining = remainingAggregateRiskMicros > 0n ? remainingAggregateRiskMicros : 0n
   const orderBinds = input.maxOrderRiskMicros !== undefined && input.maxOrderRiskMicros < clampedRemaining
   return Result.succeed({
@@ -289,6 +339,10 @@ export const evaluateEntryRiskBudget = (input: {
       ? {
           heldLongRiskMicros: held.success.longRiskMicros,
           heldShortRiskMicros: held.success.shortRiskMicros,
+          heldGrossRiskMicros: held.success.grossRiskMicros,
+          heldHedgedLongRiskMicros: held.success.hedgedLongRiskMicros,
+          heldHedgedShortRiskMicros: held.success.hedgedShortRiskMicros,
+          heldUnhedgedRiskMicros: held.success.unhedgedRiskMicros,
         }
       : {}),
     remainingAggregateRiskMicros,
@@ -310,6 +364,10 @@ export const validateBracketRisk = (
     readonly referencePriceMicros: bigint | undefined
     readonly sessionDrawdown?: SessionDrawdownEvaluation
     readonly protocol?: ProtocolVersionInput
+    readonly hedgeEligibleSymbols?: ReadonlySet<string>
+    readonly symbolTags?: Readonly<Record<string, string>>
+    readonly candidateHedgeEligible?: boolean
+    readonly candidateTag?: string
   },
 ): Result.Result<void, ExecutionCapitalLimitFailure> => {
   const feeAt = v60 === undefined ? undefined : snapshot.account.observedAt
@@ -332,26 +390,60 @@ export const validateBracketRisk = (
     openOrders: snapshot.openOrders,
     ...(feeAt === undefined ? {} : { v60FeeAt: feeAt }),
     ...(protocol === undefined ? {} : { protocol }),
+    ...(v60?.hedgeEligibleSymbols === undefined ? {} : { hedgeEligibleSymbols: v60.hedgeEligibleSymbols }),
+    ...(v60?.symbolTags === undefined ? {} : { symbolTags: v60.symbolTags }),
     budgets,
     ...(v60?.sessionDrawdown === undefined ? {} : { sessionDrawdown: v60.sessionDrawdown }),
     ...(v60 === undefined ? {} : { maxOrderRiskMicros: v60.maxOrderRiskMicros }),
   })
   if (Result.isFailure(evaluation)) return Result.fail(evaluation.failure)
   const budgetEval = evaluation.success
-  const projected = isV62
-    ? netOpposingStopRiskMicros({
-        longRiskMicros: (budgetEval.heldLongRiskMicros ?? 0n) + (protection._tag === 'Bracket' ? lossMicros : 0n),
-        shortRiskMicros:
-          (budgetEval.heldShortRiskMicros ?? 0n) + (protection._tag === 'EquityShortBracket' ? lossMicros : 0n),
-      }).nettedRiskMicros
-    : lossMicros + budgetEval.heldRiskMicros
-  if (projected > budgetEval.bindingAggregateLimitMicros)
-    return Result.fail({
-      _tag: 'ProjectedEntryRiskExceeded',
-      budget: budgetEval.bindingAggregateBudget,
-      remainingMicros: budgetEval.bindingAggregateLimitMicros.toString(),
-      projectedMicros: projected.toString(),
+  if (isV62) {
+    const legs: V62SleeveStopRiskLeg[] = []
+    if ((budgetEval.heldHedgedLongRiskMicros ?? 0n) > 0n) {
+      legs.push({ side: 'LONG', riskMicros: budgetEval.heldHedgedLongRiskMicros!, hedgeEligible: true })
+    }
+    if ((budgetEval.heldHedgedShortRiskMicros ?? 0n) > 0n) {
+      legs.push({ side: 'SHORT', riskMicros: budgetEval.heldHedgedShortRiskMicros!, hedgeEligible: true })
+    }
+    if ((budgetEval.heldUnhedgedRiskMicros ?? 0n) > 0n) {
+      legs.push({ side: 'LONG', riskMicros: budgetEval.heldUnhedgedRiskMicros!, hedgeEligible: false })
+    }
+    legs.push({
+      side: protection._tag === 'EquityShortBracket' ? 'SHORT' : 'LONG',
+      riskMicros: lossMicros,
+      ...(v60?.candidateTag === undefined ? {} : { tag: v60.candidateTag }),
+      ...(v60?.candidateHedgeEligible === true ? { hedgeEligible: true } : {}),
     })
+    const dual = evaluateV62DualRiskBudgets({
+      legs,
+      openLimitMicros: budgetEval.aggregateBudgets.open,
+      dailyLimitMicros: budgetEval.aggregateBudgets.daily,
+      drawdownLimitMicros: budgetEval.aggregateBudgets.drawdown,
+    })
+    if (
+      !dual.fits &&
+      dual.failedBudget !== null &&
+      dual.failedLimitMicros !== null &&
+      dual.failedProjectedMicros !== null
+    ) {
+      return Result.fail({
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: dual.failedBudget,
+        remainingMicros: dual.failedLimitMicros.toString(),
+        projectedMicros: dual.failedProjectedMicros.toString(),
+      })
+    }
+  } else {
+    const projected = lossMicros + budgetEval.heldRiskMicros
+    if (projected > budgetEval.bindingAggregateLimitMicros)
+      return Result.fail({
+        _tag: 'ProjectedEntryRiskExceeded',
+        budget: budgetEval.bindingAggregateBudget,
+        remainingMicros: budgetEval.bindingAggregateLimitMicros.toString(),
+        projectedMicros: projected.toString(),
+      })
+  }
   if (budgetEval.maxOrderRiskMicros !== undefined && lossMicros > budgetEval.maxOrderRiskMicros)
     return Result.fail({
       _tag: 'ProjectedEntryRiskExceeded',

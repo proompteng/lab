@@ -261,6 +261,10 @@ export interface ExecutionCapitalLimitContext {
   readonly committedXenonTripleRisk?: boolean
   readonly committedShortBidMicros?: bigint
   readonly committedF1HedgeHeldDirSymbols?: readonly string[]
+  /** Optional explicit proven F1/F3 hedge-eligible held symbols for dormant v62 open-stop netting. */
+  readonly committedHedgeEligibleSymbols?: readonly string[]
+  /** Optional explicit proven F1/F3 hedge eligibility for the candidate entry leg under dormant v62. */
+  readonly committedCandidateHedgeEligible?: boolean
 }
 
 export type PersistedCapitalGrantRefreshFailure =

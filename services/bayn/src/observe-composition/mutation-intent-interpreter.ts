@@ -48,12 +48,10 @@ import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { isJevProtocolV62OrNewer } from '../jev/protocol-features'
 import { jevPricingQuery } from '../jev/runtime'
 import { jevPendingEntryBoundaryCrossed } from '../jev/entry-invalidation'
-import {
-  computeV62BrokerRestingExpiresAt,
-  computeV62PartialFillCancelDueAt,
-  computeV62PreSubmitApprovalExpiresAt,
-} from '../jev/v62-risk-policy'
+import { computeV62PartialFillCancelDueAt, computeV62PreSubmitApprovalExpiresAt } from '../jev/v62-risk-policy'
 import { isPaperXenonV60OrNewerProtocol } from '../jev/xenon-rolling-flags'
+import { compareIntradayInstants } from '../market-data/intraday/time'
+import { deriveV62BrokerRestingExpiry } from '../risk/exposure'
 import {
   isProtectedEntryTarget,
   protectedEntryBuyPriceCeilings,
@@ -511,24 +509,77 @@ export const effectiveEntryOrderExpiresAt = (
   return rolloverAt !== undefined && rolloverAt < base ? rolloverAt : base
 }
 
+const MAX_TRACKED_PARTIAL_FILL_ANCHORS = 512
+const firstObservedPartialFillAnchors = new Map<string, string>()
+
+const recordFirstObservedPartialFillAt = (key: string, observedAt: string): string => {
+  const existing = firstObservedPartialFillAnchors.get(key)
+  if (existing !== undefined) {
+    if (compareIntradayInstants(observedAt, existing) < 0) {
+      firstObservedPartialFillAnchors.set(key, observedAt)
+      return observedAt
+    }
+    return existing
+  }
+  if (firstObservedPartialFillAnchors.size >= MAX_TRACKED_PARTIAL_FILL_ANCHORS) {
+    const oldestKey = firstObservedPartialFillAnchors.keys().next().value
+    if (oldestKey !== undefined) firstObservedPartialFillAnchors.delete(oldestKey)
+  }
+  firstObservedPartialFillAnchors.set(key, observedAt)
+  return observedAt
+}
+
+const clearObservedPartialFillAnchor = (key: string): void => {
+  firstObservedPartialFillAnchors.delete(key)
+}
+
+export type V62RestingSubmitAnchor =
+  | string
+  | {
+      readonly latestSubmit?: Pick<MutationEvent, 'eventType' | 'occurredAt'>
+      readonly firstTransmitAt?: string
+    }
+
+const resolveV62RestingAnchorAt = (
+  document: ExecutionDecisionDocument,
+  submitAnchor?: V62RestingSubmitAnchor,
+): string | undefined => {
+  if (submitAnchor === undefined) return undefined
+  if (typeof submitAnchor === 'string') return submitAnchor
+  const { latestSubmit, firstTransmitAt } = submitAnchor
+  if (latestSubmit?.eventType === MutationEventType.RecoveryFound) {
+    // A late RecoveryFound timestamp must never extend the broker resting clock; anchor to the
+    // earlier of firstTransmitAt or document.createdAt (strictly <= original SubmitStarted).
+    return firstTransmitAt ?? document.createdAt
+  }
+  if (firstTransmitAt !== undefined && latestSubmit !== undefined) {
+    return compareIntradayInstants(firstTransmitAt, latestSubmit.occurredAt) <= 0
+      ? firstTransmitAt
+      : latestSubmit.occurredAt
+  }
+  return firstTransmitAt ?? latestSubmit?.occurredAt
+}
+
 /**
  * Post-acceptance broker resting TTL:
  * - Under `v61` and earlier: identical to `effectiveEntryOrderExpiresAt`.
  * - Under `v62`: decoupled from the `10s` pre-submit quote approval TTL so accepted
- *   resting broker orders live `15–20s` (default `18s`, capped by cutoff and window rollover).
+ *   resting broker orders live `15–20s` (default `18s`, capped by cutoff and window rollover),
+ *   anchored to the earlier of `SubmitAccepted`/`firstTransmitAt` (never extended by late `RecoveryFound`).
  */
 export const effectiveRestingEntryOrderExpiresAt = (
   document: ExecutionDecisionDocument,
   submissionCutoffAt: string,
   riskDecisionExpiresAt: string,
-  acceptedAt?: string,
+  submitAnchor?: V62RestingSubmitAnchor,
   restingTtlMs?: number,
 ): string => {
+  const acceptedAt = resolveV62RestingAnchorAt(document, submitAnchor)
   if (!isV62EntryDocument(document) || acceptedAt === undefined) {
     return effectiveEntryOrderExpiresAt(document, submissionCutoffAt, riskDecisionExpiresAt)
   }
   const rolloverAt = signalWindowRolloverExpiresAt(document)
-  return computeV62BrokerRestingExpiresAt({
+  return deriveV62BrokerRestingExpiry({
     acceptedAt,
     submissionCutoffAt,
     ...(rolloverAt === undefined ? {} : { rolloverAt }),
@@ -540,13 +591,17 @@ export const effectiveRestingEntryOrderExpiresAt = (
  * Under `v62`, a partially filled entry order waits `3–5s` (default `4s`, capped by resting expiry)
  * for residual shares to complete before canceling instead of triggering immediate full-basket cancel
  * on a 1-share fill. Under `v61` and earlier, returns `undefined` (immediate cancel preserved).
+ *
+ * When `sessionFills` lags `/v2/orders`, anchors strictly to `firstPartialFillObservedAt` (or
+ * `orderObservedAt`), NEVER to submission time, so late partial fills retain their completion grace
+ * without ever exceeding `restingExpiresAt`.
  */
 export const partialFillCancelDueAtForEntry = (input: {
   readonly document: ExecutionDecisionDocument
   readonly brokerOrderId: string
   readonly symbol: string
   readonly orderObservedAt: string
-  readonly latestSubmitOccurredAt?: string
+  readonly firstPartialFillObservedAt?: string
   readonly sessionFills?: readonly {
     readonly brokerOrderId: string
     readonly symbol: string
@@ -560,12 +615,12 @@ export const partialFillCancelDueAtForEntry = (input: {
   if (input.sessionFills !== undefined) {
     for (const fill of input.sessionFills) {
       if (fill.brokerOrderId !== input.brokerOrderId) continue
-      if (earliestFillAt === undefined || fill.occurredAt < earliestFillAt) {
+      if (earliestFillAt === undefined || compareIntradayInstants(fill.occurredAt, earliestFillAt) < 0) {
         earliestFillAt = fill.occurredAt
       }
     }
   }
-  const anchorObservedAt = earliestFillAt ?? input.latestSubmitOccurredAt ?? input.orderObservedAt
+  const anchorObservedAt = earliestFillAt ?? input.firstPartialFillObservedAt ?? input.orderObservedAt
   return computeV62PartialFillCancelDueAt({
     anchorObservedAt,
     restingExpiresAt: input.restingExpiresAt,
@@ -609,13 +664,15 @@ export const prepareExpiredEntryCancellation = (
         stored === undefined ||
         (stored.intent.side !== OrderSide.Buy && stored.intent.protection?._tag !== 'EquityShortBracket') ||
         stored.intent.state === IntentState.Terminal ||
-        observedAt <
+        compareIntradayInstants(
+          observedAt,
           effectiveRestingEntryOrderExpiresAt(
             document,
             cutoff,
             prepared.riskBinding.evaluation.decision.expiresAt,
-            prepared.latestSubmit?.occurredAt,
-          )
+            prepared.latestSubmit === undefined ? undefined : { latestSubmit: prepared.latestSubmit },
+          ),
+        ) < 0
       )
         continue
       const commit = yield* Effect.fromResult(
@@ -1207,8 +1264,13 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
               document,
               submissionCutoffAt,
               prepared.riskBinding.evaluation.decision.expiresAt,
-              latest?.occurredAt,
+              latest === undefined ? undefined : { latestSubmit: latest },
             )
+            const partialFillAnchorKey = `${record.intent.accountId}:${record.intent.intentId}:${observation.order.brokerOrderId}:${document.createdAt}`
+            const firstPartialFillObservedAt =
+              mutationPhase === 'ENTRY' && partialFillObserved
+                ? recordFirstObservedPartialFillAt(partialFillAnchorKey, observation.order.observedAt)
+                : undefined
             const partialFillCancelDueAt =
               mutationPhase === 'ENTRY' && partialFillObserved
                 ? partialFillCancelDueAtForEntry({
@@ -1216,7 +1278,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                     brokerOrderId: observation.order.brokerOrderId,
                     symbol: record.intent.symbol,
                     orderObservedAt: observation.order.observedAt,
-                    ...(latest?.occurredAt === undefined ? {} : { latestSubmitOccurredAt: latest.occurredAt }),
+                    ...(firstPartialFillObservedAt === undefined ? {} : { firstPartialFillObservedAt }),
                     ...(facts.reconciliation.sessionFills === undefined
                       ? {}
                       : { sessionFills: facts.reconciliation.sessionFills }),
@@ -1225,7 +1287,8 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
                 : undefined
             const partialFillCancelDue =
               partialFillObserved &&
-              (partialFillCancelDueAt === undefined || facts.evaluatedAt >= partialFillCancelDueAt)
+              (partialFillCancelDueAt === undefined ||
+                compareIntradayInstants(facts.evaluatedAt, partialFillCancelDueAt) >= 0)
             const submitExpiresAt = executionSubmitExpiresAt(
               submissionCutoffAt,
               prepared.riskBinding.evaluation.decision.expiresAt,
@@ -1240,16 +1303,18 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             const immediateCancel =
               allowCancel &&
               (drainOpenOrders ||
-                (profitHoldingDeadlineAt !== undefined && facts.evaluatedAt >= profitHoldingDeadlineAt) ||
+                (profitHoldingDeadlineAt !== undefined &&
+                  compareIntradayInstants(facts.evaluatedAt, profitHoldingDeadlineAt) >= 0) ||
                 entryBasketFailed ||
                 entryHasPartialFillLimit ||
                 (mutationPhase === 'ENTRY' &&
                   (record.intent.side === OrderSide.Buy || record.intent.protection?._tag === 'EquityShortBracket') &&
                   partialFillCancelDue) ||
                 (mutationPhase === 'ENTRY'
-                  ? facts.evaluatedAt >= entryExpiresAt
-                  : allowSubmit && facts.evaluatedAt >= cancelDueAt))
+                  ? compareIntradayInstants(facts.evaluatedAt, entryExpiresAt) >= 0
+                  : allowSubmit && compareIntradayInstants(facts.evaluatedAt, cancelDueAt) >= 0))
             if (immediateCancel) {
+              if (partialFillObserved) clearObservedPartialFillAnchor(partialFillAnchorKey)
               return {
                 _tag: 'Execute',
                 action: 'CANCEL',
@@ -1470,11 +1535,13 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             }
             if (allowCancel && mutationPhase === 'ENTRY') {
               const nextEntryCancelDueAt =
-                partialFillCancelDueAt !== undefined && partialFillCancelDueAt < entryExpiresAt
+                partialFillCancelDueAt !== undefined &&
+                compareIntradayInstants(partialFillCancelDueAt, entryExpiresAt) < 0
                   ? partialFillCancelDueAt
                   : entryExpiresAt
               earliestEntryExpiryDueAt =
-                earliestEntryExpiryDueAt === undefined || nextEntryCancelDueAt < earliestEntryExpiryDueAt
+                earliestEntryExpiryDueAt === undefined ||
+                compareIntradayInstants(nextEntryCancelDueAt, earliestEntryExpiryDueAt) < 0
                   ? nextEntryCancelDueAt
                   : earliestEntryExpiryDueAt
             }

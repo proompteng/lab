@@ -2,8 +2,11 @@ import { Result } from 'effect'
 
 import { executionIntentSchemaVersion, OrderSide, OrderStatus, RiskOutcome } from '../execution/contracts'
 import { matchesProtectionCloseBook, protectionCloseReducesPosition } from '../execution/protection-close-basis'
-import { isJevProtocolV62OrNewer } from '../jev/protocol-features'
-import { computeV62BrokerRestingExpiresAt, computeV62PreSubmitApprovalExpiresAt } from '../jev/v62-risk-policy'
+import {
+  computeV62BrokerRestingExpiresAt,
+  computeV62PreSubmitApprovalExpiresAt,
+  isV62OrNewerProtocolSchemaVersion,
+} from './v62-timing'
 import { ceilDiv } from '../strategy/execution-model/fixed-point'
 import { utcInstantFromEpochMillis } from '../time'
 import { absolute, accountLossMicros, divideAwayFromZero, divideUp, positiveDifference } from './account-protection'
@@ -269,8 +272,7 @@ export const deriveRiskExpiry = (
   const isV62EntryApproval =
     outcome === RiskOutcome.Approved &&
     facts.state.closeOnly !== true &&
-    options?.protocolSchemaVersion !== undefined &&
-    isJevProtocolV62OrNewer(options.protocolSchemaVersion)
+    isV62OrNewerProtocolSchemaVersion(options?.protocolSchemaVersion ?? facts.state.protocolSchemaVersion)
   if (isV62EntryApproval) {
     return computeV62PreSubmitApprovalExpiresAt({
       evaluatedAt: facts.state.evaluatedAt,
