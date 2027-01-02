@@ -1,6 +1,19 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Config, ConfigProvider, Data, Effect, Layer, Logger, Option, Result, Schema, Stdio, Stream } from 'effect'
+import {
+  Config,
+  ConfigProvider,
+  Data,
+  type DateTime,
+  Effect,
+  Layer,
+  Logger,
+  Option,
+  Result,
+  Schema,
+  Stdio,
+  Stream,
+} from 'effect'
 
 import {
   archiveControllerObservationPartition,
@@ -219,7 +232,7 @@ export interface ControllerArchiveDryRunPlanEntry {
     | 'blocked-receipt-drift'
 }
 
-export const runControllerArchiveCommand = (args: readonly string[], injectedS3?: S3SigV4Client) =>
+export const runControllerArchiveCommand = (args: readonly string[], injectedS3?: S3SigV4Client, now?: DateTime.Utc) =>
   Effect.gen(function* () {
     const command = yield* Effect.fromResult(parseControllerArchiveArgs(args))
     if (command._tag === 'Help') return yield* printLine(controllerArchiveUsage)
@@ -246,6 +259,7 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
           partitionName: command.partitionName,
           minAgeDays: command.minAgeDays,
           qualificationGraceDays: command.qualificationGraceDays,
+          now,
         })
         const selected = inspected.slice(0, command.limit)
         const plan: ControllerArchiveDryRunPlanEntry[] = []
@@ -257,7 +271,7 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
               ? yield* countNonLegacyOrdersSourceReferences(sql)
               : null
           const s3Readback =
-            partition.receipt !== null && s3 !== undefined
+            command.verifyS3 && partition.receipt !== null && s3 !== undefined
               ? yield* verifyCommittedControllerArchiveReceiptS3(s3, partition.receipt)
               : null
 
@@ -318,6 +332,7 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
               minAgeDays: command.minAgeDays,
               qualificationGraceDays: command.qualificationGraceDays,
               pageSize: command.pageSize,
+              now,
             }),
           )
         }
@@ -327,6 +342,7 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
               partitionName: command.partitionName,
               minAgeDays: command.minAgeDays,
               qualificationGraceDays: command.qualificationGraceDays,
+              now,
             }),
           )
         }
@@ -334,11 +350,13 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
         const inspected = yield* inspectControllerObservationPartitions(sql, {
           minAgeDays: command.minAgeDays,
           qualificationGraceDays: command.qualificationGraceDays,
+          now,
         })
-        const eligible = inspected.filter((partition) => partition.eligible).slice(0, command.limit)
+        const eligibleAll = inspected.filter((partition) => partition.eligible)
 
-        for (const partition of eligible) {
-          if (command.applyArchive) {
+        if (command.applyArchive && !command.applyDrop) {
+          const actionable = eligibleAll.filter((partition) => partition.receipt === null).slice(0, command.limit)
+          for (const partition of actionable) {
             archived.push(
               yield* archiveControllerObservationPartition(sql, s3, {
                 partitionName: partition.partitionName,
@@ -346,27 +364,44 @@ export const runControllerArchiveCommand = (args: readonly string[], injectedS3?
                 minAgeDays: command.minAgeDays,
                 qualificationGraceDays: command.qualificationGraceDays,
                 pageSize: command.pageSize,
+                now,
               }),
             )
-            if (command.applyDrop) {
-              dropped.push(
-                yield* dropArchivedControllerObservationPartition(sql, s3, {
-                  partitionName: partition.partitionName,
-                  minAgeDays: command.minAgeDays,
-                  qualificationGraceDays: command.qualificationGraceDays,
-                }),
-              )
-            }
-          } else if (command.applyDrop) {
-            if (!partition.alreadyArchived) {
-              skippedUnarchived.push(partition.partitionName)
-              continue
-            }
+          }
+        } else if (!command.applyArchive && command.applyDrop) {
+          for (const partition of eligibleAll) {
+            if (partition.receipt === null) skippedUnarchived.push(partition.partitionName)
+          }
+          const actionable = eligibleAll.filter((partition) => partition.receipt !== null).slice(0, command.limit)
+          for (const partition of actionable) {
             dropped.push(
               yield* dropArchivedControllerObservationPartition(sql, s3, {
                 partitionName: partition.partitionName,
                 minAgeDays: command.minAgeDays,
                 qualificationGraceDays: command.qualificationGraceDays,
+                now,
+              }),
+            )
+          }
+        } else {
+          const actionable = eligibleAll.slice(0, command.limit)
+          for (const partition of actionable) {
+            archived.push(
+              yield* archiveControllerObservationPartition(sql, s3, {
+                partitionName: partition.partitionName,
+                keyPrefix: command.keyPrefix,
+                minAgeDays: command.minAgeDays,
+                qualificationGraceDays: command.qualificationGraceDays,
+                pageSize: command.pageSize,
+                now,
+              }),
+            )
+            dropped.push(
+              yield* dropArchivedControllerObservationPartition(sql, s3, {
+                partitionName: partition.partitionName,
+                minAgeDays: command.minAgeDays,
+                qualificationGraceDays: command.qualificationGraceDays,
+                now,
               }),
             )
           }

@@ -814,7 +814,18 @@ describePostgres('PostgreSQL controller observation S3 cold archiver and safe pa
           { rel: LEGACY_CONTROLLER_OBSERVATION_PARTITION },
         ])
 
-        // 4. --dry-run --verify-s3 verifies committed S3 archive without dropping.
+        // 4. Plain --dry-run WITHOUT --verify-s3 MUST perform 0 S3 GETs even when S3 env vars are configured and a receipt exists!
+        const s3GetsBeforeDryRun = mockS3.requests.filter((req) => req.method === 'GET').length
+        yield* runControllerArchiveCommand([
+          '--partition',
+          LEGACY_CONTROLLER_OBSERVATION_PARTITION,
+          '--min-age-days',
+          '0',
+          '--dry-run',
+        ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig))
+        expect(mockS3.requests.filter((req) => req.method === 'GET')).toHaveLength(s3GetsBeforeDryRun)
+
+        // 5. --dry-run --verify-s3 explicitly performs S3 readback verification without dropping.
         yield* runControllerArchiveCommand([
           '--partition',
           LEGACY_CONTROLLER_OBSERVATION_PARTITION,
@@ -823,11 +834,12 @@ describePostgres('PostgreSQL controller observation S3 cold archiver and safe pa
           '--dry-run',
           '--verify-s3',
         ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig))
+        expect(mockS3.requests.filter((req) => req.method === 'GET')).toHaveLength(s3GetsBeforeDryRun + 1)
         expect(yield* sql`SELECT to_regclass('public.execution_controller_observations_legacy')::text AS rel`).toEqual([
           { rel: LEGACY_CONTROLLER_OBSERVATION_PARTITION },
         ])
 
-        // 5. --apply-drop verifies receipt + S3 readback + guards, then detaches & drops cleanly!
+        // 6. --apply-drop verifies receipt + S3 readback + guards, then detaches & drops cleanly!
         yield* runControllerArchiveCommand([
           '--partition',
           LEGACY_CONTROLLER_OBSERVATION_PARTITION,
@@ -841,6 +853,65 @@ describePostgres('PostgreSQL controller observation S3 cold archiver and safe pa
         expect(yield* sql`SELECT to_regclass('public.execution_controller_observations_default')::text AS rel`).toEqual(
           [{ rel: DEFAULT_CONTROLLER_OBSERVATION_PARTITION }],
         )
+      }),
+    )
+  }, 45_000)
+
+  test('CLI filters by actionable mode state before applying --limit for both --apply-archive and --apply-drop', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const allPartitions = yield* inspectControllerObservationPartitions(sql, { minAgeDays: 0 })
+        expect(allPartitions.length).toBeGreaterThanOrEqual(3)
+        const p0 = allPartitions[0]!
+        const p1 = allPartitions[1]!
+        const p2 = allPartitions[2]!
+
+        const future = DateTime.makeUnsafe(Date.parse(p2.recordedTo) + 21 * 86_400_000)
+        const envConfig = ConfigProvider.fromUnknown({
+          BAYN_POSTGRES_URL: database.url,
+          BAYN_POSTGRES_TLS: 'false',
+          BAYN_RESEARCH_CAPTURE_ENDPOINT: mockS3.endpoint,
+          BAYN_RESEARCH_CAPTURE_BUCKET: bucket,
+          AWS_ACCESS_KEY_ID: accessKeyId,
+          AWS_SECRET_ACCESS_KEY: secretAccessKey,
+        })
+
+        // Pre-archive ONLY p1 (leaving earlier p0 unarchived and later p2 unarchived).
+        yield* runControllerArchiveCommand(
+          ['--partition', p1.partitionName, '--apply-archive'],
+          undefined,
+          future,
+        ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig))
+        expect(yield* readControllerObservationArchiveReceipt(sql, p0.partitionName)).toBeNull()
+        expect(yield* readControllerObservationArchiveReceipt(sql, p1.partitionName)).not.toBeNull()
+        expect(yield* readControllerObservationArchiveReceipt(sql, p2.partitionName)).toBeNull()
+
+        // --apply-drop --limit 1 must skip unarchived p0 and drop actionable p1!
+        yield* runControllerArchiveCommand(['--apply-drop', '--limit', '1'], undefined, future).pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, envConfig),
+        )
+        expect(yield* sql`SELECT to_regclass(${`public.${p0.partitionName}`})::text AS rel`).toEqual([
+          { rel: p0.partitionName },
+        ])
+        expect(yield* sql`SELECT to_regclass(${`public.${p1.partitionName}`}) AS rel`).toEqual([{ rel: null }])
+        expect(yield* sql`SELECT to_regclass(${`public.${p2.partitionName}`})::text AS rel`).toEqual([
+          { rel: p2.partitionName },
+        ])
+
+        // Archive p0 directly, then run --apply-archive --limit 1: must skip already-archived p0 and archive p2!
+        yield* runControllerArchiveCommand(
+          ['--partition', p0.partitionName, '--apply-archive'],
+          undefined,
+          future,
+        ).pipe(Effect.provideService(ConfigProvider.ConfigProvider, envConfig))
+        expect(yield* readControllerObservationArchiveReceipt(sql, p0.partitionName)).not.toBeNull()
+        expect(yield* readControllerObservationArchiveReceipt(sql, p2.partitionName)).toBeNull()
+
+        yield* runControllerArchiveCommand(['--apply-archive', '--limit', '1'], undefined, future).pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, envConfig),
+        )
+        expect(yield* readControllerObservationArchiveReceipt(sql, p2.partitionName)).not.toBeNull()
       }),
     )
   }, 45_000)

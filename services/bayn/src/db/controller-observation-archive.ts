@@ -778,26 +778,26 @@ export const countNonLegacyOrdersSourceReferences = (
 
 export const readPartitionRowStats = (
   sql: PgClient.PgClient,
-  partition: Pick<ArchivableControllerObservationPartition, 'partitionName' | 'recordedFrom' | 'recordedTo'>,
+  partition: Pick<ArchivableControllerObservationPartition, 'partitionName'>,
 ): Effect.Effect<PartitionRowStats, ControllerObservationArchiveError> =>
   Effect.gen(function* () {
     const validName = yield* validatePartitionName(partition.partitionName)
-    const regclass = `public.${validName}`
-    const recordedFromPredicate =
-      partition.recordedFrom === null ? sql`true` : sql`o.recorded_at >= ${partition.recordedFrom}::timestamptz`
-    const [row] = yield* sql`SELECT
-        count(*)::text AS "rowCount",
-        min(o.observation_id)::text AS "minObservationId",
-        max(o.observation_id)::text AS "maxObservationId"
-      FROM public.execution_controller_observations AS o
-      WHERE o.tableoid = ${regclass}::regclass
-        AND ${recordedFromPredicate}
-        AND o.recorded_at < ${partition.recordedTo}::timestamptz`.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(PartitionAggregateRowSchema, strictParseOptions)),
-      Effect.mapError((cause) =>
-        archiveFailure('Failed to compute live partition row count and observation_id bounds', validName, cause),
-      ),
-    )
+    // Query the validated child partition directly so PostgreSQL never scans unpruned DEFAULT
+    // while holding ACCESS EXCLUSIVE during --apply-drop.
+    const [row] = yield* sql
+      .unsafe(
+        `SELECT
+          count(*)::text AS "rowCount",
+          min(observation_id)::text AS "minObservationId",
+          max(observation_id)::text AS "maxObservationId"
+        FROM public.${validName}`,
+      )
+      .pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(PartitionAggregateRowSchema, strictParseOptions)),
+        Effect.mapError((cause) =>
+          archiveFailure('Failed to compute live partition row count and observation_id bounds', validName, cause),
+        ),
+      )
     const rowCount = yield* decodeSafeNonNegativeInteger(row.rowCount, 'rowCount', validName)
     return {
       rowCount,
