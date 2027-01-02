@@ -624,6 +624,7 @@ const markInterruptedStart = (
                       latest !== undefined &&
                       latest.requestHash === started.requestHash &&
                       (latest.eventType === MutationEventType.SubmitUnknown ||
+                        latest.eventType === MutationEventType.SubmitAccepted ||
                         latest.eventType === MutationEventType.RecoveryFound)
                         ? Effect.succeed(latest)
                         : Effect.fail(conflict),
@@ -773,6 +774,26 @@ const continueRecovery = (
         utcInstantFromEpochMillis(currentMillis),
         false,
       )
+      if (
+        interrupted.eventType === MutationEventType.SubmitAccepted ||
+        interrupted.eventType === MutationEventType.RecoveryFound
+      ) {
+        if (interrupted.brokerOrderId !== previewDecision.brokerOrderId) {
+          return yield* new ExecutionError({
+            operation,
+            failure: ExecutionFailure.InvalidState,
+            message: 'concurrent submit resolution recorded a different broker order identity',
+          })
+        }
+        const current = yield* readIntent(operation, stored.intent.intentId)
+        if (
+          current.intent.state === IntentState.Terminal ||
+          previewDecision.terminalOutcome === undefined ||
+          lookup.success.evidence.observedAt < interrupted.occurredAt
+        ) {
+          return interrupted
+        }
+      }
       const decision = decideRecoverySuccess(stored.intent, operation, interrupted, lookup.success, undefined)
       if (
         decision._tag === 'RecoveryFound' &&
