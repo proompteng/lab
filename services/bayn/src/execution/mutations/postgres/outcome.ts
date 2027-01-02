@@ -106,6 +106,9 @@ export const makeMutationOutcomePostgres = (
       }
       yield* events.appendEvent(operation, decision.event, false, decision.executionBuildAttribution)
       for (const write of decision.intentWrites) yield* writeIntentState(operation, input, write)
+      if (mutationOperation === MutationOperation.Submit) {
+        yield* sql`DELETE FROM public.intent_submit_leases WHERE intent_id = ${input.intentId}`
+      }
       if (decision.event.eventType === MutationEventType.RecoveryFound) {
         const terminalOutcome =
           decision.intentWrites.find((write) => write.to === IntentState.Terminal)?.terminalOutcome ?? null

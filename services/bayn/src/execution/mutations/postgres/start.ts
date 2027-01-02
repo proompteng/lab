@@ -27,10 +27,17 @@ import type {
 import {
   decodeAuthoritySnapshot,
   decodeExpiredEntryCancellationFacts,
+  decodeIntentId,
   decodeIntentIds,
   decodeIntentSnapshot,
   decodeUnresolved,
 } from '../rows'
+import {
+  Sha256Schema as Sha256,
+  StrictNonEmptyStringSchema as NonEmptyString,
+  UtcInstantSchema as UtcInstant,
+  strictParseOptions,
+} from '../../../schemas'
 import { SubmitOrderBodyIntentSchema, type MutationEventPostgres, type SubmitOrderBodyIntent } from './events'
 import { fromDecision } from './shared'
 import type { WriterFenceError, WriterFenceService } from '../../writer-fence'
@@ -42,6 +49,12 @@ export interface MutationStartPostgres {
     intentId: string,
     closeOnly?: boolean,
   ) => Effect.Effect<void, MutationStoreError | SqlError>
+  readonly acquireSubmitLease: (
+    intentId: string,
+    accountId: string,
+    leaseExpiresAt: string,
+  ) => Effect.Effect<void, MutationStoreError | SqlError>
+  readonly readSubmitLease: (intentId: string) => Effect.Effect<string | undefined, MutationStoreError | SqlError>
   readonly begin: (
     operation: MutationOperation,
     intentId: string,
@@ -52,8 +65,18 @@ export interface MutationStartPostgres {
     closeOnly?: boolean,
     expiredEntryCancellation?: ExpiredEntryCancellationAdmission,
     protectionClose?: ProtectionCloseCommit,
+    submitLeaseExpiresAt?: string,
   ) => Effect.Effect<StartReceipt, MutationStoreError | SqlError | WriterFenceError>
 }
+
+const SubmitLeaseInputSchema = Schema.Struct({
+  intentId: Sha256,
+  accountId: NonEmptyString,
+  leaseExpiresAt: UtcInstant,
+})
+const decodeSubmitLeaseInput = Schema.decodeUnknownResult(SubmitLeaseInputSchema, strictParseOptions)
+const SubmitLeaseRowSchema = Schema.Array(Schema.Struct({ lease_expires_at: UtcInstant })).check(Schema.isMaxLength(1))
+const decodeSubmitLeaseRows = Schema.decodeUnknownResult(SubmitLeaseRowSchema, strictParseOptions)
 
 export const makeMutationStartPostgres = (
   sql: PgClient.PgClient,
@@ -354,6 +377,9 @@ export const makeMutationStartPostgres = (
           operation === MutationOperation.Submit ? orderBody : undefined,
         )
         if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
+        if (operation === MutationOperation.Submit && input.submitLeaseExpiresAt !== undefined) {
+          yield* upsertSubmitLease(input.intentId, authority.accountId, input.submitLeaseExpiresAt)
+        }
         return { event: decision.event, started: true } satisfies StartReceipt
       })
       return yield* protectionClose !== undefined
@@ -362,6 +388,54 @@ export const makeMutationStartPostgres = (
           )
         : runStartBody
     })
+
+  const upsertSubmitLease = (intentId: string, accountId: string, leaseExpiresAt: string) =>
+    sql`
+      INSERT INTO public.intent_submit_leases (intent_id, account_id, lease_expires_at)
+      VALUES (${intentId}, ${accountId}, ${leaseExpiresAt}::timestamptz)
+      ON CONFLICT (intent_id) DO UPDATE
+        SET account_id = EXCLUDED.account_id,
+            lease_expires_at = EXCLUDED.lease_expires_at
+    `.pipe(Effect.asVoid)
+
+  const acquireSubmitLease = (intentId: string, accountId: string, leaseExpiresAt: string) =>
+    fromDecision(() =>
+      Result.mapError(decodeSubmitLeaseInput({ intentId, accountId, leaseExpiresAt }), (cause) =>
+        storeError({
+          operation: 'begin-submit',
+          failure: 'decode',
+          message: 'submit lease input is invalid',
+          cause,
+        }),
+      ),
+    ).pipe(Effect.flatMap((decoded) => upsertSubmitLease(decoded.intentId, decoded.accountId, decoded.leaseExpiresAt)))
+
+  const readSubmitLease = (intentId: string) =>
+    fromDecision(() => decodeIntentId(intentId)).pipe(
+      Effect.flatMap((decodedIntentId) =>
+        sql`
+          SELECT to_char(lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lease_expires_at
+          FROM public.intent_submit_leases
+          WHERE intent_id = ${decodedIntentId}
+        `.pipe(
+          Effect.flatMap((rows) =>
+            fromDecision(() =>
+              Result.map(
+                Result.mapError(decodeSubmitLeaseRows(rows), (cause) =>
+                  storeError({
+                    operation: 'read',
+                    failure: 'decode',
+                    message: 'submit lease row failed decoding',
+                    cause,
+                  }),
+                ),
+                (decoded) => decoded[0]?.lease_expires_at,
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
 
   const begin = (
     operation: MutationOperation,
@@ -373,6 +447,7 @@ export const makeMutationStartPostgres = (
     closeOnly?: boolean,
     expiredEntryCancellation?: ExpiredEntryCancellationAdmission,
     protectionClose?: ProtectionCloseCommit,
+    submitLeaseExpiresAt?: string,
   ) =>
     fromDecision(() =>
       decodeStartInput(operation, {
@@ -384,6 +459,7 @@ export const makeMutationStartPostgres = (
         ...(closeOnly === true ? { closeOnly: true as const } : {}),
         ...(expiredEntryCancellation === undefined ? {} : { expiredEntryCancellation }),
         ...(protectionClose === undefined ? {} : { protectionProofId: protectionClose.proofId }),
+        ...(submitLeaseExpiresAt === undefined ? {} : { submitLeaseExpiresAt }),
         ...(executionBuild === undefined ? {} : { executionBuild }),
       }),
     ).pipe(
@@ -407,5 +483,5 @@ export const makeMutationStartPostgres = (
       yield* fromDecision(() => decideFinalSubmitAuthorization({ authority, intent }))
     })
 
-  return { authorizeSubmit, begin }
+  return { authorizeSubmit, acquireSubmitLease, readSubmitLease, begin }
 }

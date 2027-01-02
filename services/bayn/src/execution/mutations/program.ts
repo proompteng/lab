@@ -42,6 +42,18 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
 
     return {
       authorizeSubmit: (intentId, closeOnly) => run('begin-submit', start.authorizeSubmit(intentId, closeOnly)),
+      acquireSubmitLease: (intentId, accountId, leaseExpiresAt) =>
+        run('begin-submit', start.acquireSubmitLease(intentId, accountId, leaseExpiresAt)),
+      readSubmitLease: (intentId) =>
+        start
+          .readSubmitLease(intentId)
+          .pipe(
+            Effect.mapError((cause) =>
+              cause instanceof MutationStoreError
+                ? cause
+                : storeError({ operation: 'read', failure: 'query', message: 'mutation read failed', cause }),
+            ),
+          ),
       beginSubmit: (
         intentId,
         requestHash,
@@ -49,6 +61,7 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
         occurredAt,
         closeOnly,
         protectionClose?: ProtectionCloseCommit,
+        submitLeaseExpiresAt?: string,
       ) =>
         run(
           'begin-submit',
@@ -62,6 +75,7 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
             closeOnly,
             undefined,
             protectionClose,
+            submitLeaseExpiresAt,
           ),
         ),
       submitAccepted: (intentId, requestHash, order, evidence, terminalOutcome) =>

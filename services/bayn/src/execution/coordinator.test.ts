@@ -2309,29 +2309,85 @@ describe('execution coordinator', () => {
     expect(harness.state()).toBe(IntentState.Approved)
   })
 
-  test('leaves a committed start for lookup when the final writer is busy before transport', async () => {
+  test('maps exhausted TX 3 writer fence failure after transport to unknownOutcome and leaves SUBMIT_STARTED for lookup', async () => {
     const harness = makeHarness()
     const busy = new WriterFenceError({
       failure: 'busy',
       operation: 'transaction',
-      message: 'a competing writer took the lock after admission',
+      message: 'a competing writer held TX 3 after transport',
     })
+    let tx3Attempts = 0
     const result = await Effect.runPromise(
       harness.provide(
         Effect.gen(function* () {
-          const failure = yield* submit(intentId, 1_000).pipe(
-            Effect.provideService(WriterFence, { check: Effect.void, transaction: () => Effect.fail(busy) }),
+          const fiber = yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(WriterFence, {
+              check: Effect.void,
+              transaction: () =>
+                Effect.sync(() => {
+                  tx3Attempts += 1
+                }).pipe(Effect.andThen(Effect.fail(busy))),
+            }),
             Effect.flip,
+            Effect.forkChild({ startImmediately: true }),
           )
+          for (const delay of [25, 50, 100, 200, 400, 800]) {
+            yield* TestClock.adjust(delay)
+          }
+          const failure = yield* Fiber.join(fiber)
           const replay = yield* submit(intentId, 1_000)
           return { failure, replay }
         }),
       ),
     )
-    expect(result.failure).toBe(busy)
+    expect(tx3Attempts).toBe(7)
+    expect(result.failure).toBeInstanceOf(BrokerMutationError)
+    expect(result.failure).toMatchObject({
+      failure: MutationFailure.Unknown,
+      outcome: MutationOutcome.Unknown,
+    })
     expect(result.replay.eventType).toBe(MutationEventType.SubmitStarted)
-    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
+    expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
     expect(harness.state()).toBe(IntentState.IoStarted)
+  })
+
+  test('defers submit recovery until an active submit lease expires even after consistencyDelayMs elapses', async () => {
+    const harness = makeHarness()
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    let activeLease: string | undefined = leaseExpiresAt
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(activeLease),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* leasedMutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          // Advance past 1_000ms consistencyDelayMs while the 35s submit lease is still active.
+          yield* TestClock.adjust(2_000)
+          const fenced = yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.flip,
+          )
+          // Advance to lease expiry; recovery proceeds and converges cleanly.
+          yield* TestClock.adjust(33_000)
+          const recovered = yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+          )
+          return { fenced, recovered }
+        }),
+      ),
+    )
+
+    expect(result.fenced).toBeInstanceOf(ExecutionError)
+    expect(result.fenced).toMatchObject({
+      failure: ExecutionFailure.RecoveryTooEarly,
+      eligibleAt: leaseExpiresAt,
+    })
+    expect(result.recovered.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 1 })
+    expect(harness.state()).toBe(IntentState.Acknowledged)
   })
 
   test('recovers an ambiguous POST through verified read lookup after the committed delay', async () => {

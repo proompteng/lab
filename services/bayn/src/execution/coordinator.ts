@@ -1,6 +1,11 @@
 import { Cause, Clock, Data, Effect, Match, Result } from 'effect'
 
-import { BrokerMutation, MutationOperation } from '../broker/alpaca-mutations/model'
+import {
+  BrokerMutation,
+  type BrokerMutationError,
+  MutationOperation,
+  unknownOutcome,
+} from '../broker/alpaca-mutations/model'
 import { BrokerRead, type BrokerReadShape } from '../broker/alpaca/model'
 import { IntentState, type Intent } from './contracts'
 import type { ProtectionCloseCommit } from './mutations/model'
@@ -13,6 +18,7 @@ import {
   decideRecoverySuccess,
   decideSubmitFailure,
   decideSubmitSuccess,
+  defaultSubmitLeaseDurationMs,
   encodeOrder,
   ensureRecoveryDelay,
   makeDryRunSubmit,
@@ -20,6 +26,7 @@ import {
   recoveryObservationRequiresPersistence,
   selectRecovery,
   selectStoredIntent,
+  submitLeaseExpiresAt,
   validateActiveSubmitRiskDecision,
   validateRecovery,
   type CancelPersistenceDecision,
@@ -36,7 +43,7 @@ import {
   type ExpiredEntryCancellationAdmission,
   type MutationEvent,
 } from './mutations/model'
-import { withWriterFence, type WriterFence, type WriterFenceError } from './writer-fence'
+import { retryWriterAcquisition, WriterFence, type WriterFenceError } from './writer-fence'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 
 import { withObservedStage } from '../telemetry'
@@ -214,6 +221,31 @@ const persistSubmitDecision = (
     }),
   )
 
+const persistSubmitDecisionWithRetry = (
+  services: MutationServices,
+  started: MutationEvent,
+  decision: SubmitPersistenceDecision,
+): Effect.Effect<MutationEvent, BrokerMutationError | MutationStoreError | WriterFenceError, WriterFence> =>
+  Effect.flatMap(WriterFence, (fence) =>
+    retryWriterAcquisition(
+      fence,
+      Effect.suspend(() => persistSubmitDecision(services, started, decision)),
+      {
+        stage: 'bayn.execution.submit-outcome-contention-backoff',
+        // A broker outcome is already in hand; retry transient WriterFence contention before failing.
+        acquisitionDelaysMs: [25, 50, 100, 200, 400, 800],
+        mapFenceError: (error) =>
+          decision._tag === 'SubmitDenied'
+            ? error
+            : unknownOutcome({
+                operation: MutationOperation.Submit,
+                message: 'final submit persistence failed after broker transmission began',
+                cause: error,
+              }),
+      },
+    ),
+  )
+
 const submitToBroker = (
   services: MutationServices,
   intent: Intent,
@@ -221,12 +253,24 @@ const submitToBroker = (
   request: DryRunSubmitDecision['request'],
 ) => {
   const submittedIntent: Intent = { ...intent, state: IntentState.IoStarted }
+  // Run broker preflight and POST /v2/orders outside WriterFence. Durable TX 1/TX 2 submit leases
+  // fence concurrent reconcile and recover until TX 3 commits the broker outcome and deletes the lease.
   return Effect.suspend(() => services.broker.submit(submittedIntent)).pipe(
     Effect.matchCauseEffect({
-      onFailure: (cause): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError> => {
+      onFailure: (
+        cause,
+      ): Effect.Effect<
+        MutationEvent,
+        BrokerMutationError | ExecutionError | MutationStoreError | WriterFenceError,
+        WriterFence
+      > => {
         const reason = cause.reasons.length === 1 ? cause.reasons[0] : undefined
         if (reason !== undefined && Cause.isFailReason(reason)) {
-          return persistSubmitDecision(services, started, decideSubmitFailure(started.requestHash, reason.error))
+          return persistSubmitDecisionWithRetry(
+            services,
+            started,
+            decideSubmitFailure(started.requestHash, reason.error),
+          )
         }
         // A failed cleanup or interruption cannot be reduced to a known broker outcome. Keep SUBMIT_STARTED
         // for lookup-only recovery rather than terminalizing the intent from the first failure alone.
@@ -244,13 +288,12 @@ const submitToBroker = (
         )
       },
       onSuccess: (receipt) =>
-        persistSubmitDecision(
+        persistSubmitDecisionWithRetry(
           services,
           started,
           decideSubmitSuccess(submittedIntent, { requestHash: started.requestHash, request }, receipt),
         ),
     }),
-    withWriterFence,
   )
 }
 
@@ -259,19 +302,30 @@ const continueStartedSubmit = (
   approved: StoredIntent,
   started: MutationEvent,
   request: DryRunSubmitDecision['request'],
-): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError, WriterFence> =>
+): Effect.Effect<
+  MutationEvent,
+  BrokerMutationError | ExecutionError | MutationStoreError | WriterFenceError,
+  WriterFence
+> =>
   Clock.currentTimeMillis.pipe(
     Effect.flatMap(
       (
         currentTimeMillis,
-      ): Effect.Effect<MutationEvent, ExecutionError | MutationStoreError | WriterFenceError, WriterFence> => {
+      ): Effect.Effect<
+        MutationEvent,
+        BrokerMutationError | ExecutionError | MutationStoreError | WriterFenceError,
+        WriterFence
+      > => {
         // Admission committed the exact request and APPROVED -> IO_STARTED transition. PostgreSQL makes the intent
-        // terms and bound decision immutable; only time needs rechecking here. The final broker guard still rereads
-        // live state under the writer fence shared with receipt persistence.
+        // terms and bound decision immutable; only time needs rechecking here. The final broker guard rereads live
+        // DB state under TX 2 WriterFence before releasing the lock for unlocked POST /v2/orders.
         const validation = validateActiveSubmitRiskDecision(approved, currentTimeMillis, 'final submission')
         if (Result.isSuccess(validation)) return submitToBroker(services, validation.success.intent, started, request)
         return validation.failure._tag === 'ExpiredRiskDecision'
-          ? denyStartedSubmit(services.mutations, started, SubmissionDenialReason.ExpiredRiskDecision)
+          ? persistSubmitDecisionWithRetry(services, started, {
+              _tag: 'SubmitDenied',
+              denialReason: SubmissionDenialReason.ExpiredRiskDecision,
+            })
           : Effect.fail(executionError(validation.failure))
       },
     ),
@@ -284,18 +338,25 @@ const startSubmit = (
   request: DryRunSubmitDecision['request'],
   consistencyDelayMs: number,
   closeOnly: boolean,
+  leaseDurationMs: number,
 ) =>
   requireActiveSubmitRiskDecision(stored).pipe(
     Effect.andThen(currentInstant),
     Effect.flatMap((occurredAt) =>
       liftDecision(nextInstant(MutationOperation.Submit, stored.updatedAt, occurredAt)).pipe(
         Effect.flatMap((nextOccurredAt) =>
-          services.mutations.beginSubmit(
-            stored.intent.intentId,
-            requestHash,
-            consistencyDelayMs,
-            nextOccurredAt,
-            closeOnly,
+          liftDecision(submitLeaseExpiresAt(nextOccurredAt, leaseDurationMs)).pipe(
+            Effect.flatMap((leaseExpiresAt) =>
+              services.mutations.beginSubmit(
+                stored.intent.intentId,
+                requestHash,
+                consistencyDelayMs,
+                nextOccurredAt,
+                closeOnly,
+                undefined,
+                leaseExpiresAt,
+              ),
+            ),
           ),
         ),
       ),
@@ -306,7 +367,13 @@ const startSubmit = (
     }),
   )
 
-const runSubmit = (services: MutationServices, intentId: string, consistencyDelayMs: number, closeOnly: boolean) =>
+const runSubmit = (
+  services: MutationServices,
+  intentId: string,
+  consistencyDelayMs: number,
+  closeOnly: boolean,
+  leaseDurationMs: number,
+) =>
   Effect.gen(function* () {
     // Own the complete decoded snapshot before admission yields. Reader aliases must not alter the encoded request
     // or the risk decision retained across the independent durable-start commit.
@@ -321,15 +388,20 @@ const runSubmit = (services: MutationServices, intentId: string, consistencyDela
     }
     // An APPROVED intent has no committed start. beginSubmit still checks replay under the writer fence, including
     // a competing submission that commits after this read, before it can return started: true.
-    return yield* startSubmit(services, stored, requestHash, request, consistencyDelayMs, closeOnly)
+    return yield* startSubmit(services, stored, requestHash, request, consistencyDelayMs, closeOnly, leaseDurationMs)
   })
 
-export const submit = (intentId: string, consistencyDelayMs: number, closeOnly = false) =>
+export const submit = (
+  intentId: string,
+  consistencyDelayMs: number,
+  closeOnly = false,
+  leaseDurationMs = defaultSubmitLeaseDurationMs,
+) =>
   Effect.all({
     mutations: MutationStore,
     broker: BrokerMutation,
   }).pipe(
-    Effect.flatMap((services) => runSubmit(services, intentId, consistencyDelayMs, closeOnly)),
+    Effect.flatMap((services) => runSubmit(services, intentId, consistencyDelayMs, closeOnly, leaseDurationMs)),
     withObservedStage('bayn.execution.submit', { operation: closeOnly ? 'close' : 'entry' }),
     Effect.annotateLogs({ intentId, closeOnly }),
   )
@@ -340,13 +412,18 @@ export type PreparedProtectionClose = ProtectionCloseCommit & {
   readonly approvedAt: string
 }
 
-export const submitProtectionClose = (prepared: PreparedProtectionClose, consistencyDelayMs: number) =>
+export const submitProtectionClose = (
+  prepared: PreparedProtectionClose,
+  consistencyDelayMs: number,
+  leaseDurationMs = defaultSubmitLeaseDurationMs,
+) =>
   Effect.gen(function* () {
     const services: MutationServices = { mutations: yield* MutationStore, broker: yield* BrokerMutation }
     const intent = { ...structuredClone(prepared.intent), riskDecisionId: prepared.riskDecisionId }
     const { request, requestHash } = yield* liftDecision(encodeOrder(MutationOperation.Submit, intent))
     const requestedAt = yield* currentInstant
     const occurredAt = yield* liftDecision(nextInstant(MutationOperation.Submit, prepared.approvedAt, requestedAt))
+    const leaseExpiresAt = yield* liftDecision(submitLeaseExpiresAt(occurredAt, leaseDurationMs))
     const started = yield* services.mutations.beginSubmit(
       intent.intentId,
       requestHash,
@@ -354,6 +431,7 @@ export const submitProtectionClose = (prepared: PreparedProtectionClose, consist
       occurredAt,
       true,
       prepared,
+      leaseExpiresAt,
     )
     return started.started ? yield* submitToBroker(services, intent, started.event, request) : started.event
   }).pipe(
@@ -592,8 +670,14 @@ const continueRecovery = (
         ? yield* services.mutations.latest(stored.intent.intentId, MutationOperation.Cancel)
         : undefined
     yield* liftDecision(validateRecovery(stored.intent, event, cancellation))
+    const activeSubmitLeaseExpiresAt =
+      operation === MutationOperation.Submit &&
+      event.eventType === MutationEventType.SubmitStarted &&
+      services.mutations.readSubmitLease !== undefined
+        ? yield* services.mutations.readSubmitLease(stored.intent.intentId)
+        : undefined
     const currentMillis = yield* Clock.currentTimeMillis
-    const ready = yield* liftDecision(ensureRecoveryDelay(operation, event, currentMillis))
+    const ready = yield* liftDecision(ensureRecoveryDelay(operation, event, currentMillis, activeSubmitLeaseExpiresAt))
     const interrupted = yield* markInterruptedStart(services.mutations, ready, utcInstantFromEpochMillis(currentMillis))
     const submitted =
       operation === MutationOperation.Cancel

@@ -10,6 +10,7 @@ import {
   type Order,
 } from '../execution/contracts'
 import { createBoundedLruMap } from '../lru'
+import { parseUtcMillis } from '../time'
 import {
   absent,
   compareValue,
@@ -77,6 +78,27 @@ const pushCompared = (
   return Result.succeed(undefined)
 }
 
+export const hasActiveSubmitLease = (
+  intent: Pick<IntentExpectation, 'state' | 'submitLeaseExpiresAt'>,
+  reconciledAt: string,
+): boolean => {
+  if (intent.state !== IntentState.IoStarted || intent.submitLeaseExpiresAt === undefined) return false
+  const reconciledAtMs = parseUtcMillis(reconciledAt)
+  const leaseExpiresAtMs = parseUtcMillis(intent.submitLeaseExpiresAt)
+  return reconciledAtMs !== undefined && leaseExpiresAtMs !== undefined && reconciledAtMs < leaseExpiresAtMs
+}
+
+const inFlightOrderMatchesIntent = (order: Order, intent: IntentExpectation): boolean =>
+  order.symbol === intent.symbol &&
+  order.side === intent.side &&
+  order.orderType === intent.submittedOrderType &&
+  order.timeInForce === intent.timeInForce &&
+  order.quantityAtoms === (intent.submittedQuantityAtoms ?? intent.quantityAtoms) &&
+  order.notionalMicros === intent.submittedNotionalMicros &&
+  (intent.submittedLimitPriceMicros === undefined || order.limitPriceMicros === intent.submittedLimitPriceMicros) &&
+  (intent.submittedStopPriceMicros === undefined || order.stopPriceMicros === intent.submittedStopPriceMicros) &&
+  order.parentBrokerOrderId === intent.parentBrokerOrderId
+
 const orderMatchesIntent = (order: Order, intent: IntentExpectation, expectedBrokerOrderId: string): boolean =>
   order.brokerOrderId === expectedBrokerOrderId &&
   order.symbol === intent.symbol &&
@@ -97,6 +119,15 @@ const compareObservedOrder = (
 ): ReconciliationDecision<void> => {
   const intent = intents.get(order.clientOrderId)
   if (intent === undefined || !intent.expectsBrokerOrder) {
+    // While an IO_STARTED intent holds an unexpired submit lease, accept a positively matching
+    // broker order immediately without firing a false order-presence kill switch.
+    if (
+      intent !== undefined &&
+      hasActiveSubmitLease(intent, snapshot.reconciledAt) &&
+      inFlightOrderMatchesIntent(order, intent)
+    ) {
+      return Result.succeed(undefined)
+    }
     return pushCompared(
       discrepancies,
       compareValue(
@@ -188,7 +219,7 @@ const compareExpectedIntent = (
     )
     if (Result.isFailure(presence)) return presence
   }
-  if (intent.unknownSince !== undefined) {
+  if (intent.unknownSince !== undefined && !hasActiveSubmitLease(intent, snapshot.reconciledAt)) {
     return pushCompared(
       discrepancies,
       compareValue(
@@ -222,6 +253,8 @@ interface CachedIntentSnapshot {
   readonly expectsBrokerOrder: boolean
   readonly brokerOrderId: string | undefined
   readonly unknownSince: string | undefined
+  readonly submitLeaseExpiresAt: string | undefined
+  readonly submitLeaseActive: boolean
 }
 
 interface CachedOrderCompareSnapshot {
@@ -241,6 +274,7 @@ interface CachedOrderCompareSnapshot {
 }
 
 interface CachedOrderComparison {
+  readonly hasSubmitLease: boolean
   readonly frozenIntents: readonly IntentExpectation[] | undefined
   readonly intents: readonly CachedIntentSnapshot[]
   readonly orders: readonly CachedOrderCompareSnapshot[]
@@ -260,7 +294,11 @@ const isDeeplyFrozenFlatRecords = <A extends object>(items: readonly A[]): boole
   return true
 }
 
-const intentMatchesSnapshot = (intent: IntentExpectation, cached: CachedIntentSnapshot): boolean =>
+const intentMatchesSnapshot = (
+  intent: IntentExpectation,
+  cached: CachedIntentSnapshot,
+  reconciledAt: string,
+): boolean =>
   intent.intentId === cached.intentId &&
   intent.clientOrderId === cached.clientOrderId &&
   intent.symbol === cached.symbol &&
@@ -276,7 +314,9 @@ const intentMatchesSnapshot = (intent: IntentExpectation, cached: CachedIntentSn
   intent.terminalOutcome === cached.terminalOutcome &&
   intent.expectsBrokerOrder === cached.expectsBrokerOrder &&
   intent.brokerOrderId === cached.brokerOrderId &&
-  intent.unknownSince === cached.unknownSince
+  intent.unknownSince === cached.unknownSince &&
+  intent.submitLeaseExpiresAt === cached.submitLeaseExpiresAt &&
+  hasActiveSubmitLease(intent, reconciledAt) === cached.submitLeaseActive
 
 const orderMatchesCompareSnapshot = (order: Order, cached: CachedOrderCompareSnapshot): boolean =>
   (cached.frozenRef !== undefined && order === cached.frozenRef) ||
@@ -296,10 +336,10 @@ const orderMatchesCompareSnapshot = (order: Order, cached: CachedOrderCompareSna
 const orderComparisonCacheMatches = (snapshot: ReconciliationSnapshot, cached: CachedOrderComparison): boolean => {
   if (!isPlainArray(snapshot.intents) || !isPlainArray(snapshot.orders)) return false
   if (snapshot.orders.length !== cached.orders.length) return false
-  if (cached.frozenIntents === undefined || snapshot.intents !== cached.frozenIntents) {
+  if (cached.hasSubmitLease || cached.frozenIntents === undefined || snapshot.intents !== cached.frozenIntents) {
     if (snapshot.intents.length !== cached.intents.length) return false
     for (let index = 0; index < snapshot.intents.length; index += 1) {
-      if (!intentMatchesSnapshot(snapshot.intents[index]!, cached.intents[index]!)) return false
+      if (!intentMatchesSnapshot(snapshot.intents[index]!, cached.intents[index]!, snapshot.reconciledAt)) return false
     }
   }
   for (let index = 0; index < snapshot.orders.length; index += 1) {
@@ -340,8 +380,10 @@ export const compareOrders = (
   }
   const frozenDiscrepancies = freezeDiscrepancies(discrepancies)
   if (isPlainArray(snapshot.intents) && isPlainArray(snapshot.orders)) {
+    const hasSubmitLease = snapshot.intents.some((intent) => intent.submitLeaseExpiresAt !== undefined)
     orderComparisonCache.set(snapshot.accountId, {
-      frozenIntents: isDeeplyFrozenFlatRecords(snapshot.intents) ? snapshot.intents : undefined,
+      hasSubmitLease,
+      frozenIntents: !hasSubmitLease && isDeeplyFrozenFlatRecords(snapshot.intents) ? snapshot.intents : undefined,
       intents: snapshot.intents.map((intent) => ({
         intentId: intent.intentId,
         clientOrderId: intent.clientOrderId,
@@ -359,6 +401,8 @@ export const compareOrders = (
         expectsBrokerOrder: intent.expectsBrokerOrder,
         brokerOrderId: intent.brokerOrderId,
         unknownSince: intent.unknownSince,
+        submitLeaseExpiresAt: intent.submitLeaseExpiresAt,
+        submitLeaseActive: hasActiveSubmitLease(intent, snapshot.reconciledAt),
       })),
       orders: snapshot.orders.map((order) => ({
         frozenRef: Object.isFrozen(order) && !types.isProxy(order) ? order : undefined,

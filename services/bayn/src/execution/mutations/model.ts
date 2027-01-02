@@ -123,6 +123,7 @@ export const StartInputSchema = Schema.Struct({
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
   protectionProofId: Schema.optionalKey(Sha256),
   expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
+  submitLeaseExpiresAt: Schema.optionalKey(UtcInstant),
   executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
@@ -190,6 +191,12 @@ export interface MutationStoreShape {
     intentId: string,
     closeOnly?: boolean,
   ) => Effect.Effect<void, MutationStoreError | WriterFenceError>
+  readonly acquireSubmitLease?: (
+    intentId: string,
+    accountId: string,
+    leaseExpiresAt: string,
+  ) => Effect.Effect<void, MutationStoreError | WriterFenceError>
+  readonly readSubmitLease?: (intentId: string) => Effect.Effect<string | undefined, MutationStoreError>
   readonly beginSubmit: (
     intentId: string,
     requestHash: string,
@@ -197,6 +204,7 @@ export interface MutationStoreShape {
     occurredAt: string,
     closeOnly?: boolean,
     protectionClose?: ProtectionCloseCommit,
+    submitLeaseExpiresAt?: string,
   ) => Effect.Effect<StartReceipt, MutationStoreError | WriterFenceError>
   readonly submitAccepted: (
     intentId: string,

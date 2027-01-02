@@ -30,6 +30,7 @@ import {
   decideSubmitSuccess,
   encodeOrder,
   ensureRecoveryDelay,
+  submitLeaseExpiresAt,
   exactOrder,
   makeDryRunSubmit,
   nextInstant,
@@ -311,6 +312,51 @@ describe('execution coordinator decisions', () => {
     expect(
       Result.getOrThrow(ensureRecoveryDelay(MutationOperation.Submit, submit, Date.parse(submit.occurredAt) + 1_000)),
     ).toEqual(submit)
+
+    const startedSubmit = mutation(MutationOperation.Submit, MutationEventType.SubmitStarted, unknownIntent)
+    const leaseExpiry = Result.getOrThrow(submitLeaseExpiresAt(startedSubmit.occurredAt, 35_000))
+    expect(leaseExpiry).toBe('2026-07-25T00:01:35.000Z')
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(
+          ensureRecoveryDelay(
+            MutationOperation.Submit,
+            startedSubmit,
+            Date.parse(startedSubmit.occurredAt) + 2_000,
+            leaseExpiry,
+          ),
+        ),
+      ),
+    ).toEqual({
+      _tag: 'RecoveryTooEarly',
+      operation: MutationOperation.Submit,
+      eligibleAt: leaseExpiry,
+    })
+    expect(
+      Result.getOrThrow(
+        ensureRecoveryDelay(
+          MutationOperation.Submit,
+          startedSubmit,
+          Date.parse(startedSubmit.occurredAt) + 35_000,
+          leaseExpiry,
+        ),
+      ),
+    ).toEqual(startedSubmit)
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(
+          ensureRecoveryDelay(
+            MutationOperation.Submit,
+            startedSubmit,
+            Date.parse(startedSubmit.occurredAt) + 2_000,
+            'not-an-instant',
+          ),
+        ),
+      ),
+    ).toMatchObject({
+      _tag: 'InvalidInstant',
+      field: 'submit-lease-expires-at',
+    })
   })
 
   test('rejects a recovery hash from a retired order representation', () => {
