@@ -847,7 +847,18 @@ export const authorizeWorkloadIsolatedSubmissionRequest = async (
     authenticator?: Pick<ReturnType<typeof createSteeringAuthenticator>, 'review' | 'checkResource'>
   },
 ) => {
-  const token = steeringBearer(request)
+  let token: string
+  try {
+    token = steeringBearer(request)
+  } catch (error) {
+    if (error instanceof SteeringError && error.status === 401) {
+      throw new SteeringError(
+        401,
+        `Kubernetes bearer token required to submit workload-isolated provider ${input.providerName}`,
+      )
+    }
+    throw error
+  }
   const authenticator = input.authenticator ?? (sharedSubmissionAuthenticator ??= createSteeringAuthenticator())
   const audience = process.env.AGENTS_SUBMISSION_AUDIENCE?.trim()
   const bindings = deploymentBindings(process.env.MCP_DEPLOYMENT_BINDINGS)
@@ -1140,6 +1151,83 @@ const submitAgentRunWithServicesEffect = (
           const existing = yield* stores.getByDeliveryId(activeStore, deliveryId)
           const kube = yield* kubernetes.client(parsed.namespace)
 
+          const authorizeAgentProviderForSubmission = (
+            kubeClient: KubernetesClient,
+            namespace: string,
+            agentName: string,
+            opts: { enforceSpecConstraints: boolean },
+          ) =>
+            Effect.gen(function* () {
+              const agent = yield* kubernetes.getAgent(kubeClient, agentName, namespace)
+              if (!agent) return { agent: null, provider: null, providerName: null }
+
+              const agentSpec = (agent.spec ?? {}) as Record<string, unknown>
+              const providerName = asString(readNested(agentSpec, ['providerRef', 'name']))
+              const provider = providerName
+                ? yield* kubernetes.getAgentProvider(kubeClient, providerName, namespace)
+                : null
+              if (providerName && !provider) {
+                return yield* Effect.fail(
+                  new AgentRunNotFoundError({
+                    resource: 'agent provider',
+                    name: providerName,
+                    namespace,
+                  }),
+                )
+              }
+              if (provider) {
+                let providerAuth = null
+                try {
+                  providerAuth = parseProviderAuthorization(provider, namespace)
+                } catch (error) {
+                  return yield* Effect.fail(
+                    new AgentRunForbiddenError({
+                      message: error instanceof Error ? error.message : 'invalid provider authorization policy',
+                    }),
+                  )
+                }
+                if (providerAuth) {
+                  return yield* Effect.fail(
+                    new AgentRunForbiddenError({
+                      message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
+                    }),
+                  )
+                }
+                let providerIsolation = null
+                try {
+                  providerIsolation = parseProviderWorkloadIsolation(provider, namespace)
+                } catch (error) {
+                  return yield* Effect.fail(
+                    new AgentRunForbiddenError({
+                      message: error instanceof Error ? error.message : 'invalid provider workload isolation policy',
+                    }),
+                  )
+                }
+                if (providerIsolation) {
+                  if (opts.enforceSpecConstraints && parsed.runtime.type !== 'job') {
+                    return yield* Effect.fail(
+                      new AgentRunForbiddenError({
+                        message: `provider ${providerIsolation.providerName} requires the job runtime`,
+                      }),
+                    )
+                  }
+                  if (opts.enforceSpecConstraints && asString(parsed.workload?.image)?.trim()) {
+                    return yield* Effect.fail(
+                      new AgentRunForbiddenError({
+                        message: `provider ${providerIsolation.providerName} requires the pinned runner image and rejects workload.image overrides`,
+                      }),
+                    )
+                  }
+                  yield* policies.authorizeWorkloadIsolatedSubmission(request, {
+                    namespace,
+                    providerName: providerIsolation.providerName,
+                    kube: kubeClient,
+                  })
+                }
+              }
+              return { agent, provider, providerName }
+            })
+
           if (existing) {
             const resourceNamespace =
               asString(readNested(existing.payload, ['resource', 'metadata', 'namespace'])) ??
@@ -1148,6 +1236,16 @@ const submitAgentRunWithServicesEffect = (
             const resource = existing.externalRunId
               ? yield* kubernetes.getAgentRun(kube, 'get-existing-run', existing.externalRunId, resourceNamespace)
               : null
+            if (existing.agentName) {
+              yield* authorizeAgentProviderForSubmission(kube, resourceNamespace, existing.agentName, {
+                enforceSpecConstraints: false,
+              })
+            }
+            if (existing.agentName !== parsed.agentRef.name || resourceNamespace !== parsed.namespace) {
+              yield* authorizeAgentProviderForSubmission(kube, parsed.namespace, parsed.agentRef.name, {
+                enforceSpecConstraints: false,
+              })
+            }
             return { status: 200, body: { ok: true, agentRun: existing, resource, idempotent: true } }
           }
 
@@ -1165,6 +1263,9 @@ const submitAgentRunWithServicesEffect = (
                 scope.agentRunName,
                 parsed.namespace,
               )
+              yield* authorizeAgentProviderForSubmission(kube, parsed.namespace, parsed.agentRef.name, {
+                enforceSpecConstraints: false,
+              })
               const phase = asString(readNested(resource, ['status', 'phase'])) ?? 'Pending'
 
               if (resource && !isTerminalPhase(phase)) {
@@ -1197,7 +1298,12 @@ const submitAgentRunWithServicesEffect = (
             }
           }
 
-          const agent = yield* kubernetes.getAgent(kube, parsed.agentRef.name, parsed.namespace)
+          const { agent, provider, providerName } = yield* authorizeAgentProviderForSubmission(
+            kube,
+            parsed.namespace,
+            parsed.agentRef.name,
+            { enforceSpecConstraints: true },
+          )
           if (!agent) {
             return yield* Effect.fail(
               new AgentRunNotFoundError({
@@ -1209,69 +1315,6 @@ const submitAgentRunWithServicesEffect = (
           }
 
           const agentSpec = (agent.spec ?? {}) as Record<string, unknown>
-          const providerName = asString(readNested(agentSpec, ['providerRef', 'name']))
-          const provider = providerName
-            ? yield* kubernetes.getAgentProvider(kube, providerName, parsed.namespace)
-            : null
-          if (providerName && !provider) {
-            return yield* Effect.fail(
-              new AgentRunNotFoundError({
-                resource: 'agent provider',
-                name: providerName,
-                namespace: parsed.namespace,
-              }),
-            )
-          }
-          if (provider) {
-            let providerAuth = null
-            try {
-              providerAuth = parseProviderAuthorization(provider, parsed.namespace)
-            } catch (error) {
-              return yield* Effect.fail(
-                new AgentRunForbiddenError({
-                  message: error instanceof Error ? error.message : 'invalid provider authorization policy',
-                }),
-              )
-            }
-            if (providerAuth) {
-              return yield* Effect.fail(
-                new AgentRunForbiddenError({
-                  message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
-                }),
-              )
-            }
-            let providerIsolation = null
-            try {
-              providerIsolation = parseProviderWorkloadIsolation(provider, parsed.namespace)
-            } catch (error) {
-              return yield* Effect.fail(
-                new AgentRunForbiddenError({
-                  message: error instanceof Error ? error.message : 'invalid provider workload isolation policy',
-                }),
-              )
-            }
-            if (providerIsolation) {
-              if (parsed.runtime.type !== 'job') {
-                return yield* Effect.fail(
-                  new AgentRunForbiddenError({
-                    message: `provider ${providerIsolation.providerName} requires the job runtime`,
-                  }),
-                )
-              }
-              if (asString(parsed.workload?.image)?.trim()) {
-                return yield* Effect.fail(
-                  new AgentRunForbiddenError({
-                    message: `provider ${providerIsolation.providerName} requires the pinned runner image and rejects workload.image overrides`,
-                  }),
-                )
-              }
-              yield* policies.authorizeWorkloadIsolatedSubmission(request, {
-                namespace: parsed.namespace,
-                providerName: providerIsolation.providerName,
-                kube,
-              })
-            }
-          }
           const allowedServiceAccounts = extractAllowedServiceAccounts(agentSpec)
           const effectiveServiceAccount = resolveEffectiveServiceAccount(
             { runtime: parsed.runtime },

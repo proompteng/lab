@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs'
+
 import { Effect, pipe } from 'effect'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { parseAllDocuments } from 'yaml'
 
 import type {
   AgentsAgentRunGetInput,
@@ -13,13 +16,18 @@ import type {
   AgentsMemoryNoteRecord,
 } from '@proompteng/agent-contracts'
 
+import { STEERING_AUDIENCE } from '../steering/schema'
+import { RESOURCE_MAP, type KubernetesClient } from './kube-types'
 import {
   AgentRunsMcp,
+  AgentRunsMcpLive,
   handleMcpRequestEffect,
   MemoryNotesMcp,
   type AgentRunsMcpService,
   type MemoryNotesMcpService,
 } from './mcp'
+import { authorizeWorkloadIsolatedSubmissionRequest } from './v1/agent-run-submit'
+import { postAgentRunsHandler } from './v1/agent-runs'
 
 const makeService = (): { service: MemoryNotesMcpService; saved: AgentsMemoryNoteRecord[] } => {
   const saved: AgentsMemoryNoteRecord[] = []
@@ -58,6 +66,7 @@ const makeService = (): { service: MemoryNotesMcpService; saved: AgentsMemoryNot
 const makeAgentRunsService = () => {
   const calls: Record<string, unknown[]> = {
     create: [],
+    createAuth: [],
     list: [],
     get: [],
     cancel: [],
@@ -74,9 +83,10 @@ const makeAgentRunsService = () => {
         calls.cancel.push(input)
         return { ok: true, cancellationRequested: true, agentRun: { id: input.id, status: 'Cancelling' } }
       }),
-    create: (input: AgentsAgentRunSubmitInput) =>
+    create: (input: AgentsAgentRunSubmitInput, _actor, authorization) =>
       Effect.sync(() => {
         calls.create.push(input)
+        calls.createAuth.push(authorization ?? null)
         return {
           ok: true,
           agentRun: { id: 'run-1', deliveryId: input.deliveryId, externalRunId: 'mcp-smoke-run' },
@@ -651,6 +661,358 @@ describe('Agents MCP handler', () => {
     expect(create.json?.error?.code).toBe(-32602)
     expect(create.json?.error?.message).toContain('payload.parameters.prompt is not allowed')
     expect(calls.create).toEqual([])
+  })
+
+  it('defaults omitted runtime to job and forwards only HTTP Authorization headers for create_agent_run', async () => {
+    const { service } = makeService()
+    const { service: agentRunsService, calls } = makeAgentRunsService()
+
+    const defaultRuntime = await post(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent_run',
+          arguments: {
+            deliveryId: 'delivery-default-runtime',
+            payload: {
+              agentRef: { name: 'agy-ultra' },
+              implementation: { text: 'Reply with AGY_READY.' },
+              vcsPolicy: { mode: 'none' },
+              authorization: 'Bearer spoofed-arg-token',
+            },
+          },
+        },
+      },
+      { authorization: 'Bearer operator-header-token' },
+      agentRunsService,
+    )
+
+    expect(defaultRuntime.response.status).toBe(200)
+    expect(defaultRuntime.json?.error).toBeUndefined()
+    expect(calls.create).toEqual([
+      {
+        deliveryId: 'delivery-default-runtime',
+        dryRun: null,
+        payload: {
+          agentRef: { name: 'agy-ultra' },
+          implementation: { text: 'Reply with AGY_READY.' },
+          vcsPolicy: { mode: 'none' },
+          authorization: 'Bearer spoofed-arg-token',
+          runtime: { type: 'job' },
+        },
+      },
+    ])
+    expect(calls.createAuth).toEqual(['Bearer operator-header-token'])
+
+    const unauth = await post(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent_run',
+          arguments: {
+            deliveryId: 'delivery-no-header',
+            payload: {
+              agentRef: { name: 'agy-ultra' },
+              implementation: { text: 'Reply with AGY_READY.' },
+              runtime: { type: 'workflow' },
+            },
+          },
+        },
+      },
+      {},
+      agentRunsService,
+    )
+    expect(unauth.response.status).toBe(200)
+    expect(calls.create[1]).toMatchObject({
+      deliveryId: 'delivery-no-header',
+      payload: { runtime: { type: 'workflow' } },
+    })
+    expect(calls.createAuth[1]).toBeNull()
+  })
+
+  it('forwards authenticated operator bearer tokens through POST /mcp to POST /v1/agent-runs for agy-ultra and fails closed otherwise', async () => {
+    const ultraDocs = parseAllDocuments(
+      readFileSync(new URL('../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
+    ).map((doc) => doc.toJS() as Record<string, unknown>)
+    const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
+    const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+    const codexSecretBinding = parseAllDocuments(
+      readFileSync(new URL('../../../../argocd/applications/agents/codex-secretbinding.yaml', import.meta.url), 'utf8'),
+    )[0]!.toJS() as Record<string, unknown>
+
+    const recordsByDeliveryId = new Map<string, Record<string, unknown>>()
+    const createdRuns = new Map<string, Record<string, unknown>>()
+    const kube = {
+      get: vi.fn(async (resource: string, name: string, namespace: string) => {
+        if (namespace !== 'agents') return null
+        if (resource === RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'codex-github-token') return codexSecretBinding
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github') {
+          return {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'VersionControlProvider',
+            metadata: { name: 'github', namespace: 'agents' },
+            spec: { auth: { method: 'token', token: { secretRef: { name: 'github-token', key: 'token' } } } },
+          }
+        }
+        if (resource === RESOURCE_MAP.AgentRun) return createdRuns.get(name) ?? null
+        return null
+      }),
+      list: vi.fn(async () => ({ items: [] })),
+      createManifest: vi.fn(async (manifest: string) => {
+        const parsed = JSON.parse(manifest) as Record<string, unknown>
+        const name = 'agy-ultra-mcp-1'
+        const resource = {
+          ...parsed,
+          metadata: { ...(parsed.metadata as Record<string, unknown>), name, uid: 'uid-agy-ultra-mcp-1' },
+          status: { phase: 'Pending' },
+        }
+        createdRuns.set(name, resource)
+        return resource
+      }),
+    } as unknown as KubernetesClient
+
+    const store = {
+      ready: Promise.resolve(),
+      close: async () => {},
+      listAgentRuns: async () => [],
+      getAgentRunByDeliveryId: async (deliveryId: string) => recordsByDeliveryId.get(deliveryId) ?? null,
+      getAgentRunIdempotencyKey: async () => null,
+      reserveAgentRunIdempotencyKey: async (input: {
+        namespace: string
+        agentName: string
+        idempotencyKey: string
+      }) => ({
+        created: true,
+        record: { ...input, agentRunName: null, agentRunUid: null, createdAt: new Date() },
+      }),
+      deleteAgentRunIdempotencyKey: async () => true,
+      assignIdempotencyKey: async () => null,
+      assignAgentRunIdempotencyKey: async () => null,
+      createAgentRun: async (input: {
+        agentName: string
+        deliveryId: string
+        provider: string
+        status: string
+        externalRunId: string | null
+        payload: Record<string, unknown>
+      }) => {
+        const record = { id: 'record-agy-1', ...input, createdAt: new Date(), updatedAt: new Date() }
+        recordsByDeliveryId.set(input.deliveryId, record)
+        return record
+      },
+      createAuditEvent: async () => ({ id: 'audit-1' }),
+    }
+
+    const fakeAuthenticator = {
+      review: async (token: string) => {
+        if (token === 'operator-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'denied-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:viewer',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'unrelated-sa-token') {
+          return {
+            authenticated: true,
+            username: 'system:serviceaccount:agents:codex-auto-ontology-runner',
+            groups: ['system:serviceaccounts:agents'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'runner-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: [],
+            extra: {},
+            audiences: [STEERING_AUDIENCE],
+            error: null,
+          }
+        }
+        return { authenticated: false, username: null, groups: [], extra: {}, audiences: [], error: 'invalid token' }
+      },
+      checkResource: async (reviewIdentity: { username: string | null }) => reviewIdentity.username === 'oidc:greg',
+    }
+
+    const apiDeps = {
+      storeFactory: () => store as never,
+      kubeClient: kube,
+      runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+      authorizeWorkloadIsolatedSubmission: (
+        request: Request,
+        input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+      ) => authorizeWorkloadIsolatedSubmissionRequest(request, { ...input, authenticator: fakeAuthenticator }),
+    }
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const request = new Request(input, init)
+      if (init?.redirect !== undefined) expect(request.redirect).toBe('error')
+      return postAgentRunsHandler(request, apiDeps)
+    })
+
+    const callLive = async (args: Record<string, unknown>, headers: Record<string, string> = {}) => {
+      const response = await Effect.runPromise(
+        pipe(
+          handleMcpRequestEffect(
+            new Request('http://agents.local/mcp', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...headers },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: { name: 'create_agent_run', arguments: args },
+              }),
+            }),
+          ),
+          Effect.provideService(MemoryNotesMcp, makeService().service),
+          Effect.provide(AgentRunsMcpLive),
+        ),
+      )
+      return response.json() as Promise<{
+        result?: { structuredContent?: { ok?: boolean; result?: Record<string, unknown> } }
+        error?: { code: number; message: string; data?: { status?: number } }
+      }>
+    }
+
+    try {
+      const basePayload = {
+        namespace: 'agents',
+        agentRef: { name: 'agy-ultra' },
+        implementation: { text: 'Reply with AGY_READY.' },
+        vcsPolicy: { required: false, mode: 'none' },
+      }
+
+      const dryRun = await callLive(
+        { deliveryId: 'agy-dry-1', dryRun: true, payload: basePayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(dryRun.error).toBeUndefined()
+      expect(dryRun.result?.structuredContent?.result).toMatchObject({
+        ok: true,
+        dryRun: true,
+        providerName: 'agy-ultra',
+        resolvedWorkloadImage: 'registry.ide-newton.ts.net/lab/agents-runner:pinned',
+        resource: { spec: { runtime: { type: 'job' } } },
+      })
+
+      const created = await callLive(
+        { deliveryId: 'agy-live-1', payload: basePayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(created.error).toBeUndefined()
+      expect(created.result?.structuredContent?.result).toMatchObject({
+        ok: true,
+        agentRun: { id: 'record-agy-1', deliveryId: 'agy-live-1', externalRunId: 'agy-ultra-mcp-1' },
+      })
+
+      const replayAuthed = await callLive(
+        { deliveryId: 'agy-live-1', payload: basePayload },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(replayAuthed.error).toBeUndefined()
+      expect(replayAuthed.result?.structuredContent?.result).toMatchObject({
+        ok: true,
+        idempotent: true,
+        agentRun: { id: 'record-agy-1' },
+      })
+
+      const unauth = await callLive({ deliveryId: 'agy-unauth-1', dryRun: true, payload: basePayload })
+      expect(unauth.error).toMatchObject({ code: -32000, data: { status: 401 } })
+      expect(unauth.error?.message).toContain(
+        'Kubernetes bearer token required to submit workload-isolated provider agy-ultra',
+      )
+
+      const unauthReplay = await callLive({ deliveryId: 'agy-live-1', payload: basePayload })
+      expect(unauthReplay.error).toMatchObject({ code: -32000, data: { status: 401 } })
+
+      for (const badToken of ['denied-token', 'unrelated-sa-token', 'runner-token']) {
+        const denied = await callLive(
+          { deliveryId: `agy-deny-${badToken}`, dryRun: true, payload: basePayload },
+          { authorization: `Bearer ${badToken}` },
+        )
+        expect(denied.error).toMatchObject({ code: -32000, data: { status: 403 } })
+      }
+
+      const imageOverride = await callLive(
+        {
+          deliveryId: 'agy-bad-image',
+          dryRun: true,
+          payload: { ...basePayload, workload: { image: 'alpine:3.20' } },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(imageOverride.error).toMatchObject({ code: -32000, data: { status: 403 } })
+
+      const workflowOverride = await callLive(
+        {
+          deliveryId: 'agy-bad-runtime',
+          dryRun: true,
+          payload: { ...basePayload, runtime: { type: 'workflow' }, workflow: { steps: [{ name: 'step-1' }] } },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(workflowOverride.error).toMatchObject({ code: -32000, data: { status: 403 } })
+
+      const vcsMissingBinding = await callLive(
+        {
+          deliveryId: 'agy-vcs-no-binding',
+          dryRun: true,
+          payload: {
+            ...basePayload,
+            parameters: { repository: 'proompteng/lab' },
+            vcsRef: { name: 'github' },
+            vcsPolicy: { required: true, mode: 'read-write' },
+          },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsMissingBinding.error?.code).toBe(-32602)
+      expect(vcsMissingBinding.error?.message).toContain('payload.policy.secretBindingRef is required')
+
+      const vcsCodexBinding = await callLive(
+        {
+          deliveryId: 'agy-vcs-codex-binding',
+          dryRun: true,
+          secretBindingRef: 'codex-github-token',
+          payload: {
+            ...basePayload,
+            parameters: { repository: 'proompteng/lab' },
+            vcsRef: { name: 'github' },
+            vcsPolicy: { required: true, mode: 'read-write' },
+          },
+        },
+        { authorization: 'Bearer operator-token' },
+      )
+      expect(vcsCodexBinding.error).toMatchObject({ code: -32000, data: { status: 403 } })
+      expect(vcsCodexBinding.error?.message).toContain('does not include subject Agent/agy-ultra')
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('returns JSON-RPC tool errors when the underlying service fails', async () => {
