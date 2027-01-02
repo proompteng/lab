@@ -1679,6 +1679,7 @@ describe('V8 shipped closing collars and executable-side size guard moving-tape 
     expect(loadedPurposes).toEqual(['LIQUIDATION', 'ENTRY_PRICING'])
     expect(corroboratedClose.document.targetPlan.status).toBe(TargetPlanStatus.Planned)
     expect(corroboratedClose.document.targetPlan.executionTerms?.priceReference).toBe('verified-adverse-quote-boundary')
+    expect(corroboratedClose.document.closeCorroborationSnapshot).toBeUndefined()
     expect(
       Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(corroboratedClose.document)))),
     ).toBe(true)

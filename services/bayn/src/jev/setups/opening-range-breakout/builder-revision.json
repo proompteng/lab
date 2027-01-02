@@ -1,7 +1,7 @@
 {
   "schemaVersion": "bayn.setup-builder-revisions.v1",
-  "identityHash": "50e1f4b02db6849ad370165a5214354eb4d31d73be21531d005a3e3e8b63ab0b",
+  "identityHash": "12d9789fb0e02866d2eba31d31101fb73c352452662299634090c10b8750bc7a",
   "revisions": {
-    "opening-range-breakout": "b39a8b4a159252ca9279dca8748bfcc656c750481de0262308578f818d097edb"
+    "opening-range-breakout": "a303e6ad6a9ce2377a2eeefef9658529f2884bbc0d96fc7a5a018156d69a3dc5"
   }
 }
