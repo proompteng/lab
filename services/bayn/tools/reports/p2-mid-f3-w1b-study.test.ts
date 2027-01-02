@@ -576,6 +576,70 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     expect(renderSleeveStudyMarkdown(report)).toContain('UNAVAILABLE')
   })
 
+  test('preserves missingFillEvents from AuditInput and withholds gross/net totals fail-closed across sleeves and counterfactuals', () => {
+    const baseAudit = buildLiveAuditFixture({ standaloneExit: true })
+    const incompleteAudit: LiveProfitabilityAuditInput = {
+      ...baseAudit,
+      sessions: [{ ...baseAudit.sessions[0]!, missingFillEvents: 2 }],
+    }
+    const attributedCalls = new Map<string, readonly StudyInferenceCall[]>([
+      [
+        '2027-01-05',
+        [
+          {
+            requestId: 'r-f1-entry',
+            requestHash: 'req-hash-f1',
+            symbol: 'NVDA',
+            cycleId: 'cycle-f1',
+            at: '2027-01-05T14:34:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'ENTRY',
+            inputTokens: '1000000',
+            outputTokens: '0',
+          },
+        ],
+      ],
+    ])
+
+    const report = Result.getOrThrow(
+      buildSleeveAttributionReport(studyInputFromAuditInput(incompleteAudit, attributedCalls)),
+    )
+
+    expect(report.missingFillEvents).toBe(2)
+    expect(report.totals.completeGross).toBe(false)
+    expect(report.totals.missingFillEvents).toBe(2)
+    expect(report.totals.incompleteGrossReason).toBe('MISSING_FILL_EVENTS')
+    expect(report.totals.grossRealizedMicros).toBeNull()
+    expect(report.totals.netAfter2027TradingFeesMicros).toBeNull()
+    expect(report.totals.netAfterAll2027CostsMicros).toBeNull()
+    // Inference evidence itself was supplied and complete
+    expect(report.totals.inference2027.complete).toBe(true)
+
+    for (const row of report.sleeves) {
+      expect(row.completeGross).toBe(false)
+      expect(row.incompleteGrossReason).toBe('MISSING_FILL_EVENTS')
+      expect(row.grossRealizedMicros).toBeNull()
+      expect(row.netAfter2027TradingFeesMicros).toBeNull()
+      expect(row.netAfterAll2027CostsMicros).toBeNull()
+    }
+    for (const row of report.openingSubfamilies) {
+      expect(row.completeGross).toBe(false)
+      expect(row.grossRealizedMicros).toBeNull()
+      expect(row.netAfter2027TradingFeesMicros).toBeNull()
+      expect(row.netAfterAll2027CostsMicros).toBeNull()
+    }
+    for (const row of report.counterfactuals) {
+      expect(row.completeGross).toBe(false)
+      expect(row.grossRealizedMicros).toBeNull()
+      expect(row.netAfter2027TradingFeesMicros).toBeNull()
+      expect(row.netAfterAll2027CostsMicros).toBeNull()
+      expect(row.deltaVsBaseline.grossRealizedMicros).toBeNull()
+      expect(row.deltaVsBaseline.netAfter2027TradingFeesMicros).toBeNull()
+      expect(row.deltaVsBaseline.netAfterAll2027CostsMicros).toBeNull()
+    }
+    expect(renderSleeveStudyMarkdown(report)).toContain('Missing fill events**: 2')
+  })
+
   test('deduplicates append-only inference_expense_quotes to terminal stage quotes before dropping NOT_DISPATCHED', () => {
     const base: Omit<
       RawInferenceQuoteRow,

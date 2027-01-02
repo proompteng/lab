@@ -123,6 +123,7 @@ export const StudySessionSchema = Schema.Struct({
   date: IsoDateSchema,
   sessionOpenAt: Schema.optionalKey(UtcInstantSchema),
   inferenceCoverage: Schema.optionalKey(Schema.Literals(['COMPLETE_EXPORT', 'UNAVAILABLE'])),
+  missingFillEvents: Schema.optionalKey(NonNegativeIntSchema),
   entries: Schema.Array(StudyEntrySchema),
   unattributedFills: Schema.optionalKey(Schema.Array(StudyFillSchema)),
   inferenceCalls: Schema.Array(StudyInferenceCallSchema),
@@ -278,6 +279,8 @@ export interface CostedEconomics {
   readonly sellSharesAtoms: string
   readonly grossRealizedMicros: string | null
   readonly completeGross: boolean
+  readonly missingFillEvents: number
+  readonly incompleteGrossReason: 'MISSING_FILL_EVENTS' | 'NULL_REALIZED_MICROS' | null
   readonly fees2027: {
     readonly commissionMicros: string
     readonly secMicros: string
@@ -352,6 +355,7 @@ export interface SleeveStudyReport {
   }
   readonly inferenceCoverage: 'COMPLETE_EXPORT' | 'UNAVAILABLE'
   readonly unattributedInferenceCalls: number
+  readonly missingFillEvents: number
   readonly totals: CostedEconomics
   readonly sleeveFeeRoundingDeltaMicros: string
   readonly sleeves: readonly SleeveAttributionRow[]
@@ -395,6 +399,7 @@ const evaluateCostedBucket = (input: {
   readonly entries: readonly TaggedEntry[]
   readonly fills: readonly TaggedFill[]
   readonly calls: readonly TaggedInferenceCall[]
+  readonly missingFillEvents: number
   readonly inferenceEvidenceUnavailable: boolean
   readonly inferenceAttributionIncomplete: boolean
 }): Result.Result<CostedEconomics, SleeveStudyError> =>
@@ -408,7 +413,8 @@ const evaluateCostedBucket = (input: {
     let rawNotionalSum = 0n
     let totalSharesAtoms = 0n
     let sellSharesAtoms = 0n
-    let grossRealized: bigint | null = 0n
+    let hasNullRealizedFill = false
+    let grossRealized: bigint | null = input.missingFillEvents === 0 ? 0n : null
     for (const item of input.fills) {
       const list = fillsBySession.get(item.sessionDate) ?? []
       list.push(item.fill)
@@ -417,10 +423,15 @@ const evaluateCostedBucket = (input: {
       rawNotionalSum += BigInt(item.fill.priceAtoms) * qty
       totalSharesAtoms += qty
       if (item.fill.side === OrderSide.Sell) sellSharesAtoms += qty
-      if (grossRealized !== null) {
-        grossRealized = item.fill.realizedMicros === null ? null : grossRealized + BigInt(item.fill.realizedMicros)
+      if (item.fill.realizedMicros === null) {
+        hasNullRealizedFill = true
+        grossRealized = null
+      } else if (grossRealized !== null) {
+        grossRealized += BigInt(item.fill.realizedMicros)
       }
     }
+    const incompleteGrossReason: CostedEconomics['incompleteGrossReason'] =
+      input.missingFillEvents > 0 ? 'MISSING_FILL_EVENTS' : hasNullRealizedFill ? 'NULL_REALIZED_MICROS' : null
 
     let commissionMicros = 0n
     let secMicros = 0n
@@ -520,6 +531,8 @@ const evaluateCostedBucket = (input: {
       sellSharesAtoms: sellSharesAtoms.toString(),
       grossRealizedMicros: grossRealized?.toString() ?? null,
       completeGross: grossRealized !== null,
+      missingFillEvents: input.missingFillEvents,
+      incompleteGrossReason,
       fees2027: {
         commissionMicros: commissionMicros.toString(),
         secMicros: secMicros.toString(),
@@ -822,6 +835,7 @@ export const studyInputFromAuditInput = (
         date: session.date,
         ...(session.calendar === null ? {} : { sessionOpenAt: session.calendar.openAt }),
         inferenceCoverage: hasInferenceMap ? ('COMPLETE_EXPORT' as const) : ('UNAVAILABLE' as const),
+        missingFillEvents: session.missingFillEvents,
         entries,
         ...(unattributedFills.length === 0 ? {} : { unattributedFills }),
         inferenceCalls: [...attributedCalls],
@@ -873,6 +887,7 @@ export const buildSleeveAttributionReport = (
     }
 
     const inferenceEvidenceUnavailable = sortedSessions.some((session) => session.inferenceCoverage === 'UNAVAILABLE')
+    const totalMissingFillEvents = sortedSessions.reduce((sum, session) => sum + (session.missingFillEvents ?? 0), 0)
     const allEntries: TaggedEntry[] = []
     const allFills: TaggedFill[] = []
     const allCalls: TaggedInferenceCall[] = []
@@ -914,6 +929,7 @@ export const buildSleeveAttributionReport = (
       entries: allEntries,
       fills: allFills,
       calls: allCalls,
+      missingFillEvents: totalMissingFillEvents,
       inferenceEvidenceUnavailable,
       inferenceAttributionIncomplete: false,
     })
@@ -930,6 +946,7 @@ export const buildSleeveAttributionReport = (
         entries: sEntries,
         fills: sFills,
         calls: sCalls,
+        missingFillEvents: totalMissingFillEvents,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: sleeve !== 'UNATTRIBUTED' && hasUnattributedInference,
       })
@@ -957,6 +974,7 @@ export const buildSleeveAttributionReport = (
         entries: fEntries,
         fills: fFills,
         calls: fCalls,
+        missingFillEvents: totalMissingFillEvents,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: hasUnattributedInference,
       })
@@ -1052,6 +1070,7 @@ export const buildSleeveAttributionReport = (
         entries: keptEntries,
         fills: keptFills,
         calls: keptCalls,
+        missingFillEvents: totalMissingFillEvents,
         inferenceEvidenceUnavailable,
         inferenceAttributionIncomplete: spec.retiresAnySleeve && hasUnattributedInference,
       })
@@ -1108,6 +1127,7 @@ export const buildSleeveAttributionReport = (
       },
       inferenceCoverage: inferenceEvidenceUnavailable ? ('UNAVAILABLE' as const) : ('COMPLETE_EXPORT' as const),
       unattributedInferenceCalls,
+      missingFillEvents: totalMissingFillEvents,
       totals,
       sleeveFeeRoundingDeltaMicros: (sumSleeveTradingFees - BigInt(totals.fees2027.totalTradingFeesMicros)).toString(),
       sleeves,
@@ -1118,6 +1138,7 @@ export const buildSleeveAttributionReport = (
         'Standalone exits (entryId=null, parentId=null) bind to their owning entry via flat-to-flat inventory episodes matching live-profitability-audit-core.ts.',
         'Jev inference costs recomputed deterministically via Bayn priceInferenceUsage using the 2027 TypeSafe jev-1.16.0 tariff ($0.042/M input tokens, $0/M output tokens, ceiling to micro-USD).',
         'When inference evidence is absent (such as bayn.live-profitability-evidence.v3 without supplemental inference quotes) or when any call lacks proven family attribution, affected sleeve/counterfactual inference savings and all-cost nets are withheld (null) rather than fabricated as $0.',
+        'When any session reports missingFillEvents > 0, gross realized P&L and net totals are withheld (completeGross=false, incompleteGrossReason=MISSING_FILL_EVENTS) matching fillEconomics in live-profitability-audit-core.ts.',
         'Counterfactual retirements drop the retired sleeve entries, fills, and attributed inference calls without re-simulating freed buying-power reallocation to surviving sleeves.',
       ],
     } as const
@@ -1138,6 +1159,7 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '# Bayn #17886 2027-Cost Sleeve Attribution Study',
     '',
     `- **Date range**: ${report.dateRange.from ?? 'none'} to ${report.dateRange.to ?? 'none'} (${report.dateRange.sessionCount} sessions)`,
+    `- **Missing fill events**: ${report.missingFillEvents}${report.missingFillEvents > 0 ? ' (gross & net totals withheld fail-closed)' : ''}`,
     `- **Inference coverage**: \`${report.inferenceCoverage}\` (unattributed calls: ${report.unattributedInferenceCalls})`,
     `- **2027 equity fee basis (${report.feeBasis.effectiveDate})**: FINRA TAF \`$${(Number(report.feeBasis.tafSellPerShareMicros) / 1_000_000).toFixed(6)}/sh\` sell (cap \`${dollars(report.feeBasis.tafMaximumPerOrderMicros)}/order\`), SEC \`${report.feeBasis.secSellBps} bps\` sell, CAT \`$${(Number(report.feeBasis.catPerShareMicros) / 1_000_000).toFixed(6)}/sh\``,
     `- **2027 Jev inference basis**: \`${report.feeBasis.jevModel}\` at \`$${(Number(report.feeBasis.jevInputMicrosPerMillionTokens) / 1_000_000).toFixed(3)}/M\` input tokens`,
