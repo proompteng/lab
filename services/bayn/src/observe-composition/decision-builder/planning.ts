@@ -23,7 +23,7 @@ import { MarketKind } from '../../instruments'
 import { jevEntryPriceAllowances } from '../../jev/entry-economics'
 import { isJevProtocolV60OrNewer, isJevProtocolV62OrNewer } from '../../jev/protocol-features'
 import { incumbentLegByTag } from '../../jev/setups/incumbent-metadata'
-import { computeV62AdaptiveEntryCollarBps } from '../../jev/v62-risk-policy'
+import { computeV62AdaptiveEntryCollarBps, displayedSpreadBpsFromQuoteMicros } from '../../jev/v62-risk-policy'
 import { verifiedJevEntryTargetHash } from '../../jev/decision'
 import { quantityScale } from '../../quantity'
 import { internVerifiedFrozenOrders } from '../../reconciliation/broker-model'
@@ -275,17 +275,7 @@ const symbolDisplayedSpreadBps = (
   symbol: string,
   bidPriceMicros: Readonly<Record<string, string>> | undefined,
   askPriceMicros: Readonly<Record<string, string>> | undefined,
-): number | undefined => {
-  if (bidPriceMicros === undefined || askPriceMicros === undefined) return undefined
-  const bidStr = bidPriceMicros[symbol]
-  const askStr = askPriceMicros[symbol]
-  if (bidStr === undefined || askStr === undefined) return undefined
-  const bid = BigInt(bidStr)
-  const ask = BigInt(askStr)
-  if (bid <= 0n || ask < bid) return undefined
-  const twiceMid = bid + ask
-  return Number((2n * (ask - bid) * 10_000n + twiceMid - 1n) / twiceMid)
-}
+): number | undefined => displayedSpreadBpsFromQuoteMicros(bidPriceMicros?.[symbol], askPriceMicros?.[symbol])
 
 /**
  * Resolves per-symbol execution entry limit slippage in basis points.
@@ -819,12 +809,28 @@ export function buildCompiledCycleDecision<R>(
       policy: input.policy,
       riskInputs,
     }
+    const persistedEntryLimitSlippageBpsBySymbol =
+      entryLimitSlippageBpsBySymbol === undefined || targetPlan.intentTargets.length === 0
+        ? undefined
+        : Object.fromEntries(
+            targetPlan.intentTargets.map((target) => [
+              target.symbol,
+              entryLimitSlippageBpsBySymbol[target.symbol] ?? entryLimitSlippageBps,
+            ]),
+          )
+    const persistedEntryLimitSlippageBps =
+      persistedEntryLimitSlippageBpsBySymbol === undefined
+        ? entryLimitSlippageBps
+        : Math.max(0, ...Object.values(persistedEntryLimitSlippageBpsBySymbol))
     return requirements.documentMode === Authority.Observe
       ? yield* buildObserveShadowDecision(decisionInput)
       : yield* buildExecutionDecision({
           ...decisionInput,
           riskContext: executionRiskContext(facts.reconciliation, executionAuthority),
-          entryLimitSlippageBps,
+          entryLimitSlippageBps: persistedEntryLimitSlippageBps,
+          ...(persistedEntryLimitSlippageBpsBySymbol === undefined
+            ? {}
+            : { entryLimitSlippageBpsBySymbol: persistedEntryLimitSlippageBpsBySymbol }),
           authorityGenerationHash: input.authorityGenerationHash,
           executionSession,
         })

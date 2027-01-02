@@ -64,7 +64,7 @@ import { loadIntradaySnapshot } from './intraday-market-data'
 import { canonicalHashV1Result } from '../hash'
 import type { ReconciliationPassResult } from '../reconciler'
 import type { Policy } from '../risk'
-import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { executionDecisionLimitSlippageBpsForSymbol, type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { TargetPlanStatus } from '../target-planner/index'
 import type { CycleExecutionModel } from '../execution-model-contract'
 import {
@@ -1038,7 +1038,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
         if (!requiresFreshSubmission) continue
         yield* Effect.fromResult(
           validateCurrentMutationExecutionTerms(
-            document.entryLimitSlippageBps ?? document.closeLimitSlippageBps ?? 0,
+            executionDecisionLimitSlippageBpsForSymbol(document, prepared.targetIntent.symbol),
             prepared.targetIntent,
             prepared.target,
             prepared.riskBinding,

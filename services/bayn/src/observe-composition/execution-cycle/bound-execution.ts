@@ -28,7 +28,10 @@ import { quantityScale } from '../../quantity'
 import { regularEquitySessionCloseAt } from '../../market-hours'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
-import type { ExecutionDecisionDocument } from '../../shadow-decision-contract'
+import {
+  executionDecisionLimitSlippageBpsForSymbol,
+  type ExecutionDecisionDocument,
+} from '../../shadow-decision-contract'
 import { strategyTradingProtocol } from '../../strategy'
 import { protectedEntryBuyPriceCeilings, protectedEntrySellPriceFloors } from '../../strategy/runtime-decision'
 import { TargetPlanReason, TargetPlanStatus } from '../../target-planner/index'
@@ -370,7 +373,6 @@ const withAtomicCloseIntentCommit = (
           }
           const buyCeilings = { ...protectedEntryBuyPriceCeilings(doc.strategyDecision), ...coverCeilings.success }
           const sellFloors = protectedEntrySellPriceFloors(doc.strategyDecision)
-          const limitSlippageBps = doc.entryLimitSlippageBps ?? doc.closeLimitSlippageBps ?? 0
           for (const prepared of preparedIntents.success) {
             const minimumSellPriceMicros =
               profitFloors.success[prepared.targetIntent.symbol] ?? sellFloors[prepared.targetIntent.symbol]
@@ -382,7 +384,7 @@ const withAtomicCloseIntentCommit = (
               timeInForce: prepared.targetIntent.timeInForce,
               quantityAtoms: BigInt(prepared.targetIntent.quantityAtoms),
               referencePriceMicros: BigInt(prepared.target.referencePriceMicros),
-              limitSlippageBps: BigInt(limitSlippageBps),
+              limitSlippageBps: BigInt(executionDecisionLimitSlippageBpsForSymbol(doc, prepared.targetIntent.symbol)),
               ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
               ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
             })

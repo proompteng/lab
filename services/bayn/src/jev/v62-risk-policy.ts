@@ -400,6 +400,18 @@ export const v62AvailableRiskHeadroomMicros = (input: {
   return grossHeadroom < openHeadroom ? grossHeadroom : openHeadroom
 }
 
+export const displayedSpreadBpsFromQuoteMicros = (
+  bidPriceMicros: string | undefined,
+  askPriceMicros: string | undefined,
+): number | undefined => {
+  if (bidPriceMicros === undefined || askPriceMicros === undefined) return undefined
+  const bid = BigInt(bidPriceMicros)
+  const ask = BigInt(askPriceMicros)
+  if (bid <= 0n || ask < bid) return undefined
+  const twiceMid = bid + ask
+  return Number((2n * (ask - bid) * BPS_SCALE + twiceMid - 1n) / twiceMid)
+}
+
 /**
  * Adaptive entry limit collar (`2–5 bp`) strictly for non-trade-anchored `v62` entries.
  * Trade-anchored entries (`allTradeAnchored === true`) always add `0` extra slippage so they

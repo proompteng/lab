@@ -87,6 +87,9 @@ export const ExecutionDecisionMaterialSchema = Schema.Struct({
   /** Persist the exact risk policy so durable decoding can reproduce every gate and derived metric. */
   riskPolicy: Schema.optionalKey(PolicySchema),
   entryLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
+  entryLimitSlippageBpsBySymbol: Schema.optionalKey(
+    Schema.Record(SymbolSchema, Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
+  ),
   closeLimitSlippageBps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 9_999 }))),
   targetPlan: TargetPlanResultSchema,
   deltaRisk: Schema.Array(RecordedDeltaRisk),
@@ -105,6 +108,18 @@ export type ExecutionDecisionValidationMaterial = Omit<
 > & {
   readonly strategyDecision?: RecordedRuntimeStrategyDecision
 }
+
+export const executionDecisionLimitSlippageBpsForSymbol = (
+  document: Pick<
+    ExecutionDecisionValidationMaterial,
+    'entryLimitSlippageBps' | 'entryLimitSlippageBpsBySymbol' | 'closeLimitSlippageBps'
+  >,
+  symbol: string,
+): number =>
+  document.entryLimitSlippageBpsBySymbol?.[symbol] ??
+  document.entryLimitSlippageBps ??
+  document.closeLimitSlippageBps ??
+  0
 
 export const strategyDecisionBrokerState = (source: RecordedRuntimeStrategyDecision | undefined) => {
   if (isProtectedEntryTarget(source)) return source.evidence.observation.portfolio.brokerState

@@ -21,9 +21,18 @@ import {
   isTradeAnchoredEntryPolicyV2,
   isValidTrailing5sTradeBucketValues,
 } from '../jev/trade-anchored-entry'
+import { jevEntryPriceAllowances } from '../jev/entry-economics'
 import { jevEntryQuoteExclusion, prior1mBarVolumeWholeShares } from '../jev/trading-signals'
-import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from '../jev/v47-equity-policy'
-import { resolveV62ClosingPricingPlan } from '../jev/v62-risk-policy'
+import {
+  shortLiquidityGatePolicyForProtocol,
+  tradeAnchoredEntryPolicyForProtocol,
+  v59XenonTradeAnchoredEntryPolicy,
+} from '../jev/v47-equity-policy'
+import {
+  computeV62AdaptiveEntryCollarBps,
+  displayedSpreadBpsFromQuoteMicros,
+  resolveV62ClosingPricingPlan,
+} from '../jev/v62-risk-policy'
 import { IntradaySnapshotPurpose, sameIntradaySource } from '../market-data/intraday/model'
 import { decodeIntradayBarRows, decodeIntradayTradeRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -421,6 +430,7 @@ export const streamingPricingEvidenceIssues = (
   const rows = document.executionMarketDataRows
   const buckets = rows?.trailing5sTradeBuckets
   let expectedBucketCount = 0
+  const tradeAnchoredSymbols = new Set<string>()
   const snapshot =
     reconstructedSnapshot ?? (rows === undefined ? undefined : reconstructBoundIntradaySnapshot(binding, rows))
   if (snapshot === undefined)
@@ -494,7 +504,8 @@ export const streamingPricingEvidenceIssues = (
       !isIntradayAlpha &&
       isProtectedEntryTarget(target) &&
       (usesTimedAlphaFilter(target.evidence.observation.protocol) ||
-        usesXenonExecutionParityV2(target.evidence.observation.protocol)) &&
+        usesXenonExecutionParityV2(target.evidence.observation.protocol) ||
+        isJevProtocolV62OrNewer(target.evidence.observation.protocol)) &&
       instrumentMarket(symbol) === MarketKind.Equity &&
       target.selectedSymbols.includes(symbol)
         ? target
@@ -543,7 +554,9 @@ export const streamingPricingEvidenceIssues = (
               return yield* Result.fail(new JevContractError({ message: `Missing completed bar close for ${symbol}` }))
             const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
             const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-            const policy = tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol)
+            const policy = isJevProtocolV62OrNewer(anchoredTarget.evidence.observation.protocol)
+              ? v59XenonTradeAnchoredEntryPolicy
+              : tradeAnchoredEntryPolicyForProtocol(anchoredTarget.evidence.observation.protocol)
             const useV2 = isTradeAnchoredEntryPolicyV2(policy)
             const bucket = buckets?.[symbol]
             if (useV2 && buckets !== undefined) {
@@ -671,6 +684,7 @@ export const streamingPricingEvidenceIssues = (
           },
         ]
     } else if (wideSpreadAnchor !== undefined && Result.isSuccess(wideSpreadAnchor)) {
+      tradeAnchoredSymbols.add(symbol)
       const quantizedBid = quantizeInstrumentPriceMicros(symbol, bid, 'DOWN')
       const quantizedAsk = quantizeInstrumentPriceMicros(symbol, ask, 'UP')
       const anchoredLimit = BigInt(wideSpreadAnchor.success.entryLimitPriceMicros)
@@ -725,6 +739,46 @@ export const streamingPricingEvidenceIssues = (
   }
   if (buckets !== undefined && (expectedBucketCount === 0 || Object.keys(buckets).length !== expectedBucketCount))
     return [{ path: ['executionMarketDataRows'], issue: 'trade ranges must cover exactly the wide V2 entries' }]
+  if (
+    !isIntradayAlpha &&
+    isProtectedEntryTarget(target) &&
+    isJevProtocolV62OrNewer(target.evidence.observation.protocol) &&
+    document.targetPlan.intentTargets.length > 0 &&
+    document.riskPolicy !== undefined
+  ) {
+    const collarIssues: Schema.FilterIssue[] = []
+    const expectedCollars: number[] = []
+    for (const intentTarget of document.targetPlan.intentTargets) {
+      const symbol = intentTarget.symbol
+      const displayedSpreadBps = displayedSpreadBpsFromQuoteMicros(
+        prices.bidPriceMicros[symbol],
+        prices.askPriceMicros[symbol],
+      )
+      const expectedCollarBps = tradeAnchoredSymbols.has(symbol)
+        ? 0
+        : computeV62AdaptiveEntryCollarBps({
+            allTradeAnchored: false,
+            maximumEntryLimitSlippageBps: jevEntryPriceAllowances(target.evidence.observation.protocol, symbol)
+              .limitSlippageBps,
+            maxAdverseSlippageBps: document.riskPolicy.maxAdverseSlippageBps,
+            ...(displayedSpreadBps === undefined ? {} : { displayedSpreadBps }),
+          })
+      expectedCollars.push(expectedCollarBps)
+      if (document.entryLimitSlippageBpsBySymbol?.[symbol] !== expectedCollarBps) {
+        collarIssues.push({
+          path: ['entryLimitSlippageBpsBySymbol', symbol],
+          issue: `v62 per-symbol entry collar for ${symbol} must match the verified quote and trade-anchor evidence`,
+        })
+      }
+    }
+    if (document.entryLimitSlippageBps !== Math.max(0, ...expectedCollars)) {
+      collarIssues.push({
+        path: ['entryLimitSlippageBps'],
+        issue: 'v62 scalar entry limit allowance must equal the maximum verified per-symbol entry collar',
+      })
+    }
+    if (collarIssues.length > 0) return collarIssues
+  }
   return []
 }
 
