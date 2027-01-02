@@ -21,9 +21,20 @@ test('the bounded trace relay precedes its clients and holds no broker identity 
   expect(
     pod.containers[0].env.find((entry: { name: string }) => entry.name === 'HOSTNAME').valueFrom.fieldRef.fieldPath,
   ).toBe('metadata.name')
+  expect(pod.containers[0].ports).toContainEqual({ name: 'otlp-grpc-peer', containerPort: 4317 })
+  const headless = objects.find(
+    (object) => object.kind === 'Service' && object.metadata.name === 'bayn-telemetry-headless',
+  )
+  expect(headless).toBeDefined()
+  expect(headless.spec.clusterIP).toBe('None')
+  expect(headless.spec.selector).toEqual({ 'app.kubernetes.io/name': 'bayn-telemetry' })
+  expect(headless.spec.ports).toEqual([{ name: 'otlp-grpc-peer', port: 4317, targetPort: 'otlp-grpc-peer' }])
   const receiver = objects.find(
     (object) => object.kind === 'NetworkPolicy' && object.metadata.name === 'bayn-telemetry',
   )
+  const peerSelector = [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-telemetry' } } }]
+  expect(receiver.spec.ingress).toContainEqual({ from: peerSelector, ports: [{ port: 4317, protocol: 'TCP' }] })
+  expect(receiver.spec.egress).toContainEqual({ to: peerSelector, ports: [{ port: 4317, protocol: 'TCP' }] })
   const clients = objects.find(
     (object) => object.kind === 'NetworkPolicy' && object.metadata.name === 'bayn-telemetry-clients',
   )
@@ -58,5 +69,17 @@ test('the bounded trace relay precedes its clients and holds no broker identity 
   expect(config).toContain('queue_size       = 16777216')
   expect(config).toContain('max_elapsed_time = "120s"')
   expect(config).toContain('otelcol.processor.memory_limiter')
+  expect(config).toContain('otelcol.processor.filter "bayn"')
+  expect(config).toContain('otelcol.processor.transform "bayn"')
+  expect(config).toContain('otelcol.exporter.loadbalancing "servicegraph"')
+  expect(config).toContain('routing_key = "traceID"')
+  expect(config).toContain('otelcol.receiver.otlp "servicegraph_peer"')
+  expect(config).toContain('otelcol.connector.spanmetrics "bayn"')
+  expect(config).toContain('otelcol.connector.servicegraph "bayn"')
+  expect(config).toContain('prometheus.relabel "bayn_derived_metrics"')
+  expect(config).toContain('target_label = "bayn_telemetry_pod"')
+  expect(config).toMatch(/aggregation_temporality\s*=\s*"CUMULATIVE"/)
+  expect(config).toMatch(/aggregation_cardinality_limit\s*=\s*500\b/)
+  expect(config).toContain('replace_pattern(span.attributes["db.query.text"], "(?s)^(.{512}).+", "$1")')
   expect(config).not.toContain('otelcol.exporter.debug')
 })

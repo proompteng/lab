@@ -240,12 +240,41 @@ test('Saigak embedding metrics reach Mimir via the scoped cluster Alloy scrape',
   expect(deployment).toContain(`config-sha256: ${createHash('sha256').update(alloy).digest('hex')}`)
 })
 
+test('Grafana pins Burstable memory headroom and Alloy monitors LGTM, Restate, and Bayn telemetry logs', () => {
+  const grafana = YAML.parse(readFileSync(new URL('grafana-values.yaml', observabilityDirectory), 'utf8')) as {
+    readonly resources?: {
+      readonly requests?: { readonly cpu?: string; readonly memory?: string }
+      readonly limits?: { readonly cpu?: string; readonly memory?: string }
+    }
+  }
+  expect(grafana.resources?.requests?.memory).toBe('768Mi')
+  expect(grafana.resources?.limits?.memory).toBe('2Gi')
+
+  const alloy = readFileSync(new URL('cluster-metrics-alloy-config.river', observabilityDirectory), 'utf8')
+  for (const snippet of [
+    'prometheus.scrape "tempo"',
+    'prometheus.scrape "loki"',
+    'prometheus.scrape "mimir_components"',
+    'prometheus.scrape "grafana"',
+    'prometheus.scrape "cluster_metrics_alloy_self"',
+    'loki.source.kubernetes "restate_pod_logs"',
+    'daily-scorecard|alloy',
+  ]) {
+    expect(alloy).toContain(snippet)
+  }
+
+  const rbac = readFileSync(new URL('cluster-metrics-alloy-rbac.yaml', observabilityDirectory), 'utf8')
+  expect(rbac).toContain('name: observability-restate-log-reader')
+  expect(rbac).toContain('namespace: restate')
+})
+
 test.each([
   ['agents-auto-ontology-alerts.yaml', ['agents-auto-ontology.rules']],
   ['agents-fleet-alerts.yaml', ['agents-fleet.rules']],
   ['agents-trajectories-alerts.yaml', ['agents-trajectories.rules']],
   ['bayn-backup-alerts.yaml', ['bayn-database-backup.rules']],
   ['flannel-cbr0-ipam-alerts.yaml', ['flannel-cbr0-ipam.rules']],
+  ['observability-lgtm-alerts.yaml', ['observability-lgtm.rules']],
   ['platform-alerts.yaml', ['ofz-relay-platform.rules', 'tengri-production.rules']],
   ['restate-alerts.yaml', ['restate-control-plane.rules']],
 ] as const)(

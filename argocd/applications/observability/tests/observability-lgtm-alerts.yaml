@@ -1,0 +1,97 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: healthy LGTM stack and Bayn trace relay stay quiet
+    interval: 1m
+    input_series:
+      - series: tempo_discarded_spans_total{namespace="observability",service="tempo",reason="trace_too_large"}
+        values: 0+0x20
+      - series: tempo_distributor_produce_failures_total{namespace="observability",service="tempo"}
+        values: 0+0x20
+      - series: tempo_distributor_attributes_truncated_total{namespace="observability",service="tempo"}
+        values: 0+0x20
+      - series: loki_discarded_samples_total{namespace="observability",service="loki",reason="rate_limited"}
+        values: 0+0x20
+      - series: loki_request_duration_seconds_count{namespace="observability",service="loki",route="loki_api_v1_push",status_code="500"}
+        values: 0+0x20
+      - series: loki_canary_missing_entries_total{namespace="observability",service="loki"}
+        values: 0+0x20
+      - series: kube_pod_container_status_restarts_total{namespace="observability",container="grafana"}
+        values: 0+0x20
+      - series: up{job="grafana",namespace="observability",service="grafana"}
+        values: 1+0x20
+      - series: otelcol_receiver_refused_spans_total{job="bayn-telemetry",namespace="bayn"}
+        values: 0+0x20
+      - series: otelcol_exporter_send_failed_spans_total{job="bayn-telemetry",namespace="bayn"}
+        values: 0+0x20
+      - series: otelcol_exporter_enqueue_failed_spans_total{job="bayn-telemetry",namespace="bayn"}
+        values: 0+0x20
+      - series: otelcol_exporter_queue_size{job="bayn-telemetry",namespace="bayn"}
+        values: 1000000+0x20
+      - series: otelcol_exporter_queue_capacity{job="bayn-telemetry",namespace="bayn"}
+        values: 16777216+0x20
+    promql_expr_test:
+      - expr: count(ALERTS{alertname=~"Observability.*|BaynTelemetry.*",alertstate="firing"}) or vector(0)
+        eval_time: 20m
+        exp_samples: [{labels: '{}', value: 0}]
+
+  - name: Tempo discarded spans and Loki push 5xx fire and clear on recovery
+    interval: 1m
+    input_series:
+      - series: tempo_discarded_spans_total{namespace="observability",service="tempo",reason="trace_too_large"}
+        values: 0 50+50x6 350+0x15
+      - series: loki_request_duration_seconds_count{namespace="observability",service="loki",route="loki_api_v1_push",status_code="500"}
+        values: 0 10+10x6 70+0x15
+      - series: up{job="grafana",namespace="observability",service="grafana"}
+        values: 1+0x22
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="ObservabilityTempoSpansDiscarded",reason="trace_too_large",alertstate="firing"}) or vector(0)
+        eval_time: 7m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname="ObservabilityLokiPushErrorsHigh",alertstate="firing"}) or vector(0)
+        eval_time: 7m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname=~"ObservabilityTempoSpansDiscarded|ObservabilityLokiPushErrorsHigh",alertstate="firing"}) or vector(0)
+        eval_time: 20m
+        exp_samples: [{labels: '{}', value: 0}]
+
+  - name: Grafana repeated restarts and unavailability alert promptly
+    interval: 1m
+    input_series:
+      - series: kube_pod_container_status_restarts_total{namespace="observability",container="grafana"}
+        values: 0 1 2+0x15
+      - series: up{job="grafana",namespace="observability",service="grafana"}
+        values: 0+0x10 1+0x10
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="ObservabilityGrafanaRestarts",alertstate="firing"}) or vector(0)
+        eval_time: 3m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname="ObservabilityGrafanaUnavailable",alertstate="firing"}) or vector(0)
+        eval_time: 6m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname="ObservabilityGrafanaUnavailable",alertstate="firing"}) or vector(0)
+        eval_time: 15m
+        exp_samples: [{labels: '{}', value: 0}]
+
+  - name: Bayn trace relay span drops and queue saturation fire
+    interval: 1m
+    input_series:
+      - series: up{job="grafana",namespace="observability",service="grafana"}
+        values: 1+0x20
+      - series: otelcol_exporter_send_failed_spans_total{job="bayn-telemetry",namespace="bayn"}
+        values: 0 25+25x6 175+0x15
+      - series: otelcol_exporter_queue_size{job="bayn-telemetry",namespace="bayn"}
+        values: 14000000+0x8 1000000+0x12
+      - series: otelcol_exporter_queue_capacity{job="bayn-telemetry",namespace="bayn"}
+        values: 16777216+0x20
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="BaynTelemetrySpansDropped",alertstate="firing"}) or vector(0)
+        eval_time: 7m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname="BaynTelemetryQueueHigh",alertstate="firing"}) or vector(0)
+        eval_time: 6m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertname="BaynTelemetryQueueHigh",alertstate="firing"}) or vector(0)
+        eval_time: 15m
+        exp_samples: [{labels: '{}', value: 0}]

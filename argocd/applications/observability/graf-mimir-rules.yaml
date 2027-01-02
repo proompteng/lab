@@ -4877,3 +4877,125 @@ data:
             description: The named statement p95 exceeds 500ms with at least twenty samples. Inspect its trace, PostgreSQL
               waits and generation-index scan history; catalog counters alone do not prove query plan choice.
             runbook_url: docs/runbooks/bayn-cache-observability.md
+      - name: observability-lgtm.rules
+        rules:
+        - alert: ObservabilityTempoSpansDiscarded
+          expr: sum by (reason) (increase(tempo_discarded_spans_total{namespace="observability",service="tempo"}[5m])) > 0
+          for: 5m
+          labels:
+            team: platform
+            namespace: observability
+            service: tempo
+            notify: email
+            severity: warning
+          annotations:
+            summary: Tempo v3 is discarding spans ({{ $labels.reason }})
+            description: Tempo live-store or block-builder discarded spans in the last 5 minutes for reason {{ $labels.reason }}. Inspect runaway trace producers or ingestion limits.
+        - alert: ObservabilityTempoDistributorProduceFailures
+          expr: sum(increase(tempo_distributor_produce_failures_total{namespace="observability",service="tempo"}[5m])) > 0
+          for: 5m
+          labels:
+            team: platform
+            namespace: observability
+            service: tempo
+            notify: email
+            severity: critical
+          annotations:
+            summary: Tempo v3 distributor failed to produce spans to Kafka
+            description: Tempo distributor recorded Kafka produce failures in the last 5 minutes. Check Kafka connectivity, broker health, and distributor logs.
+        - alert: ObservabilityTempoAttributesTruncatedHigh
+          expr: sum(rate(tempo_distributor_attributes_truncated_total{namespace="observability",service="tempo"}[5m])) > 1
+          for: 10m
+          labels:
+            team: platform
+            namespace: observability
+            service: tempo
+            notify: email
+            severity: warning
+          annotations:
+            summary: Tempo v3 distributor is continuously truncating oversized span attributes
+            description: Tempo distributor truncated more than 1 span attribute per second over 10 minutes. Inspect upstream OTLP relays and oversized SQL or payload attributes.
+        - alert: ObservabilityLokiSamplesDiscarded
+          expr: sum by (reason) (increase(loki_discarded_samples_total{namespace="observability",service="loki"}[5m])) > 0
+          for: 5m
+          labels:
+            team: platform
+            namespace: observability
+            service: loki
+            notify: email
+            severity: warning
+          annotations:
+            summary: Loki v3 is discarding log samples ({{ $labels.reason }})
+            description: Loki distributor or ingester discarded log samples in the last 5 minutes for reason {{ $labels.reason }}.
+        - alert: ObservabilityLokiPushErrorsHigh
+          expr: sum(increase(loki_request_duration_seconds_count{namespace="observability",service="loki",route="loki_api_v1_push",status_code=~"5.."}[5m])) > 0
+          for: 5m
+          labels:
+            team: platform
+            namespace: observability
+            service: loki
+            notify: email
+            severity: warning
+          annotations:
+            summary: Loki v3 push API is returning 5xx responses
+            description: Loki distributor returned 5xx responses on /loki/api/v1/push for 5 consecutive minutes. Check ingester health, CoreDNS, and Ceph RGW storage.
+        - alert: ObservabilityLokiCanaryMissingEntries
+          expr: sum(increase(loki_canary_missing_entries_total{namespace="observability",service="loki"}[10m])) > 0
+          for: 10m
+          labels:
+            team: platform
+            namespace: observability
+            service: loki
+            notify: email
+            severity: critical
+          annotations:
+            summary: Loki v3 canary detected missing log entries
+            description: Loki canary reported missing entries over 10 minutes, indicating end-to-end log write or read loss.
+        - alert: ObservabilityGrafanaRestarts
+          expr: sum(increase(kube_pod_container_status_restarts_total{namespace="observability",container="grafana"}[30m])) >= 2
+          for: 0m
+          labels:
+            team: platform
+            namespace: observability
+            service: grafana
+            notify: email
+            severity: warning
+          annotations:
+            summary: Grafana restarted repeatedly in the last 30 minutes
+            description: Grafana container restarted at least twice in 30 minutes. Check pod termination reason (e.g. OOMKilled) and memory working set.
+        - alert: ObservabilityGrafanaUnavailable
+          expr: max(up{job="grafana",namespace="observability",service="grafana"}) != 1 or absent(up{job="grafana",namespace="observability",service="grafana"})
+          for: 5m
+          labels:
+            team: platform
+            namespace: observability
+            service: grafana
+            notify: email
+            severity: critical
+          annotations:
+            summary: Grafana metrics endpoint is unavailable
+            description: Cluster Alloy could not scrape Grafana for 5 minutes. Check Grafana pod readiness, SQLite PVC locks, and memory pressure.
+        - alert: BaynTelemetrySpansDropped
+          expr: (sum(increase(otelcol_receiver_refused_spans_total{job="bayn-telemetry",namespace="bayn"}[5m])) > 0) or (sum(increase(otelcol_exporter_send_failed_spans_total{job="bayn-telemetry",namespace="bayn"}[5m])) > 0) or (sum(increase(otelcol_exporter_enqueue_failed_spans_total{job="bayn-telemetry",namespace="bayn"}[5m])) > 0)
+          for: 5m
+          labels:
+            team: trading
+            namespace: bayn
+            service: bayn-telemetry
+            notify: email
+            severity: warning
+          annotations:
+            summary: Bayn trace relay is dropping spans
+            description: bayn-telemetry Alloy refused, failed to enqueue, or failed to export spans to Tempo over 5 minutes.
+        - alert: BaynTelemetryQueueHigh
+          expr: max(otelcol_exporter_queue_size{job="bayn-telemetry",namespace="bayn"} / clamp_min(otelcol_exporter_queue_capacity{job="bayn-telemetry",namespace="bayn"}, 1)) > 0.75
+          for: 5m
+          labels:
+            team: trading
+            namespace: bayn
+            service: bayn-telemetry
+            notify: email
+            severity: warning
+          annotations:
+            summary: Bayn trace relay export queue exceeds 75% capacity
+            description: bayn-telemetry Alloy sending queue remained above 75% byte capacity for 5 minutes. Check Tempo distributor latency and downstream backpressure.
