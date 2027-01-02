@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { zstdDecompressSync } from 'node:zlib'
 import * as Undici from '@effect/platform-node/Undici'
 import { Cause, Effect, Exit, Redacted, Result } from 'effect'
@@ -178,6 +179,9 @@ await test('configures warm keep-alive timeouts and caps simultaneous HTTP/1.1 C
   assert.equal(options.keepAliveTimeout, 65_000)
   assert.equal(options.keepAliveMaxTimeout, 120_000)
   assert.equal(options.connections, 8)
+  assert.equal(options.allowH2, false)
+  assert.equal(options.connectTimeout, 4_500)
+  assert.equal(typeof options.clientFactory, 'function')
 
   let activeConnects = 0
   let maxActiveConnects = 0
@@ -208,18 +212,49 @@ await test('configures warm keep-alive timeouts and caps simultaneous HTTP/1.1 C
         )
       }).pipe(
         Effect.provide(JevClientLive(Redacted.make('local-test-key'), 1000)),
-        Effect.provide(
-          JevHttpClientLive(`http://127.0.0.1:${address.port}`, {
-            create: (uri) => new Undici.ProxyAgent({ ...proxyAgentOptions(uri), allowH2: false }),
-            destroy: (dispatcher) => dispatcher.destroy(),
-          }),
-        ),
+        Effect.provide(JevHttpClientLive(`http://127.0.0.1:${address.port}`)),
       ),
     )
     assert.equal(results.length, 12)
     assert.equal(totalConnects, 12)
     assert.equal(maxActiveConnects, 8)
   } finally {
+    await new Promise<void>((resolve, reject) => proxy.close((error) => (error ? reject(error) : resolve())))
+  }
+})
+
+await test('bounds stalled HTTP CONNECT responses through clientFactory instead of waiting for Undici defaults', async () => {
+  const stalledSockets = new Set<Duplex>()
+  let connectCount = 0
+  const proxy = createServer()
+  proxy.on('connect', (_request, socket) => {
+    connectCount += 1
+    stalledSockets.add(socket)
+    socket.on('close', () => stalledSockets.delete(socket))
+  })
+  await new Promise<void>((resolve, reject) => {
+    proxy.once('error', reject)
+    proxy.listen(0, '127.0.0.1', resolve)
+  })
+  try {
+    const address = proxy.address()
+    if (address === null || typeof address === 'string') throw new Error('Proxy did not bind a TCP port')
+    const startedAt = Date.now()
+    const result = await Effect.runPromise(
+      JevClient.pipe(
+        Effect.flatMap((client) => client.evaluate(requestFixture, 10_000)),
+        Effect.provide(JevClientLive(Redacted.make('local-test-key'), 10_000)),
+        Effect.provide(JevHttpClientLive(`http://127.0.0.1:${address.port}`)),
+        Effect.result,
+      ),
+    )
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(connectCount, 1)
+    assert.equal(result._tag, 'Failure')
+    if (result._tag === 'Failure') assert.equal(result.failure.failure, JevFailure.Transport)
+    assert(elapsedMs >= 4_000 && elapsedMs < 7_500, `expected CONNECT headersTimeout near 4500ms, got ${elapsedMs}ms`)
+  } finally {
+    for (const socket of stalledSockets) socket.destroy()
     await new Promise<void>((resolve, reject) => proxy.close((error) => (error ? reject(error) : resolve())))
   }
 })

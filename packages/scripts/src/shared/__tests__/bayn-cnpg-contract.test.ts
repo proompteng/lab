@@ -9,6 +9,44 @@ const repoRoot = new URL('../../../../../', import.meta.url)
 const readRepoFile = (path: string): string => readFileSync(new URL(path, repoRoot), 'utf8')
 const readManifest = (path: string): Record<string, any> => YAML.parse(readRepoFile(path))
 
+test('Bayn workloads retain two revisions and use bounded memory scratch on read-only roots', () => {
+  const valkey = readManifest('argocd/applications/bayn-valkey/valkey.yaml')
+  expect(valkey.spec.storage).toMatchObject({ storageClassName: 'ssd', capacity: '10Gi', retainAfterDeleted: false })
+  for (const name of [
+    'deployment',
+    'execution-controller',
+    'broker-feed',
+    'daily-scorecard-worker',
+    'research-worker',
+    'telemetry',
+    'egress-proxy',
+  ]) {
+    const resources = YAML.parseAllDocuments(readRepoFile(`argocd/applications/bayn/${name}.yaml`)).map((doc) =>
+      doc.toJS(),
+    )
+    const workload = resources.find((resource) => ['Deployment', 'RestateDeployment'].includes(resource.kind))
+    expect(workload.spec.revisionHistoryLimit).toBe(2)
+    const { containers, volumes } = workload.spec.template.spec
+    for (const container of containers) {
+      expect(container.securityContext.readOnlyRootFilesystem).toBe(true)
+      expect(container.volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' })
+    }
+    expect(volumes).toContainEqual({
+      name: 'tmp',
+      emptyDir: { medium: 'Memory', sizeLimit: expect.stringMatching(/^[1-9]\d*(Mi|Gi)$/) },
+    })
+    for (const volume of volumes) {
+      expect(volume.hostPath).toBeUndefined()
+      expect(volume.ephemeral).toBeUndefined()
+      expect(volume.persistentVolumeClaim).toBeUndefined()
+      if (volume.emptyDir) {
+        expect(volume.emptyDir.medium).toBe('Memory')
+        expect(volume.emptyDir.sizeLimit).toMatch(/^[1-9]\d*(Mi|Gi)$/)
+      }
+    }
+  }
+})
+
 test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
 
@@ -75,7 +113,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
       ],
     },
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
-    walStorage: { storageClass: 'local-path', size: '32Gi', resizeInUseVolumes: false },
+    walStorage: { storageClass: 'ssd', size: '32Gi', resizeInUseVolumes: false },
     primaryUpdateMethod: 'switchover',
     primaryUpdateStrategy: 'unsupervised',
     affinity: {
@@ -92,7 +130,7 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
       topologyKey: 'kubernetes.io/hostname',
     },
     storage: {
-      storageClass: 'local-path',
+      storageClass: 'ssd',
       size: '500Gi',
       resizeInUseVolumes: false,
     },
@@ -158,14 +196,22 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   ]) {
     expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
   }
-  const localPath = readManifest('argocd/applications/local-path/patches/local-path-config.patch.yaml')
-  const paths = JSON.parse(localPath.data['config.json']).storageClassConfigs[cluster.spec.storage.storageClass]
-    .nodePathMap
-  expect(paths).toEqual(
-    expect.arrayContaining([
-      { node: 'talos-192-168-1-85', paths: ['/var/mnt/local-path-provisioner'] },
-      { node: 'turin', paths: ['/var/local-path-provisioner'] },
-    ]),
+  const resources = YAML.parseAllDocuments(readRepoFile('argocd/applications/rook-ceph/storageclasses.yaml')).map(
+    (document) => document.toJS(),
+  )
+  const storage = resources.find(
+    (resource) => resource.kind === 'StorageClass' && resource.metadata.name === cluster.spec.storage.storageClass,
+  )
+  expect(storage).toMatchObject({
+    provisioner: 'rook-ceph.rbd.csi.ceph.com',
+    parameters: { clusterID: 'rook-ceph', pool: 'ssd' },
+  })
+  expect(resources).toContainEqual(
+    expect.objectContaining({
+      kind: 'CephBlockPool',
+      metadata: expect.objectContaining({ name: storage.parameters.pool }),
+      spec: expect.objectContaining({ deviceClass: 'ssd', failureDomain: 'host' }),
+    }),
   )
   expect(cluster.spec.imageName).toBe(
     'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453',
@@ -246,7 +292,7 @@ test('Bayn preserves three ledger identities across the two 100G hosts', () => {
   expect(ledger.spec).toMatchObject({
     clusterID: '122731676035874920802382025803517750735',
     replicas: 3,
-    storage: { className: 'local-path', size: '100Gi' },
+    storage: { className: 'ssd', size: '100Gi' },
     nodeSelector: { 'network.proompteng.ai/100g': 'true' },
     pdb: { enabled: true, minAvailable: 2 },
     deletionPolicy: 'Retain',

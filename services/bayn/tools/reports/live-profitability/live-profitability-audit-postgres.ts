@@ -71,6 +71,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import {
   StrictNonEmptyStringSchema,
+  UtcDatabaseInstantSchema,
   UtcInstantSchema,
   UtcSourceTimestampSchema,
   strictParseOptions,
@@ -164,7 +165,7 @@ const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_jso
   return verified === undefined ? undefined : { document: verified, verifiedJevEvidence: undefined }
 }
 
-const ControllerRef = Schema.Struct({ id: Id, version: Id })
+const ControllerRef = Schema.Struct({ id: Id, recordedAt: UtcDatabaseInstantSchema, version: Id })
 const ControllerPass = Session.fields.controller.value
 const ControllerRow = Schema.Struct({
   ...ControllerPass.fields,
@@ -276,7 +277,7 @@ const decisionIdentity = ({ source, key, cycle_id, decision_hash, created_at }: 
 
 const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof DecisionRef.Type)[]) =>
   sql`
-    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,document::text AS document_json
+    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,public.audit_cycle_decision_document(cycle_id,decision_hash)::text AS document_json
     FROM autonomous_cycle_shadow_decisions
     WHERE cycle_id=ANY(${refs.filter(({ source }) => source === 'entry').map(({ key }) => key)}::text[])
     UNION ALL
@@ -1586,20 +1587,34 @@ const readController = (
     let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
-      const expected = new Map(batch.map(({ id, version }) => [id, version]))
+      const expected = new Map(batch.map(({ id, recordedAt, version }) => [id, { recordedAt, version }]))
+      let minBatchRecordedAt = batch[0]!.recordedAt
+      let maxBatchRecordedAt = batch[0]!.recordedAt
+      for (const ref of batch) {
+        if (ref.recordedAt < minBatchRecordedAt) minBatchRecordedAt = ref.recordedAt
+        if (ref.recordedAt > maxBatchRecordedAt) maxBatchRecordedAt = ref.recordedAt
+      }
       const rows = yield* auditSnapshot(sql)(
         sql`
           WITH projected AS (
-            SELECT e.observation_id,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
+            SELECT e.observation_id,e.recorded_at,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
               CASE WHEN r.active AND r.expected_session->>'date'=${calendar === null ? date : null}
                 THEN r.expected_session END AS "expectedSession",
               CASE WHEN e.recorded_at>=${startAt} AND r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
                 THEN r.completed_at::timestamptz END AS completed
-            FROM execution_controller_observations e
+            FROM unnest(${batch.map(({ id }) => id)}::bigint[], ${batch.map(({ recordedAt }) => recordedAt)}::timestamptz[]) AS batch_ref(observation_id, recorded_at)
+            JOIN execution_controller_observations e
+              ON e.observation_id = batch_ref.observation_id
+             AND e.recorded_at = batch_ref.recorded_at
+             AND e.recorded_at >= ${minBatchRecordedAt}::timestamptz
+             AND e.recorded_at <= ${maxBatchRecordedAt}::timestamptz
             CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb,active boolean,expected_session jsonb)
-            WHERE e.observation_id=ANY(${batch.map(({ id }) => id)}::bigint[])
           )
-          SELECT jsonb_build_object('id',observation_id::text,'version',version) AS observation,
+          SELECT jsonb_build_object(
+              'id',observation_id::text,
+              'recordedAt',to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+              'version',version
+            ) AS observation,
             controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
@@ -1627,7 +1642,12 @@ const readController = (
         expectedSession: schedule,
         ...pass
       } of rows) {
-        if (expected.get(observation.id) !== observation.version)
+        const expectedRef = expected.get(observation.id)
+        if (
+          expectedRef === undefined ||
+          expectedRef.version !== observation.version ||
+          expectedRef.recordedAt !== observation.recordedAt
+        )
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
         if (schedule !== null) {
@@ -1962,18 +1982,21 @@ const readSession = (
     // Controller payloads are large. Capture their row identities with the ledger before reading the payloads in batches.
     const controllerRefs = yield* sql`
       WITH retained AS (
-        SELECT observation_id,xmin FROM execution_controller_observations
+        SELECT observation_id,recorded_at,xmin FROM execution_controller_observations
         WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
         UNION ALL
         -- A complete outage can leave the final prediction from the preceding day as the sole schedule.
         SELECT prior.* FROM unnest(${calendar === undefined ? controllerKeys : []}::text[]) AS owner(key)
         CROSS JOIN LATERAL (
-          SELECT observation_id,xmin FROM execution_controller_observations
+          SELECT observation_id,recorded_at,xmin FROM execution_controller_observations
           WHERE controller_key=owner.key AND recorded_at<${startAt}
           ORDER BY recorded_at DESC, observation_id DESC LIMIT 1
         ) AS prior
       )
-      SELECT observation_id::text AS id,xmin::text AS version FROM retained ORDER BY observation_id
+      SELECT observation_id::text AS id,
+        to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "recordedAt",
+        xmin::text AS version
+      FROM retained ORDER BY observation_id
     `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`

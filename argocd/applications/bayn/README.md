@@ -359,11 +359,12 @@ prior resource values through a reviewed commit and the same Kargo path. Infrast
 ## Unified PostgreSQL storage
 
 `postgres-cluster.yaml` owns the two-instance `bayn-db` cluster and the `bayn` application database. Both PGDATA
-claims use the existing `local-path` NVMe filesystems on Turin and Altra with a 500Gi working allowance. WAL uses
-separate 32Gi NVMe claims. Required host anti-affinity, synchronous `ANY 1`, TLS, checksums and backups remain enabled.
+claims use 500Gi Ceph RBD volumes in the `ssd` pool. Each instance has a separate 32Gi WAL volume in
+the same pool. Required host anti-affinity, synchronous `ANY 1`, TLS, checksums and backups remain enabled.
 
-The [November 9 migration record](../../../docs/bayn/unified-nvme-migration.md) documents the bulk archive copy
-into this database. Live Kafka projection now runs in memory and application startup owns financial schema migrations.
+Live Kafka projection runs in memory. Application startup owns financial schema migrations.
+Use the [CNPG restore drill](../../../docs/bayn/cnpg-backup-restore.md#isolated-restore-drill) to check recovery.
+For planned cache maintenance, follow the [Valkey role transfer procedure](../bayn-valkey/README.md#transfer-the-primary-role).
 
 ### Dedicated experiment ledger writer
 
@@ -519,25 +520,17 @@ that belongs to another owner. Cleanup or ownership transfer needs a separately 
 [Rook's account documentation](https://rook.io/docs/rook/v1.20/Storage-Configuration/Object-Storage-RGW/ceph-object-accounts/)
 marks the account CRD experimental and supported only with the Ceph main-branch image; the new native OBC path avoids it.
 
-The existing two-instance `bayn-db` cluster retains 100Gi per replica through `rook-ceph-block` online expansion.
-**The volumes cannot shrink back to 10Gi in place.** Verify both existing PVCs, their mounted filesystems, and the
-primary's `pg_stat_replication`. The standby must be `streaming`, with `sync_state` of `sync` or `quorum`, and included
-in `synchronous_standby_names`. CNPG's `ANY 1` configuration uses `quorum`. Keep `synchronous_commit=on`.
+### Verify SSD placement
 
-### NVMe data and WAL
+Check the pool on each bound PV and the mounted RBD devices inside both PostgreSQL pods.
+Changing the storage class on a cluster does not move existing claims. Each instance needs distinct
+data and WAL devices. Monitor free space on both, including the WAL volume during archive outages.
+Keep `synchronous_commit=on` and verify a streaming quorum standby has replayed a captured primary LSN.
 
-Both instances use the existing `local-path` NVMe paths, with 500Gi data and separate 32Gi WAL claims. Local-path
-sizes are working allowances, not filesystem quotas. Monitor actual free space and archived WAL; an archive outage
-can retain more WAL than the configured 4GB checkpoint target. Preserve required synchronous `ANY 1`, host
-anti-affinity, fsync, full-page writes, checksums and the existing Barman object store and backup retention.
-
-Before reconstructing an instance, verify two healthy off-host durable copies and no active backup on the instance
-being retired. Keep the original backing volumes until the replacement, financial records and arrival prefixes
-have passed verification. Follow the [unification procedure](../../../docs/bayn/unified-nvme-migration.md), including
-the temporary third failure domain, exact data merge, native activation and verified source retirement.
-
-The earlier Ceph comparison and November 3 COMMIT stalls explain the investigation; they do not establish a speedup
-for this layout. Compare actual requests and PostgreSQL I/O after cutover without changing application deadlines.
+Bayn uses size-limited memory for scratch space. Application pods create no temporary PVCs.
+Alloy writes its queue files under `/tmp/alloy`. Squid sends logs to stdout and stderr with disk caching disabled.
+The Bayn operator scratch policy handles the CNPG runtime and plugin directories and Valkey's helper files.
+The Barman and research buckets have separate RGW placement. Changing an RBD class leaves those buckets unchanged.
 
 Bayn overrides CNPG's five-second WAL sender and receiver inactivity deadlines with PostgreSQL's sixty-second
 defaults. At 2026-10-06 23:11 UTC, storage stalls exceeded five seconds and caused repeated replication disconnects,
@@ -660,20 +653,10 @@ for compute and local CI scratch. Status, the current execution revision, and eg
 `minDomains: 2` and strict hostname spreading, so each pair uses both eligible hosts. Retained execution revisions
 must finish draining through Restate; their replicas cannot satisfy the current revision's spread constraint.
 
-The two PostgreSQL instances require separate hostnames and use the pinned PostgreSQL 18.6 multi-architecture image.
-The architecture restriction is removed. Before migration, the existing Buzz cluster demonstrated streaming/quorum
-replication across Altra ARM64 and Turin/Ryzen AMD64 with the exact same image, control-file layout, glibc and ICU
-versions. Verify Bayn's actual synchronous replication and data/index behavior after its move. Preserve the existing
-PVCs, synchronous replica count and writer fences. Switch over to the healthy Turin instance before moving Ryzen's
-former primary to Altra through CNPG maintenance.
-
-TigerBeetle retains its cluster ID, three replica identities, three local PVCs and a minimum-two disruption budget.
-Its placement is two-plus-one across the 100G hosts. The target is replicas 0 and 1 on Turin and replica 2 on Altra.
-Losing the host with two replicas loses quorum. Moving replica 1 requires an offline, checksum-verified handoff of its
-existing ledger file before rebinding local storage; never let a replacement format an empty ledger. A reviewed
-placement commit alone does not complete that data handoff. Keep the two healthy peers available throughout it.
-Follow the [replica 1 local-volume handoff](../../../devices/galactic/scheduling/tigerbeetle-ledger1-handoff.md)
-for the offline copy, retained PV metadata replacement, and unchanged-PVC acceptance.
+The two PostgreSQL instances require separate hostnames and use a pinned multi-architecture image.
+TigerBeetle keeps three 100Gi SSD claims, its existing cluster ID and replica ordinals, and a minimum-two
+disruption budget. Before startup verify the exact ledger file for each ordinal. An absent file can
+trigger formatting. The three members share two hosts, so losing the host with two members loses quorum.
 
 The execution controller runs two ready replicas spread across Kubernetes hostnames. The topology constraint matches the
 operator-added `pod-template-hash`, so retained draining ReplicaSets cannot satisfy spreading for the current revision and

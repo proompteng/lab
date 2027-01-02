@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 
 import {
   ConfigProvider,
@@ -621,6 +622,82 @@ describe('Bayn telemetry', () => {
       await new Promise<void>((resolve, reject) =>
         server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
       )
+    }
+  })
+
+  test('reuses keep-alive TCP connections and gzip-compresses multi-span OTLP trace batches above 1KB', async () => {
+    let connections = 0
+    const requests: Array<{ readonly contentEncoding: string | undefined; readonly body: Buffer }> = []
+    const server = createServer((request, response) => {
+      const chunks: Uint8Array[] = []
+      request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
+      request.on('end', () => {
+        requests.push({
+          contentEncoding: request.headers['content-encoding'],
+          body: Buffer.concat(chunks),
+        })
+        response.writeHead(200).end()
+      })
+    })
+    server.on('connection', () => {
+      connections += 1
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('telemetry test server did not bind TCP')
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const exporter = yield* OtlpExporter.Flusher
+          for (let index = 0; index < 12; index += 1) {
+            yield* Effect.void.pipe(
+              withObservedSpan(`bayn.test.gzip.batch-one.${index}`, {
+                detail: 'x'.repeat(160),
+              }),
+            )
+          }
+          yield* exporter.flush
+          for (let index = 0; index < 12; index += 1) {
+            yield* Effect.void.pipe(
+              withObservedSpan(`bayn.test.gzip.batch-two.${index}`, {
+                detail: 'y'.repeat(160),
+              }),
+            )
+          }
+          yield* exporter.flush
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              makeTelemetryRuntimeLayer({
+                endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
+                serviceName: 'bayn-telemetry-gzip-test',
+              }),
+              OtlpExporter.layerFlusher,
+            ),
+          ),
+        ),
+      )
+
+      expect(connections).toBe(1)
+      expect(requests).toHaveLength(2)
+      for (const [index, marker] of [
+        [0, 'bayn.test.gzip.batch-one.11'],
+        [1, 'bayn.test.gzip.batch-two.11'],
+      ] as const) {
+        const entry = requests[index]
+        expect(entry?.contentEncoding).toBe('gzip')
+        const decoded = gunzipSync(entry!.body)
+        expect(decoded.byteLength).toBeGreaterThan(entry!.body.byteLength)
+        expect(decoded.includes(Buffer.from('bayn-telemetry-gzip-test'))).toBe(true)
+        expect(decoded.includes(Buffer.from(marker))).toBe(true)
+      }
+    } finally {
+      server.closeAllConnections()
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
+        )
     }
   })
 

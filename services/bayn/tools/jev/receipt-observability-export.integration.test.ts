@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
@@ -246,6 +247,7 @@ postgresTest(
           yield* sql.unsafe(`CREATE SCHEMA ${schema}`)
           yield* Effect.addFinalizer(() => sql.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
 
+          yield* cycleEvidenceReaders
           yield* sql`CREATE TABLE autonomous_cycles (
             cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
             strategy_protocol_hash text, state text, terminal_reason text, decision_hash text,
@@ -1230,6 +1232,7 @@ postgresTest(
           yield* sql.unsafe(`CREATE SCHEMA ${schema}`)
           yield* Effect.addFinalizer(() => sql.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
 
+          yield* cycleEvidenceReaders
           yield* sql`CREATE TABLE autonomous_cycles (
             cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
             strategy_protocol_hash text, state text, terminal_reason text, decision_hash text,

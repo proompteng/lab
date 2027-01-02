@@ -11,7 +11,7 @@ docker info >/dev/null
 scratch="$(mktemp -d)"
 container="bayn-proxy-restart-$$"
 cleanup() {
-  docker rm --force "$container" >/dev/null 2>&1 || true
+  docker rm --force --volumes "$container" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -24,8 +24,8 @@ docker run --detach --name "$container" --network none --read-only \
   --user 13:13 --cap-drop ALL --security-opt no-new-privileges \
   --mount "type=bind,source=$config,target=/etc/squid/squid.conf,readonly" \
   --mount "type=bind,source=$scratch/run,target=/run/squid" \
-  --tmpfs /var/log/squid:uid=13,gid=13,mode=0700 \
-  --tmpfs /var/spool/squid:uid=13,gid=13,mode=0700 \
+  --tmpfs /var/log/squid:ro,uid=13,gid=13,mode=0700 \
+  --tmpfs /var/spool/squid:ro,uid=13,gid=13,mode=0700 \
   --tmpfs /tmp:uid=13,gid=13,mode=0700 \
   --entrypoint /usr/sbin/squid "$image" -f /etc/squid/squid.conf -NYC >/dev/null
 

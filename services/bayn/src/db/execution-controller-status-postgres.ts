@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, Result, Schema } from 'effect'
+import { Clock, Effect, Layer, Result, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { makeExecutionCalendarObservation, makeIntradayCycleWindow } from '../cycle/construction'
@@ -39,21 +39,69 @@ const StatusRow = Schema.Struct({
 })
 const StatusRows = Schema.Array(StatusRow).check(Schema.isMaxLength(1))
 
-const OrdersRefRow = Schema.Struct({
-  ordersSourceId: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
-  ordersSha256Hex: Sha256Schema,
+const CommittedStatusRow = Schema.Struct({
+  expected_session: Schema.NullOr(ExpectedExecutionSessionSchema),
+  orders_blob_sha256: Schema.NullOr(Sha256Schema),
+  has_active_registration: Schema.Boolean,
 })
-const OrdersRefRows = Schema.Array(OrdersRefRow).check(Schema.isMaxLength(1))
 
 interface RetainedControllerOrders {
   readonly ordersRef: readonly unknown[]
   readonly ordersJsHash: string
   readonly ordersLength: number
-  readonly ordersSourceId: string
-  readonly ordersSha256Hex: string
+  readonly ordersBlobSha256Hex: string
 }
 
 const maximumRetainedOrdersEntries = 16
+const observationPartitionEnsureIntervalMs = 12 * 60 * 60 * 1_000
+const observationPartitionHorizonWeeks = 12
+
+interface ObservationPartitionMaintainerState {
+  lastEnsuredAtMs: number
+  inFlight: boolean
+}
+
+const ensureObservationPartitionsAfterCommit = (
+  sql: PgClient.PgClient,
+  state: ObservationPartitionMaintainerState,
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis
+    if (state.inFlight || now - state.lastEnsuredAtMs < observationPartitionEnsureIntervalMs) {
+      return
+    }
+    state.inFlight = true
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`SET LOCAL lock_timeout = '500ms'`
+          yield* sql`
+            SELECT public.ensure_execution_controller_observation_partition(
+              (date_trunc('week', clock_timestamp() AT TIME ZONE 'UTC') + (w * interval '7 days')) AT TIME ZONE 'UTC'
+            )
+            FROM generate_series(0, ${observationPartitionHorizonWeeks}) AS w
+            WHERE to_regprocedure('public.ensure_execution_controller_observation_partition(timestamptz)') IS NOT NULL
+          `
+        }),
+      )
+      .pipe(
+        Effect.tap(() =>
+          Clock.currentTimeMillis.pipe(
+            Effect.tap((completedAtMs) =>
+              Effect.sync(() => {
+                state.lastEnsuredAtMs = completedAtMs
+              }),
+            ),
+          ),
+        ),
+        Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            state.inFlight = false
+          }),
+        ),
+      )
+  })
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -182,18 +230,18 @@ const statusFromRow = (
 
 const reconstructedLastPass = (sql: PgClient.PgClient) => sql`
   CASE
-    WHEN s.last_pass_orders_source_id IS NULL THEN s.last_pass
+    WHEN s.last_pass_orders_blob_sha256 IS NULL THEN s.last_pass
     ELSE jsonb_set(
       s.last_pass,
       '{positionHold,evidence,portfolio,brokerState,orders}',
       (
-        SELECT o.status #> '{last_pass,positionHold,evidence,portfolio,brokerState,orders}'
-        FROM execution_controller_observations AS o
-        WHERE o.controller_key = s.controller_key
-          AND o.observation_id = s.last_pass_orders_source_id
-          AND o.orders_sha256 = s.last_pass_orders_sha256
-          AND o.orders_source_id IS NULL
-      )
+        SELECT b.payload
+        FROM public.execution_controller_blob_sources AS b
+        WHERE b.blob_sha256 = s.last_pass_orders_blob_sha256
+          AND b.kind = 'ORDERS'
+          AND pg_catalog.sha256(pg_catalog.convert_to(b.payload::text, 'UTF8')) = s.last_pass_orders_blob_sha256
+      ),
+      true
     )
   END
 `
@@ -218,7 +266,7 @@ const selectStatus = (sql: PgClient.PgClient, controllerKey: string) =>
         ELSE to_char(s.next_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
       END AS next_due_at,
       ${reconstructedLastPass(sql)} AS last_pass,
-      s.last_pass_orders_source_id IS NOT NULL AS has_orders_ref,
+      s.last_pass_orders_blob_sha256 IS NOT NULL AS has_orders_ref,
       s.expected_session
     FROM execution_controller_status AS s
     WHERE s.controller_key = ${controllerKey}
@@ -248,7 +296,7 @@ const selectStatusForAdvance = (sql: PgClient.PgClient, controllerKey: string, e
         ELSE NULL
       END AS last_pass,
       CASE
-        WHEN s.epoch = ${epoch} AND s.next_sequence = ${sequence + 1} THEN s.last_pass_orders_source_id IS NOT NULL
+        WHEN s.epoch = ${epoch} AND s.next_sequence = ${sequence + 1} THEN s.last_pass_orders_blob_sha256 IS NOT NULL
         ELSE false
       END AS has_orders_ref,
       s.expected_session
@@ -320,6 +368,7 @@ const project = (
   sql: PgClient.PgClient,
   candidate: ExecutionControllerStatus,
   retainedOrdersCache: Map<string, RetainedControllerOrders>,
+  partitionMaintainer: ObservationPartitionMaintainerState,
 ): Effect.Effect<ExecutionControllerStatusProjection, ExecutionControllerStatusStoreError> =>
   Schema.decodeUnknownEffect(
     ExecutionControllerStatusSchema,
@@ -367,8 +416,7 @@ const project = (
             completed_at,
             next_due_at,
             last_pass,
-            last_pass_orders_sha256,
-            last_pass_orders_source_id,
+            last_pass_orders_blob_sha256,
             expected_session
           ) VALUES (
             ${status.controllerKey},
@@ -382,8 +430,7 @@ const project = (
             ${completion?.completedAt ?? null},
             ${completion?.nextDueAt ?? null},
             ${lastPass},
-            ${ordersRef === undefined ? null : sql`decode(${ordersRef.ordersSha256Hex}, 'hex')`},
-            ${ordersRef === undefined ? null : sql`${ordersRef.ordersSourceId}::bigint`},
+            ${ordersRef === undefined ? null : sql`decode(${ordersRef.ordersBlobSha256Hex}, 'hex')`},
             ${expectedSession == null ? null : sql.json(expectedSession)}
           )
           ON CONFLICT (controller_key) DO UPDATE SET
@@ -397,8 +444,7 @@ const project = (
             completed_at = EXCLUDED.completed_at,
             next_due_at = EXCLUDED.next_due_at,
             last_pass = EXCLUDED.last_pass,
-            last_pass_orders_sha256 = EXCLUDED.last_pass_orders_sha256,
-            last_pass_orders_source_id = EXCLUDED.last_pass_orders_source_id,
+            last_pass_orders_blob_sha256 = EXCLUDED.last_pass_orders_blob_sha256,
             expected_session = CASE
               WHEN EXCLUDED.plan_hash <> execution_controller_status.plan_hash OR ${expectedSession !== undefined}
               THEN EXCLUDED.expected_session ELSE execution_controller_status.expected_session END,
@@ -416,34 +462,16 @@ const project = (
              )
           RETURNING
             expected_session,
+            encode(last_pass_orders_blob_sha256, 'hex') AS orders_blob_sha256,
             EXISTS (
               SELECT 1
               FROM system_qualification_registrations AS registration
               WHERE registration.first_open_at <= clock_timestamp() + interval '1 minute'
                 AND registration.last_close_at >= clock_timestamp() - interval '1 day'
-                AND registration.payload_text::jsonb #>> '{obligations,configuration,controllerPlanHash}' = ${status.planHash}
+                AND registration.controller_plan_hash = ${status.planHash}
             ) AS has_active_registration
         `
       }
-
-      const lookupCommittedOrdersRef = (lastReceiptHash: string, lastSequence: number) =>
-        sql<Record<string, unknown>>`
-          SELECT
-            COALESCE(o.orders_source_id, o.observation_id)::text AS "ordersSourceId",
-            encode(o.orders_sha256, 'hex') AS "ordersSha256Hex"
-          FROM execution_controller_observations AS o
-          WHERE o.controller_key = ${status.controllerKey}
-            AND o.recorded_at >= clock_timestamp() - interval '10 seconds'
-            AND o.orders_sha256 IS NOT NULL
-            AND o.status->>'last_receipt_hash' = ${lastReceiptHash}
-            AND o.status->>'last_sequence' = ${String(lastSequence)}
-          ORDER BY o.observation_id DESC
-          LIMIT 1
-        `.pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(OrdersRefRows, strictParseOptions)),
-          Effect.map((rows) => rows[0]),
-          Effect.orElseSucceed(() => undefined),
-        )
 
       const runUpsert =
         matchedCached === undefined
@@ -452,7 +480,6 @@ const project = (
               Effect.catchIf(isRecoverableOrdersRefError, () =>
                 Effect.sync(() => {
                   retainedOrdersCache.delete(status.controllerKey)
-                  matchedCached = undefined
                 }).pipe(Effect.andThen(executeUpsert(undefined))),
               ),
             )
@@ -461,49 +488,34 @@ const project = (
         Effect.flatMap((rows) => {
           const row = rows[0]
           if (row !== undefined) {
-            const hasActiveRegistration = row['has_active_registration'] === true
             return Schema.decodeUnknownEffect(
-              Schema.NullOr(ExpectedExecutionSessionSchema),
+              CommittedStatusRow,
               strictParseOptions,
-            )(row['expected_session']).pipe(
-              Effect.tap(() =>
-                extracted === undefined || completion === undefined
+            )(row).pipe(
+              Effect.tap(({ orders_blob_sha256 }) =>
+                extracted === undefined || orders_blob_sha256 === null
                   ? Effect.void
-                  : matchedCached !== undefined
-                    ? Effect.sync(() => {
-                        setRetainedOrders(retainedOrdersCache, status.controllerKey, {
-                          ...matchedCached!,
-                          ordersRef: extracted.orders,
-                        })
-                      }).pipe(sql.afterCommit)
-                    : lookupCommittedOrdersRef(completion.lastReceiptHash, completion.lastSequence).pipe(
-                        Effect.tap((ref) =>
-                          Effect.sync(() => {
-                            if (ref === undefined) return
-                            const ordersJsHash =
-                              computedOrdersJsHash ?? Result.getOrUndefined(canonicalHashV1Result(extracted.orders))
-                            if (ordersJsHash === undefined) return
-                            setRetainedOrders(retainedOrdersCache, status.controllerKey, {
-                              ordersRef: extracted.orders,
-                              ordersJsHash,
-                              ordersLength: extracted.orders.length,
-                              ordersSourceId: ref.ordersSourceId,
-                              ordersSha256Hex: ref.ordersSha256Hex,
-                            })
-                          }).pipe(sql.afterCommit),
-                        ),
-                        Effect.asVoid,
-                      ),
+                  : Effect.sync(() => {
+                      const ordersJsHash =
+                        computedOrdersJsHash ?? Result.getOrUndefined(canonicalHashV1Result(extracted.orders))
+                      if (ordersJsHash === undefined) return
+                      setRetainedOrders(retainedOrdersCache, status.controllerKey, {
+                        ordersRef: extracted.orders,
+                        ordersJsHash,
+                        ordersLength: extracted.orders.length,
+                        ordersBlobSha256Hex: orders_blob_sha256,
+                      })
+                    }).pipe(sql.afterCommit),
               ),
-              Effect.flatMap((expectedSession) =>
+              Effect.tap(() => ensureObservationPartitionsAfterCommit(sql, partitionMaintainer).pipe(sql.afterCommit)),
+              Effect.flatMap(({ expected_session: expectedSession, has_active_registration: needsWitness }) =>
                 Effect.fromResult(
                   decideControllerStatusProjection({
                     type: 'COMMITTED',
                     status: expectedSession === null ? status : { ...status, expectedSession },
                   }),
-                ),
+                ).pipe(Effect.map((projection) => ({ projection, needsWitness }))),
               ),
-              Effect.map((projection) => ({ projection, needsWitness: hasActiveRegistration })),
               Effect.mapError((cause) => classifyCause('project', cause)),
             )
           }
@@ -516,14 +528,24 @@ const project = (
         }),
       )
     }),
-    // An unchanged update witnesses the preceding commit when an active qualification registration exists for this plan.
+    // Only the status trigger can witness a committed source. Keep its exact row fence
+    // on retries, but avoid rewriting the status when there is nothing due for the plan.
     Effect.tap(({ projection, needsWitness }) =>
       !needsWitness || projection._tag === 'Stale' || !executionControllerStatusHasCompletion(projection.status)
         ? Effect.void
-        : sql`UPDATE execution_controller_status SET last_receipt_hash=last_receipt_hash
-          WHERE controller_key=${projection.status.controllerKey} AND plan_hash=${projection.status.planHash}
-            AND epoch=${projection.status.epoch} AND next_sequence=${projection.status.nextSequence}
-            AND last_receipt_hash=${projection.status.lastReceiptHash}`.pipe(Effect.asVoid),
+        : sql`UPDATE execution_controller_status SET last_receipt_hash = last_receipt_hash
+          WHERE controller_key = ${projection.status.controllerKey} AND plan_hash = ${projection.status.planHash}
+            AND epoch = ${projection.status.epoch} AND next_sequence = ${projection.status.nextSequence}
+            AND active = ${projection.status.active} AND last_receipt_hash = ${projection.status.lastReceiptHash}
+            AND EXISTS (
+              SELECT 1 FROM system_pending_evidence AS pending
+              JOIN system_qualification_registrations AS registration USING (registration_hash)
+              WHERE registration.controller_plan_hash = ${projection.status.planHash}
+                AND registration.first_open_at <= statement_timestamp()
+                AND registration.last_close_at >= statement_timestamp() - interval '1 day'
+                AND pending.source_at <= statement_timestamp()
+                AND system_evidence_source_committed(pending.xmin)
+            )`.pipe(Effect.asVoid),
     ),
     Effect.map(({ projection }) => projection),
     Effect.mapError((cause) => classifyCause('project', cause)),
@@ -532,8 +554,9 @@ const project = (
 const makeStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
   const retainedOrdersCache = new Map<string, RetainedControllerOrders>()
+  const partitionMaintainer: ObservationPartitionMaintainerState = { lastEnsuredAtMs: 0, inFlight: false }
   return {
-    project: (status) => project(sql, status, retainedOrdersCache),
+    project: (status) => project(sql, status, retainedOrdersCache, partitionMaintainer),
     read: (controllerKey) => read(sql, controllerKey),
     readForAdvance: (controllerKey, epoch, sequence) => readForAdvance(sql, controllerKey, epoch, sequence),
   } satisfies ExecutionControllerStatusStoreShape

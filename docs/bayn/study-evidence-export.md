@@ -58,6 +58,11 @@ Each observation and plan must reproduce through the native source and request b
 against its plan. The export rejects missing observations, changed content identities, foreign accounts or sessions,
 duplicate rows and a paging cursor that fails to advance. It does not silently skip old or invalid records.
 
+When a broker state carries a settled order reference, the exporter resolves it against the account's immutable
+order events at the same database cut. It restores each observation time, checks the original order sequence and
+verifies both the history hash and the reconciliation hash. An unresolved reference stops the export before a
+receipt is issued. The file keeps the signed compact observation, so a full order audit requires the source database.
+
 After the transaction finishes, the command flushes both data files, writes `inventory.json` and
 `opportunities.receipt.json`, then writes `receipt.json` last as the completion marker. The
 `bayn.jev-study-export.v1` receipt contains the complete file's SHA-256 and byte length, cycle and batch counts,

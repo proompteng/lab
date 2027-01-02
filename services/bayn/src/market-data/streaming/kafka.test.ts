@@ -504,6 +504,7 @@ test('an accepted quote emits a data hint before audit capture or its one-second
               if (reason === MarketChangeReason.Data) yield* Deferred.succeed(data, undefined)
             }),
         },
+        { windows: [{ startMs: now, untilMs: now + 120_000 }] },
       )
       const { rawByteLength: _rawByteLength, ...record } = arrival
       transport.send({ ...record, timestampMs: now })
@@ -778,6 +779,8 @@ test('native retention observes the trading consumer cut, including rejected rec
               }),
             }
           }),
+        undefined,
+        { windows: [{ startMs: 0, untilMs: 0 + 120_000 }] },
       )
       yield* TestClock.adjust(1_000)
       const record = {
@@ -852,6 +855,8 @@ test('failed native retention releases Kafka consumption and preserves incomplet
             captures.push(capture)
             return capture
           }),
+        undefined,
+        { windows: [{ startMs: 0, untilMs: 0 + 120_000 }] },
       )
       yield* TestClock.adjust(1_000)
       const first = transports[0]
@@ -1002,6 +1007,7 @@ test('stalled native retention under fail-incomplete keeps live Kafka projection
                 ? Deferred.succeed(allDelivered, undefined).pipe(Effect.asVoid)
                 : Effect.void,
           },
+          { windows: [{ startMs: now, untilMs: now + 120_000 }] },
         )
         yield* TestClock.adjust(1_000)
         if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
@@ -1133,8 +1139,8 @@ describe('bounded native arrival capture deadline', () => {
               }),
           },
           {
-            untilMs,
-            onExpired: Effect.sync(() => {
+            windows: [{ startMs: untilMs - 60_000, untilMs }],
+            onAllExpired: Effect.sync(() => {
               expiredNotifications += 1
             }).pipe(Effect.andThen(Deferred.succeed(expired, undefined)), Effect.asVoid),
           },
@@ -1154,7 +1160,7 @@ describe('bounded native arrival capture deadline', () => {
         while ((yield* market.read).consumerSequence < 3) yield* Effect.yieldNow
         expect(capture.status()).toMatchObject({ status: 'RECORDING', observedConsumerSequence: 3 })
 
-        // Cross the exact deadline: capture freezes at 1..3, seals STOPPED, and notifies onExpired once.
+        // Cross the exact deadline: capture freezes at 1..3, seals STOPPED, and notifies onAllExpired once.
         yield* TestClock.adjust('2 seconds')
         yield* Deferred.await(expired)
         expect(yield* Clock.currentTimeMillis).toBe(untilMs)
@@ -1277,8 +1283,8 @@ describe('bounded native arrival capture deadline', () => {
               }),
             undefined,
             {
-              untilMs,
-              onExpired: Effect.sync(() => {
+              windows: [{ startMs: untilMs - 60_000, untilMs }],
+              onAllExpired: Effect.sync(() => {
                 expiredNotifications += 1
               }),
             },
@@ -1366,8 +1372,8 @@ describe('bounded native arrival capture deadline', () => {
               ),
             undefined,
             {
-              untilMs,
-              onExpired: Effect.sync(() => {
+              windows: [{ startMs: untilMs - 60_000, untilMs }],
+              onAllExpired: Effect.sync(() => {
                 expiredNotifications += 1
               }),
             },
@@ -1446,8 +1452,8 @@ describe('bounded native arrival capture deadline', () => {
             },
             undefined,
             {
-              untilMs,
-              onExpired: Effect.sync(() => {
+              windows: [{ startMs: untilMs - 60_000, untilMs }],
+              onAllExpired: Effect.sync(() => {
                 expiredNotifications += 1
               }),
             },
@@ -1509,8 +1515,8 @@ describe('bounded native arrival capture deadline', () => {
             }),
           undefined,
           {
-            untilMs,
-            onExpired: Effect.sync(() => {
+            windows: [{ startMs: untilMs - 60_000, untilMs }],
+            onAllExpired: Effect.sync(() => {
               expiredNotifications += 1
             }),
           },
@@ -3101,6 +3107,8 @@ describe('Kafka bootstrap and scoped consumption', () => {
                 failureSnapshot: null,
               }),
             }),
+          undefined,
+          { windows: [{ startMs: now, untilMs: now + 120_000 }] },
         )
         while (!(yield* projection.status).ready) yield* Effect.yieldNow
         const first = transports[0]!
@@ -3195,8 +3203,8 @@ describe('Kafka bootstrap and scoped consumption', () => {
   })
 
   test('platformaticProjectionTransport preserves rebalance/rejoin before join and keeps pending consistent across iterator.next', async () => {
-    const originalConsume = Consumer.prototype.consume
-    const originalClose = Consumer.prototype.close
+    const originalConsumeDescriptor = Object.getOwnPropertyDescriptor(Consumer.prototype, 'consume')
+    const originalCloseDescriptor = Object.getOwnPropertyDescriptor(Consumer.prototype, 'close')
     const fakeSource = Object.assign(
       new Readable({
         objectMode: true,
@@ -3206,11 +3214,13 @@ describe('Kafka bootstrap and scoped consumption', () => {
         offsetsToFetch: new Map<string, bigint>([['quotes:0', 1n]]),
       },
     )
+    let capturedConsumeOptions: { readonly maxWaitTime?: number } | undefined
     Consumer.prototype.consume = function (
       this: EventEmitter,
-      _options: unknown,
+      options: { readonly maxWaitTime?: number },
       callback?: (err: Error | null, stream: unknown) => void,
     ) {
+      capturedConsumeOptions = options
       // Emit rebalance and rejoin BEFORE any consumer:group:join event!
       this.emit('consumer:group:rebalance', { groupId: 'test' })
       this.emit('consumer:group:rejoin')
@@ -3229,6 +3239,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
         (cause) => invalidations.push(cause),
         () => {},
       )
+      expect(capturedConsumeOptions?.maxWaitTime).toBe(25)
       expect(invalidations).toHaveLength(2)
       // Push one buffered message and verify drainedPositions stays undefined across iterator.next().
       fakeSource.push({
@@ -3265,8 +3276,10 @@ describe('Kafka bootstrap and scoped consumption', () => {
       await iter.return?.()
       await transport.close()
     } finally {
-      Consumer.prototype.consume = originalConsume
-      Consumer.prototype.close = originalClose
+      if (originalConsumeDescriptor !== undefined)
+        Object.defineProperty(Consumer.prototype, 'consume', originalConsumeDescriptor)
+      if (originalCloseDescriptor !== undefined)
+        Object.defineProperty(Consumer.prototype, 'close', originalCloseDescriptor)
     }
   })
 
@@ -3354,6 +3367,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
                 if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
               }),
           },
+          { windows: [{ startMs: availableMs, untilMs: availableMs + 120_000 }] },
         )
         yield* Deferred.await(ready)
         while (captured.length < 403) yield* Effect.yieldNow
@@ -3708,6 +3722,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
                 if (reason === MarketChangeReason.Ready) Deferred.doneUnsafe(ready, Exit.void)
               }),
           },
+          { windows: [{ startMs: baseMs, untilMs: baseMs + 120_000 }] },
         )
         yield* TestClock.adjust('1 second')
         yield* Deferred.await(ready)
@@ -3823,6 +3838,8 @@ test('startup bootstrap paces fail-incomplete capture on slow progressing append
                 }),
             }
           }),
+        undefined,
+        { windows: [{ startMs: now, untilMs: now + 120_000 }] },
       )
       yield* TestClock.adjust(1_000)
       if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
@@ -4001,6 +4018,8 @@ test('live Ready backfill pressure and sibling restart keep reads non-blocking, 
                   }),
               }
             }),
+          undefined,
+          { windows: [{ startMs: now, untilMs: now + 120_000 }] },
         ).pipe(Scope.provide(scope))
 
       // Start Replica A from offset 0 and reach Ready.

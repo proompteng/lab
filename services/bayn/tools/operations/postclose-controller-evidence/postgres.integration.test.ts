@@ -368,8 +368,9 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           expect(truncated.coverage.coveredThroughObservationId).not.toBeNull()
           expect(truncated.coverage.nextObservationId).not.toBeNull()
 
-          // 4. Plain EXPLAIN (FORMAT JSON) plan verification: Pass 1 uses execution_controller_observations_time
-          //    with zero TOAST detoast, Pass 2 uses execution_controller_observations_pkey (zero Seq Scan).
+          // 4. Plain EXPLAIN (FORMAT JSON) plan verification: Pass 1 uses the partitioned time index
+          //    with zero TOAST detoast, Pass 2 uses the partitioned PK index + promoted direct columns
+          //    with zero TOAST detoast and zero Seq Scan.
           const pass1Explain = yield* sql`
             EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
             SELECT observation_id::text, xmin::text, recorded_at, pg_column_size(status)
@@ -386,10 +387,30 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           expect(
             pass1Nodes.some(
               (node) =>
-                node['Relation Name'] === 'execution_controller_observations' && node['Node Type'] === 'Seq Scan',
+                typeof node['Relation Name'] === 'string' &&
+                node['Relation Name'].startsWith('execution_controller_observations') &&
+                node['Node Type'] === 'Seq Scan',
             ),
           ).toBe(false)
-          expect(pass1Nodes.some((node) => node['Index Name'] === 'execution_controller_observations_time')).toBe(true)
+          const pass1ScannedRelations = new Set(
+            pass1Nodes
+              .map((node) => node['Relation Name'])
+              .filter(
+                (name): name is string =>
+                  typeof name === 'string' && name.startsWith('execution_controller_observations'),
+              ),
+          )
+          // Partition pruning: only the single matching partition is scanned, never all pre-created weekly partitions.
+          expect(pass1ScannedRelations.size).toBe(1)
+          expect(
+            pass1Nodes.some(
+              (node) =>
+                typeof node['Index Name'] === 'string' &&
+                /^execution_controller_observations(?:_.*)?_(?:time|controller_key_recorded_at_idx)$/.test(
+                  node['Index Name'],
+                ),
+            ),
+          ).toBe(true)
           const pass1Buffers =
             Number((pass1Plan as Record<string, unknown>)['Shared Hit Blocks'] ?? 0) +
             Number((pass1Plan as Record<string, unknown>)['Shared Read Blocks'] ?? 0)
@@ -398,7 +419,10 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           expect(pass1Buffers).toBeLessThan(Math.floor(minimumToastBlocks / 2))
 
           const sampleRefs = yield* sql`
-            SELECT observation_id::text AS id, xmin::text AS version
+            SELECT
+              observation_id::text AS id,
+              to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at,
+              xmin::text AS version
             FROM public.execution_controller_observations
             WHERE controller_key = ${mainKey}
               AND recorded_at >= ${startAt}::timestamptz
@@ -407,36 +431,72 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
             LIMIT 8
           `
           const sampleIds = sampleRefs.map((row) => String((row as Record<string, unknown>)['id']))
+          const sampleRecordedAts = sampleRefs.map((row) => String((row as Record<string, unknown>)['recorded_at']))
           const sampleVersions = sampleRefs.map((row) => String((row as Record<string, unknown>)['version']))
           const pass2Explain = yield* sql`
-            EXPLAIN (FORMAT JSON)
-            WITH expected(observation_id, version) AS (
-              SELECT * FROM unnest(${sampleIds}::bigint[], ${sampleVersions}::text[])
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            WITH expected(observation_id, recorded_at, version) AS (
+              SELECT * FROM unnest(${sampleIds}::bigint[], ${sampleRecordedAts}::timestamptz[], ${sampleVersions}::text[])
             ),
             matched AS (
-              SELECT o.recorded_at, o.status->'last_pass'->'executionBuild' AS build
+              SELECT
+                o.recorded_at,
+                CASE
+                  WHEN o.inserted_xid IS NOT NULL AND o.xmin <> '2'::xid AND o.xmin = o.inserted_xid::xid
+                  THEN o.execution_build_source_revision
+                  ELSE o.status #>> '{last_pass,executionBuild,sourceRevision}'
+                END AS source_revision,
+                CASE
+                  WHEN o.inserted_xid IS NOT NULL AND o.xmin <> '2'::xid AND o.xmin = o.inserted_xid::xid
+                  THEN o.execution_build_image_digest
+                  ELSE o.status #>> '{last_pass,executionBuild,imageDigest}'
+                END AS image_digest
               FROM expected e
               JOIN public.execution_controller_observations o
                 ON o.observation_id = e.observation_id
+               AND o.recorded_at = e.recorded_at
                AND o.xmin::text = e.version
                AND o.controller_key = ANY(${[mainKey]}::text[])
                AND o.recorded_at >= ${startAt}::timestamptz
                AND o.recorded_at <  ${endAt}::timestamptz
             )
-            SELECT COALESCE(build->>'sourceRevision', 'MISSING'), COALESCE(build->>'imageDigest', 'MISSING'),
+            SELECT COALESCE(source_revision, 'MISSING'), COALESCE(image_digest, 'MISSING'),
               count(*), min(recorded_at), max(recorded_at)
             FROM matched GROUP BY 1, 2
           `
-          const pass2Nodes = collectPlanNodes(
-            (pass2Explain[0] as { readonly 'QUERY PLAN': readonly [{ readonly Plan: unknown }] })['QUERY PLAN'][0].Plan,
+          const pass2Plan = (pass2Explain[0] as { readonly 'QUERY PLAN': readonly [{ readonly Plan: unknown }] })[
+            'QUERY PLAN'
+          ][0].Plan
+          const pass2Nodes = collectPlanNodes(pass2Plan)
+          const pass2ScannedRelations = new Set(
+            pass2Nodes
+              .map((node) => node['Relation Name'])
+              .filter(
+                (name): name is string =>
+                  typeof name === 'string' && name.startsWith('execution_controller_observations'),
+              ),
           )
-          expect(pass2Nodes.some((node) => node['Index Name'] === 'execution_controller_observations_pkey')).toBe(true)
+          expect(pass2ScannedRelations.size).toBe(1)
           expect(
             pass2Nodes.some(
               (node) =>
-                node['Relation Name'] === 'execution_controller_observations' && node['Node Type'] === 'Seq Scan',
+                typeof node['Index Name'] === 'string' &&
+                /^execution_controller_observations(?:_.*)?_pkey$/.test(node['Index Name']),
+            ),
+          ).toBe(true)
+          expect(
+            pass2Nodes.some(
+              (node) =>
+                typeof node['Relation Name'] === 'string' &&
+                node['Relation Name'].startsWith('execution_controller_observations') &&
+                node['Node Type'] === 'Seq Scan',
             ),
           ).toBe(false)
+          // Promoted direct columns avoid TOAST reads in Pass 2 as well.
+          const pass2Buffers =
+            Number((pass2Plan as Record<string, unknown>)['Shared Hit Blocks'] ?? 0) +
+            Number((pass2Plan as Record<string, unknown>)['Shared Read Blocks'] ?? 0)
+          expect(pass2Buffers).toBeLessThan(Math.floor(minimumToastBlocks / 2))
 
           // 5. Full post-close standby witness matches exact old SQL across all 5 subsections (single-account & all-accounts)
           //    while keeping controllerBuilds strictly bound to Main and promotionEligible=false.

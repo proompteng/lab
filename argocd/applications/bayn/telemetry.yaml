@@ -9,6 +9,7 @@ metadata:
     app.kubernetes.io/part-of: bayn
 spec:
   replicas: 2
+  revisionHistoryLimit: 2
   strategy:
     rollingUpdate:
       maxUnavailable: 0
@@ -46,7 +47,7 @@ spec:
             - run
             - /etc/alloy/config.alloy
             - --server.http.listen-addr=0.0.0.0:12345
-            - --storage.path=/var/lib/alloy
+            - --storage.path=/tmp/alloy
             - --disable-reporting
           env:
             - name: HOSTNAME
@@ -85,20 +86,16 @@ spec:
             - name: config
               mountPath: /etc/alloy
               readOnly: true
-            - name: data
-              mountPath: /var/lib/alloy
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: config
           configMap:
             name: bayn-telemetry
-        - name: data
-          emptyDir:
-            sizeLimit: 256Mi
         - name: tmp
           emptyDir:
-            sizeLimit: 32Mi
+            medium: Memory
+            sizeLimit: 96Mi
 ---
 apiVersion: v1
 kind: Service

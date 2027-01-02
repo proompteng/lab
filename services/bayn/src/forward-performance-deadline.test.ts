@@ -38,6 +38,7 @@ const exercise = (
       const directoryModes: number[] = []
       const fileModes: number[] = []
       const children: ChildProcessSpawner.ChildProcessHandle[] = []
+      const linkedAtSpawn: boolean[] = []
       const chunks: Uint8Array[] = []
       let publishedBeforeCleanup = false
       let removalAttempts = 0
@@ -78,8 +79,9 @@ const exercise = (
       const observedSpawner = ChildProcessSpawner.make((command) =>
         spawner.spawn(command).pipe(
           Effect.tap((child) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               children.push(child)
+              for (const path of directories) linkedAtSpawn.push(yield* fs.exists(path))
             }),
           ),
         ),
@@ -123,6 +125,8 @@ const exercise = (
         failure: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : null,
         output: Buffer.concat(chunks),
         remaining,
+        linkedAtSpawn,
+        removalAttempts,
         running,
         pids: children.map((child) => Number(child.pid)),
         directoryModes,
@@ -155,6 +159,8 @@ setTimeout(() => {}, 30);
   expect(result.publishedBeforeCleanup).toBe(false)
   expect(result.directoryModes).toEqual([0o700])
   expect(result.fileModes).toEqual([0o600])
+  expect(result.linkedAtSpawn).toEqual([false])
+  expect(result.removalAttempts).toBe(1)
   expect(result.remaining).toEqual([false])
   expect(result.running).toEqual([false])
 })
@@ -205,6 +211,7 @@ test('parent interruption cancels the worker once and removes its partial captur
   const result = await exercise(partialUntilTerminated, { deadlineMs: 5_000, interruptAfterCapture: true })
   expect(result.exit._tag).toBe('Failure')
   expect(result.terminations).toBe('TERM\n')
+  expect(result.linkedAtSpawn).toEqual([false])
   expect(result.output.length).toBe(0)
   expect(result.remaining).toEqual([false])
   expect(result.running).toEqual([false])
@@ -228,13 +235,14 @@ test('capture failure stops the worker and discards captured output', async () =
   expect(result.running).toEqual([false])
 }, 15_000)
 
-test('failure to remove named capture data prevents successful stdout publication', async () => {
+test('failure to unlink the private capture prevents worker launch and publication', async () => {
   const result = await exercise(`process.stdout.write('{"complete":true}\\n');`, { failCleanup: true })
   expect(result.exit._tag).toBe('Failure')
   expect(JSON.stringify(result.exit)).toContain('injected private capture failure')
   expect(result.output.length).toBe(0)
+  expect(result.removalAttempts).toBe(2)
   expect(result.remaining).toEqual([false])
-  expect(result.running).toEqual([false])
+  expect(result.pids).toEqual([])
 })
 
 test('successful stdout backpressure is outside the execution and capture budget', async () => {
@@ -248,7 +256,7 @@ test('successful stdout backpressure is outside the execution and capture budget
   expect(result.remaining).toEqual([false])
 })
 
-test('expiry during capture cleanup still discards a successful worker result', async () => {
+test('expiry while unlinking the capture prevents worker launch and publication', async () => {
   const result = await exercise(`process.stdout.write('{"complete":true}\\n');`, {
     deadlineMs: 1_000,
     cleanupDelayMs: 1_500,
@@ -257,5 +265,5 @@ test('expiry during capture cleanup still discards a successful worker result', 
   expect(JSON.stringify(result.exit)).toContain('ForwardPerformanceDeadlineExceeded')
   expect(result.output.length).toBe(0)
   expect(result.remaining).toEqual([false])
-  expect(result.running).toEqual([false])
+  expect(result.pids).toEqual([])
 })

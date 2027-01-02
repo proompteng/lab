@@ -711,26 +711,24 @@ export const acquireBrokerObservationRuntime = (
               const prepared = yield* runSourceEventProjectionWithFenceRetry(
                 writerFence,
                 Effect.gen(function* () {
-                  if (yield* source.isNotificationCovered(notification.eventId))
+                  const guards = yield* source.readProjectionGuards(
+                    notification.eventId,
+                    notification._tag === 'TradeUpdate' ? notification.session.sessionId : null,
+                  )
+                  if (guards.notificationCovered)
                     return yield* retain({
                       _tag: 'CanonicallyCovered',
                       eventId: notification.eventId,
                       observedAt: notification.receivedAt,
                     })
-                  if (
-                    notification._tag === 'TradeUpdate' &&
-                    !(yield* source.isSessionBoundaryCovered(notification.session.sessionId))
-                  )
+                  if (notification._tag === 'TradeUpdate' && !guards.sessionBoundaryCovered)
                     return yield* retain({
                       _tag: 'ReconcileRequired',
                       eventId: notification.eventId,
                       observedAt: notification.receivedAt,
                       reason: BrokerStreamReconciliationReason.SessionBoundary,
                     })
-                  if (
-                    notification._tag === 'TradeUpdate' &&
-                    (yield* source.hasSessionProjectionGap(notification.session.sessionId))
-                  )
+                  if (notification._tag === 'TradeUpdate' && guards.hasSessionGap)
                     return yield* retain({
                       _tag: 'ReconcileRequired',
                       eventId: notification.eventId,

@@ -39,6 +39,12 @@ const deferralBrokerStateHash = (reconciliation: ReconciliationPassResult): stri
     account: stripObservedAt(brokerState.account),
     positions: brokerState.positions.map(stripObservedAt),
     orders: brokerState.orders.map(stripObservedAt),
+    ...(brokerState.settledOrderTail === undefined
+      ? {}
+      : {
+          settledOrderTailHash: brokerState.settledOrderTail.tailHash,
+          settledOrderTailCount: brokerState.settledOrderTail.orderCount,
+        }),
     accountingHash: brokerState.accountingHash,
     reconciliationStatus: reconciliation.report.reconciliation.status,
     accountingExact: reconciliation.report.metrics.accountingExact,

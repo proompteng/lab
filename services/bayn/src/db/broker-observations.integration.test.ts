@@ -2977,7 +2977,7 @@ describePostgres('Durable per-account broker observations', () => {
       })
     }))
 
-  test.each(['submit', 'settle'])(
+  test.each(['submit', 'settle', 'foreign-snapshot'])(
     'posted fees fence readiness without blocking the next reconciliation: %s',
     async (action) =>
       run(function* (sql, store) {
@@ -3022,6 +3022,24 @@ describePostgres('Durable per-account broker observations', () => {
         expect(readiness.current.broker?.readAvailable).toBe(false)
         expect(readiness.current.broker?.observationFailure).toBe('CASH_FEES_PENDING')
         const intentId = 'd'.repeat(64)
+        if (action === 'foreign-snapshot') {
+          // The account-event foreign key only binds the event ID. A foreign snapshot
+          // cannot establish this account's cash baseline or revive an older exact cut.
+          const other = observedBrokerSnapshotFixture('other-account', before)
+          yield* persistStableSnapshot(persistence, other.snapshot, Effect.succeed(before))
+          const inserted = yield* sql`INSERT INTO reconciliations (
+            reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash,
+            status, discrepancies, reconciled_at, account_event_id, position_snapshot_id
+          )
+          SELECT ${sha256('foreign-snapshot')}, r.schema_version, r.account_id, r.expected_hash, r.observed_hash,
+            r.content_hash, r.status, r.discrepancies, r.reconciled_at + interval '1 millisecond',
+            a.event_id, r.position_snapshot_id
+          FROM reconciliations r CROSS JOIN account_snapshots a
+          WHERE r.account_id = ${accountId} AND a.account_id = 'other-account' RETURNING reconciliation_id`
+          expect(inserted).toHaveLength(1)
+          expect((yield* restarted.readState).pendingCashFeeCount).toBe(0)
+          return
+        }
         if (action === 'submit') {
           yield* reserve(sql, intentId, utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 1))
           yield* advanceToTicket(ticket, 2)
@@ -5179,6 +5197,106 @@ describePostgres('Durable per-account broker observations', () => {
       const afterActivity = yield* Effect.flip(store.readState)
       expect(afterActivity.kind).toBe(BrokerReadErrorKind.ObservationPending)
       expect(afterActivity.observationFailure).toBeUndefined()
+    }))
+
+  test('rejects an in-flight publication blocked behind a committed owner handoff', async () =>
+    run(function* (sql, predecessor) {
+      yield* predecessor.activate(0)
+      const ticket = yield* claim(predecessor)
+      yield* advanceToTicket(ticket)
+      expect(yield* predecessor.isTicketUnfenced(ticket)).toBe(true)
+
+      const successor = observationStore(sql, { revision: 'b'.repeat(40) })
+      const publish = yield* Deferred.make<void>()
+      // Fork outside the handoff transaction so the stale publisher uses another connection.
+      const stale = yield* Deferred.await(publish).pipe(
+        Effect.andThen(predecessor.publish(ticket, snapshot(ticket), 0)),
+        Effect.forkChild({ startImmediately: true }),
+      )
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* successor.activate(0)
+          yield* Deferred.succeed(publish, undefined)
+          const blocked = yield* sql`SELECT EXISTS (
+            SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+          ) AS waiting`.pipe(
+            Effect.repeat({
+              until: (rows) => rows[0]?.['waiting'] === true,
+              times: 100,
+              schedule: Schedule.spaced('5 millis'),
+            }),
+            TestClock.withLive,
+          )
+          expect(blocked).toEqual([{ waiting: true }])
+        }),
+      )
+      expect(yield* Fiber.join(stale)).toBeUndefined()
+      expect(yield* predecessor.isTicketUnfenced(ticket)).toBe(false)
+      const { value } = yield* publishFresh(successor)
+      yield* predecessor.failed(ticket, 0)
+      expect(yield* successor.read).toEqual(value)
+    }))
+
+  test('bounds ticket checks and publication against old account mutations and notifications', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const at = utcInstantFromEpochMillis(Date.now() - 60_000)
+      const id = '9'.repeat(64)
+      yield* reserve(sql, id, at)
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`CREATE TEMP TABLE mutation_events (LIKE public.mutation_events INCLUDING ALL) ON COMMIT DROP`
+          yield* sql`INSERT INTO mutation_events SELECT * FROM public.mutation_events`
+          yield* sql`INSERT INTO mutation_events
+            (event_id,schema_version,mutation_id,intent_id,sequence,operation,event_type,request_hash,consistency_delay_ms,occurred_at)
+            SELECT md5('mutation-' || n) || md5(n::text), 'bayn.paper-mutation-event.v1',
+              ${id}, ${id}, n + 1, 'SUBMIT', 'RECOVERY_UNKNOWN', ${'f'.repeat(64)}, 1000,
+              ${at}::timestamptz + n * interval '1 millisecond'
+            FROM generate_series(1,4096) AS n`
+          yield* sql`CREATE TEMP TABLE broker_source_events (LIKE public.broker_source_events INCLUDING ALL) ON COMMIT DROP`
+          yield* sql`INSERT INTO broker_source_events (account_id,event_id,source_revision,received_at,recorded_at,event_kind)
+            SELECT ${accountId}, event_id, ${revision}, occurred_at, occurred_at, 'LEGACY_RECEIPT' FROM mutation_events`
+          yield* sql`ANALYZE mutation_events`
+          yield* sql`ANALYZE broker_source_events`
+          yield* sql`ANALYZE intents`
+          const statements: Statement<unknown>[] = []
+          yield* sql`SAVEPOINT before_publication`
+          yield* Effect.gen(function* () {
+            expect(yield* store.isTicketUnfenced(ticket)).toBe(true)
+            expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
+          }).pipe(
+            Effect.provideService(CurrentTransformer, (statement) =>
+              Effect.sync(() => {
+                statements.push(statement)
+                return statement
+              }),
+            ),
+          )
+          // EXPLAIN ANALYZE executes each statement. Restore the original unsettled claim first.
+          yield* sql`ROLLBACK TO SAVEPOINT before_publication`
+          expect(statements).toHaveLength(2)
+          for (const statement of statements) {
+            const [query, parameters] = statement.compile()
+            const result = yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const [row] = yield* Schema.decodeUnknownEffect(
+              Schema.Tuple([
+                Schema.Struct({
+                  'QUERY PLAN': Schema.Tuple([Schema.Struct({ Plan: Schema.Record(Schema.String, Schema.Unknown) })]),
+                }),
+              ]),
+            )(result)
+            const plan = row['QUERY PLAN'][0].Plan
+            expect(plan['Actual Rows']).toBe(1)
+            const blocks = ['Shared Hit Blocks', 'Shared Read Blocks', 'Local Hit Blocks', 'Local Read Blocks'].reduce(
+              (sum, key) => sum + Number(plan[key] ?? 0),
+              0,
+            )
+            expect(blocks).toBeLessThanOrEqual(64)
+          }
+        }),
+      )
     }))
 
   test.each([

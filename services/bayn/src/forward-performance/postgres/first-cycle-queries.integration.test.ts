@@ -1,3 +1,4 @@
+import { cycleEvidenceReaders } from '../../../migrations/0295_cycle_evidence_references'
 import { describe, expect, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
@@ -97,6 +98,7 @@ describePostgres('Forward-performance captured cycle query boundaries', () => {
             activation_source_revision text, activation_image_repository text, activation_image_digest text,
             activation_schema_version text, maximum text, activated_at timestamptz, previous_generation_hash text
           )`
+          yield* cycleEvidenceReaders
           yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
             cycle_id text, decision_hash text, schema_version text, document jsonb, created_at timestamptz
           )`

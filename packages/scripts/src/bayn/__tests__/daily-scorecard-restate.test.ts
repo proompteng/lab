@@ -34,7 +34,7 @@ type RestateDeployment = {
         volumes: {
           name: string
           secret?: { secretName: string; defaultMode?: number; items: { key: string; path: string }[] }
-          emptyDir?: { sizeLimit: string }
+          emptyDir?: { medium: string; sizeLimit: string }
         }[]
       }
     }
@@ -184,7 +184,7 @@ test('daily scorecard runs as a least-privilege read-only RestateDeployment with
       name: 'postgres-ca',
       secret: { secretName: 'bayn-db-ca', defaultMode: 444, items: [{ key: 'ca.crt', path: 'ca.crt' }] },
     },
-    { name: 'tmp', emptyDir: { sizeLimit: '256Mi' } },
+    { name: 'tmp', emptyDir: { medium: 'Memory', sizeLimit: '64Mi' } },
   ])
 })
 

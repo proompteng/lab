@@ -8,6 +8,10 @@ import auditReaderViewGrant from '../../migrations/0227_audit_reader_view_grant'
 import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
 import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
 import researchExperiments from '../../migrations/0233_research_experiments'
+import brokerOrderTails from '../../migrations/0290_broker_order_tails'
+import controllerObservationsSlimmingAndPartitioning from '../../migrations/0292_controller_observations_slimming_and_partitioning'
+import coldArchiveReceipts from '../../migrations/0293_cold_archive_receipts'
+import { restrictAuditEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { BaynKnowledge, strictKnowledge } from '@/tools/ontology/auto-ontology-knowledge'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { Broker, OrderSide, OrderStatus } from '../execution/contracts'
@@ -190,7 +194,7 @@ integration('Bayn audit reader grants', () => {
         const sql = yield* PgClient.PgClient
         yield* postgresMigrations
         expect(
-          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233) ORDER BY migration_id`,
+          yield* sql`SELECT migration_id, name FROM schema_migrations WHERE migration_id IN (226, 227, 230, 231, 232, 233, 290, 292, 293) ORDER BY migration_id`,
         ).toEqual([
           { migration_id: 226, name: 'audit_reader_grants' },
           { migration_id: 227, name: 'audit_reader_view_grant' },
@@ -198,6 +202,9 @@ integration('Bayn audit reader grants', () => {
           { migration_id: 231, name: 'execution_quality_benchmark_notional' },
           { migration_id: 232, name: 'execution_decision_reference_targets' },
           { migration_id: 233, name: 'research_experiments' },
+          { migration_id: 290, name: 'broker_order_tails' },
+          { migration_id: 292, name: 'controller_observations_slimming_and_partitioning' },
+          { migration_id: 293, name: 'cold_archive_receipts' },
         ])
         expect(yield* sql`SELECT rolname FROM pg_roles WHERE rolname = 'bayn_audit_ro'`).toEqual([])
 
@@ -217,10 +224,23 @@ integration('Bayn audit reader grants', () => {
               yield* executionDecisionReferenceTargets
               yield* researchExperiments
               yield* researchExperiments
+              yield* brokerOrderTails
+              yield* brokerOrderTails
+              yield* controllerObservationsSlimmingAndPartitioning
+              yield* controllerObservationsSlimmingAndPartitioning
+              yield* coldArchiveReceipts
+              yield* coldArchiveReceipts
+              yield* restrictAuditEvidenceReaders
               yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
-                SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}}}}}}'
+                SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}},"source":{"bars":[1,2,3]}}},"closedEntryWindow":{"calendar":{"sessions":["2026-11-25"]}},"entryAbstention":{"selectedSymbols":[],"evidence":{"candidates":[1,2,3]}}}}'
                 FROM generate_series(1,2)`
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
+              expect(
+                yield* sql`SELECT bool_and(has_function_privilege(oid, 'EXECUTE')) AS allowed,
+                  bool_or(has_function_privilege('public', oid, 'EXECUTE')) AS exposed, count(*)::int AS readers
+                FROM pg_proc WHERE oid IN ('public.audit_cycle_decision_document(text,text)'::regprocedure,
+                  'public.audit_candidate_observation_payload(text,text)'::regprocedure)`,
+              ).toEqual([{ allowed: true, exposed: false, readers: 2 }])
               expect(
                 yield* sql`
                 SELECT has_schema_privilege('public', 'USAGE') AS usage,
@@ -228,10 +248,27 @@ integration('Bayn audit reader grants', () => {
               `,
               ).toEqual([{ usage: true, create: false }])
               expect(
-                yield* sql`SELECT replay_controller_status(o)
-                #> '{last_pass,positionHold,evidence,portfolio,brokerState,orders}' AS orders
-                FROM execution_controller_observations o WHERE controller_key='retained' AND orders_source_id IS NOT NULL`,
-              ).toEqual([{ orders: [1, 2] }])
+                yield* sql`SELECT
+                  replay_controller_status(o) #> '{last_pass,positionHold,evidence,portfolio,brokerState,orders}' AS orders,
+                  replay_controller_status(o) #> '{last_pass,positionHold,evidence,source}' AS hold_source,
+                  replay_controller_status(o) #> '{last_pass,closedEntryWindow,calendar}' AS calendar,
+                  replay_controller_status(o) #> '{last_pass,entryAbstention}' AS entry_abstention
+                FROM execution_controller_observations o
+                WHERE controller_key='retained'
+                  AND orders_blob_sha256 IS NOT NULL
+                  AND hold_source_blob_sha256 IS NOT NULL
+                  AND calendar_blob_sha256 IS NOT NULL
+                  AND entry_abstention_blob_sha256 IS NOT NULL
+                ORDER BY observation_id
+                LIMIT 1`,
+              ).toEqual([
+                {
+                  orders: [1, 2],
+                  hold_source: { bars: [1, 2, 3] },
+                  calendar: { sessions: ['2026-11-25'] },
+                  entry_abstention: { selectedSymbols: [], evidence: { candidates: [1, 2, 3] } },
+                },
+              ])
               const granted = yield* sql<{ readonly relname: string; readonly full_table: boolean }>`
                   SELECT c.relname, has_table_privilege(c.oid, 'SELECT') AS full_table
                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -254,6 +291,8 @@ integration('Bayn audit reader grants', () => {
               `,
               ).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.orders LIMIT 0`).toEqual([])
+              expect(yield* sql`SELECT 1 FROM public.broker_order_tails LIMIT 0`).toEqual([])
+              expect(yield* sql`SELECT 1 FROM public.execution_controller_blob_sources LIMIT 0`).toEqual([])
               expect(yield* sql`SELECT 1 FROM public.broker_fee_accounting_evidence LIMIT 0`).toEqual([])
               const ledgerAnalysis = seed.analyses.find(
                 (item) => item.name === 'Bayn: Alpha research experiment ledger',
@@ -297,6 +336,15 @@ integration('Bayn audit reader grants', () => {
                 .withTransaction(sql`SELECT 1 FROM public.execution_decision_reference_targets LIMIT 0`)
                 .pipe(Effect.result)
               expect(deniedTargets).toMatchObject({
+                _tag: 'Failure',
+                failure: { reason: { cause: { code: '42501' } } },
+              })
+              const deniedPartitionHelper = yield* sql
+                .withTransaction(
+                  sql`SELECT public.ensure_execution_controller_observation_partition('2027-06-01T00:00:00Z'::timestamptz)`,
+                )
+                .pipe(Effect.result)
+              expect(deniedPartitionHelper).toMatchObject({
                 _tag: 'Failure',
                 failure: { reason: { cause: { code: '42501' } } },
               })

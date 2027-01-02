@@ -107,4 +107,5 @@ spec:
       volumes:
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 64Mi

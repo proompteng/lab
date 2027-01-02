@@ -49,7 +49,7 @@ export const createGuideTools = (config: AgentsShellConfig, names: ReadonlySet<s
     names.has('paperless_upload') &&
       'Use an owned session for file transfers. Check paperless_get_task before retrying an uncertain upload. Tags and custom fields replace entire lists. Read existing values before updates. AI suggestions need explicit approval to apply.',
     names.has('create_agent_run') &&
-      'Delegated AgentRun work requires an explicit request. Use create_agent_run with one stable deliveryId across retries. Supply payload.implementation.text, payload.goal.objective and runtime.type=job. Use get_agent_run until terminal and verify artifacts. Submission alone does not establish success.',
+      'Delegated AgentRun work requires an explicit request. Use create_agent_run with one stable deliveryId across retries. Supply payload.implementation.text, payload.goal.objective and runtime.type=job (default when omitted). Omit payload.workload.image for pinned-runner providers such as agy-ultra, and set vcsPolicy.mode=none when the agent has no SecretBinding. Use get_agent_run until terminal and verify artifacts. Submission alone does not establish success.',
   ]
     .filter(Boolean)
     .join('\n')

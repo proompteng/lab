@@ -34,6 +34,16 @@ import { ClosureDocumentPaths, jsonbInteger, jsonbText, jsonbTimestamptz, jsonbV
 import { brokerReconciliationVersionMatches } from '../reconciliation/risk-context'
 import type { BrokerPayloadCache } from './payload-cache'
 import {
+  HISTORY_KEY_TTL_MS,
+  HISTORY_REFRESH_INTERVAL_MS,
+  buildBrokerSnapshotEnvelopeV2,
+  encodeHistoryCoreWire,
+  extractBrokerHistoryCore,
+  historyMatchesCore,
+  shouldSplitBrokerSnapshot,
+  type BrokerHistoryCore,
+} from './snapshot-materialization'
+import {
   BrokerObservationClaimStatus,
   availableProjection,
   freshAvailableProjection,
@@ -180,11 +190,27 @@ export const makeCaptureLeaseStore = (
   cache: ValkeyCache['Service'],
 ) => {
   const { sql, accountId, sourceRevision, maximumAgeMs } = ctx
+  let lastPublishedHistory:
+    | {
+        readonly core: BrokerHistoryCore
+        readonly hash: string
+        readonly key: string
+        readonly wire: string
+        readonly wireBytes: number
+        readonly publishedAtMs: number
+        readonly version: symbol | undefined
+      }
+    | undefined
+
+  const clearPublishedHistory = () => {
+    lastPublishedHistory = undefined
+  }
 
   const activate = (nextPollNotBeforeMs: number) =>
     runBrokerObservationStore(
       sql.withTransaction(
         Effect.gen(function* () {
+          clearPublishedHistory()
           yield* acquireExecutionWriterFence(sql)
           yield* sql`
             INSERT INTO broker_observations (account_id, source_revision, next_poll_not_before)
@@ -204,7 +230,17 @@ export const makeCaptureLeaseStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid, Effect.ensuring(Effect.sync(payloads.advanceAndClear))),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          // Content-addressed history caches stay warm across invalidate(): publish still
+          // checks historyMatchesCore + cache.getVersioned before skipping a write, and
+          // reads still verify retainedHistory against Valkey before reuse.
+          payloads.advanceAndClear()
+        }),
+      ),
+    ),
   )
 
   const recoverUnfinished = (captureId: string) =>
@@ -270,14 +306,14 @@ export const makeCaptureLeaseStore = (
     ), pending_protection AS (
       SELECT max(pending.deadline) AS deadline FROM (
         SELECT LEAST(closure.expires_at, risk.expires_at,
-          ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)},
+          COALESCE(cm.submission_cutoff_at, fb.submission_cutoff_at),
           COALESCE(
             GREATEST(
-              ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)},
-              ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.protectionCloseCheckedAt)}
-                + ${jsonbInteger('closure.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} * interval '1 millisecond'
+              COALESCE(cm.strategy_commit_deadline_at, fb.commit_deadline_at),
+              COALESCE(cm.protection_checked_at, fb.protection_checked_at)
+                + COALESCE(cm.strategy_protocol_maximum_quote_age_ms, fb.max_quote_age_ms) * interval '1 millisecond'
             ),
-            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)}
+            COALESCE(cm.strategy_commit_deadline_at, fb.commit_deadline_at)
           )
         ) AS deadline,
         proof.evidence AS evidence
@@ -285,11 +321,26 @@ export const makeCaptureLeaseStore = (
         JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
         JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
         JOIN autonomous_cycle_paper_closures AS closure ON closure.cycle_id = cycle.cycle_id
+        LEFT JOIN execution_cycle_closure_metadata AS cm
+          ON to_regclass('pg_temp.autonomous_cycle_paper_closures') IS NULL
+         AND cm.cycle_id = closure.cycle_id
+         AND cm.submission_cutoff_at IS NOT NULL
+        LEFT JOIN LATERAL (
+          SELECT
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.submissionCutoffAt)} AS submission_cutoff_at,
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.commitDeadlineAt)} AS commit_deadline_at,
+            ${jsonbTimestamptz('closure.document', ClosureDocumentPaths.protectionCloseCheckedAt)} AS protection_checked_at,
+            ${jsonbInteger('closure.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} AS max_quote_age_ms,
+            ${jsonbText('closure.document', ClosureDocumentPaths.protectionCloseProofId)} AS proof_id,
+            ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} AS ordered_intent_ids
+          WHERE cm.cycle_id IS NULL
+          OFFSET 0
+        ) AS fb ON cm.cycle_id IS NULL
         JOIN protection_release_proofs AS proof
-          ON proof.proof_id = ${jsonbText('closure.document', ClosureDocumentPaths.protectionCloseProofId)}
+          ON proof.proof_id = COALESCE(cm.protection_proof_id, fb.proof_id)
         JOIN risk_decisions AS risk ON risk.decision_id = intent.risk_decision_id AND risk.intent_id = intent.intent_id
         WHERE intent.state = ${IntentState.IoStarted}
-          AND ${jsonbValue('closure.document', ClosureDocumentPaths.orderedIntentIds)} = jsonb_build_array(intent.intent_id)
+          AND COALESCE(cm.ordered_intent_ids, fb.ordered_intent_ids) = jsonb_build_array(intent.intent_id)
           AND owner.source_revision IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationSourceRevision}')
           AND owner.quota_generation IS NOT DISTINCT FROM (proof.evidence #>> '{frontier,observationQuotaGeneration}')::bigint
         UNION ALL
@@ -297,19 +348,34 @@ export const makeCaptureLeaseStore = (
         FROM owner
         JOIN autonomous_cycles AS cycle ON cycle.account_id = owner.account_id AND cycle.state = 'ACTIVE'
         JOIN protection_release_close_plans AS plan ON plan.cycle_id = cycle.cycle_id
+        LEFT JOIN protection_release_close_plan_metadata AS pm
+          ON to_regclass('pg_temp.protection_release_close_plans') IS NULL
+         AND pm.proof_id = plan.proof_id
+         AND pm.expires_at IS NOT NULL
+        LEFT JOIN LATERAL (
+          SELECT
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.expiresAt)} AS expires_at,
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.firstDeltaRiskDecisionExpiresAt)} AS first_delta_risk_expires_at,
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.submissionCutoffAt)} AS submission_cutoff_at,
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.commitDeadlineAt)} AS commit_deadline_at,
+            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.protectionCloseCheckedAt)} AS protection_checked_at,
+            ${jsonbInteger('plan.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} AS max_quote_age_ms
+          WHERE pm.proof_id IS NULL
+          OFFSET 0
+        ) AS fb ON pm.proof_id IS NULL
         JOIN protection_release_proofs AS proof ON proof.proof_id = plan.proof_id
         CROSS JOIN LATERAL (
           SELECT LEAST(
-            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.expiresAt)},
-            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.firstDeltaRiskDecisionExpiresAt)},
-            ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.submissionCutoffAt)},
+            COALESCE(pm.expires_at, fb.expires_at),
+            COALESCE(pm.first_delta_risk_expires_at, fb.first_delta_risk_expires_at),
+            COALESCE(pm.submission_cutoff_at, fb.submission_cutoff_at),
             COALESCE(
               GREATEST(
-                ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.commitDeadlineAt)},
-                ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.protectionCloseCheckedAt)}
-                  + ${jsonbInteger('plan.document', ClosureDocumentPaths.strategyProtocolMaximumQuoteAgeMs)} * interval '1 millisecond'
+                COALESCE(pm.strategy_commit_deadline_at, fb.commit_deadline_at),
+                COALESCE(pm.protection_checked_at, fb.protection_checked_at)
+                  + COALESCE(pm.strategy_protocol_maximum_quote_age_ms, fb.max_quote_age_ms) * interval '1 millisecond'
               ),
-              ${jsonbTimestamptz('plan.document', ClosureDocumentPaths.commitDeadlineAt)}
+              COALESCE(pm.strategy_commit_deadline_at, fb.commit_deadline_at)
             )
           ) AS deadline
         ) AS active
@@ -323,6 +389,18 @@ export const makeCaptureLeaseStore = (
         JOIN intents AS intent ON intent.account_id = owner.account_id AND intent.cycle_id = cycle.cycle_id
         JOIN native_protection_cancel_commands AS cmd
           ON cmd.intent_id = intent.intent_id AND cmd.account_id = intent.account_id AND cmd.exit_target IS NOT NULL
+        LEFT JOIN native_protection_cancel_command_metadata AS cm
+          ON to_regclass('pg_temp.native_protection_cancel_commands') IS NULL
+         AND cm.intent_id = cmd.intent_id
+         AND cm.broker_order_id = cmd.broker_order_id
+         AND cm.requested_at = cmd.requested_at
+        LEFT JOIN LATERAL (
+          SELECT
+            (cmd.exit_target #>> '{commitDeadlineAt}')::timestamptz AS commit_deadline_at,
+            (cmd.exit_target #>> '{evidence,protocol,maximumQuoteAgeMs}')::bigint AS max_quote_age_ms
+          WHERE cm.intent_id IS NULL
+          OFFSET 0
+        ) AS fb ON cm.intent_id IS NULL
         JOIN protection_release_proofs AS proof
           ON proof.intent_id = cmd.intent_id AND proof.broker_order_id = cmd.broker_order_id AND proof.requested_at = cmd.requested_at
         CROSS JOIN LATERAL (
@@ -330,11 +408,11 @@ export const makeCaptureLeaseStore = (
             cycle.execution_close_at,
             COALESCE(
               GREATEST(
-                (cmd.exit_target #>> '{commitDeadlineAt}')::timestamptz,
+                COALESCE(cm.exit_target_commit_deadline_at, fb.commit_deadline_at),
                 (proof.evidence #>> '{readback,checkedAt}')::timestamptz
-                  + (cmd.exit_target #>> '{evidence,protocol,maximumQuoteAgeMs}')::integer * interval '1 millisecond'
+                  + COALESCE(cm.exit_target_max_quote_age_ms, fb.max_quote_age_ms) * interval '1 millisecond'
               ),
-              (cmd.exit_target #>> '{commitDeadlineAt}')::timestamptz
+              COALESCE(cm.exit_target_commit_deadline_at, fb.commit_deadline_at)
             ),
             (proof.evidence #>> '{readback,checkedAt}')::timestamptz + ${protectionReleaseDispatchGraceMs} * interval '1 millisecond'
           ) AS deadline
@@ -403,6 +481,8 @@ export const makeCaptureLeaseStore = (
       WHERE account_id = ${accountId} AND generation = ${ticket.generation}
     )`
 
+  // PostgreSQL can answer the per-account max() probes from the latest index entry.
+  // NOT EXISTS with a claim-derived cutoff can instead scan the account's entire history.
   const ticketUnfencedConditions = (ticket: BrokerObservationTicket) => sql`
       account_id = ${accountId} AND source_revision = ${sourceRevision} AND generation = ${ticket.generation}
         AND (poll_started_at IS NULL OR poll_started_at <= ${ticket.startedAt}::timestamptz)
@@ -472,26 +552,79 @@ export const makeCaptureLeaseStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const {
-          body: snapshotJson,
-          hash: snapshotHash,
-          byteLength: snapshotBytes,
-        } = yield* canonicalJsonWithHashV1Effect(value)
+        let snapshotJson: string
+        let snapshotHash: string
+        let snapshotBytes: number
+        let historyWrite: { readonly key: string; readonly value: string; readonly ttlMs: number } | undefined
+        let nextPublishedHistory = lastPublishedHistory
+        let historyWireBytes = 0
+        if (shouldSplitBrokerSnapshot(value)) {
+          const nowMs = Date.parse(yield* currentUtcInstant)
+          let history = lastPublishedHistory
+          if (history === undefined || !historyMatchesCore(value.snapshot.history, history.core)) {
+            const core = extractBrokerHistoryCore(value.snapshot.history)
+            const { hash, wire, wireBytes } = yield* encodeHistoryCoreWire(core)
+            const key = yield* Effect.fromResult(payloads.payloadKey('history', hash))
+            history = { core, hash, key, wire, wireBytes, publishedAtMs: nowMs, version: undefined }
+          }
+          let needsWrite =
+            history !== lastPublishedHistory || nowMs - history.publishedAtMs >= HISTORY_REFRESH_INTERVAL_MS
+          if (!needsWrite) {
+            // A restart, eviction or peer overwrite can revoke the core before its scheduled refresh.
+            const tracked = yield* cache.getVersioned(history.key, history.version)
+            if (tracked._tag === 'Value' && tracked.value === history.wire) {
+              history = { ...history, version: tracked.version }
+            } else {
+              needsWrite = tracked._tag !== 'Unchanged'
+            }
+          }
+          if (needsWrite) {
+            historyWrite = { key: history.key, value: history.wire, ttlMs: HISTORY_KEY_TTL_MS }
+            history = { ...history, publishedAtMs: nowMs, version: undefined }
+          }
+          nextPublishedHistory = history
+          historyWireBytes = history.wireBytes
+          const envelope = buildBrokerSnapshotEnvelopeV2(value, history.hash)
+          const encodedEnvelope = yield* canonicalJsonWithHashV1Effect(envelope)
+          snapshotJson = encodedEnvelope.body
+          snapshotHash = encodedEnvelope.hash
+          snapshotBytes = encodedEnvelope.byteLength
+        } else {
+          const encodedInline = yield* canonicalJsonWithHashV1Effect(value)
+          snapshotJson = encodedInline.body
+          snapshotHash = encodedInline.hash
+          snapshotBytes = encodedInline.byteLength
+        }
         if (snapshotBytes >= 65_536) yield* yieldToEventLoop
         const state = { snapshotHash, state: observedBrokerState(value) }
         const { body: stateJson, hash: stateHash, byteLength: stateBytes } = yield* canonicalJsonWithHashV1Effect(state)
-        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.snapshot_bytes': snapshotBytes,
           'bayn.broker.state_bytes': stateBytes,
+          ...(historyWireBytes > 0
+            ? {
+                'bayn.broker.history_wire_bytes': historyWireBytes,
+                'bayn.broker.history_written': historyWrite !== undefined,
+              }
+            : {}),
         })
         // Publish acknowledged immutable payloads before exposing their durable fenced references.
         const snapshotKey = yield* Effect.fromResult(payloads.payloadKey('snapshot', snapshotHash))
         const stateKey = yield* Effect.fromResult(payloads.payloadKey('state', stateHash))
-        yield* cache.putAll([
-          { key: snapshotKey, value: snapshotJson, ttlMs },
-          { key: stateKey, value: stateJson, ttlMs },
-        ])
+        const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
+        const writes =
+          historyWrite === undefined
+            ? [
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+            : [
+                historyWrite,
+                { key: snapshotKey, value: snapshotJson, ttlMs },
+                { key: stateKey, value: stateJson, ttlMs },
+              ]
+        yield* cache.putAll(writes).pipe(Effect.tapError(() => Effect.sync(clearPublishedHistory)))
+        lastPublishedHistory = nextPublishedHistory
         const rows = yield* sql`
       WITH ${captureClaimCte(ticket)}, published AS (
       UPDATE broker_observations SET available = true, poll_started_at = ${value.startedAt}::timestamptz,
@@ -676,23 +809,23 @@ export const makeCaptureLeaseStore = (
               AND NOT EXISTS (
                 SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
                 WHERE intent.account_id = ${accountId}
-                  AND mutation.occurred_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND mutation.occurred_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
                   AND NOT ${readOnlyTerminalSubmitRecovery(sql)}
               )
               AND NOT EXISTS (
                 SELECT 1 FROM jev_be30_commands
                 WHERE account_id = ${accountId}
-                  AND admitted_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND admitted_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_commands
                 WHERE account_id = ${accountId}
-                  AND requested_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND requested_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
               AND NOT EXISTS (
                 SELECT 1 FROM native_protection_cancel_receipts
                 WHERE account_id = ${accountId}
-                  AND observed_at + ${mutationConsistencyDelayMs} * interval '1 millisecond' >= broker_observations.notification_fence_at
+                  AND observed_at >= broker_observations.notification_fence_at - ${mutationConsistencyDelayMs} * interval '1 millisecond'
               )
           ) AS covered
         `.pipe(

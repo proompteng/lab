@@ -13,10 +13,10 @@ overnight carry of intraday positions. It is not a capital grant or a forward de
 
 ## Evidence and audit trail
 
-- [Protocol](protocol.md) and [development freeze](freeze.json) were published in
+- [Protocol](protocol.md) and [development freeze](../archived-results.md#november-27-research-files) were published in
   [`2ce5e98077`](https://github.com/proompteng/lab/commit/2ce5e980776bc2fd00d24cc9d1f4188050c08b3b)
   before the first Holdout price read. The first score attempt rejected the headerless Holdout TSV at its first row,
-  before strategy scoring. The [transport-only erratum](transport-erratum.json) was separately published in
+  before strategy scoring. The [transport-only erratum](../archived-results.md#november-27-research-files) was separately published in
   [`2781b0544f`](https://github.com/proompteng/lab/commit/2781b0544fc4b5b246757ec622c2e28ed9232bd3);
   the program authenticated the original freeze and regenerated every development ledger and ranking before replay.
   Neither archive, the model, the statistical gate nor the protocol changed.
@@ -74,7 +74,7 @@ stitched period, on a continuously held $100,000 benchmark funded at the first s
 adds those same dollar changes to each book, with no compounding of intraday P&L. The result is not
 frictionless collateral or a guarantee of overnight yield.
 
-[Consolidated SIP quote spot check](nbbo-spot-check.json): all 48 registered symbol/date requests returned
+[Consolidated SIP quote spot check](../archived-results.md#november-27-research-files): all 48 registered symbol/date requests returned
 data, with 432 positive, nonlocked/noncrossed, displayed two-sided updates. The pooled spread was
 **1.29 bp median**, **2.60 bp p75**, and **0.15–25.11 bp** from minimum to maximum. ETF-level medians ranged
 from **0.32 bp (QQQ)** to **8.50 bp (XBI)**. This is a small snapshot of quote _updates_, not a time-weighted

@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Result } from 'effect'
+import { Deferred, Effect, Fiber, Option, Result, Scheduler } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import { retryableOperationalError, type OperationalError } from '../errors'
 import { canonicalHashV1Result } from '../hash'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import type { IntradayBar, IntradayMarketDataService, IntradayQuote } from '../market-data/intraday/model'
@@ -26,7 +27,12 @@ import { retainedEquityMarketProfile } from './markets'
 import { numberToMicros } from '../strategy/execution-model/fixed-point'
 import { intradayMomentumFeatureTopic } from '../strategy/intraday-momentum/protocol'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import {
+  fixtureStreamingReference,
+  streamingFixture,
+  streamingFixtureFromRaw,
+  streamingFixtureRequest,
+} from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
 import { JevClient, JevError } from './client'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel, prepareJevRequest } from './contract'
@@ -37,7 +43,12 @@ import {
   type JevExitAdvicePositionHistory,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from './exit-advice'
-import { consultJevPositionExit } from './exit-consultation'
+import {
+  compareJevExitUrgency,
+  prepareJevPositionExitConsultation,
+  executeJevPositionExitConsultation,
+  makeJevExitContextLoader,
+} from './exit-consultation'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { nativeJevCycleDraft, nativeJevFixture } from './native.test-support'
 import { JevPurpose } from './portfolio'
@@ -349,7 +360,7 @@ const buildScenarioHold = (options: {
   )
   return {
     cycle: { ...native.draft, state: 'ACTIVE' as const } as unknown as Parameters<
-      typeof consultJevPositionExit
+      typeof prepareJevPositionExitConsultation
     >[0]['cycle'],
     hold,
     entryPrice,
@@ -454,7 +465,7 @@ const makeMarketData = (options: {
 }
 
 const runConsult = (params: {
-  readonly cycle: Parameters<typeof consultJevPositionExit>[0]['cycle']
+  readonly cycle: Parameters<typeof prepareJevPositionExitConsultation>[0]['cycle']
   readonly hold: JevPositionHold
   readonly marketData: IntradayMarketDataService
   readonly store: JevExitAdviceStore['Service']
@@ -465,13 +476,16 @@ const runConsult = (params: {
   Effect.runPromise(
     Effect.gen(function* () {
       yield* TestClock.setTime(params.clockMs ?? Date.parse(params.hold.evidence.observedAt))
-      return yield* consultJevPositionExit({
+      const prepared = yield* prepareJevPositionExitConsultation({
+        loadContextSnapshot: makeJevExitContextLoader(params.marketData),
         cycle: params.cycle,
         calendar: baseCalendar,
         marketData: params.marketData,
         hold: params.hold,
         beforeMs: params.beforeMs,
       })
+      if (prepared === undefined) return
+      return yield* executeJevPositionExitConsultation(prepared)
     }).pipe(
       Effect.provideService(JevExitAdviceStore, params.store),
       Effect.provideService(JevClient, params.client),
@@ -493,7 +507,77 @@ const fixtureEntryMeta = (fillAt: string) => {
   }
 }
 
-describe('consultJevPositionExit causality, churn suppression, and boundary isolation', () => {
+describe('makeJevExitContextLoader', () => {
+  const fixture = () => {
+    const { query, snapshot } = streamingFixture()
+    const first = Effect.runSync(Deferred.make<typeof snapshot, OperationalError>())
+    let reads = 0
+    const load = makeJevExitContextLoader({
+      check: Effect.void,
+      verifyReference: fixtureStreamingReference,
+      loadSnapshot: () => (++reads === 1 ? Deferred.await(first) : Effect.succeed(snapshot)),
+    })
+    return { query, snapshot, first, load, reads: () => reads }
+  }
+
+  test.each(['first', 'second'])('keeps the shared snapshot alive when the %s reader leaves', async (leaving) => {
+    const { query, snapshot, first, load, reads } = fixture()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leader = yield* load(query).pipe(Effect.forkChild({ startImmediately: true }))
+        const waiter = yield* load({ ...query }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Fiber.interrupt(leaving === 'first' ? leader : waiter)
+        yield* Deferred.succeed(first, snapshot)
+        const result = yield* Fiber.join(leaving === 'first' ? waiter : leader)
+        expect(Option.getOrThrow(result)).toBe(snapshot)
+        expect(Option.getOrThrow(yield* load(query))).toBe(snapshot)
+        expect(reads()).toBe(1)
+      }),
+    )
+  })
+
+  test('releases both readers on failure and retries the same query', async () => {
+    const { query, snapshot, first, load, reads } = fixture()
+    const error = retryableOperationalError({ component: 'market-data', operation: 'load', message: 'unavailable' })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leader = yield* load(query).pipe(Effect.result, Effect.forkChild({ startImmediately: true }))
+        const waiter = yield* load(query).pipe(Effect.result, Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.fail(first, error)
+        expect(yield* Fiber.join(leader)).toEqual(Result.fail(error))
+        expect(yield* Fiber.join(waiter)).toEqual(Result.fail(error))
+        expect(Option.getOrThrow(yield* load(query))).toBe(snapshot)
+        expect(reads()).toBe(2)
+      }),
+    )
+  })
+
+  test('keeps different freshness requirements separate for the same window and symbols', async () => {
+    const { query, snapshot, first, load, reads } = fixture()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leader = yield* load(query).pipe(Effect.forkChild({ startImmediately: true }))
+        const distinct = yield* load({ ...query, maximumQuoteAgeMs: query.maximumQuoteAgeMs + 1 })
+        expect(Option.getOrThrow(distinct)).toBe(snapshot)
+        expect(reads()).toBe(2)
+        yield* Deferred.succeed(first, snapshot)
+        yield* Fiber.join(leader)
+      }),
+    )
+  })
+
+  test('never leaves a pending cache entry when interrupted during startup', async () => {
+    const { query, snapshot, first, load } = fixture()
+    // Force the scheduling boundary that previously separated publication from installation of the cleanup handler.
+    const reader = Effect.runFork(load(query).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 5)))
+    await Effect.runPromise(Fiber.interrupt(reader))
+    Effect.runSync(Deferred.succeed(first, snapshot))
+    const result = await Effect.runPromise(load(query).pipe(Effect.timeout('1 second')))
+    expect(Option.getOrThrow(result)).toBe(snapshot)
+  })
+})
+
+describe('Jev exit consultation causality, churn suppression, and boundary isolation', () => {
   test('15:51:00.420Z with decisionDelaySeconds=1 binds query, claim, and receipt to 15:50:00Z; 15:51:01Z advances', async () => {
     const fillAt = '2026-09-04T15:30:00.000Z'
     const obsEarly = '2026-09-04T15:51:00.420Z'
@@ -1669,5 +1753,50 @@ describe('consultJevPositionExit causality, churn suppression, and boundary isol
     expect(jevCalls).toBe(0)
     expect(tracking.historyReads).toBe(2)
     expect(md.queries.length).toBe(2)
+  })
+
+  test('compareJevExitUrgency prioritizes FAILED_TRADE drawdown ahead of SUSTAINED_WINNER giveback and tie-breaks deterministically', () => {
+    const makeEntry = (
+      symbol: string,
+      facts: {
+        readonly actionableZone: 'FAILED_TRADE' | 'SUSTAINED_WINNER'
+        readonly netUnrealizedBps: number
+        readonly barConfirmedGivebackBps?: number | null
+        readonly sustainedPeakFavorableExcursionBps?: number | null
+        readonly peakFavorableExcursionBps?: number | null
+      },
+    ) => ({
+      symbol,
+      ...facts,
+      barConfirmedGivebackBps: facts.barConfirmedGivebackBps ?? null,
+      sustainedPeakFavorableExcursionBps: facts.sustainedPeakFavorableExcursionBps ?? null,
+      peakFavorableExcursionBps: facts.peakFavorableExcursionBps ?? null,
+    })
+
+    const ordered = [
+      makeEntry('AMD', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 30,
+        barConfirmedGivebackBps: 18,
+        sustainedPeakFavorableExcursionBps: 50,
+      }),
+      makeEntry('INTC', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 20,
+        barConfirmedGivebackBps: 28,
+        sustainedPeakFavorableExcursionBps: 50,
+      }),
+      makeEntry('NFLX', {
+        actionableZone: 'SUSTAINED_WINNER',
+        netUnrealizedBps: 15,
+        barConfirmedGivebackBps: 18,
+        peakFavorableExcursionBps: 48,
+      }),
+      makeEntry('MSFT', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
+      makeEntry('NVDA', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -65 }),
+      makeEntry('AAPL', { actionableZone: 'FAILED_TRADE', netUnrealizedBps: -22 }),
+    ].toSorted(compareJevExitUrgency)
+
+    expect(ordered.map((item) => item.symbol)).toEqual(['NVDA', 'AAPL', 'MSFT', 'INTC', 'NFLX', 'AMD'])
   })
 })

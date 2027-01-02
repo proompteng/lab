@@ -17,10 +17,10 @@ import {
   strictParseOptions,
 } from '@/src/schemas'
 import {
-  HistoricalMarketArrivalSchema,
+  SuppliedMarketArrivalSchema,
   arrivalPosition,
   compareArrivalPositions,
-  type HistoricalMarketArrival,
+  type SuppliedMarketArrival,
 } from '@/src/market-data/streaming/historical'
 import {
   HistoricalDatasetFailure,
@@ -53,12 +53,9 @@ export const HistoricalExportRequestSchema = Schema.Struct({
   modeledAlphaProtocolHash: Schema.optionalKey(Sha256Schema),
 })
 
-const compare = (a: HistoricalMarketArrival, b: HistoricalMarketArrival) =>
+const compare = (a: SuppliedMarketArrival, b: SuppliedMarketArrival) =>
   compareArrivalPositions(arrivalPosition(a), arrivalPosition(b))
-const decodeArrival = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(HistoricalMarketArrivalSchema),
-  strictParseOptions,
-)
+const decodeArrival = Schema.decodeUnknownEffect(Schema.fromJsonString(SuppliedMarketArrivalSchema), strictParseOptions)
 
 const mergeArrivalBatch = (paths: readonly string[]) =>
   Stream.fromPull(
@@ -91,8 +88,8 @@ const mergeArrivalBatch = (paths: readonly string[]) =>
           )
           const source: {
             next: typeof next
-            head: HistoricalMarketArrival | undefined
-            previous: HistoricalMarketArrival | undefined
+            head: SuppliedMarketArrival | undefined
+            previous: SuppliedMarketArrival | undefined
           } = { next, head: yield* next, previous: undefined }
           return source
         }),
@@ -155,7 +152,7 @@ export const mergeArrivalFiles = (paths: readonly string[]) =>
     }),
   )
 
-const writeArrivals = <E, R>(path: string, stream: Stream.Stream<HistoricalMarketArrival, E, R>) =>
+const writeArrivals = <E, R>(path: string, stream: Stream.Stream<SuppliedMarketArrival, E, R>) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const file = yield* fs.open(path, { flag: 'wx', mode: 0o600 })
@@ -331,7 +328,7 @@ export const exportHistoricalDataset = (
       }
       const barsPath = `${temp}/bars.ndjson`
       const rawOffsets = new Map<string, number>()
-      const assignOffsets = (event: HistoricalMarketArrival): HistoricalMarketArrival => {
+      const assignOffsets = (event: SuppliedMarketArrival): SuppliedMarketArrival => {
         const offset = rawOffsets.get(event.record.topic) ?? 0
         rawOffsets.set(event.record.topic, offset + 1)
         return { ...event, record: { ...event.record, offset: String(offset) } }

@@ -287,22 +287,143 @@ class LatestMarketDataTest {
       assertEquals(emptyList(), decode(response(JsonObject(quote + ("t" to JsonPrimitive(at.toString()))))))
     }
     assertEquals(1, decode(response(JsonObject(quote + ("bs" to JsonPrimitive(0))))).size)
-    for (invalid in listOf(
+    // Structural response errors still fail fast.
+    for (structuralInvalid in listOf(
       response(quote, "MSFT"),
-      response(JsonObject(quote + ("S" to JsonPrimitive("MSFT")))),
-      response(JsonObject(quote + ("T" to JsonPrimitive("t")))),
-      response(JsonObject(quote + ("t" to JsonPrimitive("invalid")))),
-      response(JsonObject(quote + ("bp" to JsonPrimitive(0)))),
-      response(JsonObject(quote + ("ap" to JsonPrimitive(0)))),
-      response(JsonObject(quote + ("bs" to JsonPrimitive(-1)))),
-      response(JsonObject(quote - "t")),
-      response(JsonObject(quote + ("bp" to JsonPrimitive(999)))),
       """{"quotes":null}""",
-      response(JsonPrimitive("invalid")),
     )) {
-      assertFailsWith<Exception> { decode(invalid) }
+      assertFailsWith<Exception> { decode(structuralInvalid) }
+    }
+    // Per-symbol malformed/crossed quotes cannot create fresh observations and record explicit drop reasons.
+    for ((invalid, expectedReason) in listOf(
+      response(JsonObject(quote + ("S" to JsonPrimitive("MSFT")))) to "symbol_mismatch",
+      response(JsonObject(quote + ("T" to JsonPrimitive("t")))) to "channel_mismatch",
+      response(JsonObject(quote + ("t" to JsonPrimitive("invalid")))) to "invalid_timestamp",
+      response(JsonObject(quote + ("bp" to JsonPrimitive(0)))) to "zero_quote_price_with_size",
+      response(JsonObject(quote + ("ap" to JsonPrimitive(0)))) to "zero_quote_price_with_size",
+      response(JsonObject(quote + ("bs" to JsonPrimitive(-1)))) to "invalid_quote_values",
+      response(JsonObject(quote - "t")) to "decode_error",
+      response(JsonObject(quote + ("bp" to JsonPrimitive(999)))) to "crossed_quote",
+      response(JsonPrimitive("invalid")) to "invalid_observation",
+    )) {
+      val result = decodeLatestMarketData(invalid, LatestMarketDataChannel.Quotes, setOf("AAPL"), observedAt, 10_000)
+      assertEquals(emptyList(), result.messages, "expected empty messages for reason=$expectedReason")
+      assertEquals(listOf(LatestSampleDrop("AAPL", expectedReason)), result.droppedSamples)
     }
   }
+
+  @Test
+  fun `single crossed or invalid quote skips only the bad symbol while emitting healthy peers and recording drops`() =
+    runBlocking {
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val crossedAapl = JsonObject(quotes.getValue("AAPL").jsonObject + ("bp" to JsonPrimitive(999)))
+      val tsla = JsonObject(quotes.getValue("AMD").jsonObject + ("S" to JsonPrimitive("TSLA")))
+      val cohr = JsonObject(quotes.getValue("AMD").jsonObject + ("S" to JsonPrimitive("COHR")))
+      val diagnosticNvda = JsonObject(quotes.getValue("AMD").jsonObject + ("S" to JsonPrimitive("NVDA")))
+      val batchBody =
+        JsonObject(
+          mapOf(
+            "quotes" to
+              JsonObject(
+                mapOf(
+                  "AAPL" to crossedAapl,
+                  "AMD" to quotes.getValue("AMD"),
+                  "TSLA" to tsla,
+                  "COHR" to cohr,
+                  "NVDA" to diagnosticNvda,
+                ),
+              ),
+          ),
+        ).toString()
+
+      val decoded =
+        decodeLatestMarketData(
+          body = batchBody,
+          channel = LatestMarketDataChannel.Quotes,
+          symbols = setOf("AAPL", "AMD", "TSLA", "COHR"),
+          observedAt = observedAt,
+          maximumAgeMs = 10_000,
+          checkSymbols = setOf("NVDA"),
+        )
+      assertEquals(
+        listOf("AMD", "COHR", "TSLA"),
+        decoded.messages
+          .filterIsInstance<AlpacaQuote>()
+          .map { it.symbol }
+          .sorted(),
+      )
+      assertEquals(listOf(LatestSampleDrop("AAPL", "crossed_quote")), decoded.droppedSamples)
+      assertEquals(setOf("NVDA"), decoded.quoteComparison?.times?.keys)
+
+      val trades =
+        fixture
+          .getValue("tradesResponse")
+          .jsonObject
+          .getValue("trades")
+          .jsonObject
+      val badTradeBody =
+        JsonObject(
+          mapOf(
+            "trades" to
+              JsonObject(
+                mapOf(
+                  "AAPL" to JsonObject(trades.getValue("AAPL").jsonObject + ("p" to JsonPrimitive(-1))),
+                  "AMD" to trades.getValue("AMD"),
+                ),
+              ),
+          ),
+        ).toString()
+      val decodedTrades =
+        decodeLatestMarketData(badTradeBody, LatestMarketDataChannel.Trades, setOf("AAPL", "AMD"), observedAt, 10_000)
+      assertEquals(listOf("AMD"), decodedTrades.messages.filterIsInstance<AlpacaTrade>().map { it.symbol })
+      assertEquals(listOf(LatestSampleDrop("AAPL", "invalid_trade_values")), decodedTrades.droppedSamples)
+
+      val droppedCallbacks = mutableListOf<Triple<String, String, String>>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            respond(
+              if (channel == "quotes") {
+                JsonObject(mapOf("quotes" to JsonObject(quotes + ("AAPL" to crossedAapl)))).toString()
+              } else {
+                badTradeBody
+              },
+            )
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            config = requireNotNull(config.latestMarketData),
+            baseUrl = config.alpacaBaseUrl,
+            rest = AlpacaRestClient(config, client),
+            nowMs = { observedAt.toEpochMilli() },
+            onSampleDropped = { ch, sym, reason -> droppedCallbacks += Triple(ch, sym, reason) },
+          )
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("AMD"), delivered.filter { it.channel == "quotes" }.map { it.symbol })
+        assertEquals(listOf("AMD"), delivered.filter { it.channel == "trades" }.map { it.symbol })
+        assertEquals(listOf("AAPL"), poller.coverage().unavailableSymbols["quotes"])
+        assertEquals(listOf("AAPL"), poller.coverage().unavailableSymbols["trades"])
+        assertTrue(poller.coverage().errors.isEmpty())
+        assertEquals(
+          setOf(
+            Triple("quotes", "AAPL", "crossed_quote"),
+            Triple("trades", "AAPL", "invalid_trade_values"),
+          ),
+          droppedCallbacks.toSet(),
+        )
+      } finally {
+        client.close()
+      }
+    }
 
   @Test
   fun `fresh withdrawn quote side stays observable without dropping healthy peers`() {
@@ -432,8 +553,8 @@ class LatestMarketDataTest {
       val client =
         HttpClient(
           MockEngine {
-            if (requests.isEmpty()) delay(200)
             requests += System.currentTimeMillis()
+            if (requests.size == 1) delay(200)
             if (requests.size ==
               2
             ) {
@@ -452,6 +573,146 @@ class LatestMarketDataTest {
         assertTrue(requests[1] - requests[0] >= 500, "provider request spacing was ${requests[1] - requests[0]} ms")
         assertTrue(requests[2] - requests[1] >= 3000, "provider backoff was ${requests[2] - requests[1]} ms")
       } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `AlpacaRestClient uses dispatch pacing without post-completion penalty and preserves 429 and 5xx backoff`() =
+    runBlocking {
+      var now = 10_000L
+      val sleeps = mutableListOf<Long>()
+      val dispatchedAt = mutableListOf<Long>()
+      var call = 0
+      val client =
+        HttpClient(
+          MockEngine {
+            call++
+            dispatchedAt += now
+            when (call) {
+              // 300ms HTTP RTT: next dispatch must only wait the remaining 200ms, not another 500ms after completion.
+              1 -> {
+                now += 300L
+                respond("""{"ok":1}""")
+              }
+              // 600ms HTTP RTT: dispatch window already elapsed during RTT, so next call must dispatch with zero wait.
+              2 -> {
+                now += 600L
+                respond("""{"ok":2}""")
+              }
+              3 -> {
+                now += 100L
+                respond("rate limited", HttpStatusCode.TooManyRequests, headersOf("Retry-After", "4"))
+              }
+              4 -> {
+                now += 100L
+                respond("unavailable", HttpStatusCode.ServiceUnavailable)
+              }
+              else -> respond("""{"ok":5}""")
+            }
+          },
+        )
+      try {
+        val rest =
+          AlpacaRestClient(
+            config,
+            client,
+            nowMs = { now },
+            sleep = { ms ->
+              sleeps += ms
+              now += ms
+            },
+          )
+        assertEquals("""{"ok":1}""", rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {})
+        assertEquals("""{"ok":2}""", rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {})
+        assertFailsWith<io.ktor.client.plugins.ClientRequestException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {}
+        }
+        assertFailsWith<io.ktor.client.plugins.ServerResponseException> {
+          rest.get("https://data.alpaca.markets/v2/stocks/trades/latest") {}
+        }
+        assertEquals("""{"ok":5}""", rest.get("https://data.alpaca.markets/v2/stocks/quotes/latest") {})
+
+        assertEquals(listOf(10_000L, 10_500L, 11_100L, 15_200L, 16_300L), dispatchedAt)
+        assertEquals(listOf(200L, 4_000L, 1_000L), sleeps)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `decoupled channel polling delivers fresh quotes while trades endpoint is stalled`() =
+    runBlocking {
+      var now = observedAt.toEpochMilli()
+      val tradesEntered = CompletableDeferred<Unit>()
+      val releaseTrades = CompletableDeferred<Unit>()
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      var quotePoll = 0
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            if (channel == "trades") {
+              tradesEntered.complete(Unit)
+              releaseTrades.await()
+              respond(fixture.getValue("tradesResponse").toString())
+            } else {
+              quotePoll++
+              val ts = Instant.ofEpochMilli(now).toString()
+              val updated =
+                quotes.mapValues { (_, element) ->
+                  JsonObject(
+                    element.jsonObject +
+                      ("t" to JsonPrimitive(ts)) +
+                      ("bp" to JsonPrimitive(130.0 + quotePoll)) +
+                      ("ap" to JsonPrimitive(131.0 + quotePoll)),
+                  )
+                }
+              respond(JsonObject(mapOf("quotes" to JsonObject(updated))).toString())
+            }
+          },
+        )
+      try {
+        val rest = AlpacaRestClient(config, client, nowMs = { now }, sleep = { ms -> now += ms })
+        val poller = LatestMarketDataPoller(requireNotNull(config.latestMarketData), config.alpacaBaseUrl, rest, nowMs = { now })
+        val sequence = SeqTracker()
+        val deliveredQuotes = mutableListOf<Envelope<JsonElement>>()
+        val deliveredTrades = mutableListOf<Envelope<JsonElement>>()
+
+        val stalledTrades =
+          launch {
+            poller.pollChannelBatch(LatestMarketDataChannel.Trades, sequence::next) { envelopes, ack ->
+              for (env in envelopes) {
+                deliveredTrades += env
+                ack(env)
+              }
+            }
+          }
+        withTimeout(5_000) { tradesEntered.await() }
+
+        repeat(3) {
+          now += 1_000L
+          poller.pollChannelBatch(LatestMarketDataChannel.Quotes, sequence::next) { envelopes, ack ->
+            for (env in envelopes) {
+              deliveredQuotes += env
+              ack(env)
+            }
+          }
+        }
+        assertTrue(stalledTrades.isActive, "trades poll should still be blocked")
+        assertEquals(6, deliveredQuotes.size)
+        assertEquals(emptyList(), poller.coverage().unavailableSymbols["quotes"])
+
+        releaseTrades.complete(Unit)
+        withTimeout(5_000) { stalledTrades.join() }
+        assertEquals(2, deliveredTrades.size)
+      } finally {
+        releaseTrades.complete(Unit)
         client.close()
       }
     }
@@ -983,7 +1244,7 @@ class LatestMarketDataTest {
         releaseProbe.complete(Unit)
         withTimeout(5_000) { firstProbe.join() }
         withTimeout(5_000) { sibling.join() }
-        assertEquals(listOf(2_000L, 500L), sleeps)
+        assertEquals(listOf(2_000L), sleeps)
         assertEquals(4, attempt)
 
         // Provider 429 Retry-After remains enforced after transport failure backoff resets.

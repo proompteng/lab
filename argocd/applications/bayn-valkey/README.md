@@ -9,7 +9,7 @@ their existing authority.
 
 `valkey.yaml` selects `arch: replica`, one shard and two data pods. Required
 anti-affinity places one pod on each eligible 100G host. Each requests 1Gi of
-memory, caps the dataset at 512Mi and uses a 10Gi local NVMe volume.
+memory, caps the dataset at 512Mi and uses a 10Gi Ceph RBD volume in the `ssd` pool.
 `noeviction` rejects writes at capacity. AOF and scheduled RDB snapshots are
 disabled for these expiring, disposable materializations. Diskless primary
 replication also prevents the operator from injecting default snapshot schedules.
@@ -17,11 +17,6 @@ The two memory copies still require application replica acknowledgement before
 PostgreSQL publishes their hashes. A complete cache restart requires a fresh
 broker poll; there is no database payload fallback. Existing volumes and files
 are retained.
-
-During the NVMe cutover, replace the replica volume first and verify live replication before promoting it and
-replacing the former primary volume. Preserve absolute expirations and compare the live dataset; old RDB files
-are not the current dataset when automatic persistence is disabled. Keep the original volumes until both new
-NVMe copies and the existing application acceptance checks pass.
 
 There is no Sentinel or automatic promotion. A failed primary makes the cache
 unavailable until recovery or an operator-managed manual promotion. Bayn bounds
@@ -31,12 +26,35 @@ alone does not guarantee automatic HA across two hosts.
 Automatic failover requires independent voters; this deployment does not place
 workloads on the reserved compute host or change its taints.
 
-For a planned operator-managed role transfer, follow the verified preference and coordinated `FAILOVER` sequence in
-the [NVMe handoff runbook](../../../docs/bayn/unified-nvme-migration.md). The operator reads the preferred primary from
-ConfigMap `rf-ha-repl-bayn-valkey`, key `master`; changing the native role alone is reverted. Verify the current
-primary, caught-up replica, ConfigMap identity and read/write Service endpoint before a transfer. After recovery,
-require two healthy copies, the existing publication-sized acceptance checks and a fresh canonical broker poll.
-Promoting one surviving copy does not satisfy Bayn's unchanged `WAIT 1` publication requirement by itself.
+## Transfer the primary role
+
+Use this procedure for planned maintenance with two healthy copies. One surviving
+copy cannot satisfy the `WAIT 1` publication requirement. Keep the ACLs, absolute
+expirations and persistence settings unchanged. Never flush the cache.
+
+1. Pause the controller and broker observation invocations through Restate.
+   Retain their IDs and journals for resumption. Verify that publishers have stopped.
+2. Identify the primary through live replication. Check that the replica has
+   caught up and that both members agree on unexpired keys, values and absolute
+   expirations. Before a planned shutdown, run `BGSAVE` on both members.
+   Verify both snapshots succeeded and check the hashes of any copied RDB files.
+3. Check the UID and resource version of ConfigMap `rf-ha-repl-bayn-valkey` in
+   `bayn`. Its `master` key must match the primary's `<pod-ip>:6379` and the
+   `rfr-bayn-valkey-readwrite` Service endpoint. Stop if they disagree.
+4. Update that preference to the caught-up replica using the verified ConfigMap
+   identity and resource version. Issue a coordinated `FAILOVER` on the primary.
+   The operator reverts a native role change if the preference still points to
+   the former primary.
+5. Require the preference, replication roles and read/write endpoint to agree
+   before taking the former primary offline. Keep one verified copy running.
+   After a replacement catches up, compare surviving values and absolute
+   expirations again and repeat `BGSAVE` on the replacement. To restore the
+   original primary, repeat the preference update and coordinated transfer
+   with both members healthy.
+6. Reconnect clients that still use the former primary. Run the full Argo
+   [acceptance hook](#acceptance). Resume broker observation and require a
+   fresh canonical poll. Run `node dist/valkey-command.js --broker` on each API
+   and execution replica before resuming the retained controller invocations.
 
 ## Connection and access
 

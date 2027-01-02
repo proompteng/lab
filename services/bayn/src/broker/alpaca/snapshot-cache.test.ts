@@ -572,6 +572,7 @@ describe('durable broker observations', () => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
               return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
+            existsAll: () => Effect.die('unexpected existsAll'),
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
             remove: () => Effect.die('read-only probe'),
@@ -3313,7 +3314,8 @@ test('retains order pagination hints through pending fees and session replacemen
         retryable: true,
         message: 'fourth page unavailable',
       })
-      const failure = yield* runCapture(6, nextCapture, {
+      const failureCapture = yield* makeBrokerObservationCapture(pages)
+      const failure = yield* runCapture(6, failureCapture, {
         ...replacement,
         orders: (query) =>
           query?.status === OrderCollection.All && ++requests === 4 ? Effect.fail(unavailable) : read.orders(query),
@@ -4797,6 +4799,640 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
           AssetReadPurpose.ExecutionAuthorization,
         ])
       }).pipe(Effect.provideService(BrokerObservations, fakeObservations), Effect.provide(TestClock.layer())),
+    )
+  })
+
+  const settledOrderFixture = () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const oldBaseMs = nowMs - 48 * 60 * 60 * 1_000
+    const recentBaseMs = nowMs - 5 * 60 * 1_000
+    const template = observedBrokerSnapshotFixture(accountId, nowIso, new Date(oldBaseMs).toISOString())
+    const {
+      filledAt: _filledAt,
+      filledAveragePriceMicros: _price,
+      ...baseOrder
+    } = template.snapshot.history.orders.rows[0]!.value
+    const makeTerminal = (id: string, submittedMs: number): Order => {
+      const at = new Date(submittedMs).toISOString()
+      return {
+        ...baseOrder,
+        brokerOrderId: id,
+        clientOrderId: `client-${id}`,
+        status: OrderStatus.Canceled,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        createdAt: at,
+        submittedAt: at,
+        updatedAt: at,
+        canceledAt: at,
+        observedAt: at,
+      }
+    }
+    const { canceledAt: _canceled, ...baseWithoutTerminal } = makeTerminal('seed', oldBaseMs)
+    const priorStop: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-replaced-stop',
+      clientOrderId: 'client-hist-replaced-stop',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Replaced,
+      stopPriceMicros: '100000000',
+      limitPriceMicros: '99900000',
+      replacedBy: 'hist-replacement-stop',
+      replacedAt: new Date(oldBaseMs - 602_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 603_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 603_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 602_000).toISOString(),
+    }
+    const replacementStop: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-replacement-stop',
+      clientOrderId: 'client-hist-replacement-stop',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Canceled,
+      stopPriceMicros: '101000000',
+      limitPriceMicros: '100900000',
+      replaces: priorStop.brokerOrderId,
+      canceledAt: new Date(oldBaseMs - 601_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 602_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 602_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 601_000).toISOString(),
+    }
+    const takeProfitLeg: Order = {
+      ...baseWithoutTerminal,
+      brokerOrderId: 'hist-take-profit',
+      clientOrderId: 'client-hist-take-profit',
+      parentBrokerOrderId: 'hist-parent',
+      side: OrderSide.Sell,
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      status: OrderStatus.Canceled,
+      limitPriceMicros: '120000000',
+      canceledAt: new Date(oldBaseMs - 601_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 600_000).toISOString(),
+      submittedAt: new Date(oldBaseMs - 600_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 601_000).toISOString(),
+    }
+    const tailParent: Order = {
+      ...makeTerminal('hist-parent', oldBaseMs - 600_000),
+      side: OrderSide.Buy,
+      orderClass: OrderClass.Bracket,
+      legs: [takeProfitLeg, replacementStop],
+    }
+    const orders: Order[] = [
+      ...Array.from({ length: 10 }, (_, i) => makeTerminal(`recent-${i}`, recentBaseMs - i * 1_000)),
+      ...Array.from({ length: 1_200 }, (_, i) =>
+        i === 600 ? tailParent : makeTerminal(`old-${i}`, oldBaseMs - i * 1_000),
+      ),
+    ]
+    const counts = { pages: 0, predecessors: 0 }
+    const feeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'tail-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const feeCounts = new Map([[feeKey, 1]])
+    const fees: FeeActivity[] = [{ accountId, activityId: 'tail-fee', date: '2026-12-28', netAmountMicros: '-10000' }]
+    const filledOrder = {
+      ...template.snapshot.history.orders.rows[0]!.value,
+      submittedAt: new Date(oldBaseMs - 1_180_000).toISOString(),
+      createdAt: new Date(oldBaseMs - 1_180_000).toISOString(),
+      filledAt: new Date(oldBaseMs - 1_179_000).toISOString(),
+      updatedAt: new Date(oldBaseMs - 1_179_000).toISOString(),
+    }
+    const filledIndex = orders.findIndex(({ brokerOrderId }) => brokerOrderId === 'old-1180')
+    orders[filledIndex] = filledOrder
+    const fills = [
+      {
+        ...template.snapshot.history.fills[0]!,
+        value: { ...template.snapshot.history.fills[0]!.value, transactionTime: filledOrder.filledAt },
+      },
+    ]
+    const readWithFees = fixture({ orders, fills: [], fees })
+    const read: BrokerReadShape = {
+      ...readWithFees.read,
+      orders: (query) =>
+        Effect.gen(function* () {
+          if (query?.status === OrderCollection.All) counts.pages += 1
+          const res = yield* readWithFees.read.orders(query)
+          if (query?.status !== OrderCollection.All) return res
+          const filtered = orders
+            .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
+            .slice(0, query.limit)
+            .map((row) => ({ ...row, observedAt: res.evidence.observedAt }))
+          return {
+            value: filtered,
+            evidence: { ...res.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(filtered)) },
+          }
+        }),
+      orderById: (id) =>
+        Effect.gen(function* () {
+          if (id === priorStop.brokerOrderId) counts.predecessors += 1
+          const observedAt = yield* currentUtcInstant
+          const value = { ...priorStop, observedAt }
+          return {
+            value,
+            evidence: {
+              requestId: `direct-${id}`,
+              status: 200,
+              observedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+            },
+          }
+        }),
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: JSON.stringify([fills.map(({ value }) => value.activityId), ...feeCounts]),
+          feeVersion: JSON.stringify([...feeCounts]),
+          fills: [...fills],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+
+    return { nowMs, read, counts, readWithFees, orders, filledIndex, fills, fees, feeCounts, feeKey, priorStop }
+  }
+
+  test.each(['generation gap', 'fee change'] as const)(
+    'rejects a same-quantity price correction after a %s and audits the next ticket',
+    async (change) => {
+      const { nowMs, read, counts, orders, filledIndex, fills, feeCounts, feeKey, fees } = settledOrderFixture()
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(nowMs)
+          const capture = yield* makeBrokerObservationCapture()
+          const observe = (generation: number) =>
+            currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { generation, startedAt }, 15_000)))
+          const first = yield* observe(1)
+          expect(first.snapshot.history.orders.rows[filledIndex]!.value.filledAveragePriceMicros).toBe('200000000')
+          yield* TestClock.adjust(1_000)
+          orders[filledIndex] = {
+            ...orders[filledIndex]!,
+            filledAveragePriceMicros: '201000000',
+            updatedAt: yield* currentUtcInstant,
+          }
+          if (change === 'fee change') {
+            feeCounts.set(feeKey, 2)
+            fees.push({ ...fees[0]!, activityId: 'new-fee' })
+          }
+          const activityId = change === 'fee change' ? fills[0]!.value.activityId : 'trade-correction'
+          fills[0] = {
+            ...fills[0]!,
+            value: { ...fills[0]!.value, activityId, priceAtoms: '201000000000' },
+          }
+          const generation = change === 'fee change' ? 2 : 3
+          const result = yield* observe(generation).pipe(Effect.result)
+          expect(result._tag).toBe('Failure')
+          if (Result.isFailure(result)) expect(result.failure.message).toContain('settled order fill')
+          counts.pages = 0
+          const audited = yield* observe(generation + 1)
+          expect(counts.pages).toBe(6)
+          expect(audited.snapshot.history.orders.rows[filledIndex]!.value.filledAveragePriceMicros).toBe('201000000')
+          expect(audited.snapshot.history.fills[0]!.value.priceAtoms).toBe('201000000000')
+        }),
+      )
+    },
+  )
+
+  test('keeps settled orders on new head fills and discards them when a fee is pending', async () => {
+    const { nowMs, read, counts, orders, filledIndex, fills, fees, feeCounts, feeKey } = settledOrderFixture()
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { generation, startedAt }, 15_000)))
+        yield* observe(1)
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.adjust(1_000)
+        const now = yield* currentUtcInstant
+        orders.unshift({
+          ...orders[filledIndex]!,
+          brokerOrderId: 'new-order',
+          clientOrderId: 'client-new-order',
+          createdAt: now,
+          submittedAt: now,
+          updatedAt: now,
+          filledAt: now,
+        })
+        fills.push({
+          ...fills[0]!,
+          value: { ...fills[0]!.value, activityId: 'new-fill', brokerOrderId: 'new-order', transactionTime: now },
+        })
+        yield* TestClock.adjust(1_000)
+        const updated = yield* observe(2)
+        expect(updated.snapshot.history.orders.rows[0]!.value.brokerOrderId).toBe('new-order')
+        expect(updated.snapshot.history.fills.at(-1)!.value.activityId).toBe('new-fill')
+        expect(counts).toEqual({ pages: 2, predecessors: 0 })
+        feeCounts.set(feeKey, 2)
+        const pending = yield* observe(3)
+        expect(pending.pendingCashFeeCount).toBe(1)
+        fees.push({ ...fees[0]!, activityId: 'new-fee' })
+        counts.pages = 0
+        counts.predecessors = 0
+        const settled = yield* observe(4)
+        expect(settled.pendingCashFeeCount).toBe(0)
+        expect(settled.snapshot.history.fees).toHaveLength(2)
+        expect(counts).toEqual({ pages: 6, predecessors: 2 })
+      }),
+    )
+  })
+
+  test('retained terminal rows cannot be rewritten through a previously returned snapshot', async () => {
+    const { nowMs, read, filledIndex } = settledOrderFixture()
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const first = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+        const retained = first.snapshot.history.orders.rows[filledIndex]!
+        Reflect.set(retained.value, 'filledAveragePriceMicros', '999000000')
+        Reflect.set(retained.evidence, 'requestId', 'bad-request')
+        yield* TestClock.adjust(1_000)
+        const second = yield* capture(read, { generation: 3, startedAt: yield* currentUtcInstant }, 15_000)
+        const row = second.snapshot.history.orders.rows[filledIndex]!
+        expect(row.value.filledAveragePriceMicros).toBe('200000000')
+        expect(row.evidence.requestId).not.toBe('bad-request')
+      }),
+    )
+  })
+
+  test('rereads the replaced stop when settled history expires during the broker poll', async () => {
+    const { nowMs, read, counts, priorStop } = settledOrderFixture()
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.adjust(599_999)
+        const crossed = yield* capture(
+          { ...read, account: TestClock.adjust(1).pipe(Effect.andThen(read.account)) },
+          { generation: 2, startedAt: yield* currentUtcInstant },
+          15_000,
+        )
+        expect(counts).toEqual({ pages: 3, predecessors: 1 })
+        const auditedStop = crossed.snapshot.history.orders.rows.find(
+          ({ value }) => value.brokerOrderId === priorStop.brokerOrderId,
+        )
+        expect(auditedStop?.evidence.observedAt).toBe(crossed.completedAt)
+      }),
+    )
+  })
+
+  test('caches settled >24h terminal order tail across generation gaps, expires at 10m, and clears on failure', async () => {
+    const { nowMs, read, counts, readWithFees } = settledOrderFixture()
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const pages = makeBrokerPageHints()
+        const capture = yield* makeBrokerObservationCapture(pages)
+
+        const first = yield* capture(read, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(first.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(6)
+        expect(counts.predecessors).toBe(2)
+
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.adjust(1_000)
+        const second = yield* capture(read, { generation: 2, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(second.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(1)
+        expect(counts.predecessors).toBe(0)
+
+        counts.pages = 0
+        counts.predecessors = 0
+        const feesBeforeGap = readWithFees.calls.filter((call) => call === 'fees').length
+        yield* TestClock.adjust(1_000)
+        const afterGap = yield* capture(read, { generation: 4, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(afterGap.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(2)
+        expect(counts.predecessors).toBe(0)
+        expect(readWithFees.calls.filter((call) => call === 'fees').length).toBe(feesBeforeGap + 1)
+
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.setTime(nowMs + 600_000 - 1)
+        yield* capture(read, { generation: 5, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(counts).toEqual({ pages: 1, predecessors: 0 })
+        counts.pages = 0
+        yield* TestClock.adjust(1)
+        const audited = yield* capture(read, { generation: 7, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(audited.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(6)
+        expect(counts.predecessors).toBe(2)
+
+        readWithFees.failAccount(
+          new BrokerReadError({
+            operation: 'account',
+            kind: BrokerReadErrorKind.Transport,
+            retryable: true,
+            message: 'synthetic failure',
+          }),
+        )
+        yield* TestClock.adjust(1_000)
+        expect(
+          Result.isFailure(
+            yield* capture(read, { generation: 8, startedAt: yield* currentUtcInstant }, 15_000).pipe(Effect.result),
+          ),
+        ).toBe(true)
+        readWithFees.failAccount(undefined)
+
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.adjust(1_000)
+        const recovered = yield* capture(read, { generation: 10, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(recovered.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(6)
+        expect(counts.predecessors).toBe(2)
+      }),
+    )
+  })
+
+  test('caches settled >48h fee tail across generation gaps, catches live REST corrections, expires at 10m, and clears on pending/failure', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const settledDate = '2026-12-24'
+    const recentDate = '2026-12-28'
+    const fees: FeeActivity[] = [
+      ...Array.from({ length: 8 }, (_, index) => ({
+        accountId,
+        activityId: `recent-fee-${String(8 - index).padStart(4, '0')}`,
+        date: recentDate,
+        netAmountMicros: '-10000',
+      })),
+      ...Array.from({ length: 420 }, (_, index) => ({
+        accountId,
+        activityId: `settled-fee-${String(420 - index).padStart(4, '0')}`,
+        date: settledDate,
+        netAmountMicros: '-20000',
+      })),
+    ]
+    const recentKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'recent-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: recentDate },
+      }),
+    ).key
+    const settledKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'settled-fee',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.02',
+        details: { system_date: settledDate },
+      }),
+    ).key
+    const feeCounts = new Map<string, number>([
+      [recentKey, 8],
+      [settledKey, 420],
+    ])
+    const source = fixture({ fees: [] })
+    let feePageCalls = 0
+    const read: BrokerReadShape = {
+      ...source.read,
+      fillActivities: () => Effect.die('unexpected REST fill read'),
+      feeActivities: (query) => {
+        feePageCalls += 1
+        return source.read.feeActivities(query).pipe(
+          Effect.map((result) => {
+            const cursor = query?.pageToken
+            const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+            const pageSize = query?.pageSize ?? 100
+            const items = fees.slice(start, start + pageSize)
+            const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+            return {
+              ...result,
+              value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            }
+          }),
+        )
+      },
+      accountActivity: currentUtcInstant.pipe(
+        Effect.map((observedAt) => ({
+          version: JSON.stringify([...feeCounts]),
+          feeVersion: JSON.stringify([...feeCounts]),
+          fills: [],
+          feeCounts,
+          evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+        })),
+      ),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        // Generation 1 cold audit fetches all 5 fee pages and retains settled tail.
+        const first = yield* observe(1)
+        expect(first.snapshot.history.fees).toHaveLength(428)
+        expect(feePageCalls).toBe(5)
+
+        // Retained fee rows are frozen and cannot be mutated through previously returned snapshots.
+        const retainedRow = first.snapshot.history.fees[20]!
+        Reflect.set(retainedRow.value, 'netAmountMicros', '-999999')
+        expect(retainedRow.value.netAmountMicros).toBe('-20000')
+
+        // Generation 2 (continuous) hits verifiedFees with 0 REST fee reads.
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        yield* observe(2)
+        expect(feePageCalls).toBe(0)
+
+        // Generation 4 (generation gap!) clears verifiedFees, hits REST page 1, and splices settled tail (1 call vs 5!).
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const afterGap = yield* observe(4)
+        expect(afterGap.snapshot.history.fees).toHaveLength(428)
+        expect(feePageCalls).toBe(1)
+
+        // A new head fee arrives: still splices settled tail in 1 page read.
+        fees.unshift({ accountId, activityId: 'recent-fee-0009', date: recentDate, netAmountMicros: '-10000' })
+        feeCounts.set(recentKey, 9)
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const withNewFee = yield* observe(5)
+        expect(withNewFee.snapshot.history.fees).toHaveLength(429)
+        expect(feePageCalls).toBe(1)
+
+        // At 10m TTL expiry, generation gap forces a full 5-page fee audit.
+        feePageCalls = 0
+        yield* TestClock.setTime(nowMs + 600_000)
+        const audited = yield* observe(7)
+        expect(audited.snapshot.history.fees).toHaveLength(429)
+        expect(feePageCalls).toBe(5)
+
+        // A REST fee correction on a generation gap is still caught immediately via page 1.
+        fees[0] = { ...fees[0]!, netAmountMicros: '-50000' }
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const correction = yield* observe(9).pipe(Effect.result)
+        expect(correction).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
+        expect(feePageCalls).toBe(1)
+
+        // Restore valid fee; previous capture failed so retainedFeeTail was cleared -> next capture runs full 5-page audit.
+        fees[0] = { ...fees[0]!, netAmountMicros: '-10000' }
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        yield* observe(10)
+        expect(feePageCalls).toBe(5)
+
+        // Pending cash fee clears retainedFeeTail -> next settled capture runs full 5-page audit.
+        feeCounts.set(recentKey, 10)
+        const pending = yield* observe(11)
+        expect(pending.pendingCashFeeCount).toBe(1)
+        fees.unshift({ accountId, activityId: 'recent-fee-0010', date: recentDate, netAmountMicros: '-10000' })
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const resettled = yield* observe(12)
+        expect(resettled.pendingCashFeeCount).toBe(0)
+        expect(resettled.snapshot.history.fees).toHaveLength(430)
+        // Pending cash fee cleared retainedFeeTail; adding recent-fee-0010 shifted the 4 prefetched page cursors (1 + 4 + 4 = 9).
+        expect(feePageCalls).toBe(9)
+      }),
+    )
+  })
+
+  test('RetainedFees mode reuses settled fee tail across captures while keeping live after-bracket reads to detect unwitnessed REST fees', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees: FeeActivity[] = [
+      ...Array.from({ length: 5 }, (_, index) => ({
+        accountId,
+        activityId: `rf-recent-${5 - index}`,
+        date: '2026-12-28',
+        netAmountMicros: '-10000',
+      })),
+      ...Array.from({ length: 250 }, (_, index) => ({
+        accountId,
+        activityId: `rf-settled-${250 - index}`,
+        date: '2026-12-24',
+        netAmountMicros: '-20000',
+      })),
+    ]
+    const recentKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'rf-recent',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.01',
+        details: { system_date: '2026-12-28' },
+      }),
+    ).key
+    const feeCounts = new Map([[recentKey, 5]])
+    let feeVersion = 'rf-v1'
+    let driftAfterBefore = false
+    let injectUnwitnessedFeeOnAccountRead = false
+    let witnessReads = 0
+    let feePageCalls = 0
+    const source = fixture({ fees: [] })
+    const read: BrokerReadShape = {
+      ...source.read,
+      account: Effect.suspend(() => {
+        if (injectUnwitnessedFeeOnAccountRead) {
+          injectUnwitnessedFeeOnAccountRead = false
+          fees.unshift({
+            accountId,
+            activityId: 'rf-unwitnessed-mid-bracket',
+            date: '2026-12-28',
+            netAmountMicros: '-15000',
+          })
+        }
+        return source.read.account
+      }),
+      feeActivities: (query) => {
+        feePageCalls += 1
+        return source.read.feeActivities(query).pipe(
+          Effect.map((result) => {
+            const cursor = query?.pageToken
+            const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+            const pageSize = query?.pageSize ?? 100
+            const items = fees.slice(start, start + pageSize)
+            const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+            return {
+              ...result,
+              value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            }
+          }),
+        )
+      },
+      retainedFeeWitnesses: Effect.suspend(() => {
+        witnessReads += 1
+        const version = driftAfterBefore && witnessReads === 3 ? `${feeVersion}-drifted` : feeVersion
+        return Effect.succeed({ feeVersion: version, feeCounts })
+      }),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const capture = yield* makeBrokerObservationCapture()
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        // Cold capture reads both before and after brackets (3 + 3 = 6 pages) and retains the settled >48h fee tail.
+        const first = yield* observe(1)
+        expect(first.snapshot.history.fees).toHaveLength(255)
+        expect(feePageCalls).toBe(6)
+
+        // Subsequent continuous capture reuses previous before-cut and splices settled tail on after in 1 page read.
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const second = yield* observe(2)
+        expect(second.snapshot.history.fees).toHaveLength(255)
+        expect(feePageCalls).toBe(1)
+
+        // Generation-gap cold capture with an unwitnessed REST fee arriving during the account read MUST detect
+        // HistoryChanged (using 1 page before + 1 page after via settled tail), never accepting stale before-fees.
+        feePageCalls = 0
+        injectUnwitnessedFeeOnAccountRead = true
+        yield* TestClock.adjust(1_000)
+        const midBracketFee = yield* observe(4).pipe(Effect.result)
+        expect(midBracketFee).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+        })
+        expect(feePageCalls).toBe(2)
+
+        // Mid-capture witness drift between before and after still fails closed with FeeWitnessVersionChanged.
+        driftAfterBefore = true
+        witnessReads = 0
+        feeVersion = 'rf-v2'
+        yield* TestClock.adjust(1_000)
+        const drifted = yield* observe(6).pipe(Effect.flip)
+        expect(drifted.message).toBe('Alpaca Activity SSE and fee authority have not converged')
+        expect(brokerPollFailureAnnotations(drifted)).toEqual({
+          'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
+          'broker.snapshot_failure_reason': 'FeeWitnessVersionChanged',
+        })
+      }),
     )
   })
 })

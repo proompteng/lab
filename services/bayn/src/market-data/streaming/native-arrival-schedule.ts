@@ -18,9 +18,9 @@ export const NativeArrivalCaptureWindowSchema = Schema.Struct({
 export type NativeArrivalCaptureWindow = typeof NativeArrivalCaptureWindowSchema.Type
 
 export interface ResolvedNativeArrivalCaptureWindow {
-  readonly startAt?: string | undefined
+  readonly startAt: string
   readonly until: string
-  readonly startMs: number | undefined
+  readonly startMs: number
   readonly untilMs: number
 }
 
@@ -89,7 +89,7 @@ export const parseNativeArrivalCaptureWindows = (
     windows.push({ startAt, until })
   }
   return Result.map(validateNativeArrivalCaptureWindows(windows), (resolved) =>
-    resolved.map((window) => ({ startAt: window.startAt!, until: window.until })),
+    resolved.map((window) => ({ startAt: window.startAt, until: window.until })),
   )
 }
 
@@ -113,47 +113,17 @@ export const NativeArrivalCaptureWindowsEnvSchema = Schema.String.pipe(
   ),
 )
 
-export const resolveNativeArrivalCaptureWindows = (input: {
-  readonly until?: string | undefined
-  readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
-}): Result.Result<readonly ResolvedNativeArrivalCaptureWindow[] | undefined, string> => {
-  if (input.until !== undefined && input.windows !== undefined) {
-    return Result.fail(
-      'Native arrival capture cannot combine BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL with BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS',
-    )
-  }
-  if (input.until !== undefined) {
-    if (!Schema.is(UtcInstantSchema)(input.until)) {
-      return Result.fail('Native arrival capture end boundary must be a canonical UTC instant')
-    }
-    const untilMs = Date.parse(input.until)
-    if (!Number.isSafeInteger(untilMs)) {
-      return Result.fail('Native arrival capture end boundary must be a canonical UTC instant')
-    }
-    return Result.succeed([{ until: input.until, startMs: undefined, untilMs }])
-  }
-  if (input.windows !== undefined) {
-    return validateNativeArrivalCaptureWindows(input.windows)
-  }
-  return Result.succeed(undefined)
-}
-
-export const activeNativeArrivalCaptureWindow = <
-  W extends { readonly startMs?: number | undefined; readonly untilMs: number },
->(
+export const activeNativeArrivalCaptureWindow = <W extends { readonly startMs: number; readonly untilMs: number }>(
   windows: readonly W[],
   nowMs: number,
-): W | undefined =>
-  windows.find((window) => (window.startMs === undefined || nowMs >= window.startMs) && nowMs < window.untilMs)
+): W | undefined => windows.find((window) => nowMs >= window.startMs && nowMs < window.untilMs)
 
-export const nextNativeArrivalCaptureWindow = <
-  W extends { readonly startMs?: number | undefined; readonly untilMs: number },
->(
+export const nextNativeArrivalCaptureWindow = <W extends { readonly startMs: number; readonly untilMs: number }>(
   windows: readonly W[],
   nowMs: number,
-): W | undefined => windows.find((window) => window.startMs !== undefined && nowMs < window.startMs)
+): W | undefined => windows.find((window) => nowMs < window.startMs)
 
 export const hasRemainingNativeArrivalCaptureWindows = (
-  windows: readonly { readonly untilMs: number }[] | undefined,
+  windows: readonly { readonly untilMs: number }[],
   nowMs: number,
-): boolean => windows === undefined || windows.some((window) => nowMs < window.untilMs)
+): boolean => windows.some((window) => nowMs < window.untilMs)

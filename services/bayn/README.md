@@ -1647,13 +1647,10 @@ Bayn operates solely as a pure intraday quant system on Paper Account #1 (`bayn-
 
 ### Replaying controller evidence
 
-Migration 0242 retains each distinct nonempty position-hold broker order array once per controller.
-The first observation keeps its array. Subsequent observations store its ID and SHA-256 digest.
-Original observations remain immutable, including those written before migration. For the complete
-status, select `public.replay_controller_status(o)` from `public.execution_controller_observations o`.
-This verifies the orders against the digest before returning the pass. The existing audit reader can
-replay without access to the writer's lookup table. Build, timestamp and outcome queries can still
-read those fields directly. Preserve all source observations when archiving a window.
+Select `public.replay_controller_status(o)` from `public.execution_controller_observations o` for the full pass.
+Replay verifies the SHA-256 digest of each referenced calendar, abstention, order array, and hold source.
+Build, timestamp, and outcome queries can read the compact status directly.
+Migration 0296 shares the order blob with current status and witnesses unchanged heartbeats without a tuple rewrite.
 
 ### Runtime and historical-report configuration
 

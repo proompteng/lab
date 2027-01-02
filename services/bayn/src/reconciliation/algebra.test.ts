@@ -29,6 +29,7 @@ import {
   type Order,
   type Position,
 } from '../execution/contracts'
+import { partitionBrokerOrders, reconciledStateHash, type IntentExpectation } from './broker-model'
 import {
   canonicalAccountingReceiptMaterial,
   compareOpeningCash,
@@ -1509,5 +1510,456 @@ describe('PostgreSQL reconciliation algebra', () => {
       }),
     )
     expect(absentSymbol.comparison.discrepancies.map((d) => d.identity).sort()).toEqual(['MSFT:cost', 'MSFT:quantity'])
+  })
+
+  test('compareOpeningCash deeply-frozen fee and position cost anchor caches invalidate on ET rollover, backdated observation, and fillExecutionTimes mutation', () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (typeof value === 'object' && value !== null) {
+        for (const entry of Object.values(value)) deepFreeze(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+
+    const base = comparisonInput()
+    const frozenTransactions = deepFreeze(structuredClone(base.transactions))
+    const frozenReceipts = deepFreeze(structuredClone(base.receipts))
+    const frozenAccruals = deepFreeze([] as FeeAccrual[])
+    const frozenProjectedPositions = deepFreeze(structuredClone(base.projectedPositions))
+    const frozenFees = deepFreeze([
+      { accountId, activityId: 'frozen-fee-1', date: '2026-07-22', netAmountMicros: '-10000' },
+    ])
+    const fillTimes = new Map(base.fillExecutionTimes)
+    const cashAfterFee = (BigInt(base.snapshot.account.cashMicros) - 10000n).toString()
+    const makeInput = (positionsObservedAt: string): Parameters<typeof compareOpeningCash>[0] => ({
+      ...base,
+      transactions: frozenTransactions,
+      receipts: frozenReceipts,
+      brokerFeeAccruals: frozenAccruals,
+      projectedPositions: frozenProjectedPositions,
+      fees: frozenFees,
+      brokerFeeCashDeltaMicros: '-10000',
+      fillExecutionTimes: fillTimes,
+      snapshot: {
+        ...base.snapshot,
+        account: { ...base.snapshot.account, cashMicros: cashAfterFee },
+        valuation: { ...base.snapshot.valuation, cashMicros: cashAfterFee },
+        positionsObservedAt,
+      },
+    })
+
+    // 1. Same ET trading day with advancing positionsObservedAt hits frozen fee + cost anchor caches.
+    const sameDay1 = successOf(compareOpeningCash(makeInput('2026-07-22T15:30:05.000Z')))
+    const sameDay2 = successOf(compareOpeningCash(makeInput('2026-07-22T16:00:00.000Z')))
+    expect(sameDay1.comparison.discrepancies).toEqual([])
+    expect(sameDay2.comparison.discrepancies).toEqual([])
+    expect(sameDay2.accountingHash).toBe(sameDay1.accountingHash)
+
+    // 2. Mutating fillExecutionTimes in-place invalidates the position cost anchor cache cleanly.
+    const [eventId] = fillTimes.keys()
+    const originalTime = fillTimes.get(eventId!)
+    fillTimes.delete(eventId!)
+    const missingTime = successOf(compareOpeningCash(makeInput('2026-07-22T16:00:00.000Z')))
+    expect(missingTime.accountingHash).toBe(sameDay1.accountingHash)
+    fillTimes.set(eventId!, originalTime!)
+
+    // 3. ET trading-day rollover invalidates the intraday equity cost anchor cache.
+    const nextDay = successOf(compareOpeningCash(makeInput('2026-07-23T15:30:00.000Z')))
+    expect(nextDay.comparison.discrepancies).toEqual([])
+
+    // 4. Backdated positionsObservedAt before the fill also invalidates the cache.
+    const beforeFill = successOf(compareOpeningCash(makeInput('2026-07-22T15:29:00.000Z')))
+    expect(beforeFill.comparison.discrepancies).toEqual([])
+  })
+
+  test('partitionBrokerOrders splits old settled orders while keeping working, unknown, held, recent, and group-linked orders inline', () => {
+    const sessionReconciledAt = '2026-11-30T15:00:00.000Z' // Monday after Thanksgiving -> 5-day cutoff is 2026-11-25
+    const oldAt = '2026-11-24T19:00:00.000Z' // strictly older than 2026-11-25
+    const cutoffAt = '2026-11-25T14:30:00.000Z' // inclusive 5-calendar-day boundary
+    const pollAt = '2026-11-30T14:59:59.000Z'
+
+    const makeTestOrder = (brokerOrderId: string, overrides: Partial<Order> = {}): Order => ({
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId,
+      clientOrderId: `client-${brokerOrderId}`,
+      intentId: hash(`intent-${brokerOrderId}`),
+      symbol: 'AMD',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      limitPriceMicros: '100000000',
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '1000000000',
+      status: OrderStatus.Filled,
+      observedAt: pollAt,
+      ...overrides,
+    })
+
+    const makeIntentExpectation = (
+      brokerOrderId: string,
+      intentId: string,
+      state: IntentState = IntentState.Terminal,
+    ): IntentExpectation => ({
+      intentId,
+      clientOrderId: `client-${brokerOrderId}`,
+      symbol: 'AMD',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      submittedOrderType: OrderType.Limit,
+      submittedQuantityAtoms: '1000000000',
+      submittedLimitPriceMicros: '100000000',
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      state,
+      ...(state === IntentState.Terminal ? { terminalOutcome: TerminalOutcome.Filled } : {}),
+      expectsBrokerOrder: true,
+      brokerOrderId,
+    })
+
+    const sharedGroupIntent = hash('shared-bracket-intent')
+    const oldSettled = makeTestOrder('ord-01-old-settled', { symbol: 'INTC' })
+    const nonTerminal = makeTestOrder('ord-02-open', {
+      symbol: 'MSFT',
+      status: OrderStatus.New,
+      filledQuantityAtoms: '0',
+    })
+    const { intentId: _omitIntent, ...unattributedBase } = makeTestOrder('ord-03-unknown', { symbol: 'META' })
+    const unknownOrder: Order = unattributedBase
+    const nonTerminalIntentOrder = makeTestOrder('ord-04-nonterminal-intent', { symbol: 'GOOG' })
+    const heldSymbolOrder = makeTestOrder('ord-05-held-symbol', { symbol: 'NVDA' })
+    const cutoffBoundaryOrder = makeTestOrder('ord-06-cutoff-boundary', { symbol: 'TSLA' })
+    const recentFillOrder = makeTestOrder('ord-07-recent-fill', { symbol: 'AMZN' })
+    const missingTimestampOrder = makeTestOrder('ord-08-missing-ts', { symbol: 'AAPL' })
+    // Bracket/BE30 chain: parent & replaced stop are old, active stop child is open -> fixed point keeps ALL 3 inline!
+    const bracketParent = makeTestOrder('ord-09-bracket-parent', {
+      symbol: 'QQQ',
+      intentId: sharedGroupIntent,
+    })
+    const bracketReplacedStop = makeTestOrder('ord-10-bracket-replaced-stop', {
+      symbol: 'QQQ',
+      parentBrokerOrderId: 'ord-09-bracket-parent',
+      intentId: sharedGroupIntent,
+      orderType: OrderType.StopLimit,
+      stopPriceMicros: '95000000',
+      status: OrderStatus.Replaced,
+      filledQuantityAtoms: '0',
+    })
+    const bracketChildOpen = makeTestOrder('ord-11-bracket-child-open', {
+      symbol: 'QQQ',
+      parentBrokerOrderId: 'ord-09-bracket-parent',
+      intentId: sharedGroupIntent,
+      orderType: OrderType.StopLimit,
+      stopPriceMicros: '98000000',
+      status: OrderStatus.New,
+      filledQuantityAtoms: '0',
+    })
+    const oldSettled2 = makeTestOrder('ord-12-old-settled-canceled', {
+      symbol: 'IWM',
+      status: OrderStatus.Canceled,
+      filledQuantityAtoms: '0',
+    })
+
+    const allOrders = [
+      oldSettled,
+      nonTerminal,
+      unknownOrder,
+      nonTerminalIntentOrder,
+      heldSymbolOrder,
+      cutoffBoundaryOrder,
+      recentFillOrder,
+      missingTimestampOrder,
+      bracketParent,
+      bracketReplacedStop,
+      bracketChildOpen,
+      oldSettled2,
+    ]
+
+    const occurredAtById = new Map<string, string>([
+      [oldSettled.brokerOrderId, oldAt],
+      [nonTerminal.brokerOrderId, oldAt],
+      [unknownOrder.brokerOrderId, oldAt],
+      [nonTerminalIntentOrder.brokerOrderId, oldAt],
+      [heldSymbolOrder.brokerOrderId, oldAt],
+      [cutoffBoundaryOrder.brokerOrderId, cutoffAt],
+      [recentFillOrder.brokerOrderId, oldAt],
+      // ord-08-missing-ts intentionally absent
+      [bracketParent.brokerOrderId, oldAt],
+      [bracketReplacedStop.brokerOrderId, oldAt],
+      [bracketChildOpen.brokerOrderId, oldAt],
+      [oldSettled2.brokerOrderId, oldAt],
+    ])
+
+    const partitioned = Result.getOrThrow(
+      partitionBrokerOrders({
+        accountId,
+        orders: allOrders,
+        orderOccurredAtById: occurredAtById,
+        positions: [{ ...position, symbol: 'NVDA', quantityAtoms: '1000000000' }],
+        fills: [{ ...fill, brokerOrderId: recentFillOrder.brokerOrderId, occurredAt: cutoffAt }],
+        intents: [
+          makeIntentExpectation(oldSettled.brokerOrderId, oldSettled.intentId!, IntentState.Terminal),
+          makeIntentExpectation(
+            nonTerminalIntentOrder.brokerOrderId,
+            nonTerminalIntentOrder.intentId!,
+            IntentState.Acknowledged,
+          ),
+          makeIntentExpectation(oldSettled2.brokerOrderId, oldSettled2.intentId!, IntentState.Terminal),
+        ],
+        reconciledAt: sessionReconciledAt,
+      }),
+    )
+
+    expect(partitioned.settledTailOrders.map((o) => o.brokerOrderId)).toEqual([
+      'ord-01-old-settled',
+      'ord-12-old-settled-canceled',
+    ])
+    expect(partitioned.workingOrders.map((o) => o.brokerOrderId)).toEqual([
+      'ord-02-open',
+      'ord-03-unknown',
+      'ord-04-nonterminal-intent',
+      'ord-05-held-symbol',
+      'ord-06-cutoff-boundary',
+      'ord-07-recent-fill',
+      'ord-08-missing-ts',
+      'ord-09-bracket-parent',
+      'ord-10-bracket-replaced-stop',
+      'ord-11-bracket-child-open',
+    ])
+    expect(partitioned.settledOrderTail).toMatchObject({
+      orderCount: 2,
+      latestObservedAt: pollAt,
+    })
+
+    // Synthetic child expectations stay ACKNOWLEDGED in accounting after the parent settles.
+    const parent = makeIntentExpectation(bracketParent.brokerOrderId, sharedGroupIntent)
+    const child = (order: Order) => ({
+      ...makeIntentExpectation(order.brokerOrderId, sharedGroupIntent, IntentState.Acknowledged),
+      parentBrokerOrderId: bracketParent.brokerOrderId,
+    })
+    const bracket = (state: IntentExpectation | undefined, status: OrderStatus) =>
+      Result.getOrThrow(
+        partitionBrokerOrders({
+          accountId,
+          orders: [
+            bracketParent,
+            bracketReplacedStop,
+            { ...bracketChildOpen, status, filledQuantityAtoms: status === OrderStatus.PartiallyFilled ? '1' : '0' },
+          ],
+          orderOccurredAtById: occurredAtById,
+          positions: [],
+          fills: [],
+          intents: [...(state === undefined ? [] : [state]), child(bracketReplacedStop), child(bracketChildOpen)],
+          reconciledAt: sessionReconciledAt,
+        }),
+      )
+    expect(bracket(parent, OrderStatus.Canceled).settledTailOrders).toHaveLength(3)
+    expect(bracket(parent, OrderStatus.New).workingOrders).toHaveLength(3)
+    expect(bracket(parent, OrderStatus.PartiallyFilled).workingOrders).toHaveLength(3)
+    expect(bracket({ ...parent, unknownSince: oldAt }, OrderStatus.Canceled).workingOrders).toHaveLength(3)
+    expect(bracket(undefined, OrderStatus.Canceled).workingOrders).toHaveLength(3)
+
+    // Without orderOccurredAtById, returns v1 untouched.
+    const v1 = Result.getOrThrow(
+      partitionBrokerOrders({
+        accountId,
+        orders: allOrders,
+        positions: [],
+        fills: [],
+        intents: [],
+        reconciledAt: sessionReconciledAt,
+      }),
+    )
+    expect(v1.settledOrderTail).toBeUndefined()
+    expect(v1.workingOrders).toBe(allOrders)
+  })
+
+  test('compareOpeningCash emits v2 stateHash while still verifying 100% of historical tail orders for discrepancies', () => {
+    const base = comparisonInput()
+    const oldAt = '2026-07-10T15:00:00.000Z'
+    const currentObservedAt = '2026-07-22T15:30:00.000Z'
+    const currentReconciledAt = '2026-07-22T15:30:01.000Z'
+    const flatCash = '1000000000'
+    // Flat account with one prior-session (>5 days old) canceled historical order and matching terminal intent.
+    const oldIntentId = hash('old-canceled-intent')
+    const oldOrder: Order = {
+      schemaVersion: 'bayn.order.v3',
+      accountId,
+      brokerOrderId: 'old-broker-order-1',
+      clientOrderId: 'old-client-order-1',
+      intentId: oldIntentId,
+      symbol: 'AMD',
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      limitPriceMicros: '100000000',
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      status: OrderStatus.Canceled,
+      observedAt: currentObservedAt,
+    }
+    const oldIntent: IntentExpectation = {
+      intentId: oldIntentId,
+      clientOrderId: oldOrder.clientOrderId,
+      symbol: oldOrder.symbol,
+      side: oldOrder.side,
+      orderType: oldOrder.orderType,
+      submittedOrderType: oldOrder.orderType,
+      submittedQuantityAtoms: '1000000000',
+      submittedLimitPriceMicros: '100000000',
+      timeInForce: oldOrder.timeInForce,
+      quantityAtoms: '1000000000',
+      state: IntentState.Terminal,
+      terminalOutcome: TerminalOutcome.Canceled,
+      expectsBrokerOrder: true,
+      brokerOrderId: oldOrder.brokerOrderId,
+    }
+    const v2Input: Parameters<typeof compareOpeningCash>[0] = {
+      ...base,
+      transactions: [],
+      fillExecutionTimes: new Map(),
+      receipts: [],
+      intents: [oldIntent],
+      durableFills: [],
+      projectedPositions: [],
+      snapshot: {
+        ...base.snapshot,
+        account: {
+          ...base.snapshot.account,
+          cashMicros: flatCash,
+          equityMicros: flatCash,
+          observedAt: currentObservedAt,
+        },
+        positions: [],
+        positionsObservedAt: currentObservedAt,
+        orders: [oldOrder],
+        orderOccurredAtById: new Map([[oldOrder.brokerOrderId, oldAt]]),
+        ordersObservedAt: currentObservedAt,
+        fills: [],
+        valuation: {
+          ...base.snapshot.valuation,
+          cashMicros: flatCash,
+          longMarketValueMicros: '0',
+          shortMarketValueMicros: '0',
+          equityMicros: flatCash,
+          asOf: currentObservedAt,
+        },
+        reconciledAt: currentReconciledAt,
+      },
+    }
+
+    const exact = successOf(compareOpeningCash(v2Input))
+    expect(exact.comparison.discrepancies).toEqual([])
+    expect(exact.brokerOrders).toEqual([])
+    expect(exact.settledTailOrders).toEqual([oldOrder])
+    expect(exact.settledOrderTail).toMatchObject({ orderCount: 1, latestObservedAt: currentObservedAt })
+    const expectedV2Hash = Result.getOrThrow(
+      reconciledStateHash({
+        account: v2Input.snapshot.account,
+        positions: [],
+        positionsObservedAt: currentObservedAt,
+        orders: [],
+        ordersObservedAt: currentObservedAt,
+        ...(exact.settledOrderTail === undefined ? {} : { settledOrderTail: exact.settledOrderTail }),
+        accountingHash: exact.accountingHash,
+      }),
+    )
+    expect(exact.comparison.expectedHash).toBe(expectedV2Hash)
+    expect(exact.comparison.observedHash).toBe(expectedV2Hash)
+
+    // Historical discrepancy on the partitioned tail order (e.g. intent expected FILLED, broker says CANCELED) is STILL caught!
+    const discrepant = successOf(
+      compareOpeningCash({
+        ...v2Input,
+        intents: [{ ...oldIntent, terminalOutcome: TerminalOutcome.Filled }],
+      }),
+    )
+    expect(discrepant.comparison.discrepancies.length).toBeGreaterThan(0)
+    expect(discrepant.comparison.observedHash).not.toBe(discrepant.comparison.expectedHash)
+  })
+
+  test('realistic 3,500-order account shrinks serialized hot brokerState JSONB by >95%', () => {
+    const sessionReconciledAt = '2026-11-30T15:00:00.000Z'
+    const oldAt = '2026-11-10T15:00:00.000Z'
+    const recentAt = '2026-11-30T14:45:00.000Z'
+    const pollAt = '2026-11-30T14:59:59.000Z'
+    const orders: Order[] = []
+    const intents: IntentExpectation[] = []
+    const occurredAtById = new Map<string, string>()
+
+    for (let index = 0; index < 3_500; index++) {
+      const id = `ord-${String(index).padStart(5, '0')}`
+      const isRecent = index >= 3_460
+      const intentId = hash(`intent-${id}`)
+      const item: Order = {
+        schemaVersion: 'bayn.order.v3',
+        accountId,
+        brokerOrderId: id,
+        clientOrderId: `client-${id}`,
+        intentId,
+        symbol: isRecent ? 'NVDA' : 'AMD',
+        side: index % 2 === 0 ? OrderSide.Buy : OrderSide.Sell,
+        orderType: OrderType.Limit,
+        limitPriceMicros: '125000000',
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: '10000000000',
+        filledQuantityAtoms: '10000000000',
+        status: OrderStatus.Filled,
+        observedAt: pollAt,
+      }
+      orders.push(item)
+      occurredAtById.set(id, isRecent ? recentAt : oldAt)
+      intents.push({
+        intentId,
+        clientOrderId: item.clientOrderId,
+        symbol: item.symbol,
+        side: item.side,
+        orderType: item.orderType,
+        submittedOrderType: item.orderType,
+        submittedQuantityAtoms: '10000000000',
+        submittedLimitPriceMicros: '125000000',
+        timeInForce: item.timeInForce,
+        quantityAtoms: '10000000000',
+        state: IntentState.Terminal,
+        terminalOutcome: TerminalOutcome.Filled,
+        expectsBrokerOrder: true,
+        brokerOrderId: id,
+      })
+    }
+
+    const partitioned = Result.getOrThrow(
+      partitionBrokerOrders({
+        accountId,
+        orders,
+        orderOccurredAtById: occurredAtById,
+        positions: [],
+        fills: [],
+        intents,
+        reconciledAt: sessionReconciledAt,
+      }),
+    )
+    expect(partitioned.workingOrders).toHaveLength(40)
+    expect(partitioned.settledTailOrders).toHaveLength(3_460)
+    expect(partitioned.settledOrderTail?.orderCount).toBe(3_460)
+
+    const baseBrokerState = {
+      account: { ...account, observedAt: pollAt },
+      positions: [],
+      positionsObservedAt: pollAt,
+      ordersObservedAt: pollAt,
+      accountingHash: hash('acct-3500'),
+    }
+    const v1Bytes = Buffer.byteLength(JSON.stringify({ ...baseBrokerState, orders }), 'utf8')
+    const v2Bytes = Buffer.byteLength(
+      JSON.stringify({
+        ...baseBrokerState,
+        orders: partitioned.workingOrders,
+        settledOrderTail: partitioned.settledOrderTail,
+      }),
+      'utf8',
+    )
+    expect(v1Bytes).toBeGreaterThan(1_000_000)
+    expect(v2Bytes).toBeLessThan(35_000)
+    expect(v2Bytes / v1Bytes).toBeLessThan(0.03)
   })
 })

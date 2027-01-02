@@ -453,4 +453,72 @@ describe('inspectObservedPricingQuote and inspectStreamingPricingQuote', () => {
       _tag: 'LoadSnapshot',
     })
   })
+
+  test('ignores unrelated-symbol quote rejections while still failing closed on target-symbol rejections', () => {
+    const observedAt = new Date(rangeEndMs + 30_000).toISOString()
+    const staleAt = new Date(rangeEndMs + 5_000).toISOString()
+    const base = makeCut(observedAt, [{ ...quote, eventAt: staleAt, ingestedAt: staleAt }])
+
+    const unrelatedRejection = {
+      ...base.cut,
+      projection: {
+        ...base.cut.projection,
+        rejections: new Map([
+          [
+            `${base.query.sourceTopics.quotes}:0`,
+            [{ reason: 'availability', availableAtMs: Date.parse(observedAt), offset: '0', symbol: 'NVDA' }],
+          ],
+        ]),
+      },
+    }
+    expect(inspectStreamingPricingQuote(unrelatedRejection, base.query, sustainedStaleAfterMs)).toEqual({
+      _tag: 'TransientStaleQuote',
+      symbol: 'AAPL',
+      eventAt: staleAt,
+      quoteAgeMs: 25_000,
+    })
+
+    const targetRejection = {
+      ...base.cut,
+      projection: {
+        ...base.cut.projection,
+        rejections: new Map([
+          [
+            `${base.query.sourceTopics.quotes}:0`,
+            [{ reason: 'availability', availableAtMs: Date.parse(observedAt), offset: '0', symbol: 'AAPL' }],
+          ],
+        ]),
+      },
+    }
+    expect(inspectStreamingPricingQuote(targetRejection, base.query, sustainedStaleAfterMs)).toEqual({
+      _tag: 'LoadSnapshot',
+    })
+  })
+
+  test('classifies multi-symbol liquidation queries when one leg is transiently stale and peers are fresh', () => {
+    const observedAt = new Date(rangeEndMs + 30_000).toISOString()
+    const staleAt = new Date(rangeEndMs + 5_000).toISOString()
+    const freshAt = new Date(rangeEndMs + 28_000).toISOString()
+    const aaplQuote = { ...quote, symbol: 'AAPL', eventAt: staleAt, ingestedAt: staleAt }
+    const qqqQuote = { ...quote, symbol: 'QQQ', eventAt: freshAt, ingestedAt: freshAt }
+    const base = makeCut(observedAt, [aaplQuote], {
+      queryOverride: { symbols: ['AAPL', 'QQQ'] },
+    })
+    const quoteHistory = new Map(base.cut.projection.quoteHistory)
+    quoteHistory.set('QQQ', [
+      {
+        value: qqqQuote,
+        availableAtMs: Math.min(Date.parse(qqqQuote.ingestedAt), Date.parse(observedAt)),
+        sequence: 2,
+        recordHash: Result.getOrThrow(canonicalHashV1Result(qqqQuote)),
+      },
+    ])
+    const multiCut = { ...base.cut, projection: { ...base.cut.projection, quoteHistory } }
+    expect(inspectStreamingPricingQuote(multiCut, base.query, sustainedStaleAfterMs)).toEqual({
+      _tag: 'TransientStaleQuote',
+      symbol: 'AAPL',
+      eventAt: staleAt,
+      quoteAgeMs: 25_000,
+    })
+  })
 })

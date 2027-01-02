@@ -12,7 +12,7 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { MutationEventType } from '../execution/mutations/model'
 import { canonicalHashV1Result, type CanonicalHashFailure } from '../hash'
 import { createBoundedLruMap } from '../lru'
-import { parseUtcMillis } from '../time'
+import { accountTradingDate, parseUtcMillis } from '../time'
 import type { LedgerPlan } from '../ledger-plan'
 import {
   Authority,
@@ -41,6 +41,7 @@ import {
 } from '../execution/legacy-wire'
 import { compareReconciliation } from './broker-compare'
 import {
+  partitionBrokerOrders,
   reconciledStateHash,
   renderReconciliationDecisionError,
   type DurableFill,
@@ -49,6 +50,7 @@ import {
   type ReconciliationComparison,
   type ReconciliationDecisionError,
   type ReconciliationRiskContext,
+  type SettledOrderTail,
 } from './broker-model'
 import { strictParseOptions, type IsoDate } from '../schemas'
 
@@ -91,6 +93,7 @@ export interface ReconciliationSnapshotMaterial {
   readonly positions: readonly Position[]
   readonly positionsObservedAt: string
   readonly orders: readonly Order[]
+  readonly orderOccurredAtById?: ReadonlyMap<string, string>
   readonly ordersObservedAt: string
   readonly fills: readonly Fill[]
   readonly valuation: Valuation
@@ -112,6 +115,9 @@ type AccountingLedgerIdentity = {
 export interface AccountingComparison {
   readonly accountingHash: string
   readonly comparison: ReconciliationComparison
+  readonly brokerOrders: readonly Order[]
+  readonly settledOrderTail?: SettledOrderTail
+  readonly settledTailOrders?: readonly Order[]
 }
 
 export interface AgedDiscrepancies {
@@ -589,8 +595,10 @@ const isDenseNonProxyArray = (value: readonly unknown[]): boolean =>
 const sameFeeActivities = (
   fees: readonly import('../broker/alpaca/model').FeeActivity[] | undefined,
   cached: readonly ClonedFeeActivity[],
+  cachedFrozenFees: readonly import('../broker/alpaca/model').FeeActivity[] | undefined,
 ): boolean => {
   if (fees === undefined) return cached.length === 0
+  if (fees === cachedFrozenFees && Object.isFrozen(fees) && verifiedDeeplyFrozen.has(fees)) return true
   if (!isDenseNonProxyArray(fees)) return false
   if (fees.length === 0) return cached.length === 0
   if (fees.length !== cached.length) return false
@@ -598,8 +606,11 @@ const sameFeeActivities = (
     const current = fees[index]
     const prior = cached[index]
     if (current === undefined || prior === undefined) return false
-    const expectedKeys = 4 + (prior.cryptoCashFee === true ? 1 : 0) + (prior.coinDebit !== undefined ? 1 : 0)
-    if (!isPlainDataRecord(current, expectedKeys)) return false
+    const currentVerifiedFrozen = Object.isFrozen(current) && verifiedDeeplyFrozen.has(current)
+    if (!currentVerifiedFrozen) {
+      const expectedKeys = 4 + (prior.cryptoCashFee === true ? 1 : 0) + (prior.coinDebit !== undefined ? 1 : 0)
+      if (!isPlainDataRecord(current, expectedKeys)) return false
+    }
     if (
       current.accountId !== prior.accountId ||
       current.activityId !== prior.activityId ||
@@ -613,13 +624,15 @@ const sameFeeActivities = (
       const debit = current.coinDebit
       if (
         debit === undefined ||
-        !isPlainDataRecord(debit, 3) ||
+        (!currentVerifiedFrozen && !isPlainDataRecord(debit, 3)) ||
         debit.symbol !== prior.coinDebit.symbol ||
         debit.quantityAtoms !== prior.coinDebit.quantityAtoms ||
         debit.priceAtoms !== prior.coinDebit.priceAtoms
       ) {
         return false
       }
+    } else if (currentVerifiedFrozen && current.coinDebit !== undefined) {
+      return false
     }
   }
   return true
@@ -648,6 +661,7 @@ interface CachedAccountingState {
   readonly openingObservedAt: string
   readonly transactions: readonly AccountingTransaction[]
   readonly fees: readonly ClonedFeeActivity[]
+  readonly frozenFees: readonly import('../broker/alpaca/model').FeeActivity[] | undefined
   readonly brokerFeeAccruals: readonly FeeAccrual[]
   readonly brokerFeeCashDeltaMicros: string
   readonly cashReportingQuantumMicros: CashReportingQuantum
@@ -666,6 +680,23 @@ const touchAccountingStateCache = (accountId: string, entry: CachedAccountingSta
   accountingStateCache.set(accountId, entry)
 }
 
+interface CachedPositionCostAnchors {
+  readonly projectedPositions: readonly Omit<ProjectedPosition, 'costBasisAnchor'>[]
+  readonly transactions: readonly AccountingTransaction[]
+  readonly brokerFeeAccruals: readonly FeeAccrual[]
+  readonly tradingDate: string | undefined
+  readonly maxTradeOccurredAt: string
+  readonly validForLaterSameDay: boolean
+  readonly observedAt: string
+  readonly usedFillExecutionTimes: readonly (readonly [string, string | undefined])[]
+  readonly result: readonly ProjectedPosition[]
+}
+
+const positionCostAnchorCache = createBoundedLruMap<string, CachedPositionCostAnchors>(MAX_CACHED_ACCOUNTING_STATES)
+
+const safeAccountTradingDate = (observedAt: string): string | undefined =>
+  Number.isFinite(Date.parse(observedAt)) ? accountTradingDate(observedAt) : undefined
+
 const emptyTransactions: readonly AccountingTransaction[] = []
 const emptyFeeAccruals: readonly FeeAccrual[] = []
 
@@ -678,10 +709,77 @@ const projectPositionsWithCostAnchors = (
   fillExecutionTimes: ReadonlyMap<string, string>,
 ): readonly ProjectedPosition[] => {
   if (projectedPositions.length === 0) return []
+  const cached = positionCostAnchorCache.get(accountId)
+  if (
+    cached !== undefined &&
+    projectedPositions === cached.projectedPositions &&
+    transactions === cached.transactions &&
+    brokerFeeAccruals === cached.brokerFeeAccruals &&
+    Object.isFrozen(projectedPositions) &&
+    verifiedDeeplyFrozen.has(projectedPositions) &&
+    Object.isFrozen(transactions) &&
+    verifiedDeeplyFrozen.has(transactions) &&
+    Object.isFrozen(brokerFeeAccruals) &&
+    verifiedDeeplyFrozen.has(brokerFeeAccruals) &&
+    (positionsObservedAt === cached.observedAt ||
+      (cached.validForLaterSameDay &&
+        cached.tradingDate !== undefined &&
+        safeAccountTradingDate(positionsObservedAt) === cached.tradingDate &&
+        (cached.maxTradeOccurredAt === '' || positionsObservedAt >= cached.maxTradeOccurredAt))) &&
+    cached.usedFillExecutionTimes.every(([eventId, expectedAt]) => fillExecutionTimes.get(eventId) === expectedAt)
+  ) {
+    return cached.result
+  }
+
+  const cacheable =
+    Object.isFrozen(projectedPositions) &&
+    isDeeplyFrozenPlain(projectedPositions) &&
+    Object.isFrozen(transactions) &&
+    isDeeplyFrozenPlain(transactions) &&
+    Object.isFrozen(brokerFeeAccruals) &&
+    isDeeplyFrozenPlain(brokerFeeAccruals)
+  const trackedFillTimes = cacheable ? new Map<string, string | undefined>() : undefined
+  const trackedFillExecutionTimes: ReadonlyMap<string, string> =
+    trackedFillTimes === undefined
+      ? fillExecutionTimes
+      : {
+          get size() {
+            return fillExecutionTimes.size
+          },
+          get: (key: string) => {
+            const value = fillExecutionTimes.get(key)
+            trackedFillTimes.set(key, value)
+            return value
+          },
+          has: (key: string) => {
+            const value = fillExecutionTimes.get(key)
+            trackedFillTimes.set(key, value)
+            return value !== undefined
+          },
+          forEach: (callbackfn, thisArg) => fillExecutionTimes.forEach(callbackfn, thisArg),
+          entries: () => fillExecutionTimes.entries(),
+          keys: () => fillExecutionTimes.keys(),
+          values: () => fillExecutionTimes.values(),
+          [Symbol.iterator]: () => fillExecutionTimes[Symbol.iterator](),
+        }
+
+  let maxTradeOccurredAt = ''
+  let computed: readonly ProjectedPosition[]
   if (projectedPositions.length === 1) {
     const position = projectedPositions[0]
     if (position === undefined) return []
-    return [
+    if (cacheable && !position.symbol.includes('/')) {
+      for (const transaction of transactions) {
+        if (
+          transaction.accountId === accountId &&
+          transaction.symbol === position.symbol &&
+          transaction.occurredAt > maxTradeOccurredAt
+        ) {
+          maxTradeOccurredAt = transaction.occurredAt
+        }
+      }
+    }
+    computed = [
       {
         ...position,
         costBasisAnchor: positionCostAnchor(
@@ -690,43 +788,81 @@ const projectPositionsWithCostAnchors = (
           transactions,
           position.symbol.includes('/') ? brokerFeeAccruals : emptyFeeAccruals,
           positionsObservedAt,
-          fillExecutionTimes,
+          trackedFillExecutionTimes,
         ),
       },
     ]
-  }
-  const transactionsBySymbol = new Map<string, AccountingTransaction[]>()
-  let coinAccrualsBySymbol: Map<string, FeeAccrual[]> | undefined
-  for (const position of projectedPositions) {
-    transactionsBySymbol.set(position.symbol, [])
-    if (position.symbol.includes('/') && brokerFeeAccruals.length > 0) {
-      coinAccrualsBySymbol ??= new Map()
-      coinAccrualsBySymbol.set(position.symbol, [])
+  } else {
+    const transactionsBySymbol = new Map<string, AccountingTransaction[]>()
+    let coinAccrualsBySymbol: Map<string, FeeAccrual[]> | undefined
+    const equitySymbols = cacheable ? new Set<string>() : undefined
+    for (const position of projectedPositions) {
+      transactionsBySymbol.set(position.symbol, [])
+      if (position.symbol.includes('/')) {
+        if (brokerFeeAccruals.length > 0) {
+          coinAccrualsBySymbol ??= new Map()
+          coinAccrualsBySymbol.set(position.symbol, [])
+        }
+      } else {
+        equitySymbols?.add(position.symbol)
+      }
     }
-  }
-  for (const transaction of transactions) {
-    if (transaction.accountId !== accountId) continue
-    transactionsBySymbol.get(transaction.symbol)?.push(transaction)
-  }
-  if (coinAccrualsBySymbol !== undefined) {
-    for (const accrual of brokerFeeAccruals) {
-      if (accrual.kind !== 'COIN' || accrual.accountId !== accountId) continue
-      coinAccrualsBySymbol.get(accrual.symbol)?.push(accrual)
+    for (const transaction of transactions) {
+      if (transaction.accountId !== accountId) continue
+      const bucket = transactionsBySymbol.get(transaction.symbol)
+      if (bucket === undefined) continue
+      bucket.push(transaction)
+      if (equitySymbols?.has(transaction.symbol) === true && transaction.occurredAt > maxTradeOccurredAt) {
+        maxTradeOccurredAt = transaction.occurredAt
+      }
     }
+    if (coinAccrualsBySymbol !== undefined) {
+      for (const accrual of brokerFeeAccruals) {
+        if (accrual.kind !== 'COIN' || accrual.accountId !== accountId) continue
+        coinAccrualsBySymbol.get(accrual.symbol)?.push(accrual)
+      }
+    }
+    computed = projectedPositions.map((position) => ({
+      ...position,
+      costBasisAnchor: positionCostAnchor(
+        accountId,
+        position,
+        transactionsBySymbol.get(position.symbol) ?? emptyTransactions,
+        position.symbol.includes('/')
+          ? (coinAccrualsBySymbol?.get(position.symbol) ?? emptyFeeAccruals)
+          : emptyFeeAccruals,
+        positionsObservedAt,
+        trackedFillExecutionTimes,
+      ),
+    }))
   }
-  return projectedPositions.map((position) => ({
-    ...position,
-    costBasisAnchor: positionCostAnchor(
-      accountId,
-      position,
-      transactionsBySymbol.get(position.symbol) ?? emptyTransactions,
-      position.symbol.includes('/')
-        ? (coinAccrualsBySymbol?.get(position.symbol) ?? emptyFeeAccruals)
-        : emptyFeeAccruals,
-      positionsObservedAt,
-      fillExecutionTimes,
-    ),
-  }))
+
+  if (cacheable && trackedFillTimes !== undefined) {
+    const frozenResult = Object.freeze(
+      computed.map((position) =>
+        Object.freeze({
+          ...position,
+          costBasisAnchor: position.costBasisAnchor === null ? null : Object.freeze({ ...position.costBasisAnchor }),
+        }),
+      ),
+    )
+    const tradingDate = safeAccountTradingDate(positionsObservedAt)
+    positionCostAnchorCache.set(accountId, {
+      projectedPositions,
+      transactions,
+      brokerFeeAccruals,
+      tradingDate,
+      maxTradeOccurredAt,
+      validForLaterSameDay:
+        tradingDate !== undefined && (maxTradeOccurredAt === '' || positionsObservedAt >= maxTradeOccurredAt),
+      observedAt: positionsObservedAt,
+      usedFillExecutionTimes: [...trackedFillTimes.entries()],
+      result: frozenResult,
+    })
+    return frozenResult
+  }
+
+  return computed
 }
 
 export const compareOpeningCash = (input: {
@@ -765,7 +901,7 @@ export const compareOpeningCash = (input: {
       sameFrozenElementReferences(input.transactions, cached.transactions) &&
       sameFrozenElementReferences(input.brokerFeeAccruals, cached.brokerFeeAccruals) &&
       sameFrozenElementReferences(input.brokerCashSettlements, cached.brokerCashSettlements) &&
-      sameFeeActivities(input.fees, cached.fees)
+      sameFeeActivities(input.fees, cached.fees, cached.frozenFees)
     ) {
       touchAccountingStateCache(input.accountId, cached)
       expectedCashMicros = cached.expectedCashMicros
@@ -845,6 +981,10 @@ export const compareOpeningCash = (input: {
             openingObservedAt: input.openingCash.observed_at,
             transactions: Object.isFrozen(input.transactions) ? input.transactions : [...input.transactions],
             fees: clonedFees,
+            frozenFees:
+              input.fees !== undefined && Object.isFrozen(input.fees) && isDeeplyFrozenPlain(input.fees)
+                ? input.fees
+                : undefined,
             brokerFeeAccruals: Object.isFrozen(input.brokerFeeAccruals)
               ? input.brokerFeeAccruals
               : [...input.brokerFeeAccruals],
@@ -863,13 +1003,28 @@ export const compareOpeningCash = (input: {
         }
       }
     }
+    const partitioned = yield* Result.mapError(
+      partitionBrokerOrders({
+        accountId: input.accountId,
+        orders: input.snapshot.orders,
+        ...(input.snapshot.orderOccurredAtById === undefined
+          ? {}
+          : { orderOccurredAtById: input.snapshot.orderOccurredAtById }),
+        positions: input.snapshot.positions,
+        fills: input.snapshot.fills,
+        intents: input.intents,
+        reconciledAt: input.snapshot.reconciledAt,
+      }),
+      (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
+    )
     const stateHash = yield* Result.mapError(
       reconciledStateHash({
         account: input.snapshot.account,
         positions: input.snapshot.positions,
         positionsObservedAt: input.snapshot.positionsObservedAt,
-        orders: input.snapshot.orders,
+        orders: partitioned.workingOrders,
         ordersObservedAt: input.snapshot.ordersObservedAt,
+        ...(partitioned.settledOrderTail === undefined ? {} : { settledOrderTail: partitioned.settledOrderTail }),
         accountingHash: accountingHashValue,
       }),
       (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
@@ -900,7 +1055,17 @@ export const compareOpeningCash = (input: {
       }),
       (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
     )
-    return { accountingHash: accountingHashValue, comparison }
+    return {
+      accountingHash: accountingHashValue,
+      comparison,
+      brokerOrders: partitioned.workingOrders,
+      ...(partitioned.settledOrderTail === undefined
+        ? {}
+        : {
+            settledOrderTail: partitioned.settledOrderTail,
+            settledTailOrders: partitioned.settledTailOrders,
+          }),
+    }
   })
 
 export const ageDiscrepancies = (

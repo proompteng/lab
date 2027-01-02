@@ -1,7 +1,7 @@
 import { Clock, Effect, Schema } from 'effect'
 
 import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
-import { entryAssetCooldownFor, entryEligibilityCacheFor } from '../broker/alpaca/http'
+import { entryAssetCooldownFor, entryEligibilityCacheFor, fastAccountReadersFor } from '../broker/alpaca/http'
 import {
   BrokerRead,
   AssetClass,
@@ -105,6 +105,7 @@ export const readEquityShortEligibility = (symbols: readonly string[], options?:
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
     const cooldown = entryAssetCooldownFor(read)
+    const fastReaders = fastAccountReadersFor(read)
     const cache = options?.bypassCache === true ? undefined : entryEligibilityCacheFor(read)
     const startGeneration = cache?.generation()
 
@@ -125,8 +126,11 @@ export const readEquityShortEligibility = (symbols: readonly string[], options?:
     const readAssets = Effect.forEach(uniqueSymbols, readAsset, {
       concurrency: equityShortAssetReadConcurrency,
     })
-    const readAccount = cache !== undefined ? cache.account : fresh.account
-    const readConfiguration = cache !== undefined ? cache.accountConfiguration : fresh.accountConfiguration
+    const readAccount = cache !== undefined ? cache.account : (fastReaders?.entryEligibilityAccount ?? fresh.account)
+    const readConfiguration =
+      cache !== undefined
+        ? cache.accountConfiguration
+        : (fastReaders?.entryEligibilityAccountConfiguration ?? fresh.accountConfiguration)
 
     let assetOutcomes: readonly AssetReadOutcome[]
     let account: ReadResult<Account>

@@ -1,4 +1,4 @@
-import { Duration, Effect, Option, Result } from 'effect'
+import { Duration, Effect, Option, Result, Stream } from 'effect'
 
 import { PositionSide } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
@@ -9,6 +9,7 @@ import {
   isAlpacaWorkingLegStatus,
 } from '../broker/alpaca/wire-adapters'
 import type { AutonomousCycle } from '../cycle/model'
+import type { OperationalError } from '../errors'
 import { be30Config, be30ConfigForProtocol, be30CostBuffer, makeBe30Command } from '../execution/be30'
 import { computeCausalPeakFavorablePriceMicros } from '../execution/breakeven-ratchet'
 import {
@@ -34,40 +35,16 @@ import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import type { PostMutationReconciliation } from './model'
 
-export type Be30EvaluationOutcome =
-  | {
-      readonly _tag: 'NotTriggered'
-      readonly reason: 'ineligible-group' | 'ineligible-orders' | 'window-not-ready' | 'below-threshold'
-    }
-  | {
-      readonly _tag: 'StaleQuote'
-      readonly reason: 'stale-protection-observation' | 'excursion-unavailable' | 'stale-quote'
-    }
-  | {
-      readonly _tag: 'Expired'
-      readonly reason: 'expired-before-plan' | 'expired-before-dispatch'
-    }
-  | {
-      readonly _tag: 'Aborted'
-      readonly intentId: string
-      readonly requestHash: string
-    }
-  | {
-      readonly _tag: 'Triggered'
-      readonly reconciliation: PostMutationReconciliation
-    }
-
 const minute = 60_000_000_000n
 export const firstFullMinute = (at: string) => Number((intradayInstantNanos(at) + minute - 1n) / minute) * 60_000
 
-export const advanceBe30 = (input: {
+export const prepareBe30 = (input: {
   readonly openSymbolStopOrderCount: number
   readonly cycle: AutonomousCycle
   readonly calendar: MarketHours
   readonly hold: JevPositionHold
   readonly group: ReconciledProtectionGroup
   readonly marketData: IntradayMarketDataService
-  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
 }) =>
   Effect.gen(function* () {
     const { cycle, group, hold } = input
@@ -281,16 +258,14 @@ export const advanceBe30 = (input: {
     if (command === null) {
       return { _tag: 'NotTriggered', reason: 'below-threshold' } as const
     }
-    const now = yield* currentUtcInstant
-    if (now >= validUntil) {
-      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
-    }
-    const outcome = yield* input.replace({
-      config: be30ConfigForProtocol(protocol),
-      be30: command,
+    return {
+      _tag: 'Ready',
+      cycle,
+      group,
       parent,
-      expectedGroup: group,
-      observedAt: now,
+      protocol,
+      command,
+      validUntil,
       positionQuantityAtoms: BigInt(position.quantityAtoms),
       entryPriceMicros: price,
       peakFavorablePriceMicros: peak,
@@ -301,6 +276,33 @@ export const advanceBe30 = (input: {
         ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
       },
       openSymbolStopOrderCount: input.openSymbolStopOrderCount,
+    } as const
+  })
+
+type ReadyBe30 = Extract<Effect.Success<ReturnType<typeof prepareBe30>>, { readonly _tag: 'Ready' }>
+
+export const dispatchBe30 = (input: {
+  readonly prepared: ReadyBe30
+  readonly replace: NonNullable<ExecutionProgram['ratchetProtectionStopOrder']>
+}) =>
+  Effect.gen(function* () {
+    const { cycle, group, parent, protocol, command, validUntil } = input.prepared
+    const { intentId } = group
+    const now = yield* currentUtcInstant
+    if (now >= validUntil) {
+      return { _tag: 'Expired', reason: 'expired-before-dispatch' } as const
+    }
+    const outcome = yield* input.replace({
+      config: be30ConfigForProtocol(protocol),
+      be30: command,
+      parent,
+      expectedGroup: group,
+      observedAt: now,
+      positionQuantityAtoms: input.prepared.positionQuantityAtoms,
+      entryPriceMicros: input.prepared.entryPriceMicros,
+      peakFavorablePriceMicros: input.prepared.peakFavorablePriceMicros,
+      marketQuote: input.prepared.marketQuote,
+      openSymbolStopOrderCount: input.prepared.openSymbolStopOrderCount,
       timeoutMs: Math.min(5000, Date.parse(validUntil) - Date.parse(now)),
     })
     yield* Effect.logInfo('BE30 protective stop dispatch').pipe(
@@ -328,4 +330,37 @@ export const advanceBe30 = (input: {
         },
       } satisfies PostMutationReconciliation,
     } as const
+  })
+
+export const advanceBe30Batch = (
+  candidates: readonly Parameters<typeof prepareBe30>[0][],
+  replace: Parameters<typeof dispatchBe30>[0]['replace'],
+) =>
+  Effect.gen(function* () {
+    if (candidates.length === 0) return undefined
+    let readError: OperationalError | undefined
+    let reconciliation: PostMutationReconciliation | undefined
+    yield* Stream.fromIterable(candidates).pipe(
+      Stream.mapEffect(
+        (candidate) =>
+          prepareBe30(candidate).pipe(
+            Effect.annotateLogs({ symbol: candidate.group.symbol, intentId: candidate.group.intentId }),
+            Effect.catchTag('OperationalError', Effect.succeed),
+          ),
+        { concurrency: 4 },
+      ),
+      Stream.runForEachWhile((prepared) =>
+        Effect.gen(function* () {
+          if (prepared._tag === 'OperationalError') readError ??= prepared
+          if (prepared._tag !== 'Ready') return true
+          const outcome = yield* dispatchBe30({ prepared, replace })
+          if (outcome._tag !== 'Triggered') return true
+          reconciliation = outcome.reconciliation
+          return false
+        }),
+      ),
+    )
+    if (reconciliation !== undefined) return reconciliation
+    if (readError !== undefined) return yield* readError
+    return undefined
   })

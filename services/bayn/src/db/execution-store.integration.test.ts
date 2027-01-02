@@ -62,8 +62,10 @@ import {
 } from './execution-store/contract'
 import { BrokerProjectionStoreLive, ExecutionStoreLive } from './execution-store'
 import { PostgresClientLive } from './postgres-client'
+import { cycleEvidenceReaders } from '../../migrations/0295_cycle_evidence_references'
 import { postgresMigrations } from './postgres-migrations'
 import cashSettlementMigration from '../../migrations/0112_broker_cash_settlements'
+import brokerOrderVersions from '../../migrations/0294_broker_order_versions'
 import { migrationLoader } from './migrations'
 import { prepareFeeAccrual } from '../accounting/fee-accrual'
 import { brokerFeeLedgerPlan } from '../accounting/domain'
@@ -82,6 +84,12 @@ import type { Observed, StableBrokerSnapshot } from '../reconciliation/broker-re
 import { resolveBaynFeatureFlagsOverride } from '../feature-flags/catalog'
 import { makeObservedEntryFixture, prepareObservedBatchRequests } from '../jev/xenon-observed.test-support'
 import { quantityScale } from '../quantity'
+import {
+  reconciledStateHash,
+  settledOrderTailHash,
+  settledOrderTailSchemaVersion,
+  stripOrderObservedAt,
+} from '../reconciliation/broker-model'
 import { buildReconciliationPass, persistStableSnapshot } from '../reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
@@ -91,6 +99,8 @@ import {
   verifyBrokerStateVersion,
   type BrokerSnapshot,
 } from './reconciliation'
+import { readReconciliationOrders } from './reconciliation/order-history'
+import { readReconciliationFingerprints } from './reconciliation/fingerprints'
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
 import { prepareFeeActivities, postBrokerFeePlans } from './broker-fees'
 import { postCashSettlements, prepareCashSettlements, readCashSettlements } from './cash-settlements'
@@ -419,7 +429,12 @@ const fillEvent = (id: string, side: OrderSide, quantityAtoms: string, priceMicr
 const retainBrokerCut = (
   account: ReturnType<typeof accountEvent>,
   positions: PositionSnapshotInput,
-  options: Partial<Pick<BrokerSnapshot, 'cashReportingQuantumMicros' | 'fills' | 'fees' | 'reconciledAt'>> = {},
+  options: Partial<
+    Pick<
+      BrokerSnapshot,
+      'cashReportingQuantumMicros' | 'fills' | 'fees' | 'orders' | 'orderOccurredAtById' | 'reconciledAt'
+    >
+  > = {},
 ) =>
   Effect.gen(function* () {
     const events = yield* BrokerEventStore
@@ -703,6 +718,38 @@ describePostgres('PostgreSQL execution persistence', () => {
     })
     expect(result.valuationReplay).toEqual(result.valuation)
     expect(result.counts).toEqual({ events: 3, snapshots: 1, valuations: 1 })
+  })
+
+  test('selects the highest numeric sequence only among tied latest provider versions', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const events = yield* BrokerEventStore
+        const winner = '0'.repeat(64)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (const [id, sequence, suffix] of [
+              ['f'.repeat(64), 9, '59.0'],
+              [winner, 10, '59.000000000'],
+              ['e'.repeat(64), 11, '58.000000000'],
+            ] as const) {
+              const time = `2026-08-28T14:30:${suffix}Z`
+              yield* sql`INSERT INTO broker_events (
+                event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+                account_id, source_event_id, source_sequence, occurred_at, observed_at
+              ) VALUES (${id}, 'bayn.paper-broker-event.v1', ${id}, ${id}, 'ORDER', 'ALPACA', ${accountId},
+                ${`order:order-1:${time}`}, ${sequence}, ${time}, ${observedAt})`
+              yield* sql`INSERT INTO orders (event_id, account_id, schema_version, broker_order_id, client_order_id,
+                symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, status, broker_updated_at)
+                VALUES (${id}, ${accountId}, 'bayn.order.v3', 'order-1', 'client-order-1', 'NVDA', 'BUY', 'MARKET',
+                  'DAY', 3000000000, 0, 'NEW', ${Result.getOrThrow(sourceTimestamp(time))})`
+            }
+          }),
+        )
+        const stale = yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:57.000000000Z'))
+        expect(stale).toMatchObject({ eventId: winner, sourceSequence: '10', superseded: true })
+      }),
+    )
   })
 
   test('keeps order state monotonic at full provider precision across stream and snapshot ingestion', async () => {
@@ -2156,17 +2203,21 @@ describePostgres('PostgreSQL execution persistence', () => {
             yield* sql`CREATE TEMP TABLE broker_events (LIKE public.broker_events INCLUDING ALL) ON COMMIT DROP`
             yield* sql`CREATE TRIGGER broker_event_projection_hash BEFORE INSERT ON pg_temp.broker_events FOR EACH ROW EXECUTE FUNCTION initialize_broker_event_projection_hash()`
             yield* sql`CREATE TEMP TABLE account_snapshots (LIKE public.account_snapshots INCLUDING ALL) ON COMMIT DROP`
-            yield* sql`INSERT INTO broker_events
-              (event_id, schema_version, content_hash, event_kind, broker, account_id, source_event_id,
-                source_sequence, occurred_at, observed_at)
-              SELECT md5(n::text) || md5('event-' || n::text), 'bayn.paper-broker-event.v1',
-                md5(n::text) || md5('content-' || n::text), CASE WHEN n = 0 THEN 'ORDER' ELSE 'ACCOUNT' END,
-                'ALPACA', CASE WHEN n < 8192 THEN ${accountId} ELSE 'foreign-account' END,
-                'history-' || n, n, '2026-08-27T14:30:59.000Z'::timestamptz,
-                CASE WHEN n < 2 OR n >= 8192 THEN '2026-08-29T14:31:00.000Z'::timestamptz
-                  WHEN n = 2 THEN ${observedAt}::timestamptz
-                  ELSE '2026-08-27T14:31:00.000Z'::timestamptz END
-              FROM generate_series(0, 16383) AS n`
+            // Bound each trigger-heavy insert while keeping the full history for the query plans below.
+            const batchSize = 2_048
+            for (let start = 0; start < 16_384; start += batchSize) {
+              yield* sql`INSERT INTO broker_events
+                (event_id, schema_version, content_hash, event_kind, broker, account_id, source_event_id,
+                  source_sequence, occurred_at, observed_at)
+                SELECT md5(n::text) || md5('event-' || n::text), 'bayn.paper-broker-event.v1',
+                  md5(n::text) || md5('content-' || n::text), CASE WHEN n = 0 THEN 'ORDER' ELSE 'ACCOUNT' END,
+                  'ALPACA', CASE WHEN n < 8192 THEN ${accountId} ELSE 'foreign-account' END,
+                  'history-' || n, n, '2026-08-27T14:30:59.000Z'::timestamptz,
+                  CASE WHEN n < 2 OR n >= 8192 THEN '2026-08-29T14:31:00.000Z'::timestamptz
+                    WHEN n = 2 THEN ${observedAt}::timestamptz
+                    ELSE '2026-08-27T14:31:00.000Z'::timestamptz END
+                FROM generate_series(${start}::integer, ${start + batchSize - 1}::integer) AS n`
+            }
             yield* sql`INSERT INTO account_snapshots
               (event_id, account_id, schema_version, status, currency, cash_micros, equity_micros, buying_power_micros)
               SELECT event_id, account_id, 'bayn.paper-account-snapshot.v2', 'ACTIVE', 'USD',
@@ -2339,6 +2390,7 @@ describePostgres('PostgreSQL execution persistence', () => {
           )
           // Retain the historical fee migration while using the current cash and account writers.
           yield* sql.withTransaction(cashSettlementMigration)
+          yield* cycleEvidenceReaders
           yield* sql`ALTER TABLE account_snapshots
             ADD COLUMN crypto_fee_tier integer CHECK (crypto_fee_tier BETWEEN 1 AND 8),
             DROP CONSTRAINT account_snapshots_schema_version_check`
@@ -3536,6 +3588,91 @@ describePostgres('PostgreSQL execution persistence', () => {
     ])
   })
 
+  test('reconciliation revisions survive equal-size rollback retries and track both sides of filtered updates', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const other = 'other-account'
+        const read = (account = accountId) => readReconciliationFingerprints(sql, account)
+        const initial = yield* read()
+        const initialOther = yield* read(other)
+        const insert = (id: string) => sql`INSERT INTO broker_events (
+          event_id, schema_version, content_hash, normalized_content_hash, event_kind, broker,
+          account_id, source_event_id, source_sequence, occurred_at, observed_at
+        ) VALUES (${id}, 'bayn.paper-broker-event.v1', ${id}, ${id}, 'FILL', 'ALPACA', ${accountId},
+            ${id}, 1, ${occurredAt}, ${observedAt})`
+        // Model a cache warmed by an uncommitted write. These isolated transactions
+        // roll back before the deferred broker payload check.
+        let rolledBack = ''
+        expect(
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* insert(hash('rollback'))
+                rolledBack = (yield* read()).fillEventsFp
+                return yield* Effect.fail('rollback')
+              }),
+            )
+            .pipe(Effect.flip),
+        ).toBe('rollback')
+        expect((yield* read()).fillEventsFp).toBe(initial.fillEventsFp)
+        expect(
+          yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`ALTER TABLE broker_events DISABLE TRIGGER broker_events_append_only`
+                const id = hash('retry')
+                yield* insert(id)
+                const retry = yield* read()
+                expect(retry.fillEventsFp).not.toBe(initial.fillEventsFp)
+                expect(retry.fillEventsFp).not.toBe(rolledBack)
+                expect((yield* read(other)).fillEventsFp).toBe(initialOther.fillEventsFp)
+                yield* sql`UPDATE broker_events SET event_kind = 'ORDER' WHERE event_id = ${id}`
+                const removed = yield* read()
+                expect(removed.fillEventsFp).not.toBe(retry.fillEventsFp)
+                yield* sql`UPDATE broker_events SET event_kind = 'FILL' WHERE event_id = ${id}`
+                const restored = yield* read()
+                expect(restored.fillEventsFp).not.toBe(removed.fillEventsFp)
+                yield* sql`UPDATE broker_events SET account_id = ${other} WHERE event_id = ${id}`
+                expect((yield* read()).fillEventsFp).not.toBe(restored.fillEventsFp)
+                const moved = yield* read(other)
+                expect(moved.fillEventsFp).not.toBe(initialOther.fillEventsFp)
+                yield* sql`DELETE FROM broker_events WHERE event_id = ${id}`
+                expect((yield* read(other)).fillEventsFp).not.toBe(moved.fillEventsFp)
+                return yield* Effect.fail('rollback')
+              }),
+            )
+            .pipe(Effect.flip),
+        ).toBe('rollback')
+      }),
+    )
+  })
+
+  test('temporary inventory edits and table truncation cannot reuse a warmed fee fingerprint', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const initial = yield* readReconciliationFingerprints(sql, accountId)
+            yield* sql`CREATE TEMP TABLE broker_inventory_debits (quantity_atoms bigint) ON COMMIT DROP`
+            const empty = yield* readReconciliationFingerprints(sql, accountId)
+            yield* sql`INSERT INTO pg_temp.broker_inventory_debits VALUES (1000)`
+            const edited = yield* readReconciliationFingerprints(sql, accountId)
+            expect(empty.feesFp).not.toBe(initial.feesFp)
+            expect(edited.feesFp).not.toBe(empty.feesFp)
+            yield* sql`ALTER TABLE broker_fee_posting_acknowledgements DISABLE TRIGGER broker_fee_posting_acknowledgements_no_truncate`
+            yield* sql`TRUNCATE broker_fee_posting_acknowledgements`
+            yield* sql`ALTER TABLE broker_fee_posting_acknowledgements ENABLE TRIGGER broker_fee_posting_acknowledgements_no_truncate`
+            const cleared = yield* readReconciliationFingerprints(sql, accountId)
+            expect(cleared.acksFp).not.toBe(initial.acksFp)
+            expect(cleared.intentsFp).toBe(initial.intentsFp)
+          }),
+        )
+      }),
+    )
+  })
+
   test('MVCC fingerprint cache preserves byte-for-byte determinism, skips redundant reads, and fails closed on DB or snapshot tampering', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -3938,12 +4075,12 @@ describePostgres('PostgreSQL execution persistence', () => {
         const steadyBatch = [...orders, ...fills]
         const expectedAll = new Set(steadyBatch.map((item) => item.sourceEventId))
 
-        // Cold >=32 batch runs unified steady-state query once (no ranked_orders fallback) and warms MVCC cache.
+        // Cold >=32 batch runs unified steady-state query once (no lateral lookup fallback) and warms MVCC cache.
         queriesSeen.length = 0
         const cold = yield* interpreter.completeHistory(steadyBatch)
         expect(cold).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Warm >=32 steady-state batch verifies via 1 MVCC fingerprint query with zero history scans.
         queriesSeen.length = 0
@@ -3951,7 +4088,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         expect(warm).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Warm batch + 1 unpersisted order + 1 unpersisted fill reuses MVCC cache for 40 and falls back only for 2.
         const pendingOrder = versionedOrderEvent('2026-08-28T14:30:55.000000000Z', {
@@ -3964,7 +4101,7 @@ describePostgres('PostgreSQL execution persistence', () => {
         const withPending = yield* interpreter.completeHistory([...steadyBatch, pendingOrder, pendingFill])
         expect(withPending).toEqual(expectedAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(true)
 
         // Ingesting pendingOrder invalidates cache; next call picks it up immediately.
         yield* interpreter.ingest(pendingOrder)
@@ -4003,6 +4140,48 @@ describePostgres('PostgreSQL execution persistence', () => {
         const afterReceiptDelete = yield* interpreter.completeHistory(steadyBatch)
         expect(afterReceiptDelete.has(targetFill.sourceEventId)).toBe(false)
         expect(afterReceiptDelete.size).toBe(39)
+      }),
+    )
+  })
+
+  test('cold history checks order versions in one input scan and keeps missing orders incomplete', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const queries: Statement<Record<string, unknown>>[] = []
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            if (statement.compile()[0].includes('WITH inp_orders')) queries.push(statement)
+            return statement
+          },
+        })
+        const history = Array.from({ length: 32 }, (_, index) =>
+          versionedOrderEvent('2026-08-28T14:30:01.123456789Z', {
+            ...order(),
+            brokerOrderId: `cold-order-${index}`,
+            clientOrderId: `cold-client-${index}`,
+          }),
+        )
+        const retained = history[0]
+        if (retained === undefined) throw new Error('missing fixture order')
+        const earlier = versionedOrderEvent('2026-08-28T14:30:00.123456789Z', retained.order)
+        const events = makeBrokerEventInterpreter(monitored, fence)
+        yield* events.ingest(earlier)
+        yield* events.ingest(retained)
+        expect(yield* events.completeHistory(history)).toEqual(new Set([retained.sourceEventId]))
+
+        // A second input scan let PostgreSQL join the batch to its own aggregate in a quadratic loop.
+        const query = queries[0]
+        if (query === undefined) throw new Error('missing bulk history query')
+        const [text, parameters] = query.compile()
+        const plan = yield* sql.unsafe(`EXPLAIN (FORMAT JSON) ${text}`, parameters)
+        expect(JSON.stringify(plan).match(/"CTE Name":"inp_orders"/g)).toHaveLength(1)
+
+        const cold = makeBrokerEventInterpreter(sql, fence)
+        const stale = yield* cold.completeHistory([earlier, ...history.slice(1)]).pipe(Effect.flip)
+        expect(stale).toMatchObject({ failure: 'conflict' })
       }),
     )
   })
@@ -4054,18 +4233,18 @@ describePostgres('PostgreSQL execution persistence', () => {
         const cold = yield* interpreter.completeHistory(restBatch)
         expect(cold).toEqual(expectedRestAll)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(true)
 
         // Normal ACCOUNT snapshot appends must not invalidate the history MVCC fingerprint.
         yield* interpreter.ingest(accountEvent('account:steady-tick-1'))
 
-        // Warm batch hits MVCC fingerprint cache with zero full-history scans or ranked_orders lookups.
+        // Warm batch hits MVCC fingerprint cache with zero full-history scans or lateral order lookups.
         queriesSeen.length = 0
         const warm = yield* interpreter.completeHistory(restBatch)
         expect(warm).toEqual(expectedRestAll)
         expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
         expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
-        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
 
         // Forged order payload keeping the cached sourceEventId/contentHash/sourceTimestamp must bypass cache and fail closed.
         const firstRest = restOrders[0]!
@@ -4083,6 +4262,80 @@ describePostgres('PostgreSQL execution persistence', () => {
         yield* interpreter.ingest(accountEvent(firstRest.sourceEventId))
         const conflictFailure = yield* interpreter.completeHistory(restBatch).pipe(Effect.flip)
         expect(conflictFailure).toMatchObject({ failure: 'conflict' })
+      }),
+    )
+  })
+
+  test('completeHistory caches REST replays when both microsecond REST and nanosecond WS order versions are stored', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const accounting = yield* FillAccountingStore
+
+        const queriesSeen: string[] = []
+        const monitoredSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            queriesSeen.push(statement.compile()[0])
+            return statement
+          },
+        })
+        const interpreter = makeBrokerEventInterpreter(monitoredSql, fence)
+
+        const restOrders = Array.from({ length: 36 }, (_, index) => {
+          const ts = `2026-08-28T14:30:${String(index).padStart(2, '0')}.123456Z`
+          const observed = {
+            ...order(),
+            brokerOrderId: `dual-ver-order-${index}`,
+            clientOrderId: `dual-ver-client-${index}`,
+          }
+          return versionedOrderEvent(ts, observed)
+        })
+        const wsOrders = restOrders.map((restOrder, index) =>
+          versionedOrderEvent(`2026-08-28T14:30:${String(index).padStart(2, '0')}.123456789Z`, restOrder.order),
+        )
+        const fills = Array.from({ length: 4 }, (_, index) =>
+          fillEvent(`dual-ver-fill-${String(index).padStart(2, '0')}`, OrderSide.Buy, '1000000000', '100000000'),
+        )
+
+        // Persist REST microsecond rows first, then newer nanosecond WS rows (matching live production).
+        for (const item of restOrders) yield* interpreter.ingest(item)
+        for (const item of wsOrders) yield* interpreter.ingest(item)
+        for (const item of fills) {
+          yield* interpreter.ingest(item)
+          yield* accounting.accountMany([item])
+        }
+
+        const restBatch = [...restOrders, ...fills]
+        const expectedAll = new Set(restBatch.map((item) => item.sourceEventId))
+
+        // Cold batch verifies all 36 RetainEquivalentOrderVersion replays and populates the cache.
+        queriesSeen.length = 0
+        expect(yield* interpreter.completeHistory(restBatch)).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
+
+        // Normal ACCOUNT snapshot append must not invalidate the revision cache.
+        yield* interpreter.ingest(accountEvent('account:dual-ver-tick-1'))
+
+        // Warm batch hits the O(1) trigger-backed revision check with zero history scans or lateral lookups.
+        queriesSeen.length = 0
+        expect(yield* interpreter.completeHistory(restBatch)).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('reconciliation_account_revisions'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('CROSS JOIN LATERAL') && q.includes('AS latest'))).toBe(false)
+
+        // Tampering with an order payload under the cached sourceEventId still fails closed.
+        const firstRest = restOrders[0]!
+        const tampered: Extract<BrokerEventInput, { readonly _tag: 'Order' }> = {
+          ...firstRest,
+          order: { ...firstRest.order, filledQuantityAtoms: '500000000' },
+        }
+        const failure = yield* interpreter
+          .completeHistory([tampered, ...restOrders.slice(1), ...fills])
+          .pipe(Effect.flip)
+        expect(failure).toMatchObject({ failure: 'conflict' })
       }),
     )
   })
@@ -4835,6 +5088,318 @@ describePostgres('PostgreSQL execution persistence', () => {
           status: ReconciliationStatus.Discrepancy,
           discrepancies: [{ kind: DiscrepancyKind.Cash, expected: flatCashAfterFee, observed: '93513409999' }],
         })
+      }),
+    )
+  })
+
+  test('converts retained settled bodies only after every exact order version resolves', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 294).pipe(Effect.provide(NodeServices.layer))
+        const prior = { ...order(), status: OrderStatus.Canceled }
+        const digest = Result.getOrThrow(settledOrderTailHash(accountId, [prior]))
+        const bodies = [stripOrderObservedAt(prior)]
+        yield* sql`INSERT INTO broker_order_tails (tail_hash, schema_version, account_id, order_count, orders)
+          VALUES (${digest}, ${settledOrderTailSchemaVersion}, ${accountId}, 1, ${sql.json(bodies)})`
+        expect(Exit.isFailure(yield* Effect.exit(sql.withTransaction(brokerOrderVersions)))).toBe(true)
+        expect(yield* sql`SELECT orders FROM broker_order_tails`).toEqual([{ orders: bodies }])
+
+        const event = yield* (yield* BrokerEventStore).ingest(versionedOrderEvent(occurredAt, prior))
+        yield* sql.withTransaction(brokerOrderVersions)
+        expect(yield* sql`SELECT tail_hash, source_sequences::text[] AS sources FROM broker_order_tails`).toEqual([
+          { tail_hash: digest, sources: [event.sourceSequence] },
+        ])
+      }),
+    )
+  })
+
+  test('persists settled broker_order_tails once across repolls, enforces immutability and FK, and emits v2 brokerState', async () => {
+    const oldOrderAt = '2026-08-10T15:00:00.000Z'
+    const recentOrderAt = '2026-08-28T14:25:00.000Z'
+    const poll1At = '2026-08-28T14:30:00.000Z'
+    const poll2At = '2026-08-28T14:30:03.000Z'
+    const oldIntentId = hash('pg-tail-old-intent')
+    const recentIntentId = hash('pg-tail-recent-intent')
+    const generationHash = hash('pg-tail-generation')
+    const cycleId = hash('pg-tail-cycle')
+    const policyHash = hash('pg-tail-policy')
+    const decisionHash = hash('pg-tail-decision')
+
+    const makeSubmitBody = (symbol: string, clientOrderId: string) => ({
+      symbol,
+      qty: '1',
+      type: 'limit',
+      side: 'buy',
+      time_in_force: 'day',
+      limit_price: '100',
+      client_order_id: clientOrderId,
+      extended_hours: false,
+    })
+
+    const makeCanceledOrder = (
+      brokerOrderId: string,
+      clientOrderId: string,
+      intentId: string,
+      symbol: string,
+      at: string,
+    ) => ({
+      schemaVersion: 'bayn.order.v3' as const,
+      accountId,
+      brokerOrderId,
+      clientOrderId,
+      intentId,
+      symbol,
+      side: OrderSide.Buy,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      limitPriceMicros: '100000000',
+      status: OrderStatus.Canceled,
+      observedAt: at,
+    })
+
+    const makeFlatAccount = (sourceEventId: string, at: string) => {
+      const account: AccountSnapshot = {
+        schemaVersion: 'bayn.paper-account-snapshot.v2',
+        cryptoFeeTier: null,
+        accountId,
+        status: AccountStatus.Active,
+        currency: 'USD',
+        cashMicros: '1000000000',
+        equityMicros: '1000000000',
+        buyingPowerMicros: '2000000000',
+        observedAt: at,
+      }
+      return {
+        _tag: 'Account' as const,
+        broker: Broker.Alpaca,
+        accountId,
+        sourceEventId,
+        contentHash: Result.getOrThrow(canonicalHashV1Result({ sourceEventId, account })),
+        occurredAt: at,
+        observedAt: at,
+        account,
+      }
+    }
+
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const reconciliation = yield* ReconciliationStore
+        const authority = yield* AuthorityGenerationStore
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash,
+          maximum: Authority.Observe,
+        })
+
+        // Seed two terminal canceled intents (one old >5d -> tail, one current-session -> workingOrders).
+        const seedTerminalIntent = (
+          intentId: string,
+          brokerOrderId: string,
+          clientOrderId: string,
+          symbol: string,
+          at: string,
+        ) =>
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const body = makeSubmitBody(symbol, clientOrderId)
+              const requestHash = Result.getOrThrow(canonicalHashV1Result(body))
+              const riskDecisionId = hash(`rd-${intentId}`)
+              const expiresAt = '2099-01-01T00:00:00.000Z'
+              yield* sql`INSERT INTO intents (
+                intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+                quantity_atoms, notional_limit_micros, limit_price_micros, state,
+                created_at, updated_at, cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash
+              ) VALUES (
+                ${intentId}, 'bayn.execution-intent.v5', ${accountId}, ${clientOrderId}, ${symbol}, ${OrderSide.Buy},
+                ${OrderType.Limit}, ${TimeInForce.Day}, 1000000000, 100000000, 100000000, 'PLANNED',
+                ${at}, ${at}, ${cycleId}, 'jev', ${decisionHash}, ${policyHash}, ${generationHash}
+              )`
+              const approvedAt = new Date(Date.parse(at) + 1).toISOString()
+              const ioAt = new Date(Date.parse(at) + 2).toISOString()
+              const terminalAt = new Date(Date.parse(at) + 3).toISOString()
+              yield* sql`INSERT INTO risk_decisions (
+                decision_id, schema_version, input_hash, intent_id, policy_hash, outcome, reason_codes, decided_at, expires_at
+              ) VALUES (
+                ${riskDecisionId}, 'bayn.paper-risk-decision.v1', ${hash(`in-${intentId}`)}, ${intentId},
+                ${policyHash}, 'APPROVED', '{}'::text[], ${at}, ${expiresAt}
+              )`
+              yield* sql`UPDATE intents
+                SET state = 'APPROVED', risk_decision_id = ${riskDecisionId}, state_version = state_version + 1, updated_at = ${approvedAt}
+                WHERE intent_id = ${intentId}`
+              yield* sql`UPDATE intents
+                SET state = 'IO_STARTED', state_version = state_version + 1, updated_at = ${ioAt}
+                WHERE intent_id = ${intentId}`
+              yield* sql`UPDATE intents
+                SET state = 'TERMINAL', terminal_outcome = 'CANCELED', state_version = state_version + 1, updated_at = ${terminalAt}
+                WHERE intent_id = ${intentId}`
+              yield* sql`INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+                request_hash, request_body, broker_order_id, consistency_delay_ms, occurred_at
+              ) VALUES (
+                ${hash(`mut-start-${intentId}`)}, 'bayn.paper-mutation-event.v1', ${hash(`m-${intentId}`)}, ${intentId}, 1,
+                'SUBMIT', 'SUBMIT_STARTED', ${requestHash}, ${sql.json(body)}, NULL, 1000, ${at}
+              )`
+              yield* sql`INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+                request_hash, request_body, broker_order_id, consistency_delay_ms, occurred_at
+              ) VALUES (
+                ${hash(`mut-acc-${intentId}`)}, 'bayn.paper-mutation-event.v1', ${hash(`m-${intentId}`)}, ${intentId}, 2,
+                'SUBMIT', 'SUBMIT_ACCEPTED', ${requestHash}, NULL, ${brokerOrderId}, 1000, ${at}
+              )`
+            }),
+          )
+
+        yield* sql`INSERT INTO autonomous_cycles (
+          cycle_id, schema_version, identity_schema_version, strategy_name, qualification_run_id,
+          strategy_protocol_hash, account_id, execution_policy_schema_version, execution_policy_hash,
+          strategy_execution_model_hash, submission_window_ms, warmup_after_open_ms, submission_cutoff_before_close_ms,
+          window_schema_version, execution_calendar_schema_version, execution_calendar_source, execution_calendar_hash,
+          execution_session_date, submission_open_at, execution_open_at, execution_close_at, submission_cutoff_at,
+          state, state_version, created_at, updated_at
+        ) VALUES (
+          ${cycleId}, 'bayn.autonomous-cycle.v4', 'bayn.autonomous-cycle-identity.v4', 'jev', ${hash('q')},
+          ${hash('proto')}, ${accountId}, 'bayn.autonomous-cycle-execution-policy.v3', ${policyHash},
+          ${hash('model')}, 21600000, 600000, 1200000, 'bayn.autonomous-cycle-window.v3',
+          'bayn.alpaca-market-calendar-observation.v2', 'alpaca-v2-calendar', ${hash('cal')}, '2026-08-28',
+          '2026-08-28T13:40:00Z', '2026-08-28T13:30:00Z', '2026-08-28T20:00:00Z', '2026-08-28T19:40:00Z',
+          'PENDING', 1, ${oldOrderAt}, ${oldOrderAt}
+        )`
+        yield* seedTerminalIntent(oldIntentId, 'broker-old-1', 'client-old-1', 'AMD', oldOrderAt)
+        yield* seedTerminalIntent(recentIntentId, 'broker-recent-1', 'client-recent-1', 'NVDA', recentOrderAt)
+
+        const lastIntentId = hash('pg-tail-last-intent')
+        yield* seedTerminalIntent(lastIntentId, 'broker-z', 'client-z', 'QQQ', oldOrderAt)
+        const old = makeCanceledOrder('broker-old-1', 'client-old-1', oldIntentId, 'AMD', poll1At)
+        const recent = makeCanceledOrder('broker-recent-1', 'client-recent-1', recentIntentId, 'NVDA', poll1At)
+        const last = makeCanceledOrder('broker-z', 'client-z', lastIntentId, 'QQQ', poll1At)
+        const events = yield* BrokerEventStore
+        const source = yield* events.ingest(versionedOrderEvent(oldOrderAt, old))
+        yield* events.ingest(versionedOrderEvent(recentOrderAt, recent))
+        const lastSource = yield* events.ingest(versionedOrderEvent(oldOrderAt, last))
+
+        const poll = (at: string, otherPageAt: string, first = old, firstUpdatedAt = oldOrderAt) =>
+          reconciliation.reconcile(
+            accountId,
+            retainBrokerCut(
+              makeFlatAccount(`tail-poll-${at}`, at),
+              { accountId, sourceHash: hash(`tail-pos-${at}`), observedAt: at, positions: [] },
+              {
+                orders: [
+                  { ...first, observedAt: at },
+                  { ...recent, observedAt: at },
+                  { ...last, observedAt: otherPageAt },
+                ],
+                orderOccurredAtById: new Map([
+                  [first.brokerOrderId, firstUpdatedAt],
+                  [recent.brokerOrderId, recentOrderAt],
+                  [last.brokerOrderId, oldOrderAt],
+                ]),
+                reconciledAt: at,
+              },
+            ).pipe(Effect.map((cut) => ({ ...cut, ledgerPostingRequired: false }))),
+          )
+        const poll1 = yield* poll(poll1At, poll1At)
+        expect(poll1.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(poll1.persisted.brokerOrders?.map((o) => o.brokerOrderId)).toEqual(['broker-recent-1'])
+        expect(poll1.persisted.settledOrderTail).toMatchObject({ orderCount: 2, latestObservedAt: poll1At })
+        const tailHash = poll1.persisted.settledOrderTail!.tailHash
+
+        const pass1 = buildReconciliationPass(poll1, [])
+        expect(pass1.brokerState.orders.map((o) => o.brokerOrderId)).toEqual(['broker-recent-1'])
+        expect(pass1.brokerState.settledOrderTail).toEqual(poll1.persisted.settledOrderTail)
+        expect(Result.getOrThrow(reconciledStateHash(pass1.brokerState))).toBe(
+          poll1.persisted.reconciliation.expectedHash,
+        )
+
+        const tailRows1 = yield* sql<{
+          readonly tail_hash: string
+          readonly schema_version: string
+          readonly account_id: string
+          readonly order_count: number
+          readonly sources: readonly string[]
+        }>`SELECT tail_hash, schema_version, account_id, order_count, source_sequences::text[] AS sources FROM broker_order_tails`
+        expect(tailRows1).toEqual([
+          {
+            tail_hash: tailHash,
+            schema_version: settledOrderTailSchemaVersion,
+            account_id: accountId,
+            order_count: 2,
+            sources: [source.sourceSequence, lastSource.sourceSequence],
+          },
+        ])
+
+        // The second poll observed two pages at distinct times. Neither creates an order body.
+        const poll2 = yield* poll(poll2At, poll1At)
+        expect(poll2.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(poll2.persisted.settledOrderTail).toEqual({
+          tailHash,
+          orderCount: 2,
+          latestObservedAt: poll2At,
+        })
+        expect(yield* sql`SELECT count(*)::int AS count FROM broker_order_tails`).toEqual([{ count: 1 }])
+        expect(
+          yield* sql`SELECT count(*)::int AS count FROM reconciliations WHERE settled_order_tail_hash = ${tailHash}`,
+        ).toEqual([{ count: 2 }])
+
+        expect(yield* sql`SELECT count(*)::int AS count FROM orders`).toEqual([{ count: 3 }])
+        const pass2 = buildReconciliationPass(poll2, [])
+        expect(yield* readReconciliationOrders(sql, pass2.brokerState)).toEqual(poll2.snapshot.orders)
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(
+              readReconciliationOrders(sql, {
+                ...pass2.brokerState,
+                reconciliation: { ...pass2.brokerState.reconciliation, reconciliationId: hash('missing') },
+              }),
+            ),
+          ),
+        ).toBe(true)
+
+        // A late correction to one economic field requires exactly one new immutable order event.
+        const poll3At = '2026-08-28T14:30:06.000Z'
+        const correctedAt = '2026-08-10T15:00:01.000Z'
+        const correction = { ...old, limitPriceMicros: '101000000', observedAt: poll3At }
+        expect(Exit.isFailure(yield* Effect.exit(poll(poll3At, poll2At, correction, correctedAt)))).toBe(true)
+        const correctedSource = yield* events.ingest(versionedOrderEvent(correctedAt, correction))
+        const poll3 = yield* poll(poll3At, poll2At, correction, correctedAt)
+        expect(poll3.persisted.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        const correctedTail = poll3.persisted.settledOrderTail!.tailHash
+        expect(correctedTail).not.toBe(tailHash)
+        expect(yield* sql`SELECT count(*)::int AS count FROM orders`).toEqual([{ count: 4 }])
+        expect(
+          yield* sql`SELECT source_sequences::text[] AS sources FROM broker_order_tails WHERE tail_hash = ${correctedTail}`,
+        ).toEqual([{ sources: [correctedSource.sourceSequence, lastSource.sourceSequence] }])
+        expect(yield* readReconciliationOrders(sql, buildReconciliationPass(poll3, []).brokerState)).toEqual(
+          poll3.snapshot.orders,
+        )
+        expect(yield* readReconciliationOrders(sql, pass1.brokerState)).toEqual(poll1.snapshot.orders)
+
+        // Append-only immutability triggers reject UPDATE, DELETE, and TRUNCATE on broker_order_tails.
+        const updateExit = yield* Effect.exit(
+          sql`UPDATE broker_order_tails SET order_count = 2 WHERE tail_hash = ${tailHash}`,
+        )
+        expect(Exit.isFailure(updateExit)).toBe(true)
+        const deleteExit = yield* Effect.exit(sql`DELETE FROM broker_order_tails WHERE tail_hash = ${tailHash}`)
+        expect(Exit.isFailure(deleteExit)).toBe(true)
+        const truncateExit = yield* Effect.exit(sql`TRUNCATE TABLE broker_order_tails`)
+        expect(Exit.isFailure(truncateExit)).toBe(true)
+
+        const badLink = (account: string, reference: string) =>
+          Effect.flip(
+            sql`INSERT INTO reconciliations (
+            reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+            content_hash, status, discrepancies, reconciled_at, settled_order_tail_hash, settled_order_clock
+          ) VALUES (
+            ${hash('fk-test-rec')}, 'bayn.paper-reconciliation.v1', ${account},
+            ${hash('exp')}, ${hash('exp')}, ${hash('cnt')}, 'EXACT', '[]'::jsonb, ${poll2At}, ${reference}, ${sql.json({ times: [poll2At] })}
+          )`,
+          )
+        const foreignKey = { code: '23503', constraint: 'reconciliation_settled_order_tail_fk' }
+        expect((yield* badLink(accountId, hash('nonexistent-tail'))).reason.cause).toMatchObject(foreignKey)
+        expect((yield* badLink('other-account', tailHash)).reason.cause).toMatchObject(foreignKey)
       }),
     )
   })

@@ -87,6 +87,9 @@ export class XenonHistorySource extends Context.Service<
 export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): XenonHistorySource['Service'] => {
   const lock = Semaphore.makeUnsafe(1)
   let cached: { readonly sessionDate: string; readonly history: XenonHistory } | undefined
+  let cachedLookbackCalendar:
+    | { readonly sessionDate: string; readonly sessions: ReturnType<typeof regularEquitySessions> }
+    | undefined
 
   const loadWithMetrics = (
     sessionDate: string,
@@ -115,29 +118,45 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
           return yield* Effect.gen(function* () {
             const startedAt = yield* Clock.currentTimeMillis
             const date = yield* Schema.decodeUnknownEffect(IsoDateSchema)(sessionDate)
-            const query = {
-              start: utcInstantFromEpochMillis(Date.parse(date) - 30 * 86_400_000).slice(0, 10),
-              end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
-            }
-            const { value } = yield* marketCalendar(query)
-            const allSessions = regularEquitySessions(value)
-            const sessions = allSessions.slice(-lookback)
-            if (
-              !marketHoursAreCanonical(value) ||
-              value.requestedRange.start !== query.start ||
-              value.requestedRange.end !== query.end ||
-              sessions.length !== lookback ||
-              allSessions.some(
-                (s, i) => s.date < query.start || s.date >= date || (i > 0 && allSessions[i - 1]!.date >= s.date),
+            let sessions: ReturnType<typeof regularEquitySessions>
+            if (cachedLookbackCalendar?.sessionDate === date) {
+              sessions = cachedLookbackCalendar.sessions
+            } else {
+              const query = {
+                start: utcInstantFromEpochMillis(Date.parse(date) - 30 * 86_400_000).slice(0, 10),
+                end: utcInstantFromEpochMillis(Date.parse(date) - 86_400_000).slice(0, 10),
+              }
+              const { value } = yield* marketCalendar(query)
+              const allSessions = regularEquitySessions(value)
+              const priorSessions = allSessions.slice(-lookback)
+              if (
+                !marketHoursAreCanonical(value) ||
+                value.requestedRange.start !== query.start ||
+                value.requestedRange.end !== query.end ||
+                priorSessions.length !== lookback ||
+                allSessions.some(
+                  (s, i) => s.date < query.start || s.date >= date || (i > 0 && allSessions[i - 1]!.date >= s.date),
+                )
               )
-            )
-              return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
+                return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
+              sessions = freezeEvidence(priorSessions)
+              cachedLookbackCalendar = { sessionDate: date, sessions }
+            }
             const calendarDoneAt = yield* Clock.currentTimeMillis
 
-            const opens = sessions.map((s) => Date.parse(s.openAt) / 1000)
-            const closes = sessions.map((s) => Date.parse(s.closeAt) / 1000)
-            const lastClose = Math.max(...closes)
-            const windows = sql`arrayZip(${sql.param('Array(UInt32)', opens)}, ${sql.param('Array(UInt32)', closes)})`
+            const sessionWindows = sessions.map((s) => ({
+              openMs: Date.parse(s.openAt),
+              closeMs: Date.parse(s.closeAt),
+            }))
+            const lastClose = Math.max(...sessionWindows.map((w) => w.closeMs)) / 1000
+            const windowPredicates = sessionWindows.map(
+              ({ openMs, closeMs }) =>
+                sql`(event_ts >= fromUnixTimestamp64Milli(${sql.param('Int64', openMs)}, 'UTC') AND event_ts < fromUnixTimestamp64Milli(${sql.param('Int64', closeMs)}, 'UTC'))`,
+            )
+            const [firstWindow, ...restWindows] = windowPredicates
+            if (firstWindow === undefined)
+              return yield* unavailable('Xenon requires ten prior regular sessions from the broker calendar')
+            const eventWindowFilter = restWindows.reduce((acc, next) => sql`${acc} OR ${next}`, firstWindow)
             const raw = yield* sql`
               WITH minutes AS (
                 SELECT symbol, coalesce(event_ts_exact, event_ts) AS ts,
@@ -147,11 +166,9 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                 WHERE provider = 'alpaca' AND feed = ${sql.param('String', market.feed)}
                   AND source_topic = ${sql.param('String', market.sourceTopics.bars)}
                   AND universe_id = ${sql.param('String', market.universeId)} AND is_final = 1
-                  AND has(${sql.param('Array(String)', [...market.candidateSymbols])}, symbol)
-                  AND coalesce(ingest_ts_exact, ingest_ts) <= fromUnixTimestamp64Milli(${sql.param('Int64', startedAt)})
-                  AND event_ts >= toDateTime(${sql.param('UInt32', Math.min(...opens))})
-                  AND event_ts < toDateTime(${sql.param('UInt32', Math.max(...closes))})
-                  AND arrayExists(w -> toUnixTimestamp(ts) >= w.1 AND toUnixTimestamp(ts) < w.2, ${windows})
+                  AND symbol IN ${sql.param('Array(String)', [...market.candidateSymbols])}
+                  AND coalesce(ingest_ts_exact, ingest_ts) <= fromUnixTimestamp64Milli(${sql.param('Int64', startedAt)}, 'UTC')
+                  AND (${eventWindowFilter})
                 GROUP BY symbol, ts
               )
               SELECT symbol, toString(toDate(ts, 'America/New_York')) AS session_date,

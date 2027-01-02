@@ -11,7 +11,6 @@ import {
   hasRemainingNativeArrivalCaptureWindows,
   nextNativeArrivalCaptureWindow,
   parseNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
   validateNativeArrivalCaptureWindows,
 } from './native-arrival-schedule'
 
@@ -49,8 +48,7 @@ test('parses strictly ordered disjoint bounded UTC windows and enforces exact ha
     { startAt: '2026-12-14T12:45:00.000Z', until: '2026-12-14T22:05:00.000Z' },
     { startAt: '2026-12-15T12:45:00.000Z', until: '2026-12-15T22:05:00.000Z' },
   ])
-  const resolved = Result.getOrThrow(resolveNativeArrivalCaptureWindows({ windows: parsed }))
-  if (resolved === undefined) throw new Error('Expected resolved capture windows')
+  const resolved = Result.getOrThrow(validateNativeArrivalCaptureWindows(parsed))
 
   const day1Start = Date.parse('2026-12-14T12:45:00.000Z')
   const day1End = Date.parse('2026-12-14T22:05:00.000Z')
@@ -77,7 +75,7 @@ test('parses strictly ordered disjoint bounded UTC windows and enforces exact ha
   expect(hasRemainingNativeArrivalCaptureWindows(resolved, day2End)).toBe(false)
 })
 
-test('rejects continuous multi-day dumps, overlapping/adjacent windows, malformed instants, and boundary conflicts', () => {
+test('rejects continuous multi-day dumps, overlapping or adjacent windows, and malformed instants', () => {
   for (const invalid of [
     '',
     '   ',
@@ -103,15 +101,6 @@ test('rejects continuous multi-day dumps, overlapping/adjacent windows, malforme
   }
 
   expect(Result.isFailure(validateNativeArrivalCaptureWindows([]))).toBe(true)
-  expect(
-    Result.isFailure(
-      resolveNativeArrivalCaptureWindows({
-        until: '2026-12-10T22:05:00.000Z',
-        windows: [{ startAt: '2026-12-14T12:45:00.000Z', until: '2026-12-14T22:05:00.000Z' }],
-      }),
-    ),
-  ).toBe(true)
-
   // Generic window schedule supports arbitrary shorter extended early closes (not hardcoded to 22:05Z).
   const customShortClose = Result.getOrThrow(
     normalizeMarketCalendarResult(
@@ -135,7 +124,7 @@ test('rejects continuous multi-day dumps, overlapping/adjacent windows, malforme
   expect(shortWindow).toEqual([{ startAt: '2026-12-24T12:45:00.000Z', until: '2026-12-24T19:05:00.000Z' }])
 })
 
-test('PAPER execution-controller GitOps windows match Bayn native calendar bounds for all 20 enrolled sessions including Dec 24 early close and holidays', () => {
+test('bounded research windows use native hours across regular-session early closes and holidays', () => {
   const calendar = Result.getOrThrow(
     normalizeMarketCalendarResult(
       Schema.decodeUnknownSync(MarketCalendarResponseSchema)(enrolledBrokerCalendarEntries),
@@ -164,56 +153,21 @@ test('PAPER execution-controller GitOps windows match Bayn native calendar bound
     closeAt: '2026-12-24T22:00:00.000Z',
   })
 
-  // Extract configured BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS directly from owning PAPER GitOps manifest.
-  const manifestText = readFileSync(
-    new URL('../../../../../argocd/applications/bayn/execution-controller.yaml', import.meta.url),
-    'utf8',
-  )
-  expect(manifestText).not.toContain('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL')
-  const match = /- name: BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS\n\s+value: >-\n((?:\s+\S+\n)+)/.exec(manifestText)
-  if (match === null || match[1] === undefined) {
-    throw new Error(
-      'Expected BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS in argocd/applications/bayn/execution-controller.yaml',
-    )
-  }
-  const configuredRaw = match[1]
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(' ')
-  const configured = Result.getOrThrow(parseNativeArrivalCaptureWindows(configuredRaw))
-  const resolved = Result.getOrThrow(resolveNativeArrivalCaptureWindows({ windows: configured }))
-  if (resolved === undefined) throw new Error('Expected resolved windows')
-
-  // Window 0 explicitly preserves the Dec 10 pilot cutoff at 2026-12-10T22:05:00.000Z.
-  expect(configured[0]).toEqual({
-    startAt: '2026-12-10T06:00:00.000Z',
-    until: '2026-12-10T22:05:00.000Z',
-  })
-  // Window 1 is an operational recorder rehearsal, not an economic evaluation session.
-  expect(configured[1]).toEqual({
-    startAt: '2026-12-11T12:45:00.000Z',
-    until: '2026-12-11T22:05:00.000Z',
-  })
-  expect(configured).toHaveLength(22)
-  expect(activeNativeArrivalCaptureWindow(resolved, Date.parse('2026-12-11T12:45:00.000Z'))).toBeDefined()
-  expect(activeNativeArrivalCaptureWindow(resolved, Date.parse('2026-12-11T22:04:59.999Z'))).toBeDefined()
-
-  // Windows 2..21 match all 20 enrolled native sessions with exact 15m lead-in and 5m completion guard.
-  const studyWindows = configured.slice(2)
-  expect(studyWindows).toHaveLength(20)
-  for (const [index, session] of native.sessions.entries()) {
-    const window = studyWindows[index]
-    const expectedStart = new Date(Date.parse(session.openAt) - 15 * 60_000).toISOString()
-    const expectedUntil = new Date(Date.parse(session.closeAt) + 5 * 60_000).toISOString()
-    expect(window).toEqual({ startAt: expectedStart, until: expectedUntil })
+  const windows = native.sessions.map((session) => ({
+    startAt: new Date(Date.parse(session.openAt) - 15 * 60_000).toISOString(),
+    until: new Date(Date.parse(session.closeAt) + 5 * 60_000).toISOString(),
+  }))
+  const resolved = Result.getOrThrow(validateNativeArrivalCaptureWindows(windows))
+  for (const session of native.sessions) {
+    expect(activeNativeArrivalCaptureWindow(resolved, Date.parse(session.openAt))).toBeDefined()
+    expect(activeNativeArrivalCaptureWindow(resolved, Date.parse(session.closeAt))).toBeDefined()
   }
 
-  // Verify zero capture during off-session hours, rehearsal boundaries, weekends, Christmas (Dec 25), New Year (Jan 1), and post-cohort.
+  // Verify zero capture during off-session hours, weekends and holidays.
   for (const excludedInstant of [
-    '2026-12-10T22:05:00.000Z', // Dec 10 pilot exact cutoff
-    '2026-12-11T12:44:59.999Z', // 1ms before recorder-only rehearsal
-    '2026-12-11T22:05:00.000Z', // Recorder-only rehearsal exact cutoff
+    '2026-12-10T22:05:00.000Z',
+    '2026-12-11T12:44:59.999Z',
+    '2026-12-11T22:05:00.000Z',
     '2026-12-12T15:00:00.000Z', // Saturday
     '2026-12-13T15:00:00.000Z', // Sunday
     '2026-12-14T12:44:59.999Z', // 1ms before Mon Dec 14 lead-in
@@ -231,4 +185,15 @@ test('PAPER execution-controller GitOps windows match Bayn native calendar bound
   }
   expect(hasRemainingNativeArrivalCaptureWindows(resolved, Date.parse('2026-12-11T00:00:00.000Z'))).toBe(true)
   expect(hasRemainingNativeArrivalCaptureWindows(resolved, Date.parse('2027-01-12T22:05:00.000Z'))).toBe(false)
+})
+
+test('PAPER consumes live market signals without persisting a raw arrival journal', () => {
+  const controller = readFileSync(
+    new URL('../../../../../argocd/applications/bayn/execution-controller.yaml', import.meta.url),
+    'utf8',
+  )
+  expect(controller).not.toContain('BAYN_NATIVE_ARRIVAL_CAPTURE')
+  expect(controller).toContain('BAYN_KAFKA_BROKERS')
+  expect(controller).toContain('BAYN_KAFKA_TECHNICAL_FEATURES_TOPIC')
+  expect(controller).toContain('BAYN_KAFKA_TA_SIGNALS_TOPIC')
 })

@@ -265,7 +265,7 @@ export const nativeExitPersistence = async (
         yield* sql.withTransaction(
           Effect.gen(function* () {
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions ON COMMIT DROP
-            AS SELECT * FROM public.autonomous_cycle_shadow_decisions`
+            AS SELECT cycle_id,decision_hash,cycle_decision_document(document) AS document FROM public.autonomous_cycle_shadow_decisions`
             // Rebind prepared reads from the public table to the temporary fixture.
             yield* sql`SET LOCAL search_path TO pg_temp, public`
             for (const [targetVersion, policyVersion] of [
@@ -853,30 +853,39 @@ export const nativeExitPersistence = async (
             Effect.promise(() =>
               restarted.runPromise(
                 Effect.gen(function* () {
-                  yield* TestClock.setTime(Date.parse(cancelAt) + 1_000)
+                  const accepted = retryFence || scenario === 'protection-committed-ack-loss'
+                  const firstCheckAt = Date.parse(cancelAt) + (accepted ? 1_000 : 500)
+                  yield* TestClock.setTime(firstCheckAt)
                   const recoveredStore = yield* IntentStore
                   const recoveredFence = yield* WriterFence
                   const recovered = yield* advance(makeProgram(recoveredStore, recoveredFence), pendingFacts)
                   if (recovered._tag !== 'Step' || recovered.step._tag !== 'Wait')
                     throw new Error('Expected durable cancellation publication wait')
                   if (recovered.step.waitReason === undefined) throw new Error('Expected cancellation wait reason')
-                  const accepted = retryFence || scenario === 'protection-committed-ack-loss'
                   expect(recovered.step.waitReason).toBe(
                     accepted ? 'PROTECTION_PUBLICATION_PENDING' : 'PROTECTION_CANCEL_PENDING',
                   )
-                  const delay =
-                    executionEvidenceContinuationDelayMs(
-                      {
-                        outcome: 'RECOVERED',
-                        action: 'WAITING',
-                        cycle,
-                        observedAt: recovered.step.observedAt,
-                        waitReason: recovered.step.waitReason,
-                      },
-                      30_000,
-                      recovered.step.observedAt,
-                    ) ?? 30_000
-                  expect(delay).toBe(accepted ? 5_000 : 30_000)
+                  const delay = executionEvidenceContinuationDelayMs(
+                    {
+                      outcome: 'RECOVERED',
+                      action: 'WAITING',
+                      cycle,
+                      observedAt: recovered.step.observedAt,
+                      waitReason: recovered.step.waitReason,
+                    },
+                    30_000,
+                    recovered.step.observedAt,
+                  )
+                  expect(delay).toBe(accepted ? 5_000 : 500)
+                  if (!accepted) {
+                    // An earlier wake with the same broker cut cannot retry DELETE or release the residual.
+                    yield* TestClock.setTime(firstCheckAt + 500)
+                    const repeated = yield* advance(makeProgram(recoveredStore, recoveredFence), pendingFacts)
+                    expect(repeated).toMatchObject({
+                      _tag: 'Step',
+                      step: { _tag: 'Wait', waitReason: 'PROTECTION_CANCEL_PENDING' },
+                    })
+                  }
                   expect(brokerCalls).toBe(1)
                   const recoveredSql = yield* PgClient.PgClient
                   expect(

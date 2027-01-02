@@ -1695,66 +1695,55 @@ describe('V60 P2 water-filling allocation and exposure-aligned short weights', (
     ).toBe(1_000_000_000n)
   })
 
-  test('unlocks rolling V60 P2 alongside verified prior-window protected holdings while staying fail-closed on unattributed holdings and respecting caps', async () => {
-    // Reproduces Dec 30 midday: 2 prior-window protected positions (IWM + INTC SHORT) leave 2 of 4 slots
-    // and >50% of 400bp risk budget idle. Rolling P2 at m=180 must admit up to 2 new uncorrelated legs
-    // (never re-entering IWM/INTC, never exceeding maxConcurrentPositions=4 or 400bp session risk).
-    const priorHeld: readonly HeldPositionSpec[] = [
-      {
-        symbol: 'IWM',
-        quantityAtoms: (-100n * quantityScale).toString(),
-        marketPriceMicros: '100000000',
-        averageEntryPriceMicros: '100000000',
-        stopPriceMicros: '101500000',
-        stopLimitPriceMicros: '101700000',
-        profitLimitPriceMicros: '85000000',
-      },
-      {
-        symbol: 'INTC',
-        quantityAtoms: (-100n * quantityScale).toString(),
-        marketPriceMicros: '100000000',
-        averageEntryPriceMicros: '100000000',
-        stopPriceMicros: '101500000',
-        stopLimitPriceMicros: '101700000',
-        profitLimitPriceMicros: '85000000',
-      },
-    ]
+  const priorWindowPositions = (side: 'LONG' | 'SHORT'): readonly HeldPositionSpec[] =>
+    ['IWM', 'INTC'].map((symbol) => ({
+      symbol,
+      quantityAtoms: ((side === 'SHORT' ? -100n : 100n) * quantityScale).toString(),
+      marketPriceMicros: '100000000',
+      averageEntryPriceMicros: '100000000',
+      stopPriceMicros: side === 'SHORT' ? '101500000' : '98500000',
+      stopLimitPriceMicros: side === 'SHORT' ? '101700000' : '98300000',
+      profitLimitPriceMicros: side === 'SHORT' ? '85000000' : '115000000',
+    }))
 
-    const executed = await executeP2Sequential(
-      {
+  test.each([
+    ['SHORT', 'SHORT', ['MSFT']],
+    ['LONG', 'LONG', ['MSFT']],
+    ['SHORT', 'LONG', ['AMD', 'MSFT']],
+    ['LONG', 'SHORT', ['AMD', 'MSFT']],
+  ] as const)(
+    'rolling V60 P2 alongside prior-window IWM and INTC %s holdings admits only independent %s legs within the book limits',
+    async (heldSide, signalSide, expectedSymbols) => {
+      // Dec 30 shorts already reserve the broad-index and semiconductor slots.
+      // Opposite-side signals can still fill both remaining positions.
+      const fixture: WaterfillFixtureOptions = {
         minute: 180,
         shortAllowed: true,
         priceFor: () => 100,
         retFor: (s) =>
-          s === 'AMD' ? -120 : s === 'MSFT' ? -95 : s === 'QQQ' ? -35 : s === 'IWM' ? -45 : s === 'INTC' ? -140 : -15,
-        held: priorHeld,
+          (signalSide === 'LONG' ? 1 : -1) *
+          (s === 'AMD' ? 120 : s === 'MSFT' ? 95 : s === 'QQQ' ? 35 : s === 'IWM' ? 45 : s === 'INTC' ? 140 : 15),
+        held: priorWindowPositions(heldSide),
         xenonFilledSymbols: [],
-      },
-      OBSERVED_TRIPLE_RISK_FLAGS,
-      4,
-    )
+      }
+      const executed = await executeP2Sequential(fixture, OBSERVED_TRIPLE_RISK_FLAGS, 4)
+      expect(executed.map(({ symbol, side }) => [symbol, side])).toEqual(
+        expectedSymbols.map((symbol) => [symbol, signalSide]),
+      )
+      const priorCap = entryCapacity(makeWaterfillFixture(fixture).owned.verified, {
+        featureFlags: OBSERVED_TRIPLE_RISK_FLAGS,
+      })!
+      const newStopRiskMicros = executed.reduce((sum, leg) => sum + leg.stopLossMicros, 0n)
+      expect(priorCap.heldOpenRiskMicros).toBeGreaterThan(0n)
+      expect(newStopRiskMicros).toBeGreaterThan(0n)
+      expect(priorCap.heldOpenRiskMicros + newStopRiskMicros).toBeLessThanOrEqual(
+        (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n,
+      )
+    },
+  )
 
-    // Exactly 2 new legs fill the remaining 2 of 4 concurrent slots (IWM and INTC are excluded).
-    expect(executed.length).toBe(2)
-    expect(executed.map((leg) => leg.symbol)).not.toContain('IWM')
-    expect(executed.map((leg) => leg.symbol)).not.toContain('INTC')
-    expect(new Set(executed.map((leg) => leg.symbol)).size).toBe(2)
-    // Total stop risk across both prior-window positions + both new legs stays within 400bp ($3,720.21).
-    const priorCap = entryCapacity(
-      makeWaterfillFixture({
-        minute: 180,
-        shortAllowed: true,
-        priceFor: () => 100,
-        held: priorHeld,
-      }).owned.verified,
-      { featureFlags: OBSERVED_TRIPLE_RISK_FLAGS },
-    )!
-    const newStopRiskMicros = executed.reduce((sum, leg) => sum + leg.stopLossMicros, 0n)
-    expect(newStopRiskMicros).toBeGreaterThan(0n)
-    expect(priorCap.heldOpenRiskMicros + newStopRiskMicros).toBeLessThanOrEqual(
-      (BigInt(PAPER_ACCOUNT_EQUITY_MICROS) * 400n) / 10_000n,
-    )
-
+  test('V60 P2 rejects unattributed holdings and prior-window holdings at the open', () => {
+    const priorHeld = priorWindowPositions('SHORT')
     // Negative control 1: foreign non-terminal order without intentId fails closed -> 0 orders.
     const protectedFix = makeWaterfillFixture({
       minute: 180,

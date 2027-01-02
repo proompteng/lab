@@ -68,7 +68,11 @@ export type MemoryNotesMcpService = {
 }
 
 export type AgentRunsMcpService = {
-  create: (input: AgentsAgentRunSubmitInput, actor?: SteeringMcpActor) => Effect.Effect<unknown, Error>
+  create: (
+    input: AgentsAgentRunSubmitInput,
+    actor?: SteeringMcpActor,
+    authorization?: string | null,
+  ) => Effect.Effect<unknown, Error>
   list: (input: AgentsAgentRunListInput) => Effect.Effect<unknown, Error>
   get: (input: AgentsAgentRunGetInput) => Effect.Effect<unknown, Error>
   cancel: (input: AgentsAgentRunGetInput) => Effect.Effect<unknown, Error>
@@ -171,6 +175,20 @@ const toolsListResult = {
                 type: 'object',
                 properties: { name: { type: 'string' } },
                 required: ['name'],
+                additionalProperties: true,
+              },
+              namespace: {
+                type: 'string',
+                description: 'Default: agents.',
+              },
+              runtime: {
+                type: 'object',
+                description: 'Default: { type: "job" }.',
+                additionalProperties: true,
+              },
+              workload: {
+                type: 'object',
+                description: 'Omit image for pinned runners.',
                 additionalProperties: true,
               },
               implementationSpecRef: {
@@ -565,7 +583,8 @@ const parseCreateAgentRunInput = (args: Record<string, unknown>) =>
     } else {
       dryRun = requiredString(args, 'dryRun')
     }
-    const payload = withSecretBindingRef(requiredRecord(args, 'payload'), optionalString(args, 'secretBindingRef'))
+    const rawPayload = withSecretBindingRef(requiredRecord(args, 'payload'), optionalString(args, 'secretBindingRef'))
+    const payload = rawPayload.runtime == null ? { ...rawPayload, runtime: { type: 'job' } } : rawPayload
     validateCreateAgentRunPayloadForMcp(payload)
     return {
       deliveryId: requiredString(args, 'deliveryId'),
@@ -642,6 +661,16 @@ const resolveAgentsMcpEnv = (env: EnvSource = process.env): EnvSource => ({
   AGENTS_SERVICE_CLIENT_NAME: env.AGENTS_SERVICE_CLIENT_NAME ?? 'agents-mcp',
 })
 
+class AgentsMcpToolError extends Error {
+  readonly status?: number
+
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'AgentsMcpToolError'
+    this.status = status
+  }
+}
+
 const agentsResultEffect = <T>(
   toolName: string,
   run: () => Promise<AgentsServiceJsonResult<T>>,
@@ -652,9 +681,16 @@ const agentsResultEffect = <T>(
   }).pipe(
     Effect.flatMap((result) => {
       if (result.ok) return Effect.succeed(result.body)
-      return Effect.fail(new Error(result.error ?? `Agents service returned HTTP ${result.status}`))
+      return Effect.fail(
+        new AgentsMcpToolError(
+          `${toolName} failed: ${result.error ?? `Agents service returned HTTP ${result.status}`}`,
+          result.status > 0 ? result.status : undefined,
+        ),
+      )
     }),
-    Effect.mapError((error) => new Error(`${toolName} failed: ${error.message}`)),
+    Effect.mapError((error) =>
+      error instanceof AgentsMcpToolError ? error : new Error(`${toolName} failed: ${error.message}`),
+    ),
   )
 
 const buildConfigResource = (request: Request) => {
@@ -755,8 +791,14 @@ const handleToolCallEffect = (
     if (toolName === 'create_agent_run') {
       const parsed = parseCreateAgentRunInput(args)
       if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
-      const result = yield* Effect.result(agents.create(parsed.value, actor))
-      if (result._tag === 'Failure') return toolError(id, result.failure.message, { tool: toolName })
+      // Only forward the incoming HTTP Authorization header for direct control-plane /mcp callers.
+      // Agents Shell supplies `actor` and authenticates to /v1/agent-runs with its projected token.
+      const authorization = actor ? null : request.headers.get('authorization')?.trim() || null
+      const result = yield* Effect.result(agents.create(parsed.value, actor, authorization))
+      if (result._tag === 'Failure') {
+        const status = result.failure instanceof AgentsMcpToolError ? result.failure.status : undefined
+        return toolError(id, result.failure.message, { tool: toolName, ...(status ? { status } : {}) })
+      }
       return successToolResponse(id, baseUrl, toolName, result.success)
     }
 
@@ -965,11 +1007,22 @@ export const MemoryNotesMcpLive = Layer.succeed(MemoryNotesMcp, {
 } satisfies MemoryNotesMcpService)
 
 export const AgentRunsMcpLive = Layer.succeed(AgentRunsMcp, {
-  create: (input, actor) =>
+  create: (input, actor, authorization) =>
     agentsResultEffect('create_agent_run', async () => {
       const request = submitAgentRunToAgentsServiceEffect(input, resolveAgentsMcpEnv())
       // Only the authenticated MCP adapter supplies an actor. Client arguments cannot opt in.
-      if (!actor) return runAgentsJsonPromise(request)
+      if (!actor) {
+        const forwardedAuthorization = authorization?.trim()
+        if (!forwardedAuthorization) return runAgentsJsonPromise(request)
+        const client = makeAgentsHttpClientLayer({
+          fetch: (url, init) => {
+            const headers = new Headers(init?.headers)
+            headers.set('authorization', forwardedAuthorization)
+            return fetch(url, { ...init, headers, redirect: 'error' })
+          },
+        })
+        return runAgentsJsonPromise(request.pipe(Effect.provide(client)))
+      }
       if (actor.namespaces.size && !actor.namespaces.has(normalizeNamespace(asString(input.payload.namespace)))) {
         throw new Error('Namespace is outside the Agents Shell scope')
       }

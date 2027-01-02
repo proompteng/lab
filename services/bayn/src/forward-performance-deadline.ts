@@ -1,4 +1,4 @@
-import { Data, Effect, FileSystem, Option, Sink, Stdio, Stream } from 'effect'
+import { Data, Effect, Exit, FileSystem, Option, Sink, Stdio, Stream } from 'effect'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 
 export class ForwardPerformanceDeadlineExceeded extends Data.TaggedError('ForwardPerformanceDeadlineExceeded')<{
@@ -11,6 +11,22 @@ export class ForwardPerformanceWorkerFailed extends Data.TaggedError('ForwardPer
   readonly exitCode: number
 }> {}
 
+// Only the supervisor uses the descriptor. Unlink before capture so even a killed
+// supervisor cannot leave a partial report on the pod's tmpfs.
+const openUnlinkedCapture = (fs: FileSystem.FileSystem) =>
+  Effect.acquireUseRelease(
+    fs.makeTempDirectory({ prefix: 'bayn-forward-performance-' }),
+    (directory) =>
+      Effect.gen(function* () {
+        yield* fs.chmod(directory, 0o700)
+        const file = yield* fs.open(`${directory}/stdout`, { flag: 'wx+', mode: 0o600 })
+        yield* fs.remove(directory, { recursive: true, force: true })
+        return file
+      }),
+    (path, exit) =>
+      Exit.isFailure(exit) ? fs.remove(path, { recursive: true, force: true }).pipe(Effect.orDie) : Effect.void,
+  )
+
 /** Supervise read-only work independently of its event loop, retaining only complete successful stdout. */
 export const runForwardPerformanceWithinDeadline = (executable: string, args: readonly string[], deadlineMs: number) =>
   Effect.scoped(
@@ -19,12 +35,7 @@ export const runForwardPerformanceWithinDeadline = (executable: string, args: re
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
       const stdio = yield* Stdio.Stdio
       const captured = yield* Effect.gen(function* () {
-        const directory = yield* Effect.acquireRelease(
-          fs.makeTempDirectory({ prefix: 'bayn-forward-performance-' }),
-          (path) => fs.remove(path, { recursive: true, force: true }).pipe(Effect.orDie),
-        )
-        yield* fs.chmod(directory, 0o700)
-        const file = yield* fs.open(`${directory}/stdout`, { flag: 'wx+', mode: 0o600 })
+        const file = yield* openUnlinkedCapture(fs)
         yield* Effect.scoped(
           Effect.gen(function* () {
             const child = yield* spawner.spawn(
@@ -53,9 +64,6 @@ export const runForwardPerformanceWithinDeadline = (executable: string, args: re
           }),
         )
         yield* file.seek(0n, 'start')
-        // The Linux runtime can stream an open file after unlinking it. Keep the descriptor scoped
-        // through publication, but finish worker cleanup and removal of named data within the budget.
-        yield* fs.remove(directory, { recursive: true, force: true })
         return file
       }).pipe(
         Effect.timeoutOrElse({

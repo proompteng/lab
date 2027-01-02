@@ -7,6 +7,7 @@ metadata:
     app.kubernetes.io/part-of: bayn
 spec:
   replicas: 2
+  revisionHistoryLimit: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -21,6 +22,7 @@ spec:
         app.kubernetes.io/name: bayn-egress-proxy
         app.kubernetes.io/part-of: bayn
     spec:
+      terminationGracePeriodSeconds: 35
       dnsConfig:
         options:
           - name: ndots
@@ -73,13 +75,20 @@ spec:
               protocol: TCP
           resources:
             requests:
-              cpu: 25m
-              memory: 64Mi
+              cpu: 250m
+              memory: 128Mi
               ephemeral-storage: 64Mi
             limits:
-              cpu: 500m
-              memory: 256Mi
+              cpu: "1"
+              memory: 512Mi
               ephemeral-storage: 512Mi
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - sleep 5
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -113,10 +122,13 @@ spec:
               mountPath: /etc/squid/squid.conf
               subPath: squid.conf
               readOnly: true
-            - name: logs
+            # Cover the image's VOLUME paths without allocating a log or disk cache volume.
+            - name: tmp
               mountPath: /var/log/squid
-            - name: spool
+              readOnly: true
+            - name: tmp
               mountPath: /var/spool/squid
+              readOnly: true
             - name: run
               mountPath: /run/squid
             - name: tmp
@@ -126,17 +138,13 @@ spec:
           configMap:
             name: bayn-egress-proxy
             defaultMode: 0444
-        - name: logs
-          emptyDir:
-            sizeLimit: 128Mi
-        - name: spool
-          emptyDir:
-            sizeLimit: 64Mi
         - name: run
           emptyDir:
+            medium: Memory
             sizeLimit: 8Mi
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 64Mi
 ---
 apiVersion: v1

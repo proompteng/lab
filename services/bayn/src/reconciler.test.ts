@@ -51,9 +51,15 @@ import { ReconciliationClock, ReconciliationError, runOnce } from './reconciler'
 import { reconciledStateHash } from './reconciliation/broker-model'
 import { decideContainment } from './reconciliation/broker-containment'
 import {
+  buildImmutableFeeTail,
+  buildImmutableOrderTail,
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  IMMUTABLE_FEE_TAIL_MAX_AGE_MS,
+  IMMUTABLE_ORDER_TAIL_MAX_AGE_MS,
+  isImmutableFeeTailFresh,
+  isImmutableOrderTailFresh,
   makeFeePageReader,
   readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
@@ -2443,4 +2449,472 @@ test('fee cursor hints overlap all five requests but cannot override a shifted o
       expect(yield* sample).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'InvalidFeeHistory' } } })
     }).pipe((self) => provideTestLayer(self, TestClock.layer())),
   )
+})
+
+describe('immutable order tail caching', () => {
+  const makeTestOrder = (id: string, submittedMs: number, overrides: Partial<BrokerOrder> = {}): BrokerOrder => {
+    const at = new Date(submittedMs).toISOString()
+    return {
+      brokerOrderId: id,
+      clientOrderId: `client-${id}`,
+      accountId,
+      assetId: 'asset-aapl',
+      assetClass: AssetClass.UsEquity,
+      symbol: 'AAPL',
+      side: BrokerSide.Buy,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Simple,
+      orderType: BrokerOrderType.Limit,
+      timeInForce: BrokerTimeInForce.Day,
+      extendedHours: false,
+      status: BrokerOrderStatus.Canceled,
+      limitPriceMicros: '100000000',
+      createdAt: at,
+      submittedAt: at,
+      updatedAt: at,
+      canceledAt: at,
+      observedAt: at,
+      ...overrides,
+    }
+  }
+
+  test.each(['corrected', 'inserted', 'missing', 'missing-anchor', 'nested', 'later-page', 'reordered'] as const)(
+    'paginates through the retained boundary when the overlap changes (%s)',
+    async (change) => {
+      const now = '2026-12-28T20:00:00.000Z'
+      const old = Date.parse(now) - 48 * 60 * 60 * 1_000
+      const orders = Array.from({ length: 1_200 }, (_, i) => makeTestOrder(`order-${i}`, old - i * 1_000))
+      // The head retains 420 of 500 rows. The next full page defers its oldest timestamp group.
+      const overlap = change === 'later-page' ? 919 : 420
+      const parent = orders[overlap]!
+      if (change === 'reordered') {
+        orders[overlap + 1] = makeTestOrder('same-timestamp', old - overlap * 1_000)
+      }
+      if (change === 'nested') {
+        orders[overlap] = {
+          ...parent,
+          orderClass: OrderClass.Bracket,
+          legs: [makeTestOrder('child', old - overlap * 1_000, { parentBrokerOrderId: parent.brokerOrderId })],
+        }
+      }
+      const read: BrokerReadShape = {
+        ...emptyRead(now),
+        orders: (query) => {
+          const until = query?.until ?? now
+          const value = orders.filter((row) => row.submittedAt! < until).slice(0, query?.limit)
+          return Effect.succeed({ value, evidence: evidence(until, now) })
+        },
+      }
+      const hints = { orders: [] as readonly string[] }
+      const original = await Effect.runPromise(
+        readBrokerSnapshotOnce(read, Effect.succeed(now), undefined, undefined, hints),
+      )
+      const tail = buildImmutableOrderTail({
+        accountId,
+        history: original.snapshot.history.orders,
+        pageBoundaries: change === 'later-page' ? hints.orders.slice(1) : hints.orders,
+        openOrders: [],
+        verifiedAtIso: now,
+      })
+      expect(tail?.rows[0]?.value.brokerOrderId).toBe(parent.brokerOrderId)
+      if (change === 'reordered') {
+        orders.splice(overlap, 2, orders[overlap + 1]!, parent)
+      } else if (change === 'inserted') {
+        orders.splice(overlap, 0, makeTestOrder('late', old - overlap * 1_000 + 500))
+      } else if (change === 'missing' || change === 'missing-anchor') {
+        orders.splice(change === 'missing' ? overlap : overlap - 1, 1)
+      } else if (change === 'nested') {
+        const bracket = orders[overlap]!
+        orders[overlap] = { ...bracket, legs: [{ ...bracket.legs![0]!, limitPriceMicros: '99000000' }] }
+      } else {
+        orders[overlap] = { ...parent, limitPriceMicros: '99000000' }
+      }
+      const fresh = await Effect.runPromise(readBrokerSnapshotOnce(read, Effect.succeed(now), undefined))
+      const replay = await Effect.runPromise(
+        readBrokerSnapshotOnce(
+          read,
+          Effect.succeed(now),
+          undefined,
+          undefined,
+          hints,
+          undefined,
+          undefined,
+          Effect.succeed({ value: [], evidence: evidence('open', now) }),
+          undefined,
+          tail,
+        ),
+      )
+      expect(replay.historyHash).toBe(fresh.historyHash)
+      expect(replay.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+        orders.map((order) => order.brokerOrderId),
+      )
+      expect(replay.tailUsed).toBe(false)
+    },
+  )
+
+  test('retains only account-local, closed order lineages behind the anchor', () => {
+    const now = '2026-12-28T20:00:00.000Z'
+    const old = Date.parse(now) - 48 * 60 * 60 * 1_000
+    const anchor = makeTestOrder('anchor', old)
+    const child = makeTestOrder('stop', old - 2_000, {
+      orderType: BrokerOrderType.StopLimit,
+      parentBrokerOrderId: 'parent',
+      replaces: 'prior',
+    })
+    const prior = makeTestOrder('prior', old - 3_000, {
+      orderType: BrokerOrderType.StopLimit,
+      status: BrokerOrderStatus.Replaced,
+      replacedBy: child.brokerOrderId,
+      parentBrokerOrderId: 'parent',
+    })
+    const parent = makeTestOrder('parent', old - 1_000, { orderClass: OrderClass.Bracket, legs: [child] })
+    const build = (orders: BrokerOrder[], openOrders: BrokerOrder[] = []) =>
+      buildImmutableOrderTail({
+        accountId,
+        history: { rows: orders.map((value) => ({ value, evidence: evidence('orders', now) })), observedAt: now },
+        pageBoundaries: [anchor.submittedAt!],
+        openOrders,
+        verifiedAtIso: now,
+      })
+    expect(build([anchor, parent, prior])?.rowIds.has(child.brokerOrderId)).toBe(true)
+    expect(build([anchor, { ...parent, legs: [{ ...child, accountId: 'foreign' }] }, prior])).toBeUndefined()
+    expect(build([anchor, parent, { ...prior, replacedBy: 'other' }])).toBeUndefined()
+    expect(build([{ ...parent, submittedAt: new Date(old + 1_000).toISOString() }, anchor, prior])).toBeUndefined()
+    const reopened = { ...child, submittedAt: new Date(old + 1_000).toISOString(), status: BrokerOrderStatus.New }
+    expect(build([anchor, parent, prior], [reopened])).toBeUndefined()
+  })
+
+  test('selects earliest >24h terminal page boundary, excludes open/recent boundaries, and matches full sweep hash', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const oldMs = nowMs - 48 * 60 * 60 * 1_000
+    const recentMs = nowMs - 2 * 60 * 60 * 1_000
+
+    const orders: BrokerOrder[] = [
+      ...Array.from({ length: 10 }, (_, i) => makeTestOrder(`recent-${i}`, recentMs - i * 1_000)),
+      ...Array.from({ length: 1_200 }, (_, i) => makeTestOrder(`old-${i}`, oldMs - i * 1_000)),
+    ]
+    let requestedUntils: string[] = []
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      orders: (query) => {
+        const until = query?.until ?? nowIso
+        requestedUntils.push(until)
+        const limit = query?.limit ?? 500
+        const value = orders.filter((order) => (order.submittedAt ?? '') < until).slice(0, limit)
+        return Effect.succeed({ value, evidence: evidence(until, nowIso) })
+      },
+    }
+
+    const hints = { orders: [] as readonly string[] }
+    const full = await Effect.runPromise(
+      readBrokerSnapshotOnce(read, Effect.succeed(nowIso), undefined, undefined, hints),
+    )
+    expect(hints.orders.length).toBeGreaterThanOrEqual(2)
+
+    // Rejects when an open order sits strictly before boundary 0, selecting boundary 1 instead.
+    const openBetween = makeTestOrder('open-mid', Date.parse(hints.orders[0]!) - 10_000, {
+      status: BrokerOrderStatus.New,
+    })
+    const tailAfterOpen = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [openBetween],
+      verifiedAtIso: nowIso,
+    })
+    expect(tailAfterOpen?.anchor).toBe(hints.orders[1])
+
+    // Rejects when a recent (<24h) order sits inside the tail.
+    const tooRecentTail = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [],
+      verifiedAtIso: new Date(oldMs + 1_000).toISOString(),
+    })
+    expect(tooRecentTail).toBeUndefined()
+
+    const tail = buildImmutableOrderTail({
+      accountId,
+      history: full.snapshot.history.orders,
+      pageBoundaries: hints.orders,
+      openOrders: [],
+      verifiedAtIso: nowIso,
+    })
+    expect(tail).toBeDefined()
+    expect(tail!.anchor).toBe(hints.orders[0])
+    expect(isImmutableOrderTailFresh(tail!, nowMs)).toBe(true)
+    expect(isImmutableOrderTailFresh(tail!, nowMs + IMMUTABLE_ORDER_TAIL_MAX_AGE_MS)).toBe(false)
+
+    // Using the tail fetches only page 0 on both before and after (2 calls total) with identical hash.
+    requestedUntils = []
+    const cached = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        read,
+        Effect.succeed(nowIso),
+        undefined,
+        undefined,
+        hints,
+        undefined,
+        undefined,
+        Effect.succeed({ value: [], evidence: evidence('open', nowIso) }),
+        undefined,
+        tail,
+      ),
+    )
+    expect(requestedUntils).toHaveLength(2)
+    expect(cached.tailUsed).toBe(true)
+    expect(cached.historyHash).toBe(full.historyHash)
+    expect(cached.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      full.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId),
+    )
+
+    // Expired tail falls back to full pagination and refreshes every page.
+    requestedUntils = []
+    const expiredAt = new Date(nowMs + IMMUTABLE_ORDER_TAIL_MAX_AGE_MS + 1_000).toISOString()
+    const expired = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        read,
+        Effect.succeed(expiredAt),
+        undefined,
+        undefined,
+        hints,
+        undefined,
+        undefined,
+        Effect.succeed({ value: [], evidence: evidence('open-expired', expiredAt) }),
+        undefined,
+        tail,
+      ),
+    )
+    expect(expired.tailUsed).toBe(false)
+    expect(requestedUntils.length).toBeGreaterThan(2)
+    expect(expired.historyHash).toBe(full.historyHash)
+  })
+})
+
+describe('immutable fee tail caching', () => {
+  const makeDescendingFees = (
+    recentCount: number,
+    settledCount: number,
+    recentDate = '2026-12-28',
+    settledDate = '2026-12-24',
+  ): FeeActivity[] => [
+    ...Array.from({ length: recentCount }, (_, index) => ({
+      accountId,
+      activityId: `recent-fee-${String(recentCount - index).padStart(4, '0')}`,
+      date: recentDate,
+      netAmountMicros: '-10000',
+    })),
+    ...Array.from({ length: settledCount }, (_, index) => ({
+      accountId,
+      activityId: `settled-fee-${String(settledCount - index).padStart(4, '0')}`,
+      date: settledDate,
+      netAmountMicros: '-20000',
+    })),
+  ]
+
+  test('paginates descending, splices >48h settled fee tail in 1 page with new head fees, and expires at 10m', async () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees = makeDescendingFees(12, 420)
+    const directions: (SortDirection | undefined)[] = []
+    let pageCalls = 0
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      feeActivities: (query) =>
+        Effect.gen(function* () {
+          pageCalls += 1
+          directions.push(query?.direction)
+          const cursor = query?.pageToken
+          const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+          const pageSize = query?.pageSize ?? 100
+          const items = fees.slice(start, start + pageSize)
+          const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+          const at = yield* currentUtcInstant
+          return {
+            value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+            evidence: evidence(`fee-${cursor ?? 'head'}-${pageCalls}`, at),
+          }
+        }),
+    }
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const readFees = makeFeePageReader()
+        let tailUsedCount = 0
+        let fullAuditCount = 0
+
+        const cold = yield* readFees(read, {
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(cold).toHaveLength(432)
+        expect(pageCalls).toBe(5)
+        expect(directions.every((direction) => direction === SortDirection.Descending)).toBe(true)
+        expect(tailUsedCount).toBe(0)
+        expect(fullAuditCount).toBe(1)
+
+        const tail = buildImmutableFeeTail({
+          accountId,
+          fees: cold,
+          verifiedAtIso: nowIso,
+        })
+        if (tail === undefined) throw new Error('expected immutable fee tail')
+        expect(tail.anchorActivityId).toBe('settled-fee-0420')
+        expect(tail.stopPageIndex).toBe(0)
+        expect(tail.rows).toHaveLength(420)
+        expect(isImmutableFeeTailFresh(tail, nowMs)).toBe(true)
+        expect(isImmutableFeeTailFresh(tail, nowMs + IMMUTABLE_FEE_TAIL_MAX_AGE_MS)).toBe(false)
+
+        // New head fees still hit the settled tail on page 1 (1 HTTP call instead of 5).
+        fees.unshift(
+          { accountId, activityId: 'recent-fee-0099', date: '2026-12-28', netAmountMicros: '-30000' },
+          { accountId, activityId: 'recent-fee-0098', date: '2026-12-28', netAmountMicros: '-40000' },
+        )
+        pageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const warm = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(pageCalls).toBe(1)
+        expect(tailUsedCount).toBe(1)
+        expect(fullAuditCount).toBe(1)
+        expect(warm.map(({ value }) => value)).toEqual(fees)
+
+        // Expired tail (>10m) forces a full audit across all pages.
+        pageCalls = 0
+        yield* TestClock.setTime(nowMs + IMMUTABLE_FEE_TAIL_MAX_AGE_MS)
+        const expired = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsedCount += 1
+          },
+          onFullAudit: () => {
+            fullAuditCount += 1
+          },
+        })
+        expect(pageCalls).toBe(5)
+        expect(tailUsedCount).toBe(1)
+        expect(fullAuditCount).toBe(2)
+        expect(expired.map(({ value }) => value)).toEqual(fees)
+      }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+    )
+  })
+
+  test.each([
+    'corrected',
+    'inserted',
+    'missing-anchor',
+    'deleted-in-overlap',
+    'reordered',
+    'account-mismatch',
+  ] as const)('falls back to full fee pagination when live overlap diverges (%s)', async (change) => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const nowMs = Date.parse(nowIso)
+    const fees = makeDescendingFees(10, 260)
+    let pageCalls = 0
+    const read: BrokerReadShape = {
+      ...emptyRead(nowIso),
+      feeActivities: (query) => {
+        pageCalls += 1
+        const cursor = query?.pageToken
+        const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+        const pageSize = query?.pageSize ?? 100
+        const items = fees.slice(start, start + pageSize)
+        const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+        return Effect.succeed({
+          value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+          evidence: evidence(`fee-${change}-${cursor ?? 'head'}`, nowIso),
+        })
+      },
+    }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const readFees = makeFeePageReader()
+        const cold = yield* readFees(read)
+        const tail = buildImmutableFeeTail({ accountId, fees: cold, verifiedAtIso: nowIso })
+        if (tail === undefined) throw new Error('expected immutable fee tail')
+
+        if (change === 'corrected') {
+          fees[15] = { ...fees[15]!, netAmountMicros: '-99999' }
+        } else if (change === 'inserted') {
+          fees.splice(15, 0, {
+            accountId,
+            activityId: 'late-backdated-fee',
+            date: '2026-12-24',
+            netAmountMicros: '-5000',
+          })
+        } else if (change === 'missing-anchor') {
+          fees.splice(10, 1)
+        } else if (change === 'deleted-in-overlap') {
+          fees.splice(15, 1)
+        } else if (change === 'reordered') {
+          const swap = fees[15]!
+          fees[15] = fees[16]!
+          fees[16] = swap
+        } else if (change === 'account-mismatch') {
+          fees[0] = { ...fees[0]!, accountId: 'other-account' }
+        }
+
+        pageCalls = 0
+        let tailUsed = false
+        const replay = yield* readFees(read, {
+          immutableTail: tail,
+          onTailUsed: () => {
+            tailUsed = true
+          },
+        })
+        expect(tailUsed).toBe(false)
+        expect(pageCalls).toBe(3)
+        expect(replay.map(({ value }) => value)).toEqual(fees)
+      }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+    )
+  })
+
+  test('buildImmutableFeeTail rejects unsettled (<48h), single-page, sourceCreatedAt within 48h, and duplicate rows', () => {
+    const nowIso = '2026-12-28T20:00:00.000Z'
+    const wrap = (rows: readonly FeeActivity[]) =>
+      rows.map((value) => ({ value, evidence: evidence(value.activityId, nowIso) }))
+
+    expect(
+      buildImmutableFeeTail({ accountId, fees: wrap(makeDescendingFees(5, 50)), verifiedAtIso: nowIso }),
+    ).toBeUndefined()
+    expect(
+      buildImmutableFeeTail({
+        accountId,
+        fees: wrap(makeDescendingFees(5, 250, '2026-12-28', '2026-12-27')),
+        verifiedAtIso: nowIso,
+      }),
+    ).toBeUndefined()
+    const withRecentSourceCreatedAt = makeDescendingFees(5, 250).map((fee, index) =>
+      index === 10
+        ? {
+            ...fee,
+            cryptoCashFee: true as const,
+            sourceCreatedAt: '2026-12-27T10:00:00.000000000Z',
+          }
+        : fee,
+    )
+    expect(
+      buildImmutableFeeTail({ accountId, fees: wrap(withRecentSourceCreatedAt), verifiedAtIso: nowIso })
+        ?.anchorActivityId,
+    ).toBe(withRecentSourceCreatedAt[11]!.activityId)
+    const duplicated = makeDescendingFees(5, 250)
+    duplicated[100] = duplicated[0]!
+    expect(buildImmutableFeeTail({ accountId, fees: wrap(duplicated), verifiedAtIso: nowIso })).toBeUndefined()
+  })
 })

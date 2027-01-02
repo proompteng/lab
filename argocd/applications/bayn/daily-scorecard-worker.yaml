@@ -142,4 +142,5 @@ spec:
                 path: ca.crt
         - name: tmp
           emptyDir:
-            sizeLimit: 256Mi
+            medium: Memory
+            sizeLimit: 64Mi

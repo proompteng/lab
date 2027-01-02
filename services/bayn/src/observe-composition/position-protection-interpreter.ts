@@ -1,4 +1,4 @@
-import { advanceBe30 } from './be30'
+import { advanceBe30Batch } from './be30'
 import { hasBreakevenRatchetProtocol } from '../jev/protocol-features'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { pureEtfCheckpointMinutes } from '../market-data/intraday/trailing-baseline'
@@ -6,10 +6,9 @@ import { resolveAlphaRegularSession } from '../strategy/intraday-alpha/signals'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
-import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
-import type { VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Duration, Effect, Option, Schema } from 'effect'
+import { Effect, Option, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
@@ -57,7 +56,11 @@ import {
 import { instrumentMarket, MarketKind } from '../instruments'
 import { regularEquitySessionCloseAt } from '../market-hours'
 import { canonicalHashV1Result } from '../hash'
-import { consultJevPositionExit } from '../jev/exit-consultation'
+import {
+  executeJevPositionExitConsultation,
+  makeJevExitContextLoader,
+  makeJevExitConsultationQueue,
+} from '../jev/exit-consultation'
 import { JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS, JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
@@ -1638,14 +1641,16 @@ export const advancePositionProtection = (request: {
             limit === BigInt(resolvedAdaptiveStop.stopLimitPriceMicros) &&
             stopPrice > 0n &&
             stopCollarAdverseMicros >= 0n
+          const { settledOrderTail: _priorTail, ...baseFactsState } = facts.state
           const riskState: State = {
-            ...facts.state,
+            ...baseFactsState,
             brokerMode: BrokerMode.Execution,
             account: state.account,
             positions: state.positions,
             positionsObservedAt: state.positionsObservedAt,
             orders: state.orders,
             ordersObservedAt: state.ordersObservedAt,
+            ...(state.settledOrderTail === undefined ? {} : { settledOrderTail: state.settledOrderTail }),
             reconciliation: state.reconciliation,
             accountingHash: state.accountingHash,
             authority: reconciliation.riskContext.authority,
@@ -1711,30 +1716,32 @@ export const advancePositionProtection = (request: {
           return execute(intent.intentId, 'SUBMIT', request.closeExpiresAt)
         }
         case 'Wait': {
+          const marketData = input.intradayMarketData
+          const calendar = document.executionSession?.calendar
           if (
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             capability._tag === 'Mutation' &&
-            input.intradayMarketData !== undefined &&
-            document.executionSession !== undefined &&
+            marketData !== undefined &&
+            calendar !== undefined &&
             capability.executionProgram.ratchetProtectionStopOrder !== undefined
           ) {
             const be30Candidates = envelopes.flatMap((envelope) =>
               envelope.payload._tag === 'Wait' && envelope.payload.be30Candidate !== undefined
-                ? [envelope.payload.be30Candidate]
+                ? [
+                    {
+                      ...envelope.payload.be30Candidate,
+                      cycle,
+                      marketData,
+                      calendar,
+                    },
+                  ]
                 : [],
             )
-            for (const candidate of be30Candidates) {
-              const be30Outcome = yield* advanceBe30({
-                cycle,
-                group: candidate.group,
-                openSymbolStopOrderCount: candidate.openSymbolStopOrderCount,
-                hold: candidate.hold,
-                marketData: input.intradayMarketData,
-                calendar: document.executionSession.calendar,
-                replace: capability.executionProgram.ratchetProtectionStopOrder,
-              })
-              if (be30Outcome._tag === 'Triggered') return be30Outcome.reconciliation
-            }
+            const afterRatchet = yield* advanceBe30Batch(
+              be30Candidates,
+              capability.executionProgram.ratchetProtectionStopOrder,
+            )
+            if (afterRatchet !== undefined) return afterRatchet
           }
           const earliestWakeDetails =
             resolution.earliestWaitWakePayload?._tag === 'Wait' ? resolution.earliestWaitWakePayload.details : undefined
@@ -1754,8 +1761,8 @@ export const advancePositionProtection = (request: {
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
             capability._tag === 'Mutation' &&
-            input.intradayMarketData !== undefined &&
-            document.executionSession !== undefined
+            marketData !== undefined &&
+            calendar !== undefined
           ) {
             const exitAdviceCandidates = envelopes
               .flatMap((envelope) =>
@@ -1764,37 +1771,37 @@ export const advancePositionProtection = (request: {
                   : [],
               )
               .toSorted((left, right) => compareCodePoint(left.symbol, right.symbol))
-            const sharedExitAdviceContextCache = new Map<string, Option.Option<VerifiedStrategyMarketSnapshot>>()
-            const loadSharedExitAdviceContext = (query: IntradaySnapshotQuery) => {
-              const key = `${query.sessionDate}|${query.rangeStartAt}|${query.rangeEndAt}|${query.observedAt}|${(query.candidateSymbols ?? []).join(',')}`
-              const cached = sharedExitAdviceContextCache.get(key)
-              if (cached !== undefined) return Effect.succeed(cached)
-              return loadIntradaySnapshot(input.intradayMarketData!, query).pipe(
-                Effect.timeoutOption(Duration.millis(750)),
-                Effect.tap((snapshot) =>
-                  Effect.sync(() => {
-                    sharedExitAdviceContextCache.set(key, snapshot)
-                  }),
-                ),
-              )
-            }
-            for (const candidate of exitAdviceCandidates) {
+            const loadSharedExitAdviceContext = makeJevExitContextLoader(marketData)
+            const prepNowMs = Date.parse(yield* currentUtcInstant)
+            const eligibleCandidates =
+              earliestHoldDeadlineMs - prepNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
+                ? []
+                : exitAdviceCandidates.flatMap((candidate) => {
+                    const candidateBeforeMs = Math.min(
+                      cycleBeforeMs,
+                      Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
+                    )
+                    return candidateBeforeMs - prepNowMs >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+                      ? [{ ...candidate, beforeMs: candidateBeforeMs }]
+                      : []
+                  })
+            const consultations = yield* makeJevExitConsultationQueue(eligibleCandidates, (candidate) => ({
+              cycle,
+              hold: candidate.hold,
+              calendar,
+              marketData,
+              beforeMs: candidate.beforeMs,
+              loadContextSnapshot: loadSharedExitAdviceContext,
+              passDeadlineMs: earliestHoldDeadlineMs,
+            }))
+            while (true) {
+              const next = yield* consultations.next
+              if (next === undefined) break
+              const { candidate, prepared } = next
               const candidateNowMs = Date.parse(yield* currentUtcInstant)
               if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
-              const candidateBeforeMs = Math.min(
-                cycleBeforeMs,
-                Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
-              )
-              if (candidateBeforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
-              const advised = yield* consultJevPositionExit({
-                cycle,
-                hold: candidate.hold,
-                calendar: document.executionSession.calendar,
-                marketData: input.intradayMarketData,
-                beforeMs: candidateBeforeMs,
-                loadContextSnapshot: loadSharedExitAdviceContext,
-                passDeadlineMs: earliestHoldDeadlineMs,
-              })
+              if (prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
+              const advised = yield* executeJevPositionExitConsultation(prepared)
               if (advised === undefined) continue
               const advisedObservedAt = advised.observedAt
               const rechecked = decidePositionProtection({
@@ -1856,6 +1863,7 @@ export const advancePositionProtection = (request: {
     }
     return { _tag: 'Step', step: { _tag: 'Complete', observedAt } } as const
   }).pipe(
+    Effect.scoped,
     Effect.mapError((cause) =>
       cause instanceof CycleRunnerError
         ? cause

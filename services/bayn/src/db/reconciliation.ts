@@ -113,12 +113,10 @@ export const makeReconciliation = (
         const accounting = yield* readAccountingPhase(snapshot, feeAccounting, cashSettlements, fingerprints).pipe(
           withObservedStage('bayn.reconciliation.accounting-verify'),
         )
-        const { accountingHash, comparison } = yield* readComparisonPhase(
-          accountId,
-          snapshot,
-          accounting,
-          fingerprints,
-        ).pipe(withObservedStage('bayn.reconciliation.compare'))
+        const { accountingHash, comparison, brokerOrders, settledOrderTail, settledTailOrders } =
+          yield* readComparisonPhase(accountId, snapshot, accounting, fingerprints).pipe(
+            withObservedStage('bayn.reconciliation.compare'),
+          )
         if (
           comparison.discrepancies.length === 1 &&
           comparison.discrepancies[0]?.kind === DiscrepancyKind.Cash &&
@@ -137,6 +135,9 @@ export const makeReconciliation = (
           snapshot,
           comparison,
           accounting.previousDiscrepancies,
+          settledOrderTail === undefined || settledTailOrders === undefined
+            ? undefined
+            : { settledOrderTail, settledTailOrders },
         ).pipe(withObservedStage('bayn.reconciliation.record', { dependency: 'postgresql' }))
         const riskContext = yield* readReconciliationRiskContext(
           sql,
@@ -159,6 +160,8 @@ export const makeReconciliation = (
           reentryFills: accounting.reentryFills,
           equityFees: feeAccounting.equityFees,
           accountingHash,
+          brokerOrders,
+          ...(settledOrderTail === undefined ? {} : { settledOrderTail }),
           riskContext,
           ...(protectiveStopIntentIds.length > 0 ? { protectiveStopIntentIds } : {}),
         }

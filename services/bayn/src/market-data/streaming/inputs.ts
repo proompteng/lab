@@ -40,9 +40,10 @@ import {
   discardedRejectionsOverlap,
   observedBarsAt,
   observedQuoteAt,
-  type StreamingProjection,
+  type LiveReadableProjection,
   type ObservedMarketValue,
 } from './projection'
+import type { HistorySequence } from './ring-buffer'
 import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
 import { taSignalsSnapshotEvidence } from './ta-signals-projection'
@@ -66,7 +67,7 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
 
 const tickUnavailable = (
   evictedThroughMs: number | undefined,
-  history: readonly ObservedMarketValue<unknown>[] | undefined,
+  history: HistorySequence<ObservedMarketValue<unknown>> | undefined,
   observedAtMs: number,
 ): boolean =>
   evictedThroughMs !== undefined &&
@@ -75,7 +76,7 @@ const tickUnavailable = (
     (history !== undefined && !history.some((entry) => observedWithin(entry, observedAtMs))))
 
 const hasEvictedObservation = (
-  state: StreamingProjection,
+  state: LiveReadableProjection,
   request: IntradaySnapshotQuery,
   symbols: readonly string[],
   observedAtMs: number,
@@ -110,7 +111,7 @@ const hasEvictedObservation = (
 }
 
 /** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */
-export const hasObservedEntryFeature = (state: StreamingProjection, query: IntradaySnapshotQuery): boolean => {
+export const hasObservedEntryFeature = (state: LiveReadableProjection, query: IntradaySnapshotQuery): boolean => {
   const verified = verifyIntradaySnapshotQuery(query)
   if (Result.isFailure(verified)) return false
   const request = verified.success
@@ -251,6 +252,40 @@ export const hasObservedEntryFeature = (state: StreamingProjection, query: Intra
     : true
 }
 
+const rejectedStreamingInput = (
+  state: LiveReadableProjection,
+  request: IntradaySnapshotQuery,
+  rangeStartMs: number,
+  observedAtMs: number,
+): IntradaySnapshotFailure | undefined => {
+  if (state.rejections.size === 0) return undefined
+  // Liquidation reads only the requested quotes. An unidentifiable rejection still blocks the entire partition.
+  const held =
+    request.purpose === IntradaySnapshotPurpose.Liquidation ? new Set(request.symbols ?? request.universe) : undefined
+  const topics =
+    held !== undefined
+      ? [request.sourceTopics.quotes]
+      : [
+          ...Object.values(request.sourceTopics),
+          ...[...state.features.values()]
+            .flat()
+            .filter((entry) => request.universe.includes(entry.value.material.symbol))
+            .map((entry) => entry.topic),
+        ]
+  for (const [key, history] of state.rejections) {
+    if (!topics.some((topic) => key.startsWith(`${topic}:`))) continue
+    const rejection = history.find(
+      (entry) =>
+        entry.availableAtMs >= rangeStartMs &&
+        entry.availableAtMs <= observedAtMs &&
+        (held === undefined || entry.symbol === undefined || held.has(entry.symbol)),
+    )
+    if (rejection !== undefined)
+      return failure('rows', `Streaming partition ${key} contains rejected input: ${rejection.reason}`)
+  }
+  return undefined
+}
+
 const loadSnapshotQuoteState: ObservedPricingQuoteState = { _tag: 'LoadSnapshot' }
 
 /**
@@ -259,7 +294,7 @@ const loadSnapshotQuoteState: ObservedPricingQuoteState = { _tag: 'LoadSnapshot'
  * so the strict snapshot stage still records and alerts on the outage.
  */
 export const inspectObservedPricingQuote = (
-  state: StreamingProjection,
+  state: LiveReadableProjection,
   query: IntradaySnapshotQuery,
   sustainedStaleAfterMs: number,
 ): ObservedPricingQuoteState => {
@@ -273,8 +308,7 @@ export const inspectObservedPricingQuote = (
   )
     return loadSnapshotQuoteState
   const symbols = request.symbols ?? request.universe
-  if (symbols.length !== 1) return loadSnapshotQuoteState
-  const symbol = symbols[0]!
+  if (symbols.length === 0) return loadSnapshotQuoteState
   const observedAtMs = Date.parse(request.observedAt)
   const rangeStartMs = Date.parse(request.rangeStartAt)
   if (
@@ -284,44 +318,49 @@ export const inspectObservedPricingQuote = (
     return loadSnapshotQuoteState
   const marketCloseAt = snapshotMarketCloseAt(request.calendar, request.sessionDate, request.observedAt)
   if (marketCloseAt === undefined) return loadSnapshotQuoteState
-  const quotePrefix = `${request.sourceTopics.quotes}:`
-  for (const [key, history] of state.rejections) {
-    if (!key.startsWith(quotePrefix)) continue
-    if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs))
-      return loadSnapshotQuoteState
-  }
-  const quote = observedQuoteAt(state, symbol, observedAtMs)
-  if (quote === undefined || quote.value.bidPrice <= 0 || quote.value.askPrice <= 0) return loadSnapshotQuoteState
-  const quoteAgeNanos = intradayAgeNanos(request.observedAt, quote.value.eventAt)
-  if (
-    quoteAgeNanos <= millisecondsAsNanos(request.maximumQuoteAgeMs) ||
-    quoteAgeNanos >= millisecondsAsNanos(sustainedStaleAfterMs)
-  )
-    return loadSnapshotQuoteState
-  if (
-    Result.isFailure(validateSourceTopics(request, [], [quote.value], [])) ||
-    Result.isFailure(
-      validateIdentity(request, [quote.value], marketCloseAt, true, undefined, marketFeatureClockSkewAllowanceMs),
-    )
-  )
-    return loadSnapshotQuoteState
+  if (rejectedStreamingInput(state, request, rangeStartMs, observedAtMs) !== undefined) return loadSnapshotQuoteState
   const expectedDelayMs = request.delayClass === 'delayed_15m_consolidated' ? 15 * 60_000 : 0
   const minimumDelay = millisecondsAsNanos(expectedDelayMs - marketFeatureClockSkewAllowanceMs)
   const maximumDelay = millisecondsAsNanos(
     expectedDelayMs + request.maximumQuoteAgeMs + marketFeatureClockSkewAllowanceMs,
   )
-  const availabilityDelay = intradayAgeNanos(quote.value.ingestedAt, quote.value.eventAt)
-  if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) return loadSnapshotQuoteState
+  const maximumQuoteAgeNanos = millisecondsAsNanos(request.maximumQuoteAgeMs)
+  const sustainedStaleAfterNanos = millisecondsAsNanos(sustainedStaleAfterMs)
+  let stalestTransient:
+    | { readonly symbol: string; readonly eventAt: string; readonly quoteAgeNanos: bigint }
+    | undefined
+  for (const symbol of symbols) {
+    const quote = observedQuoteAt(state, symbol, observedAtMs)
+    if (quote === undefined || quote.value.bidPrice <= 0 || quote.value.askPrice <= 0) return loadSnapshotQuoteState
+    const quoteAgeNanos = intradayAgeNanos(request.observedAt, quote.value.eventAt)
+    if (quoteAgeNanos < 0n || quoteAgeNanos >= sustainedStaleAfterNanos) return loadSnapshotQuoteState
+    if (
+      Result.isFailure(validateSourceTopics(request, [], [quote.value], [])) ||
+      Result.isFailure(
+        validateIdentity(request, [quote.value], marketCloseAt, true, undefined, marketFeatureClockSkewAllowanceMs),
+      )
+    )
+      return loadSnapshotQuoteState
+    const availabilityDelay = intradayAgeNanos(quote.value.ingestedAt, quote.value.eventAt)
+    if (availabilityDelay < minimumDelay || availabilityDelay > maximumDelay) return loadSnapshotQuoteState
+    if (
+      quoteAgeNanos > maximumQuoteAgeNanos &&
+      (stalestTransient === undefined || quoteAgeNanos > stalestTransient.quoteAgeNanos)
+    ) {
+      stalestTransient = { symbol, eventAt: quote.value.eventAt, quoteAgeNanos }
+    }
+  }
+  if (stalestTransient === undefined) return loadSnapshotQuoteState
   return {
     _tag: 'TransientStaleQuote',
-    symbol,
-    eventAt: quote.value.eventAt,
-    quoteAgeMs: Math.floor(Number(quoteAgeNanos) / 1_000_000),
+    symbol: stalestTransient.symbol,
+    eventAt: stalestTransient.eventAt,
+    quoteAgeMs: Math.floor(Number(stalestTransient.quoteAgeNanos) / 1_000_000),
   }
 }
 
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
-export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
+export const selectStreamingInputs = (state: LiveReadableProjection, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
     const request = yield* verifyIntradaySnapshotQuery(query)
     const observedAtMs = Date.parse(request.observedAt)
@@ -355,27 +394,8 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     const technicalReceipts: StreamingFeatureReceipt<TechnicalMarketFeature>[] = []
     const featureExclusions: IntradayCandidateExclusion[] = []
     const missingRangeCompletionBars = new Set<string>()
-    for (const [key, history] of state.rejections) {
-      if (
-        ![
-          ...Object.values(request.sourceTopics),
-          ...[...state.features.values()]
-            .flat()
-            .filter((entry) => request.universe.includes(entry.value.material.symbol))
-            .map((entry) => entry.topic),
-        ].some((topic) => key.startsWith(`${topic}:`))
-      )
-        continue
-      if (request.purpose === IntradaySnapshotPurpose.Liquidation && !key.startsWith(`${request.sourceTopics.quotes}:`))
-        continue
-      const rejection = history.find(
-        (entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs,
-      )
-      if (rejection !== undefined)
-        return yield* Result.fail(
-          failure('rows', `Streaming partition ${key} contains rejected input: ${rejection.reason}`),
-        )
-    }
+    const rejection = rejectedStreamingInput(state, request, rangeStartMs, observedAtMs)
+    if (rejection !== undefined) return yield* Result.fail(rejection)
     const expectedEquityFeatureStartMs = Math.max(
       rangeEndMs - marketHistoryMinutes[MarketKind.Equity] * 60_000,
       rangeStartMs,
@@ -653,7 +673,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     }
   })
 
-export const diagnoseStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
+export const diagnoseStreamingInputs = (state: LiveReadableProjection, query: IntradaySnapshotQuery) =>
   Result.map(selectStreamingInputs(state, query), (selected) => {
     const observedAtMs = Date.parse(query.observedAt)
     const candidates = (query.candidateSymbols ?? []).map((symbol) => {

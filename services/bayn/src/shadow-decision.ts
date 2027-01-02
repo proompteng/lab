@@ -1,3 +1,4 @@
+import { isDeepStrictEqual, types } from 'node:util'
 import { isProtectedEntryTarget } from './strategy/runtime-decision'
 import { entryBracketProtection } from './execution/position-protection'
 import { regularEquitySessionCloseAt } from './market-hours'
@@ -32,9 +33,11 @@ import { withObservedStage } from './telemetry'
 import {
   isOwnedExecutionMarketDataBinding,
   PersistedIntradaySnapshotRowsSchema,
+  verifiedExecutionMarketDataRowsSnapshot,
 } from './shadow-decision-contract/market-data-binding'
 import {
   PersistedExecutionMarketDataRowsSchema,
+  strategyDecisionBrokerState,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -49,18 +52,31 @@ import {
   type ReferenceIntent,
 } from './execution/contracts'
 import { legacyExecutionAuthorityToken } from './execution/legacy-wire'
-import { internVerifiedFrozenOrders, reconciledStateHash } from './reconciliation/broker-model'
+import {
+  decodeAndInternFrozenOrders,
+  internVerifiedFrozenOrders,
+  isVerifiedFrozenOrderArray,
+  reconciledStateHash,
+  verifyOrdersBookCoherent,
+} from './reconciliation/broker-model'
 import { evaluate, isAuthorityNotGrantedReason, PolicySchema, StateSchema, type Policy, type State } from './risk'
 import {
   ExecutionMarketDataBindingSchema,
   makeExecutionDecisionDocument,
   makeObserveShadowDecisionDocument,
   reconciledPositionLiquidationBindingSchemaVersion,
+  replaceVerifiedExitTargetOrders,
+  verifiedJevExitTargetHash,
+  verifyJevExitTargetOnce,
+  verifyOwnedJevExitTarget,
   type DeltaRiskEvaluation,
   type ExecutionMarketDataBinding,
   type ObserveShadowDecisionDocument,
   type ExecutionDecisionDocument,
 } from './shadow-decision-contract'
+import type { JevExitTarget } from './jev/exit'
+import { hasOnlyInternalNonEnumerableDataSymbols } from './internal-brand'
+import type { Order } from './execution/contracts'
 import {
   RuntimeStrategyDecisionSchema,
   isFlatExecutionTarget,
@@ -255,12 +271,162 @@ const hashValue = (
 ): Result.Result<string, ShadowDecisionError> =>
   Result.mapError(canonicalHashV1Result(value), (cause) => error(failure, message, cause))
 
-const compiledDecisionOf = (input: unknown): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> =>
-  verifiedJevEntryTargetHash(input) !== undefined
-    ? Result.succeed(input as JevEntryTarget)
-    : Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
-        error('contract', 'compiled strategy decision is invalid', cause),
-      )
+const isPlainDataRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || types.isProxy(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  if (!hasOnlyInternalNonEnumerableDataSymbols(value)) return false
+  const names = Object.getOwnPropertyNames(value)
+  for (let index = 0; index < names.length; index++) {
+    const desc = Object.getOwnPropertyDescriptor(value, names[index]!)
+    if (desc === undefined || desc.enumerable !== true || !('value' in desc)) return false
+  }
+  return true
+}
+
+const decodeObserveShadowDecisionInputFast = (
+  inputValue: unknown,
+): Result.Result<typeof ObserveShadowDecisionInputSchema.Type, Schema.SchemaError> => {
+  if (!isPlainDataRecord(inputValue)) return decodeObserveShadowDecisionInputResult(inputValue)
+  const rawPlannerInput = inputValue['plannerInput']
+  if (!isPlainDataRecord(rawPlannerInput)) return decodeObserveShadowDecisionInputResult(inputValue)
+  const rawBrokerState = rawPlannerInput['brokerState']
+  if (!isPlainDataRecord(rawBrokerState)) return decodeObserveShadowDecisionInputResult(inputValue)
+  const rawPlannerOrders = rawBrokerState['orders']
+  if (!Array.isArray(rawPlannerOrders) || types.isProxy(rawPlannerOrders)) {
+    return decodeObserveShadowDecisionInputResult(inputValue)
+  }
+  const verifiedPlannerOrdersResult =
+    rawPlannerOrders.length > 0 ? decodeAndInternFrozenOrders(rawPlannerOrders) : undefined
+  if (verifiedPlannerOrdersResult !== undefined && Result.isFailure(verifiedPlannerOrdersResult)) {
+    return decodeObserveShadowDecisionInputResult(inputValue)
+  }
+  const verifiedPlannerOrders: readonly Order[] | undefined =
+    verifiedPlannerOrdersResult === undefined ? undefined : verifiedPlannerOrdersResult.success
+  const rawRiskInputs = inputValue['riskInputs']
+  if (!Array.isArray(rawRiskInputs) || types.isProxy(rawRiskInputs)) {
+    return decodeObserveShadowDecisionInputResult(inputValue)
+  }
+  const restoredRiskOrders: (readonly Order[] | undefined)[] = Array.from({ length: rawRiskInputs.length })
+  let strippedAnyRiskOrders = false
+  let compactRiskInputs: Record<string, unknown>[] | undefined
+  let checkedCoherentOrders: readonly Order[] | undefined
+  let checkedCoherentAccountId: string | undefined
+  let checkedCoherentObservedAt: string | undefined
+  let checkedCoherentTailObservedAt: string | undefined
+
+  for (let index = 0; index < rawRiskInputs.length; index++) {
+    const rawRiskInput = rawRiskInputs[index]
+    if (!isPlainDataRecord(rawRiskInput)) return decodeObserveShadowDecisionInputResult(inputValue)
+    const rawState = rawRiskInput['state']
+    if (!isPlainDataRecord(rawState)) return decodeObserveShadowDecisionInputResult(inputValue)
+    const rawStateOrders = rawState['orders']
+    if (!Array.isArray(rawStateOrders) || types.isProxy(rawStateOrders)) {
+      return decodeObserveShadowDecisionInputResult(inputValue)
+    }
+    if (rawStateOrders.length === 0) continue
+    const rawAccount = rawState['account']
+    const accountId = isPlainDataRecord(rawAccount) ? rawAccount['accountId'] : undefined
+    const ordersObservedAt = rawState['ordersObservedAt']
+    if (typeof accountId !== 'string' || typeof ordersObservedAt !== 'string') {
+      return decodeObserveShadowDecisionInputResult(inputValue)
+    }
+    const rawSettledOrderTail = rawState['settledOrderTail']
+    let tailLatestObservedAt: string | undefined
+    if (rawSettledOrderTail !== undefined) {
+      if (
+        !isPlainDataRecord(rawSettledOrderTail) ||
+        typeof rawSettledOrderTail['latestObservedAt'] !== 'string' ||
+        rawSettledOrderTail['latestObservedAt'] !== ordersObservedAt
+      ) {
+        continue
+      }
+      tailLatestObservedAt = rawSettledOrderTail['latestObservedAt']
+    }
+    let verifiedRiskOrders: readonly Order[]
+    if (verifiedPlannerOrders !== undefined && rawStateOrders === rawPlannerOrders) {
+      verifiedRiskOrders = verifiedPlannerOrders
+    } else {
+      const decodedRiskOrders = decodeAndInternFrozenOrders(rawStateOrders)
+      if (Result.isFailure(decodedRiskOrders)) return decodeObserveShadowDecisionInputResult(inputValue)
+      verifiedRiskOrders = decodedRiskOrders.success
+    }
+    const alreadyChecked =
+      verifiedRiskOrders === checkedCoherentOrders &&
+      accountId === checkedCoherentAccountId &&
+      ordersObservedAt === checkedCoherentObservedAt &&
+      tailLatestObservedAt === checkedCoherentTailObservedAt
+    if (!alreadyChecked) {
+      if (!verifyOrdersBookCoherent(verifiedRiskOrders, accountId, ordersObservedAt, tailLatestObservedAt)) {
+        return decodeObserveShadowDecisionInputResult(inputValue)
+      }
+      checkedCoherentOrders = verifiedRiskOrders
+      checkedCoherentAccountId = accountId
+      checkedCoherentObservedAt = ordersObservedAt
+      checkedCoherentTailObservedAt = tailLatestObservedAt
+    }
+    restoredRiskOrders[index] = verifiedRiskOrders
+    strippedAnyRiskOrders = true
+    compactRiskInputs ??= rawRiskInputs.slice() as Record<string, unknown>[]
+    compactRiskInputs[index] = {
+      ...rawRiskInput,
+      state: { ...rawState, orders: [] },
+    }
+  }
+  if (verifiedPlannerOrders === undefined && !strippedAnyRiskOrders) {
+    return decodeObserveShadowDecisionInputResult(inputValue)
+  }
+  const compactInput: Record<string, unknown> = {
+    ...inputValue,
+    ...(verifiedPlannerOrders === undefined
+      ? {}
+      : {
+          plannerInput: {
+            ...rawPlannerInput,
+            brokerState: { ...rawBrokerState, orders: [] },
+          },
+        }),
+    ...(compactRiskInputs === undefined ? {} : { riskInputs: compactRiskInputs }),
+  }
+  const decoded = decodeObserveShadowDecisionInputResult(compactInput)
+  if (Result.isFailure(decoded)) return decoded
+  const restoredPlannerInput =
+    verifiedPlannerOrders === undefined
+      ? decoded.success.plannerInput
+      : {
+          ...decoded.success.plannerInput,
+          brokerState: {
+            ...decoded.success.plannerInput.brokerState,
+            orders: verifiedPlannerOrders,
+          },
+        }
+  const restoredRiskInputs = !strippedAnyRiskOrders
+    ? decoded.success.riskInputs
+    : decoded.success.riskInputs.map((riskInput, index) => {
+        const orders = restoredRiskOrders[index]
+        return orders === undefined ? riskInput : { ...riskInput, state: { ...riskInput.state, orders } }
+      })
+  return Result.succeed({
+    ...decoded.success,
+    plannerInput: restoredPlannerInput,
+    riskInputs: restoredRiskInputs,
+  })
+}
+
+const compiledDecisionOf = (input: unknown): Result.Result<RuntimeStrategyDecision, ShadowDecisionError> => {
+  if (verifiedJevEntryTargetHash(input) !== undefined) return Result.succeed(input as JevEntryTarget)
+  if (verifiedJevExitTargetHash(input) !== undefined) return Result.succeed(input as JevExitTarget)
+  if (isPlainDataRecord(input) && input['schemaVersion'] === 'bayn.jev-exit-target.v5') {
+    const owned = verifyOwnedJevExitTarget(input)
+    if (owned !== undefined) return Result.succeed(owned.target)
+    return Result.mapError(verifyJevExitTargetOnce(input), (cause) =>
+      error('contract', 'compiled strategy decision is invalid', cause),
+    )
+  }
+  return Result.mapError(decodeRuntimeStrategyDecisionResult(input), (cause) =>
+    error('contract', 'compiled strategy decision is invalid', cause),
+  )
+}
 
 const validateBindings = (
   input: ObserveShadowDecisionInput,
@@ -575,14 +741,28 @@ const reduceShadowDelta = (
     context.authorityGenerationHash,
   )
   if (Result.isFailure(intent)) return Result.fail(intent.failure)
-  const state = Result.mapError(
-    decodeCumulativeStateResult({
-      ...provided.state,
-      reservedBuyingPowerMicros: accumulator.reservedBuyingPower.toString(),
-      dailyTradedNotionalMicros: accumulator.dailyTradedNotional.toString(),
-    }),
-    (cause) => error('contract', 'cumulative shadow risk state is invalid', cause),
-  )
+  // `provided.state` already passed full `StateSchema` validation (including order-book coherence);
+  // updating only `reservedBuyingPowerMicros` and `dailyTradedNotionalMicros` preserves all order checks.
+  const cumulativeStateInput = {
+    ...provided.state,
+    reservedBuyingPowerMicros: accumulator.reservedBuyingPower.toString(),
+    dailyTradedNotionalMicros: accumulator.dailyTradedNotional.toString(),
+  }
+  const canSkipOrderRedecode =
+    isVerifiedFrozenOrderArray(provided.state.orders) &&
+    provided.state.orders.length > 0 &&
+    (provided.state.settledOrderTail === undefined ||
+      provided.state.settledOrderTail.latestObservedAt === provided.state.ordersObservedAt)
+  const state = canSkipOrderRedecode
+    ? Result.map(
+        Result.mapError(decodeCumulativeStateResult({ ...cumulativeStateInput, orders: [] }), (cause) =>
+          error('contract', 'cumulative shadow risk state is invalid', cause),
+        ),
+        (decodedState) => ({ ...decodedState, orders: provided.state.orders }),
+      )
+    : Result.mapError(decodeCumulativeStateResult(cumulativeStateInput), (cause) =>
+        error('contract', 'cumulative shadow risk state is invalid', cause),
+      )
   if (Result.isFailure(state)) return Result.fail(state.failure)
   const evaluation = evaluate({
     intent: intent.success,
@@ -674,7 +854,7 @@ interface PreparedShadowRisk {
 const decodeShadowDecisionContext = (
   inputValue: unknown,
 ): Result.Result<ShadowDecisionContext, ShadowDecisionError> => {
-  const decoded = Result.mapError(decodeObserveShadowDecisionInputResult(inputValue), (cause) =>
+  const decoded = Result.mapError(decodeObserveShadowDecisionInputFast(inputValue), (cause) =>
     error('contract', 'shadow decision input failed its domain contract', cause),
   )
   if (Result.isFailure(decoded)) return Result.fail(decoded.failure)
@@ -733,32 +913,39 @@ const decodeShadowDecisionContext = (
       ? frozenPlannerOrders
       : internedExitOrders
     if (sharedExitOrders !== rawExitOrders) {
-      normalizedCompiledDecision = {
-        ...normalizedCompiledDecision,
-        evidence: {
-          ...normalizedCompiledDecision.evidence,
-          portfolio: {
-            ...normalizedCompiledDecision.evidence.portfolio,
-            brokerState: {
-              ...normalizedCompiledDecision.evidence.portfolio.brokerState,
-              orders: sharedExitOrders,
-            },
-          },
-        },
-      }
+      normalizedCompiledDecision = replaceVerifiedExitTargetOrders(normalizedCompiledDecision, sharedExitOrders)
     }
   }
-  const { submissionCutoffAt, decisionMarketData: _, executionMarketData: __, ...decodedInput } = decoded.success
+  const rawExecutionMarketDataRows =
+    isPlainDataRecord(inputValue) &&
+    verifiedExecutionMarketDataRowsSnapshot(inputValue['executionMarketDataRows']) !== undefined
+      ? (inputValue['executionMarketDataRows'] as PersistedExecutionMarketDataRows)
+      : undefined
+  const executionMarketDataRows =
+    rawExecutionMarketDataRows !== undefined &&
+    decoded.success.executionMarketDataRows !== undefined &&
+    isDeepStrictEqual(decoded.success.executionMarketDataRows, rawExecutionMarketDataRows)
+      ? rawExecutionMarketDataRows
+      : decoded.success.executionMarketDataRows
+  const {
+    submissionCutoffAt,
+    decisionMarketData: _,
+    executionMarketData: __,
+    executionMarketDataRows: ___,
+    ...decodedInput
+  } = decoded.success
   const input: ObserveShadowDecisionInput = {
     ...decodedInput,
     plannerInput,
     riskInputs: internedRiskInputs,
     compiledDecision: normalizedCompiledDecision,
+    ...(executionMarketDataRows === undefined ? {} : { executionMarketDataRows }),
     ...(decisionMarketData.success === undefined ? {} : { decisionMarketData: decisionMarketData.success }),
     ...(executionMarketData.success === undefined ? {} : { executionMarketData: executionMarketData.success }),
     ...(submissionCutoffAt === undefined ? {} : { submissionCutoffAt }),
   }
-  const knownStrategyDecisionHash = verifiedJevEntryTargetHash(input.compiledDecision)
+  const knownStrategyDecisionHash =
+    verifiedJevEntryTargetHash(input.compiledDecision) ?? verifiedJevExitTargetHash(input.compiledDecision)
   const strategyDecisionHash =
     knownStrategyDecisionHash !== undefined
       ? Result.succeed(knownStrategyDecisionHash)
@@ -962,8 +1149,8 @@ const recordPlannerInput = (
   input: TargetPlannerInput,
   decision: RuntimeStrategyDecision,
 ): NonNullable<ExecutionDecisionDocument['plannerInput']> => {
-  if (!isProtectedEntryTarget(decision)) return input
-  const observed = decision.evidence.observation.portfolio.brokerState
+  const observed = strategyDecisionBrokerState(decision)
+  if (observed === undefined) return input
   const { brokerState, ...facts } = input
   // A fresh reconciliation can attest to the same account, orders and positions.
   const { reconciliation } = brokerState

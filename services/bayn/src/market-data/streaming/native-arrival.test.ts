@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { gzipSync } from 'node:zlib'
+import { constants as zlibConstants, gzipSync, zstdCompressSync } from 'node:zlib'
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
 import { sha256, canonicalHashV1Result } from '../../hash'
+import { verifyOriginalMarketArrivalPayload, type OriginalMarketArrivalV2 } from './historical'
 import {
   compressEncodedNativeArrivalPayloadAsync,
   compressNativeArrivalPayloadAsync,
@@ -13,9 +14,11 @@ import {
   makeNativeArrivalChunk,
   makeNativeArrivalChunkAsync,
   nativeArrival,
+  nativeArrivalZstdCompressionLevel,
   NativeArrivalCaptureError,
   sealNativeArrivalChunk,
   type NativeArrivalChunk,
+  type NativeArrivalChunkHeaderV1,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalEnd, type NativeArrivalStore } from './native-arrival-journal'
 import {
@@ -71,11 +74,13 @@ test('native chunk validation rejects changed bytes, missing deliveries and rewr
   for (const changed of [
     [second],
     [first, { ...second, receipt: { ...second.receipt, consumerSequence: 3 } }],
-    [first, { ...second, rawValueBase64: Buffer.from('forged').toString('base64') }],
+    [first, { ...second, rawValue: 'forged' }],
     [first, { ...second, receipt: { ...second.receipt, consumerEpoch: 'foreign-consumer' } }],
   ]) {
     const text = changed.map((record) => JSON.stringify(record) + '\n').join('')
-    const compressed = gzipSync(text)
+    const compressed = zstdCompressSync(text, {
+      params: { [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel },
+    })
     const header = {
       ...original.header,
       uncompressedBytes: Buffer.byteLength(text),
@@ -301,10 +306,20 @@ test.each([
 
 test('a valid large individual chunk still persists whole', async () => {
   const { chunks, ends, store } = memoryStore()
-  const input = observation(1, Array.from({ length: 10_000 }, (_, index) => sha256(String(index))).join(''))
+  const input = observation(1, Array.from({ length: 35_000 }, (_, index) => sha256(String(index))).join(''))
   const expected = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, input)]))
   const bytes = JSON.stringify(nativeArrival(epoch, input)) + '\n'
-  expect(expected.header.compressedHash).toBe(sha256(gzipSync(bytes, { level: 1 })))
+  expect(expected.header.schemaVersion).toBe('bayn.native-arrival-chunk.v2')
+  if (expected.header.schemaVersion === 'bayn.native-arrival-chunk.v2') {
+    expect(expected.header.compression).toBe('zstd')
+  }
+  expect(expected.header.compressedHash).toBe(
+    sha256(
+      zstdCompressSync(bytes, {
+        params: { [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel },
+      }),
+    ),
+  )
   expect(expected.compressed.byteLength).toBeGreaterThan(1_024 * 1_024)
   expect(expected.header.uncompressedBytes).toBeLessThan(4 * 1_024 * 1_024)
   const capture = await Effect.runPromise(
@@ -496,7 +511,7 @@ test('an individually oversized compressed chunk fails without waiting for impos
 
 test('interruption before staging a large next delivery cannot seal a missing suffix as stopped', async () => {
   const { chunks, ends, store } = memoryStore()
-  const value = 'x'.repeat(1_000_000)
+  const value = 'x'.repeat(2_200_000)
   const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, observation(1, value))]))
   let calls = 0
   const exit = await Effect.runPromiseExit(
@@ -828,7 +843,7 @@ test('async chunk compression decodes identically to synchronous output and reje
   expect(asyncDefault).toEqual(syncChunk)
 
   const bytes = Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''))
-  const compressed = gzipSync(bytes, { level: 1 })
+  const compressed = zstdCompressSync(bytes, { params: { [zlibConstants.ZSTD_c_compressionLevel]: 3 } })
   const header = { ...syncChunk.header, compressedHash: sha256(compressed) }
   const previous = { header, compressed, contentHash: Result.getOrThrow(canonicalHashV1Result(header)) }
   expect(previous.contentHash).not.toBe(syncChunk.contentHash)
@@ -1505,10 +1520,10 @@ test('fail-incomplete drains compressed bursts in bounded <= 4 MiB transactions 
   const { chunks, ends, store } = memoryStore()
   const batchBytes: number[] = []
   const batchSizes: number[] = []
-  // Pre-build 8 high-entropy payloads (300 KiB raw -> ~956 KiB serialized JSON+base64 -> ~695 KiB gzipped L6).
-  // Total uncompressed staged ceiling is 10 * ~956 KiB (~9.1 MiB << 16 MiB cap), while 9 backlogged chunks
-  // compress to ~6.0 MiB (> 4 MiB failIncompleteDrainMaxBytes), deterministically forcing multiple <= 4 MiB drains.
-  const highEntropyPool = Array.from({ length: 8 }, () => randomBytes(300 * 1024).toString('base64'))
+  // Pre-build 8 high-entropy payloads (600 KiB raw -> ~800 KiB single-copy v3 JSON -> ~600 KiB zstd L1).
+  // Total uncompressed staged ceiling is 10 * ~800 KiB (~8.0 MiB << 16 MiB cap), while 9 backlogged chunks
+  // compress to ~5.4 MiB (> 4 MiB failIncompleteDrainMaxBytes), deterministically forcing multiple <= 4 MiB drains.
+  const highEntropyPool = Array.from({ length: 8 }, () => randomBytes(600 * 1024).toString('base64'))
   const totalRecords = 10
   const firstAppend = await Effect.runPromise(Deferred.make<void>())
   const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
@@ -1843,3 +1858,510 @@ test('live backfill pressure in fail-incomplete mode bounds max single-commit la
   expect(stalled.ends[0]?.status).toBe('INCOMPLETE')
   expect(stalled.ends[0]!.durableConsumerSequence).toBeLessThan(stalled.ends[0]!.observedConsumerSequence)
 }, 15_000)
+
+test('coalesceLingerMs batches rapid chunks into a single append and flushes immediately on threshold or explicit flush', async () => {
+  // 1. Multiple rapid chunks coalesce into a single append batch when coalesceLingerMs > 0.
+  const coalesced = memoryStore()
+  const batchSizes: number[] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...coalesced.store,
+            append: (batch) =>
+              coalesced.store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    batchSizes.push(batch.length)
+                  }),
+                ),
+                Effect.tap(() => Deferred.succeed(appended, undefined)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1024 * 1024, overflow: 'fail-incomplete', coalesceLingerMs: 40 },
+        )
+        for (let sequence = 1; sequence <= 5; sequence++) {
+          yield* capture.observe(observation(sequence, `coalesce-${sequence}`))
+        }
+        yield* Deferred.await(appended)
+      }),
+    ),
+  )
+  expect(coalesced.chunks.length).toBe(5)
+  expect(batchSizes[0]).toBeGreaterThanOrEqual(2)
+
+  // 2. Reaching 32 chunks flushes immediately without waiting for a long linger.
+  const thresholdStore = memoryStore()
+  const thresholdBatchSizes: number[] = []
+  const thresholdStartedMs = Date.now()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...thresholdStore.store,
+            append: (batch) =>
+              thresholdStore.store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    thresholdBatchSizes.push(batch.length)
+                  }),
+                ),
+                Effect.tap(() => Deferred.succeed(appended, undefined)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 4 * 1024 * 1024, overflow: 'fail-incomplete', coalesceLingerMs: 10_000 },
+        )
+        for (let sequence = 1; sequence <= 32; sequence++) {
+          yield* capture.observe(observation(sequence, `threshold-${sequence}`))
+        }
+        yield* Deferred.await(appended)
+      }),
+    ),
+  )
+  expect(Date.now() - thresholdStartedMs).toBeLessThan(3_000)
+  expect(thresholdStore.chunks.length).toBe(32)
+  expect(thresholdBatchSizes[0]).toBe(32)
+
+  // A partial chunk enters asynchronous compression only when explicitly flushed.
+  const flushStore = memoryStore()
+  const flushStartedMs = Date.now()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const appended = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...flushStore.store,
+            append: (batch) =>
+              flushStore.store.append(batch).pipe(Effect.tap(() => Deferred.succeed(appended, undefined))),
+          },
+          {
+            chunkBytes: 256 * 1024,
+            queueBytes: 1024 * 1024,
+            overflow: 'fail-incomplete',
+            coalesceLingerMs: 10_000,
+          },
+        )
+        yield* capture.observe(observation(1, 'immediate-flush'))
+        yield* capture.flush
+        yield* Deferred.await(appended).pipe(Effect.timeout(1_000))
+        yield* Effect.yieldNow
+        expect(capture.status()).toMatchObject({ status: 'RECORDING', durableConsumerSequence: 1 })
+      }),
+    ),
+  )
+  expect(Date.now() - flushStartedMs).toBeLessThan(3_000)
+  expect(flushStore.chunks.length).toBe(1)
+  expect(flushStore.ends[0]).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 1 })
+})
+
+test('a waiting producer wakes the coalescing writer before the next chunk can fit', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const inputs = [observation(1), observation(2)]
+  const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, inputs[0]!)]))
+  const second = Result.getOrThrow(
+    makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, inputs[1]!)]),
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 1,
+          queueBytes: first.compressed.byteLength + second.compressed.byteLength - 1,
+          coalesceLingerMs: 10_000,
+        })
+        yield* capture.observe(inputs[0]!)
+        yield* capture.observe(inputs[1]!).pipe(Effect.timeout(1_000))
+        expect(capture.status().durableConsumerSequence).toBe(1)
+      }),
+    ),
+  )
+  expect(chunks.map((chunk) => chunk.contentHash)).toEqual([first.contentHash, second.contentHash])
+  expect(ends[0]).toMatchObject({ status: 'STOPPED', observedConsumerSequence: 2, durableConsumerSequence: 2 })
+})
+
+test('coalescing is bounded by the first pending chunk and shutdown drains the remaining immutable prefix', async () => {
+  const { store, chunks, ends } = memoryStore()
+  const batches: number[][] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              store.append(batch).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    batches.push(batch.map((chunk) => chunk.header.lastConsumerSequence))
+                  }),
+                ),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_000_000, coalesceLingerMs: 50 },
+        )
+        yield* capture.observe(observation(1))
+        yield* TestClock.adjust(49)
+        yield* capture.observe(observation(2))
+        expect(chunks).toHaveLength(0)
+        yield* TestClock.adjust(1)
+        expect(batches).toEqual([[1, 2]])
+        yield* capture.observe(observation(3))
+        expect(capture.status()).toMatchObject({ durableConsumerSequence: 2, observedConsumerSequence: 3 })
+      }),
+    ).pipe(Effect.provide(TestClock.layer())),
+  )
+  expect(batches).toEqual([[1, 2], [3]])
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
+    [1, 2, 3].map((sequence) => nativeArrival(epoch, observation(sequence))),
+  )
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    durableConsumerSequence: 3,
+    lastChunkHash: chunks[2]!.contentHash,
+  })
+})
+
+test('nativeArrival v3 encodes UTF-8 single-copy, binary base64 fallback, sliced Uint8Array, undefined, and tombstone payloads without copying Buffers', () => {
+  const base = observation(1)
+  const rawBuffer = Buffer.from(base.record.value, 'utf8')
+  const padded = Buffer.concat([Buffer.from('PREFIX:'), rawBuffer, Buffer.from(':SUFFIX')])
+  const sliced = new Uint8Array(padded.buffer, padded.byteOffset + 7, rawBuffer.byteLength)
+  const binaryRaw = Buffer.from([0x08, 0xff, 0xfe, 0x80, 0x00, 0x41])
+  const binaryPadded = Buffer.concat([Buffer.from('PAD'), binaryRaw, Buffer.from('END')])
+  const binarySliced = new Uint8Array(binaryPadded.buffer, binaryPadded.byteOffset + 3, binaryRaw.byteLength)
+  const { rawValue: _omitted, ...recordWithoutRawValue } = base.record
+  const fromBuffer = nativeArrival(epoch, { ...base, record: { ...base.record, rawValue: rawBuffer } })
+  const fromSlice = nativeArrival(epoch, { ...base, record: { ...base.record, rawValue: sliced } })
+  const fromBinary = nativeArrival(epoch, {
+    ...base,
+    record: {
+      ...base.record,
+      rawValue: binaryRaw,
+      rawByteLength: binaryRaw.byteLength,
+      rawValueSha256: sha256(binaryRaw),
+    },
+  })
+  const fromBinarySlice = nativeArrival(epoch, {
+    ...base,
+    record: {
+      ...base.record,
+      rawValue: binarySliced,
+      rawByteLength: binaryRaw.byteLength,
+      rawValueSha256: sha256(binaryRaw),
+    },
+  })
+  const fromUndefined = nativeArrival(epoch, { ...base, record: recordWithoutRawValue })
+  const fromNull = nativeArrival(epoch, {
+    ...base,
+    record: { ...base.record, tombstone: true, rawValue: null, rawByteLength: null, rawValueSha256: null, value: '' },
+  })
+
+  expect(fromBuffer.schemaVersion).toBe('bayn.original-market-arrival.v3')
+  expect('value' in fromBuffer.record).toBe(false)
+  expect('rawValueBase64' in fromBuffer).toBe(false)
+  expect(fromBuffer.rawEncoding).toBe('utf8')
+  expect(fromBuffer.rawValue).toBe(base.record.value)
+  expect(fromSlice).toEqual(fromBuffer)
+  expect(fromBinary.rawEncoding).toBe('base64')
+  expect(fromBinary.rawValue).toBe(binaryRaw.toString('base64'))
+  expect(fromBinarySlice).toEqual(fromBinary)
+  expect(fromUndefined.rawEncoding).toBe('utf8')
+  expect(fromUndefined.rawValue).toBe('')
+  expect(fromNull.rawEncoding).toBe('tombstone')
+  expect(fromNull.rawValue).toBeNull()
+})
+
+test('decodeNativeArrivalChunk supports backward-compatible v1 gzip + v2 arrival chunks and rejects v3 encoding tampering', () => {
+  const obs1 = observation(1, '{"symbol":"BTC/USD","payload":"λ"}')
+  const raw1 = Buffer.from(obs1.record.value, 'utf8')
+  const obs2 = observation(2)
+  const legacyV2Records: readonly OriginalMarketArrivalV2[] = [
+    {
+      schemaVersion: 'bayn.original-market-arrival.v2',
+      availableAtMs: obs1.availableAtMs,
+      record: {
+        topic: obs1.record.topic,
+        partition: obs1.record.partition,
+        offset: obs1.record.offset,
+        value: obs1.record.value,
+      },
+      originalTransport: nativeArrival(epoch, obs1).originalTransport,
+      rawValueBase64: raw1.toString('base64'),
+      receipt: {
+        captureId: epoch.captureId,
+        consumerEpoch: epoch.bootstrap.epoch,
+        sequence: 1,
+        consumerSequence: 1,
+        projectionSequence: 1,
+        disposition: CaptureDisposition.Accepted,
+        tombstone: false,
+        rawValueSha256: sha256(raw1),
+        rawByteLength: raw1.byteLength,
+      },
+    },
+    {
+      schemaVersion: 'bayn.original-market-arrival.v2',
+      availableAtMs: obs2.availableAtMs,
+      record: {
+        topic: obs2.record.topic,
+        partition: obs2.record.partition,
+        offset: obs2.record.offset,
+        value: '',
+      },
+      originalTransport: nativeArrival(epoch, obs2).originalTransport,
+      rawValueBase64: null,
+      receipt: {
+        captureId: epoch.captureId,
+        consumerEpoch: epoch.bootstrap.epoch,
+        sequence: 2,
+        consumerSequence: 2,
+        projectionSequence: 1,
+        disposition: CaptureDisposition.Rejected,
+        tombstone: true,
+        rawValueSha256: null,
+        rawByteLength: null,
+      },
+    },
+  ]
+  const legacyUtf8 = Buffer.from(legacyV2Records.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8')
+  const legacyCompressed = gzipSync(legacyUtf8, { level: 6 })
+  const legacyHeader: NativeArrivalChunkHeaderV1 = {
+    schemaVersion: 'bayn.native-arrival-chunk.v1',
+    captureId: epoch.captureId,
+    ordinal: 0,
+    previousHash: null,
+    firstConsumerSequence: 1,
+    lastConsumerSequence: 2,
+    firstAvailableAtMs: obs1.availableAtMs,
+    lastAvailableAtMs: obs2.availableAtMs,
+    uncompressedBytes: legacyUtf8.byteLength,
+    recordsHash: sha256(legacyUtf8),
+    compressedHash: sha256(legacyCompressed),
+  }
+  const legacyChunk: NativeArrivalChunk = {
+    header: legacyHeader,
+    contentHash: Result.getOrThrow(canonicalHashV1Result(legacyHeader)),
+    compressed: legacyCompressed,
+  }
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(legacyChunk, epoch))).toEqual([...legacyV2Records])
+
+  // Verify v3 tamper rejections: lone surrogate in UTF-8, non-canonical base64, mismatched byteLength/sha256,
+  // tombstone flag mismatch, and gzip bytes disguised inside a v2 zstd header.
+  const validUtf8 = nativeArrival(epoch, obs1)
+  const validBinaryBytes = Buffer.from([0xff, 0xfe, 0x80, 0x01])
+  const validBinary = nativeArrival(epoch, {
+    ...obs1,
+    record: {
+      ...obs1.record,
+      ...decodeKafkaTransportValue(validBinaryBytes, true, true),
+    },
+  })
+  const validTombstone = nativeArrival(epoch, {
+    ...obs1,
+    record: { ...obs1.record, tombstone: true, rawValue: null, rawValueSha256: null, rawByteLength: null, value: '' },
+    disposition: CaptureDisposition.Rejected,
+  })
+  expect(validBinary.rawEncoding).toBe('base64')
+  expect(verifyOriginalMarketArrivalPayload(validBinary, epoch.sources[0])?.rawBytes?.equals(validBinaryBytes)).toBe(
+    true,
+  )
+  expect(verifyOriginalMarketArrivalPayload(validTombstone, epoch.sources[0])).toEqual({ rawBytes: null, value: '' })
+
+  const loneSurrogate = JSON.parse('"\\uD800"') as string
+  const loneSurrogateBytes = Buffer.from(loneSurrogate, 'utf8')
+  const tamperedRecords: readonly unknown[] = [
+    // Lone UTF-16 surrogate in rawEncoding='utf8' even if sha256/length match the U+FFFD replacement bytes.
+    {
+      ...validUtf8,
+      rawEncoding: 'utf8',
+      rawValue: loneSurrogate,
+      receipt: {
+        ...validUtf8.receipt,
+        rawValueSha256: sha256(loneSurrogateBytes),
+        rawByteLength: loneSurrogateBytes.byteLength,
+      },
+    },
+    // Non-canonical base64 (whitespace / unpadded).
+    {
+      ...validBinary,
+      rawValue: `${validBinary.rawValue} `,
+    },
+    // Mismatched rawByteLength.
+    {
+      ...validUtf8,
+      receipt: { ...validUtf8.receipt, rawByteLength: (validUtf8.receipt.rawByteLength ?? 0) + 1 },
+    },
+    // Mismatched rawValueSha256.
+    {
+      ...validUtf8,
+      receipt: { ...validUtf8.receipt, rawValueSha256: '0'.repeat(64) },
+    },
+    // Tombstone flag disagrees with rawEncoding.
+    {
+      ...validTombstone,
+      receipt: { ...validTombstone.receipt, tombstone: false },
+    },
+    {
+      ...validUtf8,
+      receipt: { ...validUtf8.receipt, tombstone: true },
+    },
+    // Schema-illegal encoding/value pairs.
+    {
+      ...validUtf8,
+      rawEncoding: 'tombstone',
+      rawValue: '',
+    },
+    {
+      ...validTombstone,
+      rawEncoding: 'utf8',
+      rawValue: null,
+    },
+  ]
+  for (const badRecord of tamperedRecords) {
+    const text = `${JSON.stringify(badRecord)}\n`
+    const compressed = zstdCompressSync(text, {
+      params: { [zlibConstants.ZSTD_c_compressionLevel]: nativeArrivalZstdCompressionLevel },
+    })
+    const header = {
+      schemaVersion: 'bayn.native-arrival-chunk.v2' as const,
+      compression: 'zstd' as const,
+      captureId: epoch.captureId,
+      ordinal: 0,
+      previousHash: null,
+      firstConsumerSequence: 1,
+      lastConsumerSequence: 1,
+      firstAvailableAtMs: obs1.availableAtMs,
+      lastAvailableAtMs: obs1.availableAtMs,
+      uncompressedBytes: Buffer.byteLength(text),
+      recordsHash: sha256(text),
+      compressedHash: sha256(compressed),
+    }
+    expect(
+      Result.isFailure(
+        decodeNativeArrivalChunk(
+          { header, contentHash: Result.getOrThrow(canonicalHashV1Result(header)), compressed },
+          epoch,
+        ),
+      ),
+    ).toBe(true)
+  }
+
+  // Gzip bytes with a v2 zstd header must fail decompression cleanly.
+  const v3Text = `${JSON.stringify(validUtf8)}\n`
+  const wrongCodecBytes = gzipSync(v3Text)
+  const wrongCodecHeader = {
+    schemaVersion: 'bayn.native-arrival-chunk.v2' as const,
+    compression: 'zstd' as const,
+    captureId: epoch.captureId,
+    ordinal: 0,
+    previousHash: null,
+    firstConsumerSequence: 1,
+    lastConsumerSequence: 1,
+    firstAvailableAtMs: obs1.availableAtMs,
+    lastAvailableAtMs: obs1.availableAtMs,
+    uncompressedBytes: Buffer.byteLength(v3Text),
+    recordsHash: sha256(v3Text),
+    compressedHash: sha256(wrongCodecBytes),
+  }
+  expect(
+    Result.isFailure(
+      decodeNativeArrivalChunk(
+        {
+          header: wrongCodecHeader,
+          contentHash: Result.getOrThrow(canonicalHashV1Result(wrongCodecHeader)),
+          compressed: wrongCodecBytes,
+        },
+        epoch,
+      ),
+    ),
+  ).toBe(true)
+})
+
+test('property: v3 chooses utf8 iff lossless UTF-8 and recovers exact arbitrary byte sequences', () => {
+  checkProperty(
+    'native-arrival-v3-raw-encoding',
+    fc.property(fc.uint8Array({ maxLength: 256 }), (bytes) => {
+      const buf = Buffer.from(bytes)
+      const losslessUtf8 = Buffer.from(buf.toString('utf8'), 'utf8').equals(buf)
+      const arrival = nativeArrival(epoch, {
+        ...observation(1),
+        record: { ...observation(1).record, ...decodeKafkaTransportValue(buf, true, true) },
+      })
+      expect(arrival.rawEncoding).toBe(losslessUtf8 ? 'utf8' : 'base64')
+      const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [arrival]))
+      const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
+      expect(decoded).toEqual([arrival])
+      const verified = verifyOriginalMarketArrivalPayload(decoded[0]!, epoch.sources[0])
+      expect(verified?.rawBytes?.equals(buf)).toBe(true)
+    }),
+  )
+})
+
+test('NativeArrivalJournalBounds.flushIntervalMs defaults to 1,000ms and respects custom 5,000ms across overflow modes', async () => {
+  for (const overflow of ['backpressure', 'fail-incomplete'] as const) {
+    // 1. Default flushIntervalMs (1,000ms) stages and appends after 1s.
+    {
+      const { store, chunks } = memoryStore()
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const capture = yield* makeNativeArrivalJournal(epoch, store, {
+              chunkBytes: 512 * 1024,
+              queueBytes: 4 * 1024 * 1024,
+              overflow,
+            })
+            yield* capture.observe(observation(1))
+            yield* TestClock.adjust('900 millis')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('100 millis')
+            for (let turn = 0; turn < 25 && capture.status().durableConsumerSequence < 1; turn++) {
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)))
+            }
+            expect(capture.status().durableConsumerSequence).toBe(1)
+            expect(chunks).toHaveLength(1)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    }
+
+    // 2. Custom flushIntervalMs (5,000ms) holds below-threshold chunks until 5s elapses.
+    {
+      const { store, chunks } = memoryStore()
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const capture = yield* makeNativeArrivalJournal(epoch, store, {
+              chunkBytes: 512 * 1024,
+              queueBytes: 4 * 1024 * 1024,
+              overflow,
+              flushIntervalMs: 5_000,
+            })
+            yield* capture.observe(observation(1))
+            yield* TestClock.adjust('1 second')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('3900 millis')
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(chunks).toHaveLength(0)
+            yield* TestClock.adjust('100 millis')
+            for (let turn = 0; turn < 25 && capture.status().durableConsumerSequence < 1; turn++) {
+              yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)))
+            }
+            expect(capture.status().durableConsumerSequence).toBe(1)
+            expect(chunks).toHaveLength(1)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    }
+  }
+})

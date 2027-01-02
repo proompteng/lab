@@ -228,6 +228,9 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     )
     expect(search.memories.map((row: { id: string }) => row.id)).toEqual([correct.id])
     expect((await run('--query', 'kitchen faucet dishwasher filter replacement')).memories).toEqual([])
+    const dayMs = 24 * 60 * 60 * 1000
+    const afterDate = new Date(Date.now() - dayMs).toISOString().slice(0, 10)
+    const beforeDate = new Date(Date.now() + 2 * dayMs).toISOString().slice(0, 10)
     const latest = await run(
       '--latest',
       '--repository',
@@ -237,9 +240,9 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       '--model',
       'test-model',
       '--after',
-      '2026-01-01',
+      afterDate,
       '--before',
-      '2027-01-01',
+      beforeDate,
       '--limit',
       '1',
     )
