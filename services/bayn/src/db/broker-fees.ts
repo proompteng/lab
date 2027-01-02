@@ -24,7 +24,14 @@ import type { Observed } from '../reconciliation/broker-reconciler-model'
 import { ReconciliationStoreError } from './reconciliation/types'
 import { readOpeningCash } from './account-baseline'
 import { FeeDataJsonbPaths, jsonbNumeric, jsonbText } from './jsonb-paths'
-import { readFeeAccruals, postFeeAccrualsTracked, type FeeAccrualRecords } from './fee-accruals'
+import {
+  acknowledgePostedFeeAccruals,
+  postPendingFeeAccrualPlans,
+  readFeeAccruals,
+  readFeeAccrualState,
+  type FeeAccrualRecords,
+  type PendingFeeAccrualPosting,
+} from './fee-accruals'
 import {
   createBoundedLruMap,
   MAX_ACCOUNT_CACHE_ENTRIES,
@@ -179,6 +186,38 @@ export interface BrokerFeeAccounting {
   readonly plans: readonly LedgerPlan[]
   readonly cashDeltaMicros: string
 }
+
+export interface PendingBrokerFeeActivityPosting {
+  readonly activityId: string
+  readonly ledgerPlanHash: string
+  readonly plan: LedgerPlan
+  readonly needsPostedAt: boolean
+}
+
+export interface PendingBrokerFeeCorrectionPosting {
+  readonly correctionId: string
+  readonly plan: LedgerPlan
+}
+
+export interface PendingBrokerFeePostings {
+  readonly accruals: readonly PendingFeeAccrualPosting[]
+  readonly activities: readonly PendingBrokerFeeActivityPosting[]
+  readonly corrections: readonly PendingBrokerFeeCorrectionPosting[]
+}
+
+export interface PreparedBrokerFeeState {
+  readonly accounting: BrokerFeeAccounting
+  readonly pending: PendingBrokerFeePostings
+}
+
+export const emptyPendingBrokerFeePostings: PendingBrokerFeePostings = {
+  accruals: [],
+  activities: [],
+  corrections: [],
+}
+
+export const hasPendingBrokerFeePostings = (pending: PendingBrokerFeePostings): boolean =>
+  pending.accruals.length > 0 || pending.activities.length > 0 || pending.corrections.length > 0
 
 const prepareCashMatchCorrections = (
   sql: PgClient.PgClient,
@@ -546,15 +585,12 @@ export const prepareFeeActivities = (
 ): Effect.Effect<void, ReconciliationStoreError> =>
   prepareFeeActivitiesTracked(sql, accountId, observed, identity).pipe(Effect.asVoid)
 
-/** Prepared rows and receipt matches must commit before this phase posts ledger transfers. */
-export const postBrokerFeePlans = (
+export const readBrokerFeeState = (
   sql: PgClient.PgClient,
-  journal: JournalService,
   accountId: string,
   identity: Identity,
-  mode: 'post' | 'verify-only' = 'post',
   fingerprints?: ReconciliationTableFingerprints,
-): Effect.Effect<BrokerFeeAccounting, ReconciliationStoreError> =>
+): Effect.Effect<PreparedBrokerFeeState, ReconciliationStoreError> =>
   Effect.gen(function* () {
     const clientCache = fingerprints === undefined ? undefined : getBrokerFeeClientCache(sql)
     const cacheKey =
@@ -565,23 +601,19 @@ export const postBrokerFeePlans = (
       const cached = clientCache.postedFees.get(accountId)
       if (cached !== undefined && cached.key === cacheKey) {
         return {
-          accruals: [...cached.result.accruals],
-          fees: [...cached.result.fees],
-          equityFees: cached.result.equityFees,
-          plans: [...cached.result.plans],
-          cashDeltaMicros: cached.result.cashDeltaMicros,
+          accounting: {
+            accruals: [...cached.result.accruals],
+            fees: [...cached.result.fees],
+            equityFees: cached.result.equityFees,
+            plans: [...cached.result.plans],
+            cashDeltaMicros: cached.result.cashDeltaMicros,
+          },
+          pending: emptyPendingBrokerFeePostings,
         }
       }
     }
 
-    const { records: accruals, mutated: accrualsMutated } = yield* postFeeAccrualsTracked(
-      sql,
-      journal,
-      accountId,
-      identity,
-      mode,
-      fingerprints,
-    )
+    const accrualState = yield* readFeeAccrualState(sql, accountId, identity, fingerprints)
     const rows = yield* fromResult(
       Schema.decodeUnknownResult(
         Schema.Array(StoredFeeSchema),
@@ -592,48 +624,26 @@ export const postBrokerFeePlans = (
     const fees: FeeActivity[] = []
     const equityFees: SessionEquityFee[] = []
     const plans: LedgerPlan[] = []
+    const pendingActivities: PendingBrokerFeeActivityPosting[] = []
+    const pendingCorrections: PendingBrokerFeeCorrectionPosting[] = []
     let cashDelta = 0n
-    let postedAny = false
     for (const row of rows) {
       const verified = yield* fromResult(verifyBrokerFeeRecordCached(row, accountId, identity))
       const plan = verified.originalPlan
       if (!row.posted || !acknowledged.has(row.data.activityId)) {
-        if (mode === 'verify-only')
-          return yield* invariant('Broker fee posting requires an independently committed preparation')
-        if (plan.transfers.length > 0)
-          yield* journal.post(plan).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ReconciliationStoreError({
-                  operation: 'reconcile',
-                  failure: 'ledger',
-                  message: 'Broker fee ledger posting failed',
-                  cause,
-                }),
-            ),
-          )
-        if (!row.posted)
-          yield* sql`UPDATE broker_fee_accounting SET posted_at=clock_timestamp() WHERE account_id=${accountId} AND activity_id=${row.data.activityId}`
-        yield* acknowledgeFeePosting(sql, accountId, FeePostingKind.Activity, row.data.activityId, row.ledger_plan_hash)
-        postedAny = true
+        pendingActivities.push({
+          activityId: row.data.activityId,
+          ledgerPlanHash: row.ledger_plan_hash,
+          plan,
+          needsPostedAt: !row.posted,
+        })
       }
       for (const correction of verified.corrections) {
         if (!correction.record.posted) {
-          if (mode === 'verify-only')
-            return yield* invariant('Fee correction posting requires an independently committed preparation')
-          yield* journal.post(correction.plan).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ReconciliationStoreError({
-                  operation: 'reconcile',
-                  failure: 'ledger',
-                  message: 'Fee match correction ledger posting failed',
-                  cause,
-                }),
-            ),
-          )
-          yield* sql`UPDATE broker_fee_match_corrections SET posted_at=clock_timestamp() WHERE correction_id=${correction.record.correction_id}`
-          postedAny = true
+          pendingCorrections.push({
+            correctionId: correction.record.correction_id,
+            plan: correction.plan,
+          })
         }
         plans.push(correction.plan)
       }
@@ -643,26 +653,153 @@ export const postBrokerFeePlans = (
       plans.push(plan)
       cashDelta += BigInt(verified.cashDeltaMicros)
     }
-    const result: BrokerFeeAccounting = {
-      accruals,
+    const pending: PendingBrokerFeePostings = {
+      accruals: accrualState.pending,
+      activities: pendingActivities,
+      corrections: pendingCorrections,
+    }
+    const accounting: BrokerFeeAccounting = {
+      accruals: accrualState.records,
       fees,
       equityFees: Object.freeze(equityFees),
       plans,
       cashDeltaMicros: cashDelta.toString(),
     }
-    if (clientCache !== undefined && cacheKey !== undefined && !postedAny && !accrualsMutated) {
+    if (clientCache !== undefined && cacheKey !== undefined && !hasPendingBrokerFeePostings(pending)) {
       clientCache.postedFees.set(accountId, {
         key: cacheKey,
         result: {
-          accruals: Object.freeze([...result.accruals]),
-          fees: Object.freeze([...result.fees]),
-          equityFees: result.equityFees,
-          plans: Object.freeze([...result.plans]),
-          cashDeltaMicros: result.cashDeltaMicros,
+          accruals: Object.freeze([...accounting.accruals]),
+          fees: Object.freeze([...accounting.fees]),
+          equityFees: accounting.equityFees,
+          plans: Object.freeze([...accounting.plans]),
+          cashDeltaMicros: accounting.cashDeltaMicros,
         },
       })
     }
-    return result
+    return { accounting, pending }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof ReconciliationStoreError
+        ? cause
+        : new ReconciliationStoreError({
+            operation: 'reconcile',
+            failure: 'query',
+            message: 'Prepared broker fee read failed',
+            cause,
+          }),
+    ),
+  )
+
+export const postPendingBrokerFeePlans = (
+  journal: JournalService,
+  pending: PendingBrokerFeePostings,
+): Effect.Effect<void, ReconciliationStoreError> =>
+  Effect.gen(function* () {
+    yield* postPendingFeeAccrualPlans(journal, pending.accruals)
+    for (const activity of pending.activities) {
+      if (activity.plan.transfers.length > 0)
+        yield* journal.post(activity.plan).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ReconciliationStoreError({
+                operation: 'reconcile',
+                failure: 'ledger',
+                message: 'Broker fee ledger posting failed',
+                cause,
+              }),
+          ),
+        )
+    }
+    for (const correction of pending.corrections) {
+      yield* journal.post(correction.plan).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReconciliationStoreError({
+              operation: 'reconcile',
+              failure: 'ledger',
+              message: 'Fee match correction ledger posting failed',
+              cause,
+            }),
+        ),
+      )
+    }
+  })
+
+export const acknowledgePostedBrokerFeePlans = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  pending: PendingBrokerFeePostings,
+): Effect.Effect<{ readonly accrualsPostedChanged: boolean; readonly mutated: boolean }, ReconciliationStoreError> =>
+  !hasPendingBrokerFeePostings(pending)
+    ? Effect.succeed({ accrualsPostedChanged: false, mutated: false })
+    : Effect.gen(function* () {
+        const accrualAck = yield* acknowledgePostedFeeAccruals(sql, accountId, pending.accruals)
+        let mutated = accrualAck.mutated
+        if (pending.activities.length > 0) {
+          const acknowledged = yield* readAcknowledgedFeePostings(sql, accountId, FeePostingKind.Activity)
+          for (const activity of pending.activities) {
+            if (activity.needsPostedAt) {
+              yield* sql`UPDATE broker_fee_accounting SET posted_at=clock_timestamp()
+                WHERE account_id=${accountId} AND activity_id=${activity.activityId} AND posted_at IS NULL`
+              mutated = true
+            }
+            if (!acknowledged.has(activity.activityId)) {
+              yield* acknowledgeFeePosting(
+                sql,
+                accountId,
+                FeePostingKind.Activity,
+                activity.activityId,
+                activity.ledgerPlanHash,
+              )
+              acknowledged.add(activity.activityId)
+              mutated = true
+            }
+          }
+        }
+        for (const correction of pending.corrections) {
+          yield* sql`UPDATE broker_fee_match_corrections SET posted_at=clock_timestamp()
+            WHERE account_id=${accountId} AND correction_id=${correction.correctionId} AND posted_at IS NULL`
+          mutated = true
+        }
+        return { accrualsPostedChanged: accrualAck.postedChanged, mutated }
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause instanceof ReconciliationStoreError
+            ? cause
+            : new ReconciliationStoreError({
+                operation: 'reconcile',
+                failure: 'query',
+                message: 'Prepared broker fee posting failed',
+                cause,
+              }),
+        ),
+      )
+
+/** Prepared rows and receipt matches must commit before this phase posts ledger transfers. */
+export const postBrokerFeePlans = (
+  sql: PgClient.PgClient,
+  journal: JournalService,
+  accountId: string,
+  identity: Identity,
+  mode: 'post' | 'verify-only' = 'post',
+  fingerprints?: ReconciliationTableFingerprints,
+): Effect.Effect<BrokerFeeAccounting, ReconciliationStoreError> =>
+  Effect.gen(function* () {
+    const { accounting, pending } = yield* readBrokerFeeState(sql, accountId, identity, fingerprints)
+    if (!hasPendingBrokerFeePostings(pending)) return accounting
+    if (mode === 'verify-only') {
+      if (pending.accruals.length > 0)
+        return yield* invariant('Fee accrual posting requires an independently committed preparation')
+      if (pending.activities.length > 0)
+        return yield* invariant('Broker fee posting requires an independently committed preparation')
+      return yield* invariant('Fee correction posting requires an independently committed preparation')
+    }
+    yield* postPendingBrokerFeePlans(journal, pending)
+    const { accrualsPostedChanged } = yield* acknowledgePostedBrokerFeePlans(sql, accountId, pending)
+    if (!accrualsPostedChanged) return accounting
+    const accruals = yield* readFeeAccruals(sql, accountId, identity)
+    return { ...accounting, accruals }
   }).pipe(
     Effect.mapError((cause) =>
       cause instanceof ReconciliationStoreError
