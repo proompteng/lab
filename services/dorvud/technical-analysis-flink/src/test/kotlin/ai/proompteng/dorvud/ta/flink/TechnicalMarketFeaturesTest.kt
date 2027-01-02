@@ -793,4 +793,305 @@ class TechnicalMarketFeaturesTest {
     assertEquals(11, qqq1801.count { it.value == TechnicalReadiness.READY })
     assertEquals(TechnicalReadiness.GAP, qqq1801["realizedVolatility60ReturnsPpm"])
   }
+
+  private fun calculateV4(
+    bars: List<IntradayBarRecord>,
+    computedAtMs: Long = computed,
+  ): TechnicalFeatureTransition =
+    bars.fold(
+      TechnicalFeatureTransition(TechnicalFeatureState(), null),
+    ) { state, bar ->
+      advanceTechnicalFeature(
+        state.state,
+        bar,
+        computedAtMs,
+        "a".repeat(40),
+        schemaVersion = TechnicalFeatureSchemaVersion.V4,
+      )
+    }
+
+  @Test fun `schema version env flag defaults to v3 and opts into v4 fail-closed`() {
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion(null))
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion(""))
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion("  "))
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion("v3"))
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion("V3"))
+    assertEquals(TechnicalFeatureSchemaVersion.V3, parseTechnicalFeatureSchemaVersion(TECHNICAL_FEATURE_DEFINITION))
+    assertEquals(TechnicalFeatureSchemaVersion.V4, parseTechnicalFeatureSchemaVersion("v4"))
+    assertEquals(TechnicalFeatureSchemaVersion.V4, parseTechnicalFeatureSchemaVersion(" V4 "))
+    assertEquals(TechnicalFeatureSchemaVersion.V4, parseTechnicalFeatureSchemaVersion(TECHNICAL_FEATURE_DEFINITION_V4))
+    assertFailsWith<IllegalArgumentException> { parseTechnicalFeatureSchemaVersion("v5") }
+    assertFailsWith<IllegalArgumentException> { parseTechnicalFeatureSchemaVersion("v2") }
+
+    val baseEnv =
+      mapOf(
+        "TA_MARKET_FEATURES_TOPIC" to "torghut.market-features.v1",
+        "TA_TECHNICAL_FEATURES_TOPIC" to "torghut.technical-features.v1",
+        "ARCHIVE_CORE_UNIVERSE_ID" to "test-equity-v1",
+        "ARCHIVE_CORE_UNIVERSE_SYMBOLS" to "AAPL",
+        "ARCHIVE_CORE_UNIVERSE_SYMBOL_HASH" to canonicalSymbolHash(listOf("AAPL")),
+        "ARCHIVE_CORE_FEED" to "iex",
+        "ARCHIVE_CORE_BARS_TOPIC" to "torghut.bars.1m.v1",
+        "TORGHUT_TA_COMMIT" to "a".repeat(40),
+        "TA_FEATURE_RESTORE_TOPOLOGY" to FeatureRestoreTopology.ROLLING_FEATURES.name,
+      )
+    assertEquals(
+      TechnicalFeatureSchemaVersion.V3,
+      assertNotNull(RollingMarketFeatureConfig.fromEnv(baseEnv)).technicalFeatureSchemaVersion,
+    )
+    assertEquals(
+      TechnicalFeatureSchemaVersion.V4,
+      assertNotNull(
+        RollingMarketFeatureConfig.fromEnv(baseEnv + (TECHNICAL_FEATURE_SCHEMA_VERSION_ENV to "v4")),
+      ).technicalFeatureSchemaVersion,
+    )
+    assertFailsWith<IllegalArgumentException> {
+      RollingMarketFeatureConfig.fromEnv(baseEnv + (TECHNICAL_FEATURE_SCHEMA_VERSION_ENV to "v99"))
+    }
+  }
+
+  @Test fun `v4 constant series emits compact golden fixture and shrinks 390-bar payload under 2 KB`() {
+    val bars61 = (0..60).map { bar(it) }
+    val v3Feature = assertNotNull(calculate(bars61).feature)
+    val v4Feature = assertNotNull(calculateV4(bars61).feature)
+    assertEquals(TECHNICAL_FEATURE_DEFINITION_V4, v4Feature.material.definitionId)
+    assertEquals(technicalFeatureDefinitionHashV4(), v4Feature.material.definitionHash)
+    assertEquals(v3Feature.material.values, v4Feature.material.values)
+    assertEquals(1, v4Feature.material.inputs.size)
+    assertEquals(v3Feature.material.inputs.last(), v4Feature.material.inputs.single())
+    assertEquals(61, v4Feature.material.inputCount)
+    assertEquals(technicalInputRevisionSum(v3Feature.material.inputs), v4Feature.material.inputRevisionSum)
+    assertEquals(61, v4Feature.material.suffixCount)
+    assertEquals(true, v4Feature.material.openAnchored)
+    assertEquals(0, v4Feature.material.maxGap)
+    assertEquals(false, v4Feature.material.vwapCarried)
+    assertEquals(true, v4Feature.material.barTraded)
+    assertEquals(technicalInputsDigest(v3Feature.material.inputs), v4Feature.material.inputsDigest)
+    assertArchivedTechnicalFeatureValid(v4Feature, "AAPL", v4Feature.computedAtMs + 100)
+
+    // Ensure v3 JSON omits all v4-only keys completely.
+    val v3Json = archiveJson.encodeToString(TechnicalMarketFeature.serializer(), v3Feature)
+    assertTrue("inputsDigest" !in v3Json)
+    assertTrue("inputCount" !in v3Json)
+    assertTrue("inputRevisionSum" !in v3Json)
+    assertTrue("vwapCarried" !in v3Json)
+
+    val fixture = java.io.File("../../bayn/src/market-data/features/fixtures/technical-indicators-v4.json")
+    val json =
+      Json {
+        encodeDefaults = true
+        prettyPrint = true
+        prettyPrintIndent = "  "
+      }
+    if (System.getProperty("writeMarketFeatureFixture") == "true") {
+      fixture.writeText(json.encodeToString(TechnicalMarketFeature.serializer(), v4Feature) + "\n")
+    }
+    assertEquals(Json.parseToJsonElement(fixture.readText()), json.encodeToJsonElement(TechnicalMarketFeature.serializer(), v4Feature))
+
+    val fullSession = (0..389).map { bar(it, 100.0 + it * 0.05) }
+    val fullV3Feature = assertNotNull(calculate(fullSession).feature)
+    val fullV3Bytes = archiveJson.encodeToString(TechnicalMarketFeature.serializer(), fullV3Feature).toByteArray().size
+    val fullV4Feature = assertNotNull(calculateV4(fullSession).feature)
+    val fullV4Bytes = archiveJson.encodeToString(TechnicalMarketFeature.serializer(), fullV4Feature).toByteArray().size
+    assertTrue(fullV3Bytes > 80_000, "expected v3 390-bar payload > 80 KB, got $fullV3Bytes")
+    assertTrue(fullV4Bytes < 2_200, "expected v4 390-bar payload < 2.2 KB, got $fullV4Bytes")
+    assertTrue(fullV3Bytes / fullV4Bytes >= 40, "expected >= 40x payload reduction, got ${fullV3Bytes / fullV4Bytes}x")
+    assertArchivedTechnicalFeatureValid(fullV4Feature, "AAPL", fullV4Feature.computedAtMs + 100)
+  }
+
+  @Test fun `v4 carries forward session VWAP across isolated zero-volume gaps while failing closed on breaks and unanchored opens`() {
+    val open = Instant.parse("2026-12-30T14:30:00Z")
+    val winterComputed = open.plusSeconds(24 * 3600).toEpochMilli()
+
+    // 1. META Dec 30: isolated missing minute 26 -> all 14/14 indicators READY with carried-forward session VWAP.
+    val metaBars =
+      (0..227)
+        .filter { it != 26 }
+        .map { winterBar(open, "META", it, 700.0 + it * 0.02) }
+    val metaV4 = assertNotNull(calculateV4(metaBars, winterComputed).feature)
+    val metaStatuses = statusMap(metaV4.material.values)
+    assertEquals(14, metaStatuses.count { it.value == TechnicalReadiness.READY })
+    assertEquals(true, metaV4.material.openAnchored)
+    assertEquals(1, metaV4.material.maxGap)
+    assertEquals(true, metaV4.material.vwapCarried)
+    assertEquals(true, metaV4.material.barTraded)
+    assertEquals(227, metaV4.material.inputCount)
+    assertEquals(201, metaV4.material.suffixCount)
+    val expectedMetaVwap =
+      metaBars.sumOf { requireNotNull(it.vwap) * it.volume } / metaBars.sumOf { it.volume }
+    assertEquals(technicalMicros(expectedMetaVwap), metaV4.material.values.vwapSessionPriceMicros.value)
+    assertArchivedTechnicalFeatureValid(metaV4, "META", metaV4.computedAtMs + 100)
+
+    // 2. QQQ Dec 30: 7 isolated 1m gaps -> session VWAP & weighted close stay READY (13/14 READY; rv60 GAP).
+    val qqqGaps = setOf(23, 112, 116, 148, 169, 214, 219)
+    val qqqBars =
+      (0..210)
+        .filter { it !in qqqGaps }
+        .map { winterBar(open, "QQQ", it, 668.0 + it * 0.02) }
+    val qqqV4 = assertNotNull(calculateV4(qqqBars, winterComputed).feature)
+    val qqqStatuses = statusMap(qqqV4.material.values)
+    assertEquals(TechnicalReadiness.READY, qqqStatuses["vwapSessionPriceMicros"])
+    assertEquals(TechnicalReadiness.READY, qqqStatuses["weightedCloseSessionPriceMicros"])
+    assertEquals(TechnicalReadiness.GAP, qqqStatuses["realizedVolatility60ReturnsPpm"])
+    assertEquals(true, qqqV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(qqqV4, "QQQ", qqqV4.computedAtMs + 100)
+
+    // 3. Zero-volume current bar carries forward cumulative session VWAP with currentMinuteTraded=false.
+    val zeroCurrentBars =
+      (0..4).map { idx ->
+        if (idx == 4) {
+          bar(idx).copy(volume = 0.0, vwap = null, tradeCount = 0)
+        } else {
+          bar(idx, 100.0 + idx)
+        }
+      }
+    val zeroCurrentV4 = assertNotNull(calculateV4(zeroCurrentBars).feature)
+    val tradedBars = zeroCurrentBars.take(4)
+    val expectedCarriedVwap = tradedBars.sumOf { requireNotNull(it.vwap) * it.volume } / tradedBars.sumOf { it.volume }
+    assertEquals(TechnicalReadiness.READY, zeroCurrentV4.material.values.vwapSessionPriceMicros.status)
+    assertEquals(technicalMicros(expectedCarriedVwap), zeroCurrentV4.material.values.vwapSessionPriceMicros.value)
+    assertEquals(false, zeroCurrentV4.material.barTraded)
+    assertEquals(true, zeroCurrentV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(zeroCurrentV4, "AAPL", zeroCurrentV4.computedAtMs + 100)
+
+    // 4. All-zero-volume session stays ZERO_VOLUME with vwapCarried=false.
+    val allZeroV4 = assertNotNull(calculateV4((0..4).map { bar(it).copy(volume = 0.0, vwap = null, tradeCount = 0) }).feature)
+    assertEquals(TechnicalReadiness.ZERO_VOLUME, allZeroV4.material.values.vwapSessionPriceMicros.status)
+    assertEquals(false, allZeroV4.material.barTraded)
+    assertEquals(false, allZeroV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(allZeroV4, "AAPL", allZeroV4.computedAtMs + 100)
+
+    // 5. Unanchored opening (missing minute 0) MUST fail closed to GAP.
+    val unanchoredBars = (1..60).map { winterBar(open, "META", it, 700.0 + it * 0.02) }
+    val unanchoredV4 = assertNotNull(calculateV4(unanchoredBars, winterComputed).feature)
+    assertEquals(false, unanchoredV4.material.openAnchored)
+    assertEquals(0, unanchoredV4.material.maxGap)
+    assertEquals(TechnicalReadiness.GAP, unanchoredV4.material.values.vwapSessionPriceMicros.status)
+    assertEquals(TechnicalReadiness.GAP, unanchoredV4.material.values.weightedCloseSessionPriceMicros.status)
+    assertEquals(false, unanchoredV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(unanchoredV4, "META", unanchoredV4.computedAtMs + 100)
+
+    // 6. Continuity break (>= 2 consecutive missing minutes) MUST fail closed to GAP.
+    val brokenBars = (0..60).filter { it !in setOf(10, 11) }.map { winterBar(open, "META", it, 700.0 + it * 0.02) }
+    val brokenV4 = assertNotNull(calculateV4(brokenBars, winterComputed).feature)
+    assertEquals(true, brokenV4.material.openAnchored)
+    assertEquals(2, brokenV4.material.maxGap)
+    assertEquals(TechnicalReadiness.GAP, brokenV4.material.values.vwapSessionPriceMicros.status)
+    assertEquals(TechnicalReadiness.GAP, brokenV4.material.values.weightedCloseSessionPriceMicros.status)
+    assertEquals(false, brokenV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(brokenV4, "META", brokenV4.computedAtMs + 100)
+
+    // 7. Excess isolated gaps (> 30 missing minutes) MUST fail closed to GAP.
+    val excessGapIndices = (1..31).map { it * 2 }.toSet()
+    val excessGapBars = (0..100).filter { it !in excessGapIndices }.map { winterBar(open, "META", it, 700.0 + it * 0.02) }
+    val excessGapV4 = assertNotNull(calculateV4(excessGapBars, winterComputed).feature)
+    assertEquals(true, excessGapV4.material.openAnchored)
+    assertEquals(1, excessGapV4.material.maxGap)
+    assertEquals(TechnicalReadiness.GAP, excessGapV4.material.values.vwapSessionPriceMicros.status)
+    assertEquals(false, excessGapV4.material.vwapCarried)
+    assertArchivedTechnicalFeatureValid(excessGapV4, "META", excessGapV4.computedAtMs + 100)
+  }
+
+  @Test fun `archive validates v4 provenance and rejects v4 forgeries and cross-version mixing`() {
+    val singleV4 = assertNotNull(calculateV4(listOf(bar(0))).feature)
+    assertArchivedTechnicalFeatureValid(singleV4, "AAPL", singleV4.computedAtMs + 100)
+
+    val gappedV4 = assertNotNull(calculateV4((0..60).filter { it != 5 }.map { bar(it) }).feature)
+    assertArchivedTechnicalFeatureValid(gappedV4, "AAPL", gappedV4.computedAtMs + 100)
+
+    fun rehash(
+      feature: TechnicalMarketFeature,
+      material: TechnicalMarketFeatureMaterial,
+    ) = feature.copy(
+      material = material,
+      featureId = featureHash(archiveJson.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material)),
+    )
+
+    fun record(feature: TechnicalMarketFeature) =
+      ArchiveKafkaRecord(
+        "torghut.technical-features.v1",
+        0,
+        10L,
+        archiveJson.encodeToString(TechnicalMarketFeature.serializer(), feature),
+      )
+
+    val invalidV4 =
+      listOf(
+        // Single-input digest forgery
+        rehash(singleV4, singleV4.material.copy(inputsDigest = "0".repeat(64))),
+        // Single-input revision sum forgery
+        rehash(singleV4, singleV4.material.copy(inputRevisionSum = "0:0:0")),
+        // Revision sum format forgery
+        rehash(gappedV4, gappedV4.material.copy(inputRevisionSum = "12345")),
+        // Revision sum below minimum possible ingestion sum
+        rehash(gappedV4, gappedV4.material.copy(inputRevisionSum = "1:0:0")),
+        // More than 1 input in v4 inputs array
+        rehash(gappedV4, gappedV4.material.copy(inputs = listOf(computeMarketFeatureInput(bar(0)), gappedV4.material.inputs.single()))),
+        // Algebraic violation: complete session claiming openAnchored=false
+        rehash(singleV4, singleV4.material.copy(openAnchored = false)),
+        // Algebraic violation: gapped anchored session claiming maxGap=0
+        rehash(gappedV4, gappedV4.material.copy(maxGap = 0)),
+        // Forged vwapCarried=false on carried-forward gapped session
+        rehash(gappedV4, gappedV4.material.copy(vwapCarried = false)),
+        // Forged READY session VWAP on unanchored opening
+        rehash(gappedV4, gappedV4.material.copy(openAnchored = false, maxGap = 0)),
+        // Forged READY session VWAP on 2-minute continuity break
+        rehash(gappedV4, gappedV4.material.copy(inputCount = 59, maxGap = 2)),
+        // Forged ZERO_VOLUME when barTraded=true
+        rehash(
+          singleV4,
+          singleV4.material.copy(
+            values = singleV4.material.values.copy(vwapSessionPriceMicros = TechnicalFeatureValue(TechnicalReadiness.ZERO_VOLUME)),
+          ),
+        ),
+        // Cross-version hash swap
+        rehash(gappedV4, gappedV4.material.copy(definitionHash = technicalFeatureDefinitionHash())),
+      )
+    invalidV4.forEach { forged ->
+      assertFailsWith<IllegalArgumentException> {
+        decodeArchivedTechnicalFeature(record(forged), technicalRoute("AAPL"), gappedV4.computedAtMs + 100)
+      }
+    }
+
+    // Legacy v3 record with injected v4 field must be rejected by archive.
+    val v3Feature = assertNotNull(calculate((0..4).map { bar(it) }).feature)
+    val v3WithV4Field =
+      rehash(
+        v3Feature,
+        v3Feature.material.copy(inputCount = 5),
+      )
+    assertFailsWith<IllegalArgumentException> {
+      decodeArchivedTechnicalFeature(record(v3WithV4Field), technicalRoute("AAPL"), v3Feature.computedAtMs + 100)
+    }
+
+    // Flink operator emits v4 when configured and preserves late-bar repair & savepoint restore.
+    val v4Harness =
+      KeyedOneInputStreamOperatorTestHarness(
+        KeyedProcessOperator(TechnicalMarketFeatureFunction("a".repeat(40), TechnicalFeatureSchemaVersion.V4)),
+        KeySelector<IntradayBarRecord, String> { rollingFeatureKey(it) },
+        Types.STRING,
+      )
+    v4Harness.use { h ->
+      h.open()
+      val series = (0..15).map { bar(it, 100.0 + it * 0.1) }
+      series.filterIndexed { idx, _ -> idx != 3 }.forEach { recordBar ->
+        h.setProcessingTime(recordBar.ingestionTime.toEpochMilli() + 50)
+        h.processElement(StreamRecord(recordBar))
+      }
+      val beforeRepair = h.extractOutputValues().last()
+      assertEquals(TECHNICAL_FEATURE_DEFINITION_V4, beforeRepair.material.definitionId)
+      assertEquals(15, beforeRepair.material.inputCount)
+      assertEquals(true, beforeRepair.material.vwapCarried)
+      assertEquals(TechnicalReadiness.READY, beforeRepair.material.values.vwapSessionPriceMicros.status)
+
+      val lateBar3 = series[3].copy(ingestionTime = series.last().ingestionTime.plusSeconds(5), sourceOffset = 999L)
+      h.setProcessingTime(lateBar3.ingestionTime.toEpochMilli() + 50)
+      h.processElement(StreamRecord(lateBar3))
+      val afterRepair = h.extractOutputValues().last()
+      assertEquals(16, afterRepair.material.inputCount)
+      assertEquals(false, afterRepair.material.vwapCarried)
+      assertNotEquals(beforeRepair.material.inputsDigest, afterRepair.material.inputsDigest)
+      assertArchivedTechnicalFeatureValid(afterRepair, "AAPL", afterRepair.computedAtMs + 100)
+    }
+  }
 }

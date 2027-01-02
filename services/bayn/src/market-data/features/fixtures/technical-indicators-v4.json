@@ -1,0 +1,96 @@
+{
+  "material": {
+    "schemaVersion": "dorvud.technical-feature.v1",
+    "definitionId": "dorvud.technical-indicators-1m.v4",
+    "definitionHash": "ab80f256aeb6733d053a85802a1984884facf5d2f77fb725abfc317354e0f090",
+    "provider": "alpaca",
+    "feed": "iex",
+    "delayClass": "real_time_exchange_only",
+    "universeId": "test-equity-v1",
+    "universeSymbolHash": "1eb44d625271a4eb75016f276d13783617c012685cb598f20ae93249164c0121",
+    "symbol": "AAPL",
+    "sessionDate": "2026-09-11",
+    "sessionPolicy": "alpaca.iex-clock-segments.new-york.v2",
+    "windowStartMs": 1789133400000,
+    "windowEndMs": 1789137060000,
+    "inputs": [
+      {
+        "eventTimeNanos": "1789137000000000000",
+        "ingestionTimeNanos": "1789137061000000000",
+        "sourceTopic": "torghut.bars.1m.v1",
+        "sourcePartition": 0,
+        "sourceOffset": "60",
+        "contentHash": "349e563a9cfeec228bcedfbb3345a97b0775f525ef990771894176d5531ddc11"
+      }
+    ],
+    "inputsDigest": "c6f566f97cabff6e35cd435a9056f13b5305e02944ea1648c8c8616a8994a86a",
+    "inputCount": 61,
+    "inputRevisionSum": "109137250921000000000:0:1830",
+    "suffixCount": 61,
+    "openAnchored": true,
+    "maxGap": 0,
+    "vwapCarried": false,
+    "barTraded": true,
+    "values": {
+      "ema12PriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "ema26PriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "macdPriceMicros": {
+        "status": "READY",
+        "value": "0"
+      },
+      "macdSignalPriceMicros": {
+        "status": "READY",
+        "value": "0"
+      },
+      "macdHistogramPriceMicros": {
+        "status": "READY",
+        "value": "0"
+      },
+      "rsi14Micros": {
+        "status": "READY",
+        "value": "0"
+      },
+      "bollingerMiddlePriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "bollingerUpperPriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "bollingerLowerPriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "weightedClose5mPriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "weightedCloseSessionPriceMicros": {
+        "status": "READY",
+        "value": "100000000"
+      },
+      "vwap5mPriceMicros": {
+        "status": "READY",
+        "value": "99500000"
+      },
+      "vwapSessionPriceMicros": {
+        "status": "READY",
+        "value": "99500000"
+      },
+      "realizedVolatility60ReturnsPpm": {
+        "status": "READY",
+        "value": "0"
+      }
+    }
+  },
+  "featureId": "c62e51c9932ba3b7c4d6f7309a1f44225b1cef9f217d47dac6d3a0df222dbcd2",
+  "computedAtMs": 1789219800000,
+  "producerRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}

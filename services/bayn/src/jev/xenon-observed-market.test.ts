@@ -5,12 +5,15 @@ import { canonicalHashV1Result } from '../hash'
 import type { IntradayBar } from '../market-data/intraday/model'
 import {
   decodeTechnicalMarketFeature,
+  technicalInputRevisionSum,
+  technicalInputsDigest,
   TechnicalReadiness,
   TechnicalMarketValuesSchema,
   type TechnicalMarketFeature,
 } from '../market-data/features/technical-contract'
 import fixture from '../market-data/features/fixtures/technical-indicators-v1.json'
 import fixtureV3 from '../market-data/features/fixtures/technical-indicators-v3.json'
+import fixtureV4 from '../market-data/features/fixtures/technical-indicators-v4.json'
 import {
   DEFAULT_ABLATION_TECHNICAL_VALUES as readyValues,
   DEFAULT_OBSERVED_RET_FOR,
@@ -976,5 +979,143 @@ describe('xenon observed market features', () => {
         false,
       ),
     ).toBe(false)
+  })
+
+  test('supports v4 compact complete sessions and carried-forward session VWAP across isolated gaps', () => {
+    const gap = { status: TechnicalReadiness.Gap, value: null }
+    const v3Base = Result.getOrThrow(decodeTechnicalMarketFeature(fixtureV3))
+    const v4Base = Result.getOrThrow(decodeTechnicalMarketFeature(fixtureV4))
+    const completeBars = sourceBarsFor(v3Base.material)
+    const lastCompleteBar = completeBars.at(-1)!
+
+    // Complete v4 session has inputs.length=1, inputCount=61 -> minuteBars MUST stay COMPLETE and 14/14 ready.
+    const completeObserved = observedMarketForCandidate({
+      technical: v4Base,
+      symbol: v4Base.material.symbol,
+      sessionDate: v4Base.material.sessionDate,
+      observedAtMs: v4Base.computedAtMs,
+      windowStartMs: v4Base.material.windowStartMs,
+      windowEndMs: v4Base.material.windowEndMs,
+      lastBarAtMs: Date.parse(lastCompleteBar.eventAt),
+      lastCloseMicros: 100_000_000n,
+      hasMinuteGaps: false,
+      bars: completeBars,
+      side: 'LONG',
+      quote: baseQuote,
+      barContext: baseBarContext,
+    })
+    expect(completeObserved.minuteBars).toBe('COMPLETE')
+    expect(completeObserved.technicalAvailability).toBe('COMPLETE')
+    expect(completeObserved.closeVsSessionVwap).toBe('FAR_ABOVE')
+    expect(
+      computeObservedTechnicalCompleteness({
+        technical: v4Base,
+        symbol: v4Base.material.symbol,
+        sessionDate: v4Base.material.sessionDate,
+        observedAtMs: v4Base.computedAtMs,
+        windowStartMs: v4Base.material.windowStartMs,
+        windowEndMs: v4Base.material.windowEndMs,
+        lastBarAtMs: Date.parse(lastCompleteBar.eventAt),
+        lastCloseMicros: 100_000_000n,
+        hasMinuteGaps: false,
+        bars: completeBars,
+      }),
+    ).toEqual({ readyCount: 14, expectedCount: 14 })
+
+    // Isolated 1m gap at index 5 in v4 preserves carried-forward session VWAP and weighted close as READY.
+    const isolatedInputs = v3Base.material.inputs.filter((_, idx) => idx !== 5)
+    const isolatedV4Material: TechnicalMarketFeature['material'] = {
+      ...v4Base.material,
+      inputsDigest: Result.getOrThrow(technicalInputsDigest(isolatedInputs)),
+      inputCount: isolatedInputs.length,
+      inputRevisionSum: technicalInputRevisionSum(isolatedInputs),
+      suffixCount: 55,
+      openAnchored: true,
+      maxGap: 1,
+      vwapCarried: true,
+      barTraded: true,
+      values: {
+        ...readyValues,
+        realizedVolatility60ReturnsPpm: gap,
+      },
+    }
+    const isolatedV4 = Result.getOrThrow(
+      decodeTechnicalMarketFeature({
+        ...fixtureV4,
+        material: isolatedV4Material,
+        featureId: Result.getOrThrow(canonicalHashV1Result(isolatedV4Material)),
+      }),
+    )
+    const isolatedObserved = observedMarketForCandidate({
+      technical: isolatedV4,
+      symbol: isolatedV4.material.symbol,
+      sessionDate: isolatedV4.material.sessionDate,
+      observedAtMs: isolatedV4.computedAtMs,
+      windowStartMs: isolatedV4.material.windowStartMs,
+      windowEndMs: isolatedV4.material.windowEndMs,
+      lastBarAtMs: Date.parse(lastCompleteBar.eventAt),
+      lastCloseMicros: 100_400_000n,
+      hasMinuteGaps: true,
+      side: 'LONG',
+      quote: baseQuote,
+      barContext: baseBarContext,
+    })
+    expect(isolatedObserved).toMatchObject({
+      minuteBars: 'GAPS',
+      technicalAvailability: 'PARTIAL_GAPS',
+      closeVsSessionVwap: 'FAR_ABOVE',
+      fiveMinuteVsSessionVwap: 'ABOVE',
+      closeVsSessionWeightedClose: 'ABOVE',
+      realizedVolatility: 'GAP',
+    })
+    expect(
+      computeObservedTechnicalCompleteness({
+        technical: isolatedV4,
+        symbol: isolatedV4.material.symbol,
+        sessionDate: isolatedV4.material.sessionDate,
+        observedAtMs: isolatedV4.computedAtMs,
+        windowStartMs: isolatedV4.material.windowStartMs,
+        windowEndMs: isolatedV4.material.windowEndMs,
+        lastBarAtMs: Date.parse(lastCompleteBar.eventAt),
+        lastCloseMicros: 100_400_000n,
+        hasMinuteGaps: true,
+      }),
+    ).toEqual({ readyCount: 13, expectedCount: 14 })
+
+    const comparisons = {
+      symbol: isolatedV4.material.symbol,
+      windowStartMs: isolatedV4.material.windowStartMs,
+      windowEndMs: isolatedV4.material.windowEndMs,
+      observedAtMs: isolatedV4.computedAtMs,
+      lastBarAtMs: Date.parse(lastCompleteBar.eventAt),
+      lastCloseMicros: 100_400_000n,
+      side: 'LONG' as const,
+      quote: baseQuote,
+      barContext: baseBarContext,
+    }
+    expect(
+      matchesObservedMarket(
+        isolatedObserved,
+        { ...comparisons, hasMinuteGaps: true },
+        isolatedV4.material.values,
+        true,
+      ),
+    ).toBe(true)
+    expect(
+      matchesObservedMarket(
+        { ...isolatedObserved, minuteBars: 'COMPLETE' },
+        { ...comparisons, hasMinuteGaps: true },
+        isolatedV4.material.values,
+        true,
+      ),
+    ).toBe(false)
+    expect(
+      matchesObservedMarket(
+        isolatedObserved,
+        { ...comparisons, hasMinuteGaps: false },
+        isolatedV4.material.values,
+        false,
+      ),
+    ).toBe(true)
   })
 })
