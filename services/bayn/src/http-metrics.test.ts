@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { expect, test } from 'bun:test'
 import { ConfigProvider, Effect, Metric, Ref } from 'effect'
 import { HttpServer } from 'effect/http'
+import { TestClock } from 'effect/testing'
 
 import { ExecutionControllerOutcome } from './execution/controller-status'
 import { HttpServerLive, renderPrometheusMetrics, serveHttp } from './http'
@@ -39,13 +40,12 @@ test('the existing pull endpoint includes native histograms, source identity and
   expect(metrics.match(/# TYPE bayn_operation_duration_seconds histogram/g)).toHaveLength(1)
 })
 
-test('when OTLP metrics export is configured, /metrics keeps pull gauges without duplicating OTLP native metrics', async () => {
+test('baynRuntimeLayer exports runtime diagnostics via /metrics once without sending OTLP metrics', async () => {
   const bodies: Buffer[] = []
   const collector = createServer((request, response) => {
     const chunks: Uint8Array[] = []
     request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
     request.on('end', () => {
-      expect(request.url).toBe('/otlp/v1/metrics')
       bodies.push(Buffer.concat(chunks))
       response.writeHead(200).end()
     })
@@ -60,6 +60,7 @@ test('when OTLP metrics export is configured, /metrics keeps pull gauges without
         yield* serveHttp(config, state, provenance, config.build.verification)
         const server = yield* HttpServer.HttpServer
         const origin = HttpServer.formatAddress(server.address)
+        yield* TestClock.adjust('1 second')
         yield* Effect.void.pipe(withObservedStage('bayn.postgres.commit', { dependency: 'postgresql' }))
         return yield* Effect.tryPromise(async () => {
           const response = await fetch(`${origin}/metrics`)
@@ -79,26 +80,39 @@ test('when OTLP metrics export is configured, /metrics keeps pull gauges without
             OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: `http://127.0.0.1:${address.port}/otlp/v1/metrics`,
           }),
         ),
+        Effect.provide(TestClock.layer()),
         Effect.provideService(Metric.MetricRegistry, new Map()),
       ),
     )
     expect(metrics).toContain(`bayn_operation_metrics_expected{source_revision="${provenance.sourceRevision}"} 1`)
     expect(metrics).toContain('bayn_build_info{')
-    expect(metrics).not.toContain('bayn_telemetry_heartbeat_timestamp_seconds')
-    expect(metrics).not.toContain('bayn_operation_duration_seconds')
-    expect(metrics).not.toContain('bayn_runtime_process_resident_memory_bytes')
-
-    expect(bodies).toHaveLength(1)
-    const exported = Buffer.concat(bodies)
-    for (const field of [
-      'bayn_telemetry_heartbeat_timestamp_seconds',
-      'bayn_operation_duration_seconds',
-      'bayn_runtime_process_resident_memory_bytes',
-      'bayn-api-test-0',
-      provenance.sourceRevision,
-    ]) {
-      expect(exported.includes(Buffer.from(field)), field).toBe(true)
+    expect(metrics).toMatch(/bayn_operation_duration_seconds_count\{[^\n]*stage="bayn.postgres.commit"[^\n]*\} 1/)
+    const heartbeatLines = metrics
+      .split('\n')
+      .filter((line) => line.startsWith('bayn_telemetry_heartbeat_timestamp_seconds{'))
+    expect(heartbeatLines).toHaveLength(1)
+    expect(heartbeatLines[0]).toMatch(/service="bayn"/)
+    expect(metrics).toMatch(/bayn_runtime_process_resident_memory_bytes\{[^\n]*service="bayn"[^\n]*\} [1-9][0-9]*\n/)
+    for (const kind of ['heap_used', 'heap_total', 'external', 'array_buffers', 'heap_limit']) {
+      expect(metrics).toMatch(
+        new RegExp(`bayn_runtime_memory_bytes\\{[^\\n]*isolate="main"[^\\n]*kind="${kind}"[^\\n]*\\} [0-9]+\\n`),
+      )
     }
+    expect(metrics).toMatch(
+      /bayn_runtime_memory_sample_timestamp_seconds\{[^\n]*service="bayn"[^\n]*isolate="main"[^\n]*\} [0-9]+(?:\.[0-9]+)?\n/,
+    )
+    expect(metrics).toMatch(/bayn_scheduler_delay_seconds_count\{[^\n]*service="bayn"[^\n]*\} 1\n/)
+    for (const metricName of [
+      'bayn_operation_duration_seconds',
+      'bayn_telemetry_heartbeat_timestamp_seconds',
+      'bayn_runtime_process_resident_memory_bytes',
+      'bayn_runtime_memory_bytes',
+      'bayn_runtime_memory_sample_timestamp_seconds',
+      'bayn_scheduler_delay_seconds',
+    ]) {
+      expect(metrics.match(new RegExp(`# TYPE ${metricName} `, 'g')), metricName).toHaveLength(1)
+    }
+    expect(bodies).toHaveLength(0)
   } finally {
     await new Promise<void>((resolve, reject) =>
       collector.close((cause) => (cause === undefined ? resolve() : reject(cause))),

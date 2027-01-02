@@ -20,7 +20,7 @@ import {
 import { renderPrometheusMetrics } from './http/metrics'
 import { statusFacts } from './http/status'
 import type { RuntimeState } from './runtime-state'
-import { OtlpMetricsExportActive, telemetryHeartbeat } from './telemetry'
+import { telemetryHeartbeat } from './telemetry'
 
 export {
   fallbackResponseDecision,
@@ -101,18 +101,6 @@ const registerHttpRoutes = (
   const metrics = currentStateAndTime.pipe(
     Effect.flatMap(({ current, nowMs }) =>
       Effect.gen(function* () {
-        const rendered = renderPrometheusMetrics(
-          current,
-          config,
-          provenance,
-          provenanceVerification,
-          runtimeReadyWithFreshness(current, { nowMs, leaseMs: freshnessLeaseMs }),
-        )
-        if (yield* OtlpMetricsExportActive) {
-          return textDecision(rendered, 'text/plain; version=0.0.4; charset=utf-8', {
-            'cache-control': 'no-store',
-          })
-        }
         yield* Metric.update(
           telemetryHeartbeat.pipe(
             Metric.withAttributes({
@@ -124,9 +112,17 @@ const registerHttpRoutes = (
           nowMs / 1000,
         )
         const native = yield* PrometheusMetrics.format()
-        return textDecision(rendered + native, 'text/plain; version=0.0.4; charset=utf-8', {
-          'cache-control': 'no-store',
-        })
+        return textDecision(
+          renderPrometheusMetrics(
+            current,
+            config,
+            provenance,
+            provenanceVerification,
+            runtimeReadyWithFreshness(current, { nowMs, leaseMs: freshnessLeaseMs }),
+          ) + native,
+          'text/plain; version=0.0.4; charset=utf-8',
+          { 'cache-control': 'no-store' },
+        )
       }),
     ),
     Effect.flatMap(interpretResponseDecision),

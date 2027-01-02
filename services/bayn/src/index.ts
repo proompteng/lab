@@ -4,11 +4,11 @@ import { Effect, Layer, pipe } from 'effect'
 import { loadApplicationPlan } from './application-plan'
 import { runApplicationPlan } from './composition'
 import { initializeErrorTracking, reportTerminalFailure } from './error-tracking'
-import { makeConfiguredMetricsRuntimeLayer, makeConfiguredTelemetryRuntimeLayer } from './telemetry'
+import { makeConfiguredRuntimeMetricsLayer, makeConfiguredTelemetryRuntimeLayer } from './telemetry'
 
 export const baynRuntimeLayer = Layer.mergeAll(
   makeConfiguredTelemetryRuntimeLayer('bayn'),
-  makeConfiguredMetricsRuntimeLayer('bayn'),
+  makeConfiguredRuntimeMetricsLayer('bayn'),
 )
 
 if (import.meta.main) {
@@ -19,7 +19,7 @@ if (import.meta.main) {
       Effect.flatMap(runApplicationPlan),
       Effect.scoped,
       Effect.annotateLogs({ service: 'bayn' }),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- process entry point owns the telemetry and metrics layers
+      // @effect-diagnostics-next-line strictEffectProvide:off -- process entry point owns the telemetry and runtime metrics layers
       Effect.provide(baynRuntimeLayer),
       reportTerminalFailure('bayn'),
     ),

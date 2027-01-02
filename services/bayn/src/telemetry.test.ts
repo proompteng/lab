@@ -31,7 +31,6 @@ import {
   makeTelemetryRuntimeLayer,
   ObservedStageOutcome,
   observedStageOutcomeAttribute,
-  OtlpMetricsExportActive,
   telemetryRuntimeConfig,
   traceResourceAttributes,
   withObservedSpan,
@@ -531,6 +530,8 @@ describe('Bayn telemetry', () => {
         'bayn_operation_duration_seconds',
         'bayn_telemetry_heartbeat_timestamp_seconds',
         'bayn_scheduler_delay_seconds',
+        'bayn_runtime_process_resident_memory_bytes',
+        'bayn_runtime_memory_bytes',
         'source-test',
         'source_revision',
         'pod-test',
@@ -545,13 +546,12 @@ describe('Bayn telemetry', () => {
     }
   })
 
-  test('bayn entrypoint runtime exports OTLP metrics when configured and stays a safe no-op when unset', async () => {
+  test('bayn entrypoint runtime collects runtime diagnostics into MetricRegistry once without OTLP export or heartbeat', async () => {
     const bodies: Buffer[] = []
     const server = createServer((request, response) => {
       const chunks: Uint8Array[] = []
       request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
       request.on('end', () => {
-        expect(request.url).toBe('/otlp/v1/metrics')
         bodies.push(Buffer.concat(chunks))
         response.writeHead(200).end()
       })
@@ -560,10 +560,13 @@ describe('Bayn telemetry', () => {
     const address = server.address()
     if (address === null || typeof address === 'string') throw new Error('metrics test server did not bind TCP')
     try {
-      const configuredActive = await Effect.runPromise(
+      const snapshots = await Effect.runPromise(
         Effect.gen(function* () {
           yield* TestClock.adjust('1 second').pipe(withObservedStage('bayn.postgres.commit'))
-          return yield* OtlpMetricsExportActive
+          const afterFirst = yield* PrometheusMetrics.format()
+          yield* TestClock.adjust('1 second')
+          const afterSecond = yield* PrometheusMetrics.format()
+          return { afterFirst, afterSecond }
         }).pipe(
           Effect.provide(baynRuntimeLayer),
           Effect.provideService(
@@ -579,38 +582,22 @@ describe('Bayn telemetry', () => {
           Effect.provideService(Metric.MetricRegistry, new Map()),
         ),
       )
-      expect(configuredActive).toBe(true)
-      expect(bodies).toHaveLength(1)
-      const body = Buffer.concat(bodies)
-      for (const field of [
-        'bayn_operation_duration_seconds',
-        'bayn_telemetry_heartbeat_timestamp_seconds',
-        'bayn_runtime_process_resident_memory_bytes',
-        'bayn_runtime_memory_bytes',
-        'bayn-api-0',
-        'source-bayn-test',
-      ])
-        expect(body.includes(Buffer.from(field)), field).toBe(true)
-
-      const disabledActive = await Effect.runPromise(
-        Effect.gen(function* () {
-          yield* withObservedStage('bayn.postgres.commit')(Effect.void)
-          return yield* OtlpMetricsExportActive
-        }).pipe(
-          Effect.provide(baynRuntimeLayer),
-          Effect.provideService(
-            ConfigProvider.ConfigProvider,
-            ConfigProvider.fromUnknown({
-              BAYN_CODE_REVISION: 'source-bayn-test',
-              POD_NAMESPACE: 'bayn',
-              HOSTNAME: 'bayn-api-0',
-            }),
-          ),
-          Effect.provideService(Metric.MetricRegistry, new Map()),
-        ),
+      expect(snapshots.afterFirst).toMatch(
+        /bayn_runtime_process_resident_memory_bytes\{[^\n]*namespace="bayn"[^\n]*service="bayn"[^\n]*source_revision="source-bayn-test"[^\n]*\} [1-9][0-9]*\n/,
       )
-      expect(disabledActive).toBe(false)
-      expect(bodies).toHaveLength(1)
+      expect(snapshots.afterFirst).toMatch(
+        /bayn_runtime_memory_bytes\{[^\n]*service="bayn"[^\n]*source_revision="source-bayn-test"[^\n]*isolate="main"[^\n]*kind="heap_used"[^\n]*\} [1-9][0-9]*\n/,
+      )
+      expect(snapshots.afterFirst).toMatch(
+        /bayn_runtime_memory_bytes\{[^\n]*service="bayn"[^\n]*source_revision="source-bayn-test"[^\n]*isolate="main"[^\n]*kind="heap_limit"[^\n]*\} [1-9][0-9]*\n/,
+      )
+      expect(snapshots.afterFirst).toMatch(
+        /bayn_runtime_memory_sample_timestamp_seconds\{[^\n]*service="bayn"[^\n]*source_revision="source-bayn-test"[^\n]*isolate="main"[^\n]*\} [0-9]+(?:\.[0-9]+)?\n/,
+      )
+      expect(snapshots.afterFirst).toMatch(/bayn_scheduler_delay_seconds_count\{[^\n]*service="bayn"[^\n]*\} 1\n/)
+      expect(snapshots.afterSecond).toMatch(/bayn_scheduler_delay_seconds_count\{[^\n]*service="bayn"[^\n]*\} 2\n/)
+      expect(snapshots.afterSecond).not.toContain('bayn_telemetry_heartbeat_timestamp_seconds')
+      expect(bodies).toHaveLength(0)
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
