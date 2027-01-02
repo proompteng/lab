@@ -280,7 +280,7 @@ class WebullPublisherTest {
         assertEquals(10, rawRecords.size)
         assertEquals(10L, progress.acknowledged.get())
         assertEquals(4, priorityRecords.size)
-        assertEquals(listOf("AAPL", "SPY", "control", "control"), priorityRecords.map { it.key() })
+        assertEquals(listOf("AAPL", "bars", "control", "bars"), priorityRecords.map { it.key() })
         // Native payload JSON matches raw archive byte-for-byte.
         assertEquals(rawRecords[0].value(), priorityRecords[0].value())
         assertEquals(rawRecords[2].value(), priorityRecords[1].value())
@@ -447,17 +447,21 @@ class WebullPublisherTest {
         priorityProducer.completeNext()
         withTimeout(5_000) { while (progress.priorityAcknowledged.get() < 1L) delay(10) }
 
-        // Drain the 3 pre-overflow items plus per-symbol synthetic overflow gaps (bars x2, mqtt x2).
-        while (progress.priorityAcknowledged.get() < 8L) {
+        // Drain the 3 pre-overflow items plus one control bars gap and per-symbol mqtt gaps (bars x1, mqtt x2).
+        while (progress.priorityAcknowledged.get() < 7L) {
           val expectedAck = progress.priorityAcknowledged.get() + 1L
           withTimeout(5_000) { while (priorityProducer.history().size < expectedAck.toInt()) delay(10) }
           priorityProducer.completeNext()
           withTimeout(5_000) { while (progress.priorityAcknowledged.get() < expectedAck) delay(10) }
         }
 
-        // Post-recovery capture follows strictly after all per-symbol synthetic overflow gaps.
+        // Post-recovery bar and MQTT captures follow strictly after their partition-local overflow gaps.
+        val recoveryBar = barBatchCapture(listOf("AAPL", "SPY"))
         val recoveryTick = mqttTickCapture("AAPL")
+        input.enqueue(recoveryBar)
         input.enqueue(recoveryTick)
+        withTimeout(5_000) { while (priorityProducer.history().size < 8) delay(10) }
+        priorityProducer.completeNext()
         withTimeout(5_000) { while (priorityProducer.history().size < 9) delay(10) }
         priorityProducer.completeNext()
 
@@ -470,18 +474,17 @@ class WebullPublisherTest {
           expectedPreOverflowIds,
           deliveredAfterRecovery.take(4).map { decodeWebullCapture(it.value()).captureId },
         )
-        val barsGapAapl = parseGapJson(deliveredAfterRecovery[4])
-        val barsGapSpy = parseGapJson(deliveredAfterRecovery[5])
-        val mqttGapAapl = parseGapJson(deliveredAfterRecovery[6])
-        val mqttGapSpy = parseGapJson(deliveredAfterRecovery[7])
-        assertEquals(listOf("AAPL", "SPY", "AAPL", "SPY"), deliveredAfterRecovery.subList(4, 8).map { it.key() })
-        for (barsGap in listOf(barsGapAapl, barsGapSpy)) {
-          assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
-          assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
-          assertEquals("priority_topic", barsGap["scope"]?.jsonPrimitive?.content)
-          assertEquals(10L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
-          assertEquals(listOf("AAPL", "SPY"), barsGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
-        }
+        // All bar batches and the single bar overflow gap share key "bars"; MQTT gaps stay per-symbol.
+        assertEquals(listOf("AAPL", "SPY", "bars", "AAPL"), deliveredAfterRecovery.take(4).map { it.key() })
+        assertEquals(listOf("bars", "AAPL", "SPY"), deliveredAfterRecovery.subList(4, 7).map { it.key() })
+        val barsGap = parseGapJson(deliveredAfterRecovery[4])
+        val mqttGapAapl = parseGapJson(deliveredAfterRecovery[5])
+        val mqttGapSpy = parseGapJson(deliveredAfterRecovery[6])
+        assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", barsGap["reason"]?.jsonPrimitive?.content)
+        assertEquals("priority_topic", barsGap["scope"]?.jsonPrimitive?.content)
+        assertEquals(10L, barsGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(listOf("AAPL", "SPY"), barsGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals("mqtt", mqttGapAapl["channel"]?.jsonPrimitive?.content)
         assertEquals("priority_buffer_overflow", mqttGapAapl["reason"]?.jsonPrimitive?.content)
         assertEquals("priority_topic", mqttGapAapl["scope"]?.jsonPrimitive?.content)
@@ -492,10 +495,13 @@ class WebullPublisherTest {
         assertEquals("priority_topic", mqttGapSpy["scope"]?.jsonPrimitive?.content)
         assertEquals(10L, mqttGapSpy["droppedCaptures"]?.jsonPrimitive?.long)
         assertEquals(listOf("SPY"), mqttGapSpy["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("bars", deliveredAfterRecovery[7].key())
+        assertEquals(recoveryBar.captureId, decodeWebullCapture(deliveredAfterRecovery[7].value()).captureId)
+        assertEquals("AAPL", deliveredAfterRecovery[8].key())
         assertEquals(recoveryTick.captureId, decodeWebullCapture(deliveredAfterRecovery[8].value()).captureId)
-        assertEquals(4L, progress.priorityOverflowGaps.get())
+        assertEquals(3L, progress.priorityOverflowGaps.get())
         assertEquals(9L, progress.priorityAcknowledged.get())
-        assertEquals(35L, progress.acknowledged.get())
+        assertEquals(36L, progress.acknowledged.get())
       } finally {
         input.close()
         publisher.cancelAndJoin()
@@ -660,8 +666,8 @@ class WebullPublisherTest {
             malformedPriorityTick.captureId to "AAPL",
             malformedPriorityQuote.captureId to "SPY",
             corruptMqttTick.captureId to "control",
-            malformedPriorityBars.captureId to "AAPL",
-            malformedEmptyBars.captureId to "control",
+            malformedPriorityBars.captureId to "bars",
+            malformedEmptyBars.captureId to "bars",
             malformedGapNoChannel.captureId to "control",
             malformedGapBadSymbols.captureId to "control",
           ),
@@ -717,7 +723,7 @@ class WebullPublisherTest {
 
         val history = priorityProducer.history()
         assertEquals(5, history.size)
-        assertEquals(listOf("AAPL", "AAPL"), history.subList(3, 5).map { it.key() })
+        assertEquals(listOf("bars", "AAPL"), history.subList(3, 5).map { it.key() })
         val barsGap = parseGapJson(history[3])
         val mqttGap = parseGapJson(history[4])
         assertEquals("bars", barsGap["channel"]?.jsonPrimitive?.content)
@@ -764,6 +770,140 @@ class WebullPublisherTest {
         assertEquals(3L, progress.acknowledged.get())
         assertEquals(0L, progress.priorityAcknowledged.get())
         assertEquals(3L, progress.priorityDropped.get())
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `live MQTT ticks arriving while a 22-symbol gap wave drains buffer behind the barrier without livelock`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val symbols22 = (1..22).map { "S${it.toString().padStart(2, '0')}" }.toSet()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = symbols22,
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 8,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        // Fill 1 in-flight + 8 queued pre-overflow ticks, then drop 5 ticks to latch a 22-symbol MQTT barrier.
+        val preOverflow = (1..9).map { mqttTickCapture("S01") }
+        input.enqueue(preOverflow.first())
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        preOverflow.drop(1).forEach { input.enqueue(it) }
+        repeat(5) { input.enqueue(mqttTickCapture("S02")) }
+        withTimeout(5_000) { while (progress.acknowledged.get() < 14L) delay(10) }
+        assertEquals(5L, progress.priorityDropped.get())
+
+        // Drain the 9 pre-overflow ticks.
+        repeat(9) { idx ->
+          withTimeout(5_000) { while (priorityProducer.history().size < idx + 1) delay(10) }
+          priorityProducer.completeNext()
+        }
+        withTimeout(5_000) { while (progress.priorityAcknowledged.get() < 9L) delay(10) }
+
+        // Drain the 22-symbol MQTT gap wave while live RTH ticks arrive mid-wave.
+        val liveDuringWave = (1..6).map { idx -> mqttTickCapture("S${idx.toString().padStart(2, '0')}") }
+        repeat(22) { gapIdx ->
+          val expectedSent = 9 + gapIdx + 1
+          withTimeout(5_000) { while (priorityProducer.history().size < expectedSent) delay(10) }
+          if (gapIdx < liveDuringWave.size) {
+            input.enqueue(liveDuringWave[gapIdx])
+          }
+          priorityProducer.completeNext()
+        }
+        withTimeout(5_000) { while (progress.priorityAcknowledged.get() < 31L) delay(10) }
+
+        // Drain all 6 live ticks buffered behind the gap wave.
+        repeat(liveDuringWave.size) { idx ->
+          val expectedSent = 31 + idx + 1
+          withTimeout(5_000) { while (priorityProducer.history().size < expectedSent) delay(10) }
+          priorityProducer.completeNext()
+        }
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        val history = priorityProducer.history()
+        assertEquals(37, history.size)
+        assertEquals(5L, progress.priorityDropped.get(), "live arrivals during gap wave must not trigger secondary drops or livelock")
+        assertEquals(22L, progress.priorityOverflowGaps.get())
+        assertEquals(symbols22.sorted(), history.subList(9, 31).map { it.key() })
+        assertEquals(
+          liveDuringWave.map { it.captureId },
+          history.subList(31, 37).map { decodeWebullCapture(it.value()).captureId },
+        )
+      } finally {
+        input.close()
+        publisher.cancelAndJoin()
+        rawProducer.close()
+        priorityProducer.close()
+      }
+    }
+
+  @Test
+  fun `priority HTTP bars and single bar overflow gap share the single bars key across 22 priority symbols`() =
+    runBlocking {
+      val rawProducer = MockProducer<String, String>(true, null, StringSerializer(), StringSerializer())
+      val priorityProducer = MockProducer<String, String>(false, null, StringSerializer(), StringSerializer())
+      val progress = WebullProgress()
+      val symbols22 = (1..22).map { "S${it.toString().padStart(2, '0')}" }.toSet()
+      val input =
+        WebullPublisher(
+          topic = "dorvud.webull.raw.v1",
+          producer = rawProducer,
+          progress = progress,
+          priorityTopic = "dorvud.webull.priority.v1",
+          prioritySymbols = symbols22,
+          priorityProducer = priorityProducer,
+          priorityQueueCapacity = 1,
+          retryDelayMs = 50L,
+        )
+      val publisher = launch { input.publish() }
+      try {
+        val batch1 = barBatchCapture(listOf("S01", "S02"))
+        val batch2 = barBatchCapture(listOf("S21", "S22"))
+        val droppedBar = barBatchCapture(listOf("S03", "S04"))
+        input.enqueue(batch1)
+        withTimeout(5_000) { while (priorityProducer.history().size < 1) delay(10) }
+        input.enqueue(batch2)
+        input.enqueue(droppedBar)
+        withTimeout(5_000) { while (progress.acknowledged.get() < 3L) delay(10) }
+        assertEquals(1L, progress.priorityDropped.get())
+
+        // Drain batch1, batch2, and the single "bars" overflow gap (never 22 gaps).
+        repeat(3) { idx ->
+          withTimeout(5_000) { while (priorityProducer.history().size < idx + 1) delay(10) }
+          priorityProducer.completeNext()
+        }
+        val recoveredBar = barBatchCapture(listOf("S01", "S22"))
+        input.enqueue(recoveredBar)
+        withTimeout(5_000) { while (priorityProducer.history().size < 4) delay(10) }
+        priorityProducer.completeNext()
+        input.close()
+        withTimeout(5_000) { publisher.join() }
+
+        val history = priorityProducer.history()
+        assertEquals(4, history.size)
+        assertEquals(listOf("bars", "bars", "bars", "bars"), history.map { it.key() })
+        assertEquals(1L, progress.priorityOverflowGaps.get())
+        val barGap = parseGapJson(history[2])
+        assertEquals("bars", barGap["channel"]?.jsonPrimitive?.content)
+        assertEquals("priority_buffer_overflow", barGap["reason"]?.jsonPrimitive?.content)
+        assertEquals(1L, barGap["droppedCaptures"]?.jsonPrimitive?.long)
+        assertEquals(symbols22.sorted(), barGap["symbols"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals(recoveredBar.captureId, decodeWebullCapture(history[3].value()).captureId)
       } finally {
         input.close()
         publisher.cancelAndJoin()

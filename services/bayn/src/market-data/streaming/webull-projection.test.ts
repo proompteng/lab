@@ -1203,10 +1203,42 @@ test('per-symbol overflow gaps preserve fail-closed isolation across out-of-orde
     }
   }
 
+  // Partition 0 ("bars") carries all priority bar batches and the single bar overflow gap.
+  // Pre-overflow multi-symbol bar batch is rejected by the bar overflow gap, and a post-recovery AAPL bar
+  // stays eligible even while MQTT partitions 4 and 1 drain in arbitrary order.
+  let state = emptyStreamingProjection('multi-partition-priority', undefined, priorityTopic)
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...record('0', payloadBar.close, end + 1000, { topic: priorityTopic, symbols: ['AAPL', 'SPY'] }),
+      partition: 0,
+    },
+    priorityUniverse,
+    end + 1100,
+  )
+  state = incorporateMarketRecord(
+    state,
+    makePartitionOverflowGap(0, '1', 'bars', ['AAPL', 'SPY'], end + 1200),
+    priorityUniverse,
+    end + 1200,
+  )
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000)).toEqual([])
+  state = incorporateMarketRecord(
+    state,
+    {
+      ...record('2', '101.25', end + 1300, { topic: priorityTopic, symbols: ['AAPL'] }),
+      partition: 0,
+    },
+    priorityUniverse,
+    end + 1400,
+  )
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
+  ])
+
   // Partition 4 (SPY) drains completely before partition 1 (AAPL) arrives.
   // Because each symbol receives its own ordered overflow gap on its own partition,
   // neither symbol escapes pre-overflow rejection and SPY post-overflow ticks are not rejected by AAPL's later gap.
-  let state = emptyStreamingProjection('multi-partition-priority', undefined, priorityTopic)
   state = incorporateMarketRecord(
     state,
     {
@@ -1307,5 +1339,8 @@ test('per-symbol overflow gaps preserve fail-closed isolation across out-of-orde
   expect(finalSelection.ticks.map((entry) => [entry.value.symbol, entry.value.price])).toEqual([
     ['AAPL', '201.50'],
     ['SPY', '501.25'],
+  ])
+  expect(selectWebullBars(state.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
   ])
 })
