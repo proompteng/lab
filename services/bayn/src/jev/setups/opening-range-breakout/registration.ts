@@ -7,6 +7,7 @@ import { currentEquityUniverse, sp100EntrySymbols } from '../../../strategy/intr
 import { XENON_ORDER_TAGS } from '../../../strategy/xenon-intraday-core/signals'
 import { operationalReliabilityPolicy } from '../../../system-assessment/operational-period'
 import { JevAcceptanceVersion } from '../../acceptance'
+import type { VisualBar } from '../../chart-evidence'
 import { JevContractError, type JevRequest } from '../../contract'
 import {
   compileServingPolicy,
@@ -44,7 +45,10 @@ import {
   type OpeningRangeEntryFacts,
   type OpeningRangeExclusionReason,
   type OpeningRangeManagementFacts,
+  type OpeningRangeOrderFlowEvidence,
+  type OpeningRangeRvolEvidence,
   type OpeningRangeTag,
+  type OpeningRangeVwapEvidence,
 } from './breakout'
 import {
   OPENING_RANGE_ENTRY_QUESTIONS,
@@ -171,6 +175,223 @@ const isOpeningRangeBar = (raw: unknown): raw is OpeningRangeBar =>
   isFiniteNumber(raw['close']) &&
   isFiniteNumber(raw['volume'])
 
+const isVisualBar = (raw: unknown): raw is VisualBar =>
+  isRecord(raw) &&
+  typeof raw['minuteBeforeWindowEnd'] === 'number' &&
+  Number.isInteger(raw['minuteBeforeWindowEnd']) &&
+  raw['minuteBeforeWindowEnd'] >= 1 &&
+  raw['minuteBeforeWindowEnd'] <= 120 &&
+  isFiniteNumber(raw['open']) &&
+  isFiniteNumber(raw['high']) &&
+  isFiniteNumber(raw['low']) &&
+  isFiniteNumber(raw['close']) &&
+  isFiniteNumber(raw['volume']) &&
+  raw['open'] > 0 &&
+  raw['high'] > 0 &&
+  raw['low'] > 0 &&
+  raw['close'] > 0 &&
+  raw['volume'] >= 0 &&
+  raw['high'] >= Math.max(raw['open'], raw['close'], raw['low']) &&
+  raw['low'] <= Math.min(raw['open'], raw['close'])
+
+const isNullableFiniteNumber = (value: unknown): value is number | null => value === null || isFiniteNumber(value)
+
+const decodeOptionalChartBars = (raw: unknown): Result.Result<readonly VisualBar[] | undefined, JevContractError> => {
+  if (raw === undefined) return Result.succeed(undefined)
+  if (!Array.isArray(raw) || raw.length > 120) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB chartBars payload' }))
+  }
+  const bars: VisualBar[] = []
+  let previousMinute = Number.POSITIVE_INFINITY
+  for (const item of raw) {
+    if (!isVisualBar(item) || item.minuteBeforeWindowEnd >= previousMinute) {
+      return Result.fail(new JevContractError({ message: 'Malformed or unordered ORB chartBars entry' }))
+    }
+    previousMinute = item.minuteBeforeWindowEnd
+    bars.push({
+      minuteBeforeWindowEnd: item.minuteBeforeWindowEnd,
+      open: item.open,
+      high: item.high,
+      low: item.low,
+      close: item.close,
+      volume: item.volume,
+    })
+  }
+  return Result.succeed(bars)
+}
+
+const decodeOptionalVisibleSessionVwap = (
+  raw: unknown,
+  chartBars: readonly VisualBar[] | undefined,
+): Result.Result<readonly number[] | undefined, JevContractError> => {
+  if (raw === undefined) return Result.succeed(undefined)
+  if (!Array.isArray(raw) || raw.length > 120 || chartBars === undefined || raw.length !== chartBars.length) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB visibleSessionVwap payload' }))
+  }
+  const series: number[] = []
+  for (const entry of raw) {
+    if (!isFiniteNumber(entry) || entry <= 0) {
+      return Result.fail(new JevContractError({ message: 'Invalid ORB visibleSessionVwap entry' }))
+    }
+    series.push(entry)
+  }
+  return Result.succeed(series)
+}
+
+const VWAP_SIDES: ReadonlySet<string> = new Set(['ABOVE_VWAP', 'AT_VWAP', 'BELOW_VWAP', 'UNAVAILABLE'])
+const VWAP_POSTURES: ReadonlySet<string> = new Set(['FAVORABLE', 'AT_VWAP', 'ADVERSE', 'UNAVAILABLE'])
+const VWAP_DISTANCE_BANDS: ReadonlySet<string> = new Set([
+  'FAR_ADVERSE',
+  'MODERATE_ADVERSE',
+  'SLIGHT_ADVERSE',
+  'AT_VWAP',
+  'SLIGHT_FAVORABLE',
+  'MODERATE_FAVORABLE',
+  'FAR_FAVORABLE',
+  'UNAVAILABLE',
+])
+const CANDLE_CLOSE_LOCATION_POSTURES: ReadonlySet<string> = new Set([
+  'STRONG_FAVORABLE',
+  'FAVORABLE',
+  'BALANCED',
+  'ADVERSE',
+  'STRONG_ADVERSE',
+  'UNAVAILABLE',
+])
+const QUOTE_DEPTH_BALANCES: ReadonlySet<string> = new Set([
+  'FAVORABLE_HEAVY',
+  'FAVORABLE_LEAN',
+  'BALANCED',
+  'ADVERSE_LEAN',
+  'ADVERSE_HEAVY',
+  'UNAVAILABLE',
+])
+const BAR_PATHS: ReadonlySet<string> = new Set([
+  'FAVORABLE_ACCELERATING',
+  'FAVORABLE_STEADY',
+  'MIXED_CHOP',
+  'ADVERSE_REVERSAL',
+  'UNAVAILABLE',
+])
+const RVOL_TIERS: ReadonlySet<string> = new Set([
+  'ZERO_VOLUME',
+  'DRY',
+  'LIGHT',
+  'NORMAL',
+  'ELEVATED',
+  'SURGE',
+  'UNAVAILABLE',
+])
+
+const decodeOptionalVwapEvidence = (
+  raw: unknown,
+): Result.Result<OpeningRangeVwapEvidence | undefined, JevContractError> => {
+  if (raw === undefined) return Result.succeed(undefined)
+  if (
+    !isRecord(raw) ||
+    !isNullableFiniteNumber(raw['sessionVwap']) ||
+    !isNullableFiniteNumber(raw['priceVsVwapBps']) ||
+    typeof raw['side'] !== 'string' ||
+    !VWAP_SIDES.has(raw['side']) ||
+    typeof raw['posture'] !== 'string' ||
+    !VWAP_POSTURES.has(raw['posture']) ||
+    typeof raw['distanceBand'] !== 'string' ||
+    !VWAP_DISTANCE_BANDS.has(raw['distanceBand'])
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB vwapEvidence payload' }))
+  }
+  return Result.succeed({
+    sessionVwap: raw['sessionVwap'],
+    priceVsVwapBps: raw['priceVsVwapBps'],
+    side: raw['side'] as OpeningRangeVwapEvidence['side'],
+    posture: raw['posture'] as OpeningRangeVwapEvidence['posture'],
+    distanceBand: raw['distanceBand'] as OpeningRangeVwapEvidence['distanceBand'],
+  })
+}
+
+const LEGACY_ORDER_FLOW_KEYS = [
+  'buyVolume',
+  'sellVolume',
+  'netVolumeDelta',
+  'directionalImbalanceRatio',
+  'barImbalancePosture',
+] as const
+
+const decodeOptionalOrderFlowEvidence = (
+  raw: unknown,
+): Result.Result<OpeningRangeOrderFlowEvidence | undefined, JevContractError> => {
+  if (raw === undefined) return Result.succeed(undefined)
+  if (!isRecord(raw)) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
+  }
+  if (LEGACY_ORDER_FLOW_KEYS.some((key) => Object.prototype.hasOwnProperty.call(raw, key))) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
+  }
+  const candleCloseLocationPosture = raw['candleCloseLocationPosture']
+  const candleCloseLocationRatio = raw['candleCloseLocationRatio']
+  const quoteDepthAvailability = raw['quoteDepthAvailability']
+  const quoteDepthImbalanceRatio = raw['quoteDepthImbalanceRatio']
+  const quoteDepthBalance = raw['quoteDepthBalance']
+  const recentBarPath = raw['recentBarPath']
+  if (
+    raw['availability'] !== 'UNAVAILABLE' ||
+    raw['tradeSideFlowAvailability'] !== 'UNAVAILABLE' ||
+    typeof candleCloseLocationPosture !== 'string' ||
+    !CANDLE_CLOSE_LOCATION_POSTURES.has(candleCloseLocationPosture) ||
+    !isNullableFiniteNumber(candleCloseLocationRatio) ||
+    (candleCloseLocationPosture === 'UNAVAILABLE'
+      ? candleCloseLocationRatio !== null
+      : candleCloseLocationRatio === null || candleCloseLocationRatio < -1 || candleCloseLocationRatio > 1) ||
+    (quoteDepthAvailability !== 'AVAILABLE' && quoteDepthAvailability !== 'UNAVAILABLE') ||
+    !isNullableFiniteNumber(quoteDepthImbalanceRatio) ||
+    typeof quoteDepthBalance !== 'string' ||
+    !QUOTE_DEPTH_BALANCES.has(quoteDepthBalance) ||
+    (quoteDepthAvailability === 'UNAVAILABLE'
+      ? quoteDepthImbalanceRatio !== null || quoteDepthBalance !== 'UNAVAILABLE'
+      : quoteDepthImbalanceRatio === null ||
+        quoteDepthImbalanceRatio < -1 ||
+        quoteDepthImbalanceRatio > 1 ||
+        quoteDepthBalance === 'UNAVAILABLE') ||
+    typeof recentBarPath !== 'string' ||
+    !BAR_PATHS.has(recentBarPath)
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
+  }
+  return Result.succeed({
+    availability: 'UNAVAILABLE',
+    tradeSideFlowAvailability: 'UNAVAILABLE',
+    candleCloseLocationRatio,
+    candleCloseLocationPosture:
+      candleCloseLocationPosture as OpeningRangeOrderFlowEvidence['candleCloseLocationPosture'],
+    quoteDepthAvailability,
+    quoteDepthImbalanceRatio,
+    quoteDepthBalance: quoteDepthBalance as OpeningRangeOrderFlowEvidence['quoteDepthBalance'],
+    recentBarPath: recentBarPath as OpeningRangeOrderFlowEvidence['recentBarPath'],
+  })
+}
+
+const decodeOptionalRvolEvidence = (
+  raw: unknown,
+): Result.Result<OpeningRangeRvolEvidence | undefined, JevContractError> => {
+  if (raw === undefined) return Result.succeed(undefined)
+  if (
+    !isRecord(raw) ||
+    !isNullableFiniteNumber(raw['relativeVolumeRatio']) ||
+    typeof raw['rvolTier'] !== 'string' ||
+    !RVOL_TIERS.has(raw['rvolTier']) ||
+    (raw['volumeRatioBucket'] !== 'LOW' &&
+      raw['volumeRatioBucket'] !== 'NORMAL' &&
+      raw['volumeRatioBucket'] !== 'ELEVATED')
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB rvolEvidence payload' }))
+  }
+  return Result.succeed({
+    relativeVolumeRatio: raw['relativeVolumeRatio'],
+    rvolTier: raw['rvolTier'] as OpeningRangeRvolEvidence['rvolTier'],
+    volumeRatioBucket: raw['volumeRatioBucket'],
+  })
+}
+
 const serializeEntryFacts = (facts: OpeningRangeEntryFacts): Record<string, unknown> => ({
   ...facts,
   bracketMicros: {
@@ -229,6 +450,16 @@ const decodeOrbEntryFacts = (raw: unknown): Result.Result<OpeningRangeEntryFacts
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB entryFacts fields' }))
   }
+  const chartBarsResult = decodeOptionalChartBars(raw['chartBars'])
+  if (Result.isFailure(chartBarsResult)) return Result.fail(chartBarsResult.failure)
+  const visibleVwapResult = decodeOptionalVisibleSessionVwap(raw['visibleSessionVwap'], chartBarsResult.success)
+  if (Result.isFailure(visibleVwapResult)) return Result.fail(visibleVwapResult.failure)
+  const vwapResult = decodeOptionalVwapEvidence(raw['vwapEvidence'])
+  if (Result.isFailure(vwapResult)) return Result.fail(vwapResult.failure)
+  const orderFlowResult = decodeOptionalOrderFlowEvidence(raw['orderFlowEvidence'])
+  if (Result.isFailure(orderFlowResult)) return Result.fail(orderFlowResult.failure)
+  const rvolResult = decodeOptionalRvolEvidence(raw['rvolEvidence'])
+  if (Result.isFailure(rvolResult)) return Result.fail(rvolResult.failure)
   return Result.succeed(
     freezeEvidence({
       symbol: raw['symbol'],
@@ -256,6 +487,11 @@ const decodeOrbEntryFacts = (raw: unknown): Result.Result<OpeningRangeEntryFacts
       },
       maximumHoldExitAt: raw['maximumHoldExitAt'],
       sessionFlattenAt: raw['sessionFlattenAt'],
+      ...(chartBarsResult.success === undefined ? {} : { chartBars: chartBarsResult.success }),
+      ...(visibleVwapResult.success === undefined ? {} : { visibleSessionVwap: visibleVwapResult.success }),
+      ...(vwapResult.success === undefined ? {} : { vwapEvidence: vwapResult.success }),
+      ...(orderFlowResult.success === undefined ? {} : { orderFlowEvidence: orderFlowResult.success }),
+      ...(rvolResult.success === undefined ? {} : { rvolEvidence: rvolResult.success }),
     }) as unknown as OpeningRangeEntryFacts,
   )
 }
@@ -285,6 +521,30 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts fields' }))
   }
+  const chartBarsResult = decodeOptionalChartBars(raw['chartBars'])
+  if (Result.isFailure(chartBarsResult)) return Result.fail(chartBarsResult.failure)
+  const visibleVwapResult = decodeOptionalVisibleSessionVwap(raw['visibleSessionVwap'], chartBarsResult.success)
+  if (Result.isFailure(visibleVwapResult)) return Result.fail(visibleVwapResult.failure)
+  const vwapResult = decodeOptionalVwapEvidence(raw['vwapEvidence'])
+  if (Result.isFailure(vwapResult)) return Result.fail(vwapResult.failure)
+  const orderFlowResult = decodeOptionalOrderFlowEvidence(raw['orderFlowEvidence'])
+  if (Result.isFailure(orderFlowResult)) return Result.fail(orderFlowResult.failure)
+  const rvolResult = decodeOptionalRvolEvidence(raw['rvolEvidence'])
+  if (Result.isFailure(rvolResult)) return Result.fail(rvolResult.failure)
+  const rawRangeWidthBps = raw['rangeWidthBps']
+  const rawPenetrationBps = raw['reentryPenetrationBps']
+  const rawFillPriceMicros = raw['fillPriceMicros']
+  const rawStopPriceMicros = raw['stopPriceMicros']
+  const rawStopDistanceBps = raw['stopDistanceBps']
+  if (
+    (rawRangeWidthBps !== undefined && !isFiniteNumber(rawRangeWidthBps)) ||
+    (rawPenetrationBps !== undefined && !isFiniteNumber(rawPenetrationBps)) ||
+    (rawFillPriceMicros !== undefined && !isPositiveDecimalString(rawFillPriceMicros)) ||
+    (rawStopPriceMicros !== undefined && !isPositiveDecimalString(rawStopPriceMicros)) ||
+    (rawStopDistanceBps !== undefined && (!isFiniteNumber(rawStopDistanceBps) || rawStopDistanceBps <= 0))
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts evidence numeric fields' }))
+  }
   return Result.succeed(
     freezeEvidence({
       symbol: raw['symbol'],
@@ -298,6 +558,16 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
       unrealizedPosture: raw['unrealizedPosture'],
       spreadCondition: raw['spreadCondition'],
       holdStage: raw['holdStage'],
+      ...(rawRangeWidthBps === undefined ? {} : { rangeWidthBps: rawRangeWidthBps }),
+      ...(rawPenetrationBps === undefined ? {} : { reentryPenetrationBps: rawPenetrationBps }),
+      ...(rawFillPriceMicros === undefined ? {} : { fillPriceMicros: rawFillPriceMicros }),
+      ...(rawStopPriceMicros === undefined ? {} : { stopPriceMicros: rawStopPriceMicros }),
+      ...(rawStopDistanceBps === undefined ? {} : { stopDistanceBps: rawStopDistanceBps }),
+      ...(chartBarsResult.success === undefined ? {} : { chartBars: chartBarsResult.success }),
+      ...(visibleVwapResult.success === undefined ? {} : { visibleSessionVwap: visibleVwapResult.success }),
+      ...(vwapResult.success === undefined ? {} : { vwapEvidence: vwapResult.success }),
+      ...(orderFlowResult.success === undefined ? {} : { orderFlowEvidence: orderFlowResult.success }),
+      ...(rvolResult.success === undefined ? {} : { rvolEvidence: rvolResult.success }),
     }) as unknown as OpeningRangeManagementFacts,
   )
 }
@@ -493,6 +763,8 @@ export const createOpeningRangeBreakoutSetup = (
                 positionSourceMeta: {
                   frozenRange: proposal.facts.frozenRange,
                   sessionFlattenAt: proposal.facts.sessionFlattenAt,
+                  stopPriceMicros: proposal.bracketMicros.stopPriceMicros.toString(),
+                  stopDistanceBps: proposal.bracketMicros.stopDistanceBps,
                 },
               },
             ]
@@ -540,11 +812,18 @@ export const createOpeningRangeBreakoutSetup = (
       if (Result.isFailure(frozenRangeResult)) {
         return { kind: 'UNAVAILABLE', detail: frozenRangeResult.failure.message }
       }
+      const rawStopPriceMicros = input.positionSourceMeta?.['stopPriceMicros']
+      const rawStopDistanceBps = input.positionSourceMeta?.['stopDistanceBps']
+      const hasValidStopPriceMicros = isPositiveDecimalString(rawStopPriceMicros)
       const checkpoint = evaluateFrozenRangeReentryCheckpoint({
         frozenRange: frozenRangeResult.success,
         direction: input.direction,
         openedAt: input.openedAt,
         fillPriceMicros: input.fillPriceMicros,
+        ...(hasValidStopPriceMicros ? { stopPriceMicros: rawStopPriceMicros } : {}),
+        ...(hasValidStopPriceMicros && isFiniteNumber(rawStopDistanceBps) && rawStopDistanceBps > 0
+          ? { stopDistanceBps: rawStopDistanceBps }
+          : {}),
         maximumHoldExitAt: input.maximumHoldExitAt,
         maximumQuoteAgeMs: input.maximumQuoteAgeMs,
         decisionDelaySeconds: input.decisionDelaySeconds,
