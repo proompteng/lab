@@ -73,6 +73,7 @@ import {
   decidePreparedMutationIntentAdmission,
   decidePreparedMutationRecovery,
   expiredExecutionPlanTerminalReason,
+  isPreTransmitExpiryDenial,
   mutationRecoveryIsDue,
   executionCycleHasFilledIntent,
   executionSubmitExpiresAt,
@@ -967,6 +968,8 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
     let earliestEntryExpiryDueAt: string | undefined
     let predecessorsFilled = true
     let unsuccessfulIntentFound = entryHasTerminalUnsuccessfulIntent
+    let hasNonExemptUnsuccessfulIntent = false
+    let exemptUnsuccessfulIntentCount = 0
     let deferredExpiration:
       | {
           readonly reason: CycleTerminalReason.MissedSubmission | CycleTerminalReason.Risk
@@ -988,6 +991,13 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
         ? facts.reconciliation.brokerState.positions.filter((position) => scopedSymbols.has(position.symbol))
         : facts.reconciliation.brokerState.positions
     const hasOpenPosition = countOpenPositions(scopedPositions) > 0
+    const hasSubmittedBrokerExposure = preparedIntents.some((prepared) => {
+      const submit = prepared.latestSubmit
+      if (submit === undefined) return false
+      return !(submit.eventType === MutationEventType.SubmitDenied && isPreTransmitExpiryDenial(submit.denialReason))
+    })
+    const hasZeroBrokerExposure =
+      mutationPhase === 'ENTRY' && !hasFilledIntent && !hasOpenPosition && !hasSubmittedBrokerExposure
     const symbolHasOpenPosition = (symbol: string) =>
       facts.reconciliation.brokerState.positions.some(
         (position) => position.symbol === symbol && BigInt(position.quantityAtoms) !== 0n,
@@ -1071,10 +1081,20 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
           if (disposition === 'UNSUCCESSFUL') {
             if (!drainOpenOrders) {
               unsuccessfulIntentFound = true
-              yield* dependencies.restrictAuthority(
-                executionCycleRestrictionSubject,
-                `bound cycle ${cycle.identity.cycleId}: intent ${prepared.intent.intentId} ended ${record.intent.terminalOutcome ?? 'without outcome'}`,
-              )
+              const zeroExposurePreTransmitExpiry =
+                hasZeroBrokerExposure &&
+                latest?.operation === MutationOperation.Submit &&
+                latest.eventType === MutationEventType.SubmitDenied &&
+                isPreTransmitExpiryDenial(latest.denialReason)
+              if (zeroExposurePreTransmitExpiry) {
+                exemptUnsuccessfulIntentCount += 1
+              } else {
+                hasNonExemptUnsuccessfulIntent = true
+                yield* dependencies.restrictAuthority(
+                  executionCycleRestrictionSubject,
+                  `bound cycle ${cycle.identity.cycleId}: intent ${prepared.intent.intentId} ended ${record.intent.terminalOutcome ?? 'without outcome'}`,
+                )
+              }
             }
             continue
           }
@@ -1458,6 +1478,7 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
             intentId: prepared.intent.intentId,
             observedAt: facts.evaluatedAt,
             submitExpiresAt,
+            ...(hasZeroBrokerExposure && !pendingIntentFound ? { zeroExposureEntry: true as const } : {}),
           }
         }
       }
@@ -1509,10 +1530,13 @@ export const prepareMutationIntent = <R, E, I extends MutationIntentInput, P ext
       if (unsuccessfulAwaitingRecovery) {
         return { _tag: 'Wait', observedAt: facts.evaluatedAt, waitReason: 'intent-unsuccessful' }
       }
+      const preserveAuthority =
+        hasZeroBrokerExposure && !hasNonExemptUnsuccessfulIntent && exemptUnsuccessfulIntentCount > 0
       return {
         _tag: 'Block',
         reason: CycleTerminalReason.Risk,
         observedAt: facts.evaluatedAt,
+        ...(preserveAuthority ? { preserveAuthority: true as const } : {}),
       }
     }
 

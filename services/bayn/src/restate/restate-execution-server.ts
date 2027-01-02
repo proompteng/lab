@@ -11,13 +11,14 @@ import {
 import { makeBaynBrokerActivities, type BrokerActivityRuntime } from './restate-broker-activities'
 import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2'
 
-import { NodeRuntime } from '@effect/platform-node'
+import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import * as restate from '@restatedev/restate-sdk'
 import { Clock, Config, Data, Deferred, Duration, Effect, Exit, Layer, Queue, Redacted, Result } from 'effect'
 import { assign, getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
+import { acquireSharedExecutionPostgresPools } from '../db/postgres-client'
 import { acquireRestateHttp2Server } from './restate-http2-server'
 import {
   executionActivationAuthorizationHash,
@@ -569,6 +570,7 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
         }),
     ),
   )
+  const sharedPools = yield* acquireSharedExecutionPostgresPools(plan.config)
   const {
     config: binding,
     runtime,
@@ -577,8 +579,8 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     startMarketWakeups,
   } = yield* acquireNativeExecutionRuntime(plan, servicePrefix === '')
   const config = { ...binding, servicePrefix }
-  yield* startInferenceExpenseProjection(plan.config)
-  const brokerObservations = yield* acquireBrokerObservationRuntime(plan)
+  yield* startInferenceExpenseProjection(plan.config, sharedPools)
+  const brokerObservations = yield* acquireBrokerObservationRuntime(plan, sharedPools)
   const telemetry = yield* acquireRestateTelemetry({
     ...(yield* telemetryRuntimeConfig('bayn-execution-controller')),
     serviceVersion: config.sourceRevision,
@@ -623,6 +625,7 @@ if (import.meta.main) {
       restateExecutionServerProgram.pipe(Effect.annotateLogs({ service: 'bayn-execution-controller' })),
     ).pipe(
       Layer.provide(ValkeyCacheLive),
+      Layer.provide(NodeServices.layer),
       Layer.provide(
         Layer.mergeAll(
           makeConfiguredTelemetryRuntimeLayer('bayn-execution-controller'),

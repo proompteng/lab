@@ -7,7 +7,7 @@ import type { CycleRunnerError } from '../../cycle/runner/model'
 import { DecisionReadinessReason, snapshotReadiness } from '../../cycle/runner/readiness'
 import { buildExecutionDecision, type DecisionConstruction } from '../../decision-construction'
 import { OrderType, ReconciliationStatus, type Position } from '../../execution/contracts'
-import type { ExitPositionSide } from '../../execution/exit-pricing'
+import { GuardedExitPricingError, type ExitPositionSide } from '../../execution/exit-pricing'
 import { cashSpotLimitTimeInForce } from '../../execution/order-terms'
 import type { ProtectionCloseBasis } from '../../execution/protection-close-basis'
 import type { CycleExecutionModel } from '../../execution-model-contract'
@@ -50,7 +50,12 @@ import {
 import { currentUtcInstant } from '../../time'
 import type { IsoDate } from '../../types'
 import { executionCycleCloseSchedule } from '../execution-window'
-import { adverseClosingQuotePrices, executionMarketDataBinding, loadIntradaySnapshot } from '../intraday-market-data'
+import {
+  adverseClosingQuotePrices,
+  executionMarketDataBinding,
+  extractSnapshotClosingAnchors,
+  loadIntradaySnapshot,
+} from '../intraday-market-data'
 import type { ObserveAutonomousCycleInput, ObserveStartupPreparation, ReconciliationRuntime } from '../model'
 import { mutationRunnerError } from '../mutation-interpreter'
 import {
@@ -490,9 +495,70 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
-      const quotePrices = yield* Effect.fromResult(
-        adverseClosingQuotePrices(snapshot, symbols, { positionSides }),
-      ).pipe(
+      let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, { positionSides })
+      if (
+        Result.isFailure(quotePricesResult) &&
+        protectionClose !== undefined &&
+        quotePricesResult.failure.operation === 'close-quote-not-ready' &&
+        quotePricesResult.failure.cause instanceof GuardedExitPricingError &&
+        quotePricesResult.failure.cause.reason === 'MISSING_VERIFIED_ANCHOR'
+      ) {
+        const marketData = input.intradayMarketData
+        const loadCorroboratingSnapshot = (corroborationSymbols: readonly string[], purpose: IntradaySnapshotPurpose) =>
+          Effect.gen(function* () {
+            const elapsedMs = (yield* operationCurrentTimeMillis) - archiveStartedAt
+            const remainingBudgetMs = archiveTimeoutMs - elapsedMs
+            if (remainingBudgetMs <= 0) return undefined
+            const auxiliaryQuery = jevPricingQuery(
+              cycle,
+              intradayParameters,
+              executionSession.calendar,
+              evaluatedAt,
+              corroborationSymbols,
+              purpose,
+            )
+            if (Result.isFailure(auxiliaryQuery)) return undefined
+            return yield* loadIntradaySnapshot(marketData, auxiliaryQuery.success).pipe(
+              operationTimeoutOrElse({
+                duration: Duration.millis(remainingBudgetMs),
+                orElse: () => Effect.void,
+              }),
+              Effect.orElseSucceed(() => undefined),
+            )
+          })
+        const entryPricingSnapshot = yield* loadCorroboratingSnapshot(symbols, IntradaySnapshotPurpose.EntryPricing)
+        const entryAnchors =
+          entryPricingSnapshot === undefined
+            ? { trades: {}, priorBarCloseMicros: {} }
+            : extractSnapshotClosingAnchors(entryPricingSnapshot, symbols)
+        let priorBarCloseMicros: Readonly<Record<string, bigint>> = entryAnchors.priorBarCloseMicros
+        const missingBarSymbols = symbols.filter(
+          (symbol) =>
+            instrumentMarket(symbol) === MarketKind.Equity &&
+            entryAnchors.trades[symbol] === undefined &&
+            priorBarCloseMicros[symbol] === undefined,
+        )
+        if (missingBarSymbols.length > 0) {
+          const checkpointSnapshot = yield* loadCorroboratingSnapshot(
+            missingBarSymbols,
+            IntradaySnapshotPurpose.PositionCheckpoint,
+          )
+          if (checkpointSnapshot !== undefined) {
+            priorBarCloseMicros = {
+              ...priorBarCloseMicros,
+              ...extractSnapshotClosingAnchors(checkpointSnapshot, missingBarSymbols).priorBarCloseMicros,
+            }
+          }
+        }
+        if (Object.keys(entryAnchors.trades).length > 0 || Object.keys(priorBarCloseMicros).length > 0) {
+          quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
+            positionSides,
+            trades: entryAnchors.trades,
+            priorBarCloseMicros,
+          })
+        }
+      }
+      const quotePrices = yield* Effect.fromResult(quotePricesResult).pipe(
         Effect.mapError((cause) =>
           cause.operation === 'close-quote-not-ready'
             ? new ExecutionCloseAwaitingMarketData({

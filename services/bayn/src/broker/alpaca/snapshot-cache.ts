@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
+import { Cause, Config, DateTime, Effect, Exit, Option, Result, Schema, Semaphore } from 'effect'
 
 import { freezeMaterialization } from '../../immutable-evidence'
 import {
@@ -15,6 +15,7 @@ import {
   type ImmutableOrderTail,
 } from '../../reconciliation/broker-history'
 import {
+  ReconciliationError,
   normalizeTimestamp,
   ordersPageSize,
   snapshotFailure,
@@ -731,6 +732,29 @@ const retainFeeTail = (snapshot: ObservedBrokerSnapshot): ImmutableFeeTail | und
   return tail
 }
 
+const transientSnapshotTailPreservingReasons = new Set<SnapshotFailureReason>([
+  'HistoryChanged',
+  'FillActivitiesPending',
+  'ActivityVersionChanged',
+  'FeeWitnessVersionChanged',
+  'OpenProtectionChildTimeMismatch',
+])
+
+const isTransientSnapshotInvalidation = (exit: Exit.Exit<ObservedBrokerSnapshot, unknown>): boolean => {
+  if (!Exit.isFailure(exit) || Cause.hasDies(exit.cause) || Cause.hasInterrupts(exit.cause)) return false
+  const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+  const reconciliation =
+    failure instanceof ReconciliationError
+      ? failure
+      : failure instanceof BrokerReadError && failure.cause instanceof ReconciliationError
+        ? failure.cause
+        : undefined
+  return (
+    reconciliation?.failure?._tag === 'Snapshot' &&
+    transientSnapshotTailPreservingReasons.has(reconciliation.failure.reason)
+  )
+}
+
 export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
   pages: ReturnType<typeof makeBrokerPageHints> = makeBrokerPageHints(),
 ) {
@@ -978,8 +1002,10 @@ export const makeBrokerObservationCapture = Effect.fnUntraced(function* (
                 if (capturedFullFeeAudit && !capturedFeeTailUsed) retainedFeeTail = retainFeeTail(exit.value)
               } else {
                 clearPreviousCut()
-                retainedTail = undefined
-                retainedFeeTail = undefined
+                if (!isTransientSnapshotInvalidation(exit)) {
+                  retainedTail = undefined
+                  retainedFeeTail = undefined
+                }
               }
             }),
           ),

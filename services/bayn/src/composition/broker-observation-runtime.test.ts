@@ -2,7 +2,10 @@ import { beforeAll, expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
 import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
-import { runSourceEventProjectionWithFenceRetry } from './broker-observation-runtime'
+import {
+  interruptedBrokerCaptureCooldownMs,
+  runSourceEventProjectionWithFenceRetry,
+} from './broker-observation-runtime'
 
 interface RecoveryPayload {
   readonly first: string
@@ -59,6 +62,7 @@ interface DisposalPayload {
   readonly reservations?: number
   readonly probeNextPollNotBeforeMs?: number | null
   readonly restoredAllowanceMs?: number | null
+  readonly preservedCutTimestamps?: boolean | null
   readonly pendingResult?: { readonly cycleId?: string; readonly nextPollNotBeforeMs?: number } | null
   readonly firstProofId?: string | null
   readonly secondProofId?: string | null
@@ -595,6 +599,8 @@ test('failed publication logs safe diagnostics after invalidation and preserves 
 test('only a matching unused expired capture releases speculative debt after invalidation', () => {
   const result = captureClaimResult
   if (result === undefined) throw new Error('Capture claim worker returned no result')
+  expect(interruptedBrokerCaptureCooldownMs).toBe(10_000)
+  expect(result.reservation.interruptedNotBeforeMs - (result.consistencyDeadline - 1_000)).toBe(10_000)
   expect(result.consistencyWait).toEqual({ _tag: 'QuotaWait', nextPollNotBeforeMs: result.consistencyDeadline })
   expect(result.expired).toMatchObject({
     _tag: 'Unavailable',
@@ -866,10 +872,12 @@ test('invalidated capture restores attested protection allowance for immediate p
   const transport = disposalBatch['transport-no-allowance']
   expect(invalidated?.pollTag).toBe('Invalidated')
   expect(invalidated?.restoredAllowanceMs).not.toBeNull()
+  expect(invalidated?.preservedCutTimestamps).toBe(true)
   expect(invalidated?.reservations).toBe(1)
   expect(invalidated?.probeNextPollNotBeforeMs).not.toBeNull()
   expect(transport?.pollTag).toBe('Unavailable')
   expect(transport?.restoredAllowanceMs).toBeNull()
+  expect(transport?.preservedCutTimestamps).toBe(false)
 })
 
 test('probePendingProtection recovers committed claim proof on retry without rediscovering pending cycle or leaking across claims', () => {

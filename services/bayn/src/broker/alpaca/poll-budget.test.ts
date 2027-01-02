@@ -5,7 +5,12 @@ import { TestClock } from 'effect/testing'
 
 import { UtcInstantSchema } from '../../schemas'
 import { utcInstantFromEpochMillis } from '../../time'
-import { brokerReadBackoffUntil, makeBrokerObservationBudget, protectionReleaseReadCount } from './poll-budget'
+import {
+  brokerReadBackoffUntil,
+  computePollRequestCostMs,
+  makeBrokerObservationBudget,
+  protectionReleaseReadCount,
+} from './poll-budget'
 
 const url = 'https://paper-api.alpaca.markets/v2/account'
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())))
@@ -58,9 +63,9 @@ describe('broker observation HTTP budget', () => {
           yield* client.get(url)
           yield* client.get(url)
           expect(yield* budget.protectionReadAllowance).toEqual(
-            allowed ? { expiresAtMs: 60_000, requestCostMs: 600 } : undefined,
+            allowed ? { expiresAtMs: 60_000, requestCostMs: Math.ceil(60_000 / remaining) } : undefined,
           )
-          expect(yield* budget.nextPollNotBeforeMs).toBe(1_200)
+          expect(yield* budget.nextPollNotBeforeMs).toBe(2 * Math.ceil(60_000 / remaining))
           yield* TestClock.adjust(60_000)
           expect(yield* budget.protectionReadAllowance).toBeUndefined()
         }),
@@ -84,7 +89,7 @@ describe('broker observation HTTP budget', () => {
           yield* budget.beginCapture
           yield* budget.decorate(source.client).get(url)
           yield* TestClock.adjust(25_000)
-          expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 160_754, requestCostMs: 600 })
+          expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 160_754, requestCostMs: 300 })
           yield* TestClock.adjust(35_000)
           expect(yield* budget.protectionReadAllowance).toBeUndefined()
         }),
@@ -104,10 +109,10 @@ describe('broker observation HTTP budget', () => {
             Array.from({ length: count }, () => client.get(url)),
             { concurrency: 2 },
           ).pipe(Effect.forkChild({ startImmediately: true }))
-          yield* TestClock.adjust(count * 600)
+          yield* TestClock.adjust(count * 300)
           yield* Fiber.join(pending)
           expect(source.starts).toEqual(Array.from({ length: count }, () => 0))
-          expect(yield* budget.nextPollNotBeforeMs).toBe(count * 600)
+          expect(yield* budget.nextPollNotBeforeMs).toBe(count * 300)
         }),
       )
     },
@@ -123,22 +128,22 @@ describe('broker observation HTTP budget', () => {
           Array.from({ length: 34 }, () => client.get(url)),
           { concurrency: 2 },
         )
-        expect(yield* budget.nextPollNotBeforeMs).toBe(20_400)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_200)
         const early = yield* budget.beginCapture.pipe(
           Effect.andThen(client.get(url)),
           Effect.forkChild({ startImmediately: true }),
         )
-        yield* TestClock.adjust(20_399)
+        yield* TestClock.adjust(10_199)
         expect(source.starts).toHaveLength(34)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(20_400)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_200)
         yield* TestClock.adjust(1)
         yield* Fiber.join(early)
-        expect(source.starts[34]).toBe(20_400)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(21_000)
-        yield* TestClock.adjust(9_600)
+        expect(source.starts[34]).toBe(10_200)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_500)
+        yield* TestClock.adjust(9_800)
         yield* budget.beginCapture
         yield* client.get(url)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(30_600)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(20_300)
       }),
     )
   })
@@ -162,17 +167,17 @@ describe('broker observation HTTP budget', () => {
         yield* TestClock.adjust(5_000)
         expect(Result.isFailure(yield* Fiber.join(cancelled))).toBe(true)
         expect(source.starts).toHaveLength(34)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(20_400)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_200)
         const resumed = yield* budget.beginCapture.pipe(
           Effect.andThen(client.get(url)),
           Effect.forkChild({ startImmediately: true }),
         )
-        yield* TestClock.adjust(15_399)
+        yield* TestClock.adjust(5_199)
         expect(source.starts).toHaveLength(34)
         yield* TestClock.adjust(1)
         yield* Fiber.join(resumed)
-        expect(source.starts[34]).toBe(20_400)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(21_000)
+        expect(source.starts[34]).toBe(10_200)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_500)
       }),
     )
   })
@@ -185,7 +190,7 @@ describe('broker observation HTTP budget', () => {
         const pending = yield* Effect.all([client.get(url), client.get(url)], { concurrency: 2 }).pipe(
           Effect.forkChild({ startImmediately: true }),
         )
-        yield* TestClock.adjust(600)
+        yield* TestClock.adjust(300)
         expect(source.starts).toEqual([0, 0])
         yield* TestClock.adjust(5_000)
         yield* Fiber.join(pending)
@@ -201,10 +206,10 @@ describe('broker observation HTTP budget', () => {
           .decorate(source.client)
           .pipe(HttpClient.retryTransient({ times: 1, schedule: Schedule.spaced(1) }))
         const pending = yield* client.get(url).pipe(Effect.forkChild({ startImmediately: true }))
-        yield* TestClock.adjust(600)
+        yield* TestClock.adjust(300)
         expect((yield* Fiber.join(pending)).status).toBe(200)
         expect(source.starts).toEqual([0, 1])
-        expect(yield* budget.nextPollNotBeforeMs).toBe(1_200)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(600)
       }),
     )
   })
@@ -256,10 +261,10 @@ describe('broker observation HTTP budget', () => {
         const pending = yield* Effect.forEach([1, 2, 3], () => client.get(url)).pipe(
           Effect.forkChild({ startImmediately: true }),
         )
-        yield* TestClock.adjust(2_400)
+        yield* TestClock.adjust(1_200)
         yield* Fiber.join(pending)
         expect(source.starts).toEqual([0, 0, 0])
-        expect(yield* budget.nextPollNotBeforeMs).toBe(3_600)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(1_800)
       }),
     )
   })
@@ -284,17 +289,17 @@ describe('broker observation HTTP budget', () => {
         yield* TestClock.adjust(1)
         yield* Fiber.join(remainingPages)
         expect(source.starts.slice(1)).toEqual(Array.from({ length: 51 }, () => 60_000))
-        expect(yield* budget.nextPollNotBeforeMs).toBe(121_200)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(90_600)
         const next = yield* budget.beginCapture.pipe(
           Effect.andThen(client.get(url)),
           Effect.forkChild({ startImmediately: true }),
         )
-        yield* TestClock.adjust(61_199)
+        yield* TestClock.adjust(30_599)
         expect(source.starts).toHaveLength(52)
         yield* TestClock.adjust(1)
         yield* Fiber.join(next)
-        expect(source.starts[52]).toBe(121_200)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(122_400)
+        expect(source.starts[52]).toBe(90_600)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(91_200)
       }),
     )
   })
@@ -317,7 +322,7 @@ describe('broker observation HTTP budget', () => {
         yield* TestClock.adjust(1)
         yield* Fiber.join(resumed)
         expect(source.starts[34]).toBe(1_000)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(21_000)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(10_500)
       }),
     )
   })
@@ -463,9 +468,9 @@ describe('broker observation HTTP budget', () => {
         expect(yield* budget.protectionReadAllowance).toBeUndefined()
         yield* TestClock.setTime(61_000)
         yield* client.get(url)
-        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 600 })
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 300 })
         yield* client.get(url)
-        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 600 })
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 121_000, requestCostMs: 300 })
       }),
     )
   })
@@ -511,12 +516,13 @@ describe('broker observation HTTP budget', () => {
         yield* TestClock.adjust(1_000)
         yield* budget.beginCapture
         yield* client.get(url)
-        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 600 })
+        // 60_000ms remaining / 195 left = ceil(307.69) = 308ms dynamic pacing.
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 308 })
         // Now release the stale window-1 429 response; it must NOT pollute window 2!
         releaseStale.resolve()
         yield* Fiber.join(staleInFlight)
-        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 600 })
-        expect(yield* budget.nextPollNotBeforeMs).toBe(1_600)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 61_000, requestCostMs: 308 })
+        expect(yield* budget.nextPollNotBeforeMs).toBe(1_308)
       }),
     )
   })
@@ -531,7 +537,8 @@ describe('broker observation HTTP budget', () => {
         }))
         yield* budget.beginCapture
         yield* budget.decorate(source.client).get(url)
-        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 70_000, requestCostMs: 600 })
+        // 60_000ms remaining / 190 left = ceil(315.79) = 316ms dynamic pacing.
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 70_000, requestCostMs: 316 })
         const response429 = HttpClientResponse.fromWeb(
           HttpClientRequest.get(url),
           new Response('{}', { status: 429, headers: { 'retry-after': '45' } }),
@@ -539,6 +546,51 @@ describe('broker observation HTTP budget', () => {
         yield* budget.observeExternal(response429)
         expect(yield* budget.protectionReadAllowance).toBeUndefined()
         expect(yield* budget.nextPollNotBeforeMs).toBe(55_000)
+      }),
+    )
+  })
+
+  test('drives poll cooldown dynamically from live X-RateLimit-Remaining with a 300ms floor', async () => {
+    expect(
+      computePollRequestCostMs({ limit: 200, remaining: 180, windowEndsAtMs: 50_000, nowMs: 0, depleted: false }),
+    ).toBe(300)
+    expect(
+      computePollRequestCostMs({ limit: 200, remaining: 180, windowEndsAtMs: 60_000, nowMs: 0, depleted: false }),
+    ).toBe(334)
+    expect(
+      computePollRequestCostMs({ limit: 200, remaining: 60, windowEndsAtMs: 54_000, nowMs: 0, depleted: false }),
+    ).toBe(900)
+    expect(
+      computePollRequestCostMs({ limit: 200, remaining: 80, windowEndsAtMs: 10_000, nowMs: 0, depleted: false }),
+    ).toBe(300)
+    expect(computePollRequestCostMs({ limit: 200, remaining: 75, nowMs: 0, depleted: false })).toBe(800)
+
+    await run(
+      Effect.gen(function* () {
+        const budget = yield* makeBrokerObservationBudget
+        let call = 0
+        const source = transport(() => {
+          call += 1
+          if (call === 1) {
+            return {
+              headers: { 'x-ratelimit-limit': '200', 'x-ratelimit-remaining': '60', 'x-ratelimit-reset': '54' },
+            }
+          }
+          return {
+            headers: { 'x-ratelimit-limit': '200', 'x-ratelimit-remaining': '200', 'x-ratelimit-reset': '120' },
+          }
+        })
+        const client = budget.decorate(source.client)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        // Tight remaining (60 left over 54s) scales cooldown above the 300ms floor to 900ms.
+        expect(yield* budget.nextPollNotBeforeMs).toBe(900)
+        // Rollover into a fresh window restores the 300ms floor immediately.
+        yield* TestClock.setTime(60_000)
+        yield* budget.beginCapture
+        yield* client.get(url)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(60_300)
+        expect(yield* budget.protectionReadAllowance).toEqual({ expiresAtMs: 120_000, requestCostMs: 300 })
       }),
     )
   })

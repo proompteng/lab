@@ -4,8 +4,32 @@ import { HttpClient, type HttpClientResponse } from 'effect/http'
 import { maximumRetainedProtections } from '../../execution/protection-close-basis'
 
 const accountLimit = 200
-const minimumRequestCostMs = 600
+const minimumRequestCostMs = 300
 export const brokerObservationQuotaWindowMs = 60_000
+
+const baseRequestCostMs = (limit: number): number =>
+  Math.max(minimumRequestCostMs, Math.ceil(brokerObservationQuotaWindowMs / limit))
+
+export const computePollRequestCostMs = (input: {
+  readonly limit: number
+  readonly remaining: number | undefined
+  readonly windowEndsAtMs?: number | undefined
+  readonly nowMs: number
+  readonly depleted: boolean
+}): number => {
+  const baseCostMs = baseRequestCostMs(input.limit)
+  if (input.depleted || input.remaining === undefined || input.remaining <= 0) return baseCostMs
+  const remainingWindowMs =
+    input.windowEndsAtMs !== undefined && input.windowEndsAtMs > input.nowMs
+      ? Math.min(brokerObservationQuotaWindowMs, input.windowEndsAtMs - input.nowMs)
+      : undefined
+  if (remainingWindowMs !== undefined) {
+    return Math.max(baseCostMs, Math.ceil(remainingWindowMs / input.remaining))
+  }
+  return input.remaining > Math.floor(input.limit / 2)
+    ? baseCostMs
+    : Math.max(baseCostMs, Math.ceil(brokerObservationQuotaWindowMs / input.remaining))
+}
 // The account, positions, open orders and canceled root always cost four requests.
 // Each retained bracket needs a nested root and possibly an omitted held stop.
 export const protectionReleaseReadCount = (retainedCount: number) => {
@@ -166,6 +190,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
             headroom: reopening ? undefined : current.headroom,
             scheduledStartAtMs,
             requests,
+            requestCostMs: reopening ? baseRequestCostMs(current.limit) : current.requestCostMs,
             quotaResponses: reopening ? 0 : current.quotaResponses,
           },
         ]
@@ -189,9 +214,12 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
       yield* Ref.update(state, (current) => {
         if (windowId !== current.windowId) return current
         const limit = reportedLimit === undefined || reportedLimit === 0 ? current.limit : reportedLimit
-        const requestCostMs = Math.max(minimumRequestCostMs, Math.ceil((brokerObservationQuotaWindowMs * 2) / limit))
         const depleted =
           response.status === 429 || (remaining !== undefined && remaining <= Math.max(1, Math.floor(limit / 4)))
+        const requestCostMs =
+          remaining !== undefined
+            ? computePollRequestCostMs({ limit, remaining, windowEndsAtMs, nowMs: now, depleted })
+            : Math.max(baseRequestCostMs(limit), current.requestCostMs)
         const attested =
           response.status >= 200 &&
           response.status < 300 &&
@@ -240,7 +268,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
           quotaResetAtMs: Math.max(current.quotaResetAtMs, observedQuotaResetAtMs),
           headroom: undefined,
           limit,
-          requestCostMs: Math.max(minimumRequestCostMs, Math.ceil((brokerObservationQuotaWindowMs * 2) / limit)),
+          requestCostMs: baseRequestCostMs(limit),
         }
       })
     })
@@ -251,6 +279,8 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
         const delayMs = yield* Ref.modify(state, (current) => {
           const pollNotBefore = nextPollAt(current)
           if (pollNotBefore > now) return [pollNotBefore - now, current]
+          const resetCost =
+            current.quotaResetAtMs > 0 || (current.headroom !== undefined && current.headroom.expiresAtMs <= now)
           return [
             0,
             {
@@ -260,6 +290,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
               headroom: undefined,
               scheduledStartAtMs: now,
               requests: 0,
+              requestCostMs: resetCost ? baseRequestCostMs(current.limit) : current.requestCostMs,
               quotaResponses: 0,
             },
           ]
