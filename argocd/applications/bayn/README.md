@@ -358,9 +358,10 @@ prior resource values through a reviewed commit and the same Kargo path. Infrast
 
 ## Unified PostgreSQL storage
 
-`postgres-cluster.yaml` owns the two-instance `bayn-db` cluster and the `bayn` application database. Both PGDATA
+`postgres-cluster.yaml` owns the three-instance `bayn-db` cluster and the `bayn` application database. All three PGDATA
 claims use 500Gi Ceph RBD volumes in the `ssd` pool. Each instance has a separate 32Gi WAL volume in
-the same pool. Required host anti-affinity, synchronous `ANY 1`, TLS, checksums and backups remain enabled.
+the same pool. Preferred host anti-affinity with hostname topology spread, synchronous `ANY 1`, TLS, checksums and
+backups remain enabled.
 
 Live Kafka projection runs in memory. Application startup owns financial schema migrations.
 Use the [CNPG restore drill](../../../docs/bayn/cnpg-backup-restore.md#isolated-restore-drill) to check recovery.
@@ -653,7 +654,8 @@ for compute and local CI scratch. Status, the current execution revision, and eg
 `minDomains: 2` and strict hostname spreading, so each pair uses both eligible hosts. Retained execution revisions
 must finish draining through Restate; their replicas cannot satisfy the current revision's spread constraint.
 
-The two PostgreSQL instances require separate hostnames and use a pinned multi-architecture image.
+The three PostgreSQL instances spread across the two 100G hosts (`maxSkew: 1`, `minDomains: 2`, preferred host
+anti-affinity) and use a pinned multi-architecture image.
 TigerBeetle keeps three 100Gi SSD claims, its existing cluster ID and replica ordinals, and a minimum-two
 disruption budget. Before startup verify the exact ledger file for each ordinal. An absent file can
 trigger formatting. The three members share two hosts, so losing the host with two members loses quorum.

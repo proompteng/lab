@@ -9,6 +9,7 @@ data:
   TA_CRYPTO_SYMBOLS: "BTC/USD,ETH/USD,SOL/USD"
   TA_CRYPTO_FEATURES_TOPIC: "bayn.market-data.crypto.features.v1"
   TA_TECHNICAL_FEATURES_TOPIC: "torghut.technical-features.v1"
+  TECHNICAL_FEATURE_SCHEMA_VERSION: "v4"
   TA_FEATURE_RESTORE_TOPOLOGY: "ROLLING_FEATURES"
   TA_MARKET_FEATURES_TOPIC: "torghut.market-features.v1"
   TA_HTTP_HOST: "0.0.0.0"

@@ -91,6 +91,7 @@ import { supportsXenonTripleRiskSizing } from './protocol-features'
 import { incumbentJevServingPolicy } from './serving-policy'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
 import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash, type XenonQuestionSetVersion } from './v59-xenon-prompt'
+import { v62PortfolioRiskPolicy, v62RiskPolicyBundle, v62RiskPolicyHash } from './v62-risk-policy'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -309,6 +310,20 @@ export const v61EquityPolicy = Object.freeze({
   servingPolicyHash: incumbentJevServingPolicy.policyHash,
 })
 export const v61EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v61EquityPolicy))
+
+/**
+ * Dormant `bayn.jev.protocol.v62` equity policy binding the v62 portfolio risk envelope and
+ * risk-policy bundle on top of `v61EquityPolicy`. Remains unregistered in `protocol-registry.ts`
+ * and `JevProtocolSchema` so signed `v61` stays the sole active serving protocol.
+ */
+export const v62EquityPolicy = Object.freeze({
+  ...v61EquityPolicy,
+  schemaVersion: 'bayn.v62-equity-policy.v1' as const,
+  portfolioRisk: v62PortfolioRiskPolicy,
+  riskPolicy: v62RiskPolicyBundle,
+  riskPolicyHash: v62RiskPolicyHash,
+})
+export const v62EquityPolicyHash = Result.getOrThrow(canonicalHashV1Result(v62EquityPolicy))
 
 export const v60EquityPolicyHashes = Object.freeze([v60EquityPolicyHash, v60OrderFlowEquityPolicyHash] as const)
 
