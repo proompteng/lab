@@ -53,7 +53,7 @@ import {
   protectedEntrySellPriceFloors,
   protectedEntryShortEligibility,
 } from '../../strategy/runtime-decision'
-import { compileSetupSchedule, openingPairSetup, rollingSetup } from './index'
+import { compileSetupSchedule, openingDirectionalSetup, openingPairSetup, rollingSetup } from './index'
 import { originatingMinuteForSetup } from './schedule'
 import {
   JevExitAdviceStore,
@@ -76,6 +76,7 @@ import {
 } from '../protocol'
 import { jevPricingQuery } from '../runtime'
 import {
+  makeJevTradingSignalRequest,
   prepareJevTradingSignalBatch,
   reproduceJevTradingSignalBatch,
   type JevTradingSignalOptions,
@@ -1206,8 +1207,11 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(Result.isFailure(constructedWithoutPolicy)).toBe(true)
         const coldExitDocJson = JSON.parse(JSON.stringify(constructedExitDoc))
         expect(Result.isSuccess(decodeExecutionDecisionDocument(coldExitDocJson, { servingPolicy }))).toBe(true)
+        expect(Result.isSuccess(decodeCycleDecisionDocument(coldExitDocJson, { servingPolicy }))).toBe(true)
         expect(Result.isFailure(decodeExecutionDecisionDocument(coldExitDocJson))).toBe(true)
         expect(Result.isFailure(decodeExecutionDecisionDocument(constructedExitDoc))).toBe(true)
+        expect(Result.isFailure(decodeCycleDecisionDocument(coldExitDocJson))).toBe(true)
+        expect(Result.isFailure(decodeCycleDecisionDocument(constructedExitDoc))).toBe(true)
 
         // Removing ORB from the serving policy makes it disappear with zero hot-path overhead.
         const policyWithoutOrb = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
@@ -1232,6 +1236,12 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         ).toBe(true)
         expect(
           Result.isFailure(decodeExecutionDecisionDocument(constructedExitDoc, { servingPolicy: policyWithoutOrb })),
+        ).toBe(true)
+        expect(
+          Result.isFailure(decodeCycleDecisionDocument(coldExitDocJson, { servingPolicy: policyWithoutOrb })),
+        ).toBe(true)
+        expect(
+          Result.isFailure(decodeCycleDecisionDocument(constructedExitDoc, { servingPolicy: policyWithoutOrb })),
         ).toBe(true)
         const tamperedTarget = structuredClone(coldTargetJson)
         tamperedTarget.evidence.trigger.advice.setupId = 'wrong-setup'
@@ -2330,6 +2340,7 @@ describe('installed strategy setup dispatch via the shared incumbent public work
       ]) {
         expect(Result.isFailure(decodeExecutionDecisionDocument(warmDoc, wrongOpts)), label).toBe(true)
         expect(Result.isFailure(decodeExecutionDecisionDocument(coldDoc, wrongOpts)), label).toBe(true)
+        expect(Result.isFailure(decodeCycleDecisionDocument(warmDoc, wrongOpts)), label).toBe(true)
         expect(Result.isFailure(decodeCycleDecisionDocument(coldDoc, wrongOpts)), label).toBe(true)
         expect(
           Result.isFailure(decodeRegisteredJevExecutionDecisionDocument(coldDoc, fixture.protocol, wrongOpts)),
@@ -2698,5 +2709,183 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     expect(dueExit.reason).toBe(JevExitReason.MaximumHold)
     expect(dueExit.symbols).toEqual(['AAPL'])
     expect(dueExit.targetWeights['AAPL']).toBe(0)
+  })
+
+  test('explicit compiled incumbent-only subset policies survive grouping, proposal binding, sealing, and execution validation', async () => {
+    const openingOnlyPolicy = compileServingPolicy([openingDirectionalSetup, openingPairSetup])
+    expect(openingOnlyPolicy.hasWorkflowSetups).toBe(false)
+    expect(openingOnlyPolicy.policyVersionHash).not.toBe(incumbentXenonServingPolicy.policyVersionHash)
+
+    // 1. All-excluded rolling-only cut: rolling setup emits under default policy, excluded under openingOnlyPolicy.
+    const rollingFixture = makeObservedEntryFixture({
+      protocolDocument: activeJevProtocolDocument as unknown as Exclude<
+        NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['protocolDocument'],
+        undefined
+      >,
+    })
+    const rollingExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(rollingFixture.observedAt) + rollingFixture.protocol.inferenceValidityMs,
+    )
+    const defaultRollingBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(rollingFixture.owned, rollingExpiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    const defaultRollingRequested = defaultRollingBatch.plan.candidates.filter(
+      (c) => c.status === JevCandidatePlanStatus.Requested,
+    )
+    expect(defaultRollingRequested.length).toBeGreaterThan(0)
+    const rollingSymbol = defaultRollingRequested[0]!.symbol
+    expect(
+      Result.isSuccess(
+        makeJevTradingSignalRequest(rollingFixture.owned.payload, rollingSymbol, {
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        makeJevTradingSignalRequest(rollingFixture.owned.payload, rollingSymbol, {
+          featureFlags: OBSERVED_ON_FLAGS,
+          servingPolicy: openingOnlyPolicy,
+        }),
+      ),
+    ).toBe(true)
+
+    const excludedSubsetBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(rollingFixture.owned, rollingExpiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_ON_FLAGS,
+        servingPolicy: openingOnlyPolicy,
+      }),
+    )
+    expect(excludedSubsetBatch.plan.setupPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+    expect(excludedSubsetBatch.plan.candidates.every((c) => c.status === JevCandidatePlanStatus.Excluded)).toBe(true)
+    const coldExcludedJson = JSON.parse(JSON.stringify(excludedSubsetBatch.plan))
+    expect(
+      Result.isSuccess(
+        reproduceJevTradingSignalBatch(rollingFixture.owned.payload, coldExcludedJson, {
+          featureFlags: OBSERVED_ON_FLAGS,
+          servingPolicy: openingOnlyPolicy,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        reproduceJevTradingSignalBatch(rollingFixture.owned.payload, coldExcludedJson, {
+          featureFlags: OBSERVED_ON_FLAGS,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        reproduceJevTradingSignalBatch(rollingFixture.owned.payload, coldExcludedJson, {
+          featureFlags: OBSERVED_ON_FLAGS,
+          servingPolicy: incumbentXenonServingPolicy,
+        }),
+      ),
+    ).toBe(true)
+
+    // 2. Active incumbent-subset cut (opening minute 29): full batch -> dispatch -> decision -> execution doc round-trip.
+    const openingFixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 29,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const openingExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(openingFixture.observedAt) + openingFixture.protocol.inferenceValidityMs,
+    )
+    const subsetBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(openingFixture.owned, openingExpiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_ON_FLAGS,
+        servingPolicy: openingOnlyPolicy,
+      }),
+    )
+    expect(subsetBatch.plan.setupPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+    const subsetRequested = subsetBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+    expect(subsetRequested.length).toBeGreaterThan(0)
+    for (const candidate of subsetRequested) {
+      const binding = extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
+      expect(binding?.compiledServingPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+      expect(binding?.servingPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+      expect(
+        Result.isSuccess(
+          makeJevTradingSignalRequest(openingFixture.owned.payload, candidate.symbol, {
+            featureFlags: OBSERVED_ON_FLAGS,
+            servingPolicy: openingOnlyPolicy,
+          }),
+        ),
+      ).toBe(true)
+    }
+
+    const subsetRun = await dispatchAndEvaluateEntry({
+      batch: subsetBatch,
+      servingPolicy: openingOnlyPolicy,
+      entryMode: 'APPROVE',
+    })
+    const subsetEvidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(subsetBatch, subsetRun.evaluated.result!, subsetBatch.plan.observedAt),
+    )
+    const subsetTarget = Result.getOrThrow(
+      decideJevEntry(subsetEvidence, {
+        featureFlags: OBSERVED_ON_FLAGS,
+        servingPolicy: openingOnlyPolicy,
+      }),
+    )
+    expect(subsetTarget.selectedSymbols.length).toBe(1)
+    const subsetSelectedSymbol = subsetTarget.selectedSymbols[0]!
+    expect(subsetTarget.exitPolicy.plans[subsetSelectedSymbol]?.setupBinding?.compiledServingPolicyHash).toBe(
+      openingOnlyPolicy.policyVersionHash,
+    )
+
+    const coldTarget = JSON.parse(JSON.stringify(subsetTarget))
+    expect(
+      Result.isSuccess(
+        Schema.decodeUnknownResult(makeJevEntryTargetSchema({ servingPolicy: openingOnlyPolicy }))(coldTarget),
+      ),
+    ).toBe(true)
+    expect(Result.isFailure(Schema.decodeUnknownResult(JevEntryTargetSchema)(coldTarget))).toBe(true)
+
+    const subsetEntryInput = buildEntryExecutionDecisionInput({ fixture: openingFixture, entryTarget: subsetTarget })
+    const warmDoc = await Effect.runPromise(
+      constructExecutionDecision(subsetEntryInput, { servingPolicy: openingOnlyPolicy }),
+    )
+    const coldDoc = JSON.parse(JSON.stringify(warmDoc))
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(coldDoc, { servingPolicy: openingOnlyPolicy }))).toBe(true)
+    expect(Result.isSuccess(decodeCycleDecisionDocument(coldDoc, { servingPolicy: openingOnlyPolicy }))).toBe(true)
+    for (const wrongOpts of [undefined, { servingPolicy: incumbentXenonServingPolicy }]) {
+      expect(Result.isFailure(decodeExecutionDecisionDocument(warmDoc, wrongOpts))).toBe(true)
+      expect(Result.isFailure(decodeExecutionDecisionDocument(coldDoc, wrongOpts))).toBe(true)
+      expect(Result.isFailure(decodeCycleDecisionDocument(warmDoc, wrongOpts))).toBe(true)
+      expect(Result.isFailure(decodeCycleDecisionDocument(coldDoc, wrongOpts))).toBe(true)
+    }
+
+    // 3. Explicit batch bounds on an incumbent-only policy apply during grouping (not default incumbent bounds).
+    const unboundedDefault = Result.getOrThrow(
+      prepareJevTradingSignalBatch(openingFixture.owned, openingExpiresAt, JevBatchPlanVersion.V8, {
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    const unboundedCount = unboundedDefault.plan.candidates.filter(
+      (c) => c.status === JevCandidatePlanStatus.Requested,
+    ).length
+    if (unboundedCount > 1) {
+      const singleLegIncumbentPolicy = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
+        requiredTags: XENON_ORDER_TAGS,
+        maxAdmittedLegsPerBatch: 1,
+      })
+      expect(singleLegIncumbentPolicy.hasWorkflowSetups).toBe(false)
+      expect(singleLegIncumbentPolicy.policyVersionHash).not.toBe(incumbentXenonServingPolicy.policyVersionHash)
+      const boundedBatch = Result.getOrThrow(
+        prepareJevTradingSignalBatch(openingFixture.owned, openingExpiresAt, JevBatchPlanVersion.V8, {
+          featureFlags: OBSERVED_ON_FLAGS,
+          servingPolicy: singleLegIncumbentPolicy,
+        }),
+      )
+      expect(boundedBatch.plan.setupPolicyHash).toBe(singleLegIncumbentPolicy.policyVersionHash)
+      expect(
+        boundedBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).length,
+      ).toBeLessThanOrEqual(1)
+    }
   })
 })

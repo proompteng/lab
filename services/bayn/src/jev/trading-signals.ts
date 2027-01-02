@@ -2095,8 +2095,13 @@ const xenonV59RequestForSymbol = (
         mode === 'legacy' ? { ...xenonOptions, ...pickJevTradingSignalOptions(options) } : xenonOptions,
       ),
     ),
-    Result.flatMap((contexts) =>
+    Result.flatMap((allContexts) =>
       Result.gen(function* () {
+        const activePolicy = options?.servingPolicy ?? incumbentXenonServingPolicy
+        const contexts =
+          options?.servingPolicy === undefined
+            ? allContexts
+            : allContexts.filter((entry) => Result.isSuccess(lookupSetupByTag(activePolicy, entry.order.tag)))
         const ctx = contexts.find((entry) => entry.order.symbol === symbol)
         if (ctx === undefined) return yield* unavailable(`No Xenon v2d candidate leg for ${symbol}`)
         const setupBindingContext: SetupBindingBuildContext | undefined = usesSetupPolicyBinding(observation.protocol)
@@ -2124,9 +2129,7 @@ const xenonV59RequestForSymbol = (
                   ? formatRecordedEntryFeatureFlags(options.featureFlags)
                   : undefined,
               ),
-              ...(options?.servingPolicy !== undefined && options.servingPolicy.hasWorkflowSetups
-                ? { policy: options.servingPolicy }
-                : {}),
+              policy: activePolicy,
             }
           : undefined
         return yield* indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode, setupBindingContext)
@@ -2617,9 +2620,9 @@ const batchFromObservation = (
               // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
               const { groups: proposalGroups } = groupIncumbentFeatureContexts(
                 evaluatedXenonPlan.featureContexts,
-                incumbentXenonServingPolicy,
+                activePolicy,
               )
-              const bounded = boundAdmittedSetupGroups(proposalGroups, incumbentXenonServingPolicy)
+              const bounded = boundAdmittedSetupGroups(proposalGroups, activePolicy)
               const admittedSymbols = new Set<string>()
               for (const group of bounded.admitted) {
                 for (const leg of group.legs) admittedSymbols.add(leg.symbol)
@@ -2662,7 +2665,7 @@ const batchFromObservation = (
               })),
             ]),
             recordedFlagsHash: hashRecordedEntryFlags(recordedFlags),
-            ...(activePolicy.hasWorkflowSetups ? { policy: activePolicy } : {}),
+            policy: activePolicy,
           }
         : undefined
     const candidates: PreparedJevBatchCandidate[] = []
@@ -2888,7 +2891,7 @@ const batchFromObservation = (
         expiresAt,
       },
       candidates,
-      useInstalledWorkflowDispatch ? activePolicy : undefined,
+      xenonJevFilter ? validatedOptions?.servingPolicy : undefined,
     )
     if (resolvedLiveOptions !== undefined) {
       preparedBatchXenonLiveOptions.set(prepared, resolvedLiveOptions)

@@ -35,7 +35,11 @@ import { SubmitOrderBodyIntentSchema, type MutationEventPostgres, type SubmitOrd
 import { fromDecision } from './shared'
 import type { WriterFenceError, WriterFenceService } from '../../writer-fence'
 import { WriterFence } from '../../writer-fence'
-import { readProtectionSubmit, withDeferredProtectionReleaseProofAdmission } from '../../../db/protection-release'
+import {
+  readProtectionSubmit,
+  withDeferredProtectionReleaseProofAdmission,
+  type ProtectionReleasePolicyOptions,
+} from '../../../db/protection-release'
 
 export interface MutationStartPostgres {
   readonly authorizeSubmit: (
@@ -60,6 +64,7 @@ export const makeMutationStartPostgres = (
   fence: WriterFenceService,
   events: MutationEventPostgres,
   executionBuild?: ExecutionBuild,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
 ): MutationStartPostgres => {
   // All events for a mutation belong to one intent. Discard terminal intents before ranking
   // their history, but apply the outcome predicate only to the newest event of each mutation.
@@ -326,6 +331,7 @@ export const makeMutationStartPostgres = (
                   input.protectionProofId,
                   'admission',
                   protectionClose.submitExpiresAt,
+                  protectionReleaseOptions,
                 ).pipe(
                   Effect.provideService(PgClient.PgClient, sql),
                   Effect.provideService(WriterFence, fence),

@@ -1000,7 +1000,7 @@ const makeExecutionDecisionMaterialValidatedSchema = (options?: DecisionValidati
         Schema.makeFilter((document) => executionMaterialIssues(document, undefined, undefined, options)),
       )
 
-const makeExecutionDecisionDocumentSchema = (options?: DecisionValidationPolicyOptions) =>
+export const makeExecutionDecisionDocumentSchema = (options?: DecisionValidationPolicyOptions) =>
   !hasCustomServingPolicy(options)
     ? ExecutionDecisionDocumentSchema
     : Schema.Struct({
