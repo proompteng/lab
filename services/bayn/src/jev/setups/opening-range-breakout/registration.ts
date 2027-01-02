@@ -10,6 +10,7 @@ import { JevAcceptanceVersion } from '../../acceptance'
 import { JevContractError, type JevRequest } from '../../contract'
 import {
   compileServingPolicy,
+  decodeVerifiedSetupBuilderIdentity,
   defaultExitAdviceManagementRule,
   incumbentXenonServingPolicy,
   type AnySetupDefinition,
@@ -29,6 +30,7 @@ import {
   type SetupWorkflowAdapter,
   type VerifiedAnswer,
 } from '../index'
+import rawBuilderRevision from './builder-revision.json'
 import {
   OPENING_RANGE_FIRST_COMPLETED_MINUTE,
   OPENING_RANGE_MINUTES,
@@ -57,6 +59,11 @@ import {
 export const OPENING_RANGE_BREAKOUT_SETUP_ID = 'opening-range-breakout' as const
 export const OPENING_RANGE_BREAKOUT_FAMILY = 'OPENING_RANGE_BREAKOUT' as const
 export const OPENING_RANGE_BREAKOUT_VERSION = '1.0.0' as const
+
+const openingRangeBreakoutBuilderIdentity = decodeVerifiedSetupBuilderIdentity(
+  rawBuilderRevision,
+  OPENING_RANGE_BREAKOUT_SETUP_ID,
+)
 
 export interface OpeningRangeBreakoutSetupDefinition extends SetupDefinition<
   OpeningRangeEntryFacts,
@@ -579,6 +586,7 @@ export const createOpeningRangeBreakoutSetup = (
 
   return freezeEvidence({
     ref,
+    builderIdentity: openingRangeBreakoutBuilderIdentity,
     priority: 50,
     schedule,
     inputs: {

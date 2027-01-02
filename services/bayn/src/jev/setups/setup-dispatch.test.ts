@@ -119,6 +119,8 @@ import { isJevProtocolV52OrNewer, isJevProtocolV56OrNewer, usesTimedAlphaFilter 
 import {
   compileServingPolicy,
   incumbentXenonServingPolicy,
+  verifiedSetupBuilderRevision,
+  verifiedSetupBuilderRevisionForSetup,
   type AnySetupDefinition,
   type CompiledServingPolicy,
 } from './index'
@@ -820,10 +822,23 @@ describe('installed strategy setup dispatch via the shared incumbent public work
           const setupCandidate =
             requested[0]!.status === JevCandidatePlanStatus.Requested
               ? (requested[0]!.request.request.numericalState['setupCandidate'] as
-                  | { readonly setupBinding?: { readonly compiledServingPolicyHash?: string } }
+                  | {
+                      readonly setupBinding?: {
+                        readonly compiledServingPolicyHash?: string
+                        readonly builderRevision?: string
+                      }
+                    }
                   | undefined)
               : undefined
+          const expectedOrbRevision = verifiedSetupBuilderRevisionForSetup(orbSetup)
           expect(setupCandidate?.setupBinding?.compiledServingPolicyHash).toBe(servingPolicy.policyVersionHash)
+          expect(setupCandidate?.setupBinding?.builderRevision).toBe(expectedOrbRevision)
+          expect(setupCandidate?.setupBinding?.builderRevision).not.toBe(orbSetup.ref.behaviorHash)
+          const planBinding =
+            'setupBinding' in exitPlan
+              ? (exitPlan as { readonly setupBinding?: { readonly builderRevision?: string } }).setupBinding
+              : undefined
+          expect(planBinding?.builderRevision).toBe(expectedOrbRevision)
         }
 
         // 5. Jev ABSTAIN / VETO rejects the candidate cleanly.
@@ -1606,19 +1621,29 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     expect(orbReq).toBeDefined()
     if (incumbentReq === undefined || orbReq === undefined) return
 
-    // Both incumbent and ORB requests carry the combined serving policy hash.
+    // Both incumbent and ORB requests carry the combined serving policy hash and verified builder revisions.
     const incumbentBinding = (
       incumbentReq.request.request.numericalState['xenonCandidate'] as {
-        readonly setupBinding?: { readonly compiledServingPolicyHash?: string }
+        readonly setupBinding?: {
+          readonly setupId?: string
+          readonly compiledServingPolicyHash?: string
+          readonly builderRevision?: string
+        }
       }
     ).setupBinding
     const orbBinding = (
       orbReq.request.request.numericalState['setupCandidate'] as {
-        readonly setupBinding?: { readonly compiledServingPolicyHash?: string }
+        readonly setupBinding?: {
+          readonly compiledServingPolicyHash?: string
+          readonly builderRevision?: string
+        }
       }
     ).setupBinding
     expect(incumbentBinding?.compiledServingPolicyHash).toBe(combinedPolicy.policyVersionHash)
+    expect(incumbentBinding?.builderRevision).toBe(verifiedSetupBuilderRevision(incumbentBinding!.setupId!))
     expect(orbBinding?.compiledServingPolicyHash).toBe(combinedPolicy.policyVersionHash)
+    expect(orbBinding?.builderRevision).toBe(verifiedSetupBuilderRevisionForSetup(baseOrb))
+    expect(orbBinding?.builderRevision).not.toBe(baseOrb.ref.behaviorHash)
 
     // Cold and warm decoding/dispatch verification must succeed ONLY under combinedPolicy.
     const coldPlanJson = JSON.parse(JSON.stringify(batch.plan))
@@ -2375,6 +2400,28 @@ describe('installed strategy setup dispatch via the shared incumbent public work
       // Tampering setupBinding in the serialized document fails closed under the authorized policy.
       const tamperedDoc = structuredClone(coldDoc)
       const selectedSym = target.selectedSymbols[0]!
+      const selectedPlanBinding = target.exitPolicy.plans[selectedSym]?.setupBinding
+      expect(selectedPlanBinding?.builderRevision, label).toBeDefined()
+      if (label === 'orb-in-combined') {
+        expect(selectedPlanBinding?.builderRevision, label).toBe(verifiedSetupBuilderRevisionForSetup(baseOrb))
+        expect(selectedPlanBinding?.builderRevision, label).not.toBe(baseOrb.ref.behaviorHash)
+      } else {
+        expect(selectedPlanBinding?.builderRevision, label).toBe(
+          verifiedSetupBuilderRevision(selectedPlanBinding!.setupId),
+        )
+      }
+
+      const tamperedTarget = structuredClone(coldTarget) as unknown as {
+        exitPolicy: { plans: Record<string, { setupBinding: { builderRevision: string } }> }
+      }
+      tamperedTarget.exitPolicy.plans[selectedSym]!.setupBinding.builderRevision = 'f'.repeat(64)
+      expect(
+        Result.isFailure(
+          Schema.decodeUnknownResult(makeJevEntryTargetSchema({ servingPolicy: combinedPolicy }))(tamperedTarget),
+        ),
+        label,
+      ).toBe(true)
+
       tamperedDoc.strategyDecision.exitPolicy.plans[selectedSym].setupBinding.servingPolicyHash = '0'.repeat(64)
       tamperedDoc.contentHash = Result.getOrThrow(
         canonicalHashV1Result((({ contentHash: _, ...rest }) => rest)(tamperedDoc)),
@@ -2383,7 +2430,81 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         Result.isFailure(decodeExecutionDecisionDocument(tamperedDoc, { servingPolicy: combinedPolicy })),
         label,
       ).toBe(true)
+
+      const tamperedBuilderDocRaw = structuredClone(coldDoc)
+      tamperedBuilderDocRaw.strategyDecision.exitPolicy.plans[selectedSym].setupBinding.builderRevision = 'f'.repeat(64)
+      const tamperedBuilderDocRehashed = structuredClone(tamperedBuilderDocRaw)
+      tamperedBuilderDocRehashed.contentHash = Result.getOrThrow(
+        canonicalHashV1Result((({ contentHash: _, ...rest }) => rest)(tamperedBuilderDocRehashed)),
+      )
+      for (const tampered of [tamperedBuilderDocRaw, tamperedBuilderDocRehashed]) {
+        expect(
+          Result.isFailure(decodeExecutionDecisionDocument(tampered, { servingPolicy: combinedPolicy })),
+          label,
+        ).toBe(true)
+        expect(Result.isFailure(decodeCycleDecisionDocument(tampered, { servingPolicy: combinedPolicy })), label).toBe(
+          true,
+        )
+        expect(
+          Result.isFailure(
+            decodeRegisteredJevExecutionDecisionDocument(tampered, fixture.protocol, { servingPolicy: combinedPolicy }),
+          ),
+          label,
+        ).toBe(true)
+      }
     }
+
+    // ORB-only policy entry target round-trips through public decoders and rejects tampered builderRevision.
+    const orbOnlyFixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const orbOnlyExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(orbOnlyFixture.observedAt) + orbOnlyFixture.protocol.inferenceValidityMs,
+    )
+    const orbOnlyBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(orbOnlyFixture.owned, orbOnlyExpiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy: orbOnlyPolicy,
+      }),
+    )
+    const orbOnlyRun = await dispatchAndEvaluateEntry({
+      batch: orbOnlyBatch,
+      servingPolicy: orbOnlyPolicy,
+      entryMode: 'APPROVE',
+    })
+    const orbOnlyEvidence = Result.getOrThrow(
+      prepareJevDecisionEvidence(orbOnlyBatch, orbOnlyRun.evaluated.result!, orbOnlyBatch.plan.observedAt),
+    )
+    const orbOnlyTarget = Result.getOrThrow(decideJevEntry(orbOnlyEvidence, { servingPolicy: orbOnlyPolicy }))
+    expect(orbOnlyTarget.selectedSymbols).toEqual(['AAPL'])
+    expect(orbOnlyTarget.exitPolicy.plans['AAPL']?.setupBinding?.builderRevision).toBe(
+      verifiedSetupBuilderRevisionForSetup(baseOrb),
+    )
+    expect(orbOnlyTarget.exitPolicy.plans['AAPL']?.setupBinding?.builderRevision).not.toBe(baseOrb.ref.behaviorHash)
+    const orbOnlyInput = buildEntryExecutionDecisionInput({ fixture: orbOnlyFixture, entryTarget: orbOnlyTarget })
+    const orbOnlyWarmDoc = await Effect.runPromise(
+      constructExecutionDecision(orbOnlyInput, { servingPolicy: orbOnlyPolicy }),
+    )
+    const orbOnlyColdDoc = JSON.parse(JSON.stringify(orbOnlyWarmDoc))
+    expect(Result.isSuccess(decodeExecutionDecisionDocument(orbOnlyColdDoc, { servingPolicy: orbOnlyPolicy }))).toBe(
+      true,
+    )
+    expect(Result.isSuccess(decodeCycleDecisionDocument(orbOnlyColdDoc, { servingPolicy: orbOnlyPolicy }))).toBe(true)
+    expect(Result.isFailure(decodeExecutionDecisionDocument(orbOnlyColdDoc))).toBe(true)
+    expect(Result.isFailure(decodeCycleDecisionDocument(orbOnlyColdDoc))).toBe(true)
+    const orbOnlyTamperedDoc = structuredClone(orbOnlyColdDoc)
+    orbOnlyTamperedDoc.strategyDecision.exitPolicy.plans.AAPL.setupBinding.builderRevision = 'f'.repeat(64)
+    orbOnlyTamperedDoc.contentHash = Result.getOrThrow(
+      canonicalHashV1Result((({ contentHash: _, ...rest }) => rest)(orbOnlyTamperedDoc)),
+    )
+    expect(
+      Result.isFailure(decodeExecutionDecisionDocument(orbOnlyTamperedDoc, { servingPolicy: orbOnlyPolicy })),
+    ).toBe(true)
+    expect(Result.isFailure(decodeCycleDecisionDocument(orbOnlyTamperedDoc, { servingPolicy: orbOnlyPolicy }))).toBe(
+      true,
+    )
 
     // Default incumbent-only parity: omitted policy and explicit incumbentXenonServingPolicy match bit-for-bit.
     const incumbentOnlyBatch = Result.getOrThrow(
@@ -2835,6 +2956,7 @@ describe('installed strategy setup dispatch via the shared incumbent public work
       const binding = extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
       expect(binding?.compiledServingPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
       expect(binding?.servingPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+      expect(binding?.builderRevision).toBe(verifiedSetupBuilderRevision(binding!.setupId))
       expect(
         Result.isSuccess(
           makeJevTradingSignalRequest(openingFixture.owned.payload, candidate.symbol, {
@@ -2861,9 +2983,9 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     )
     expect(subsetTarget.selectedSymbols.length).toBe(1)
     const subsetSelectedSymbol = subsetTarget.selectedSymbols[0]!
-    expect(subsetTarget.exitPolicy.plans[subsetSelectedSymbol]?.setupBinding?.compiledServingPolicyHash).toBe(
-      openingOnlyPolicy.policyVersionHash,
-    )
+    const subsetSelectedBinding = subsetTarget.exitPolicy.plans[subsetSelectedSymbol]?.setupBinding
+    expect(subsetSelectedBinding?.compiledServingPolicyHash).toBe(openingOnlyPolicy.policyVersionHash)
+    expect(subsetSelectedBinding?.builderRevision).toBe(verifiedSetupBuilderRevision(subsetSelectedBinding!.setupId))
 
     const coldTarget = JSON.parse(JSON.stringify(subsetTarget))
     expect(

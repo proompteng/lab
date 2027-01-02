@@ -1,4 +1,15 @@
 export {
+  committedIncumbentSetupBuilderRevisions,
+  decodeVerifiedSetupBuilderIdentity,
+  incumbentSetupBuilderIdentity,
+  incumbentSetupBuilderIdentityHash,
+  lookupVerifiedSetupBuilderRevision,
+  lookupVerifiedSetupBuilderRevisionForSetup,
+  verifiedSetupBuilderRevision,
+  verifiedSetupBuilderRevisionForSetup,
+  verifyEmbeddedSetupBuilderIdentity,
+} from './builder-identity'
+export {
   INCUMBENT_SETUP_IDS,
   OPENING_DIRECTIONAL_LEGS,
   OPENING_DIRECTIONAL_SCHEDULE,
@@ -112,4 +123,5 @@ export type {
   SetupVersion,
   SetupWorkflowAdapter,
   VerifiedAnswer,
+  VerifiedSetupBuilderIdentity,
 } from './types'

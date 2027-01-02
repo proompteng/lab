@@ -15,6 +15,7 @@ import {
   decodeJevProtocol,
 } from '../jev/protocol'
 import { incumbentJevServingPolicy } from '../jev/serving-policy'
+import { verifiedSetupBuilderRevision } from '../jev/setups/builder-identity'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { resetAndMigratePostgresSchemaWhere } from '../testing/postgres-schema.test-support'
 import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
@@ -272,7 +273,7 @@ const makeV61EntryRequestPayload = (input: {
     setupFamily: directionalSetup.ref.family,
     setupVersion: directionalSetup.ref.version,
     setupVersionHash: directionalSetup.ref.versionHash,
-    builderRevision: directionalSetup.ref.behaviorHash,
+    builderRevision: verifiedSetupBuilderRevision(directionalSetup.ref.setupId),
     compiledServingPolicyHash: incumbentJevServingPolicy.compiledPolicyVersionHash,
     servingPolicyHash: incumbentJevServingPolicy.policyHash,
     protocolHash: candidateJevProtocolV61Identity.protocolHash,
@@ -943,7 +944,7 @@ describePostgres('migration 0300 Jev setup policy cutover, recovery and fencing'
             setupFamily: directional.ref.family,
             setupVersion: directional.ref.version,
             setupVersionHash: directional.ref.versionHash,
-            builderRevision: directional.ref.behaviorHash,
+            builderRevision: verifiedSetupBuilderRevision(directional.ref.setupId),
             compiledServingPolicyHash: incumbentJevServingPolicy.compiledPolicyVersionHash,
             servingPolicyHash: incumbentJevServingPolicy.policyHash,
             protocolHash: candidateJevProtocolV61Identity.protocolHash,

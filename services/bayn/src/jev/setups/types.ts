@@ -320,6 +320,12 @@ export interface SetupWorkflowAdapter<TEntryFacts = unknown, TExitFacts = unknow
   interpretManagementExit(answer: VerifiedAnswer<JevRequest, unknown>, facts: TExitFacts): DispatchedExitDecision
 }
 
+export interface VerifiedSetupBuilderIdentity {
+  readonly setupId: string
+  readonly builderRevision: string
+  readonly identityHash: string
+}
+
 export interface SetupDefinition<
   EntryPresentInput = never,
   EntryPresented = unknown,
@@ -333,6 +339,7 @@ export interface SetupDefinition<
   ExitRequest extends JevRequest = JevRequest,
 > {
   readonly ref: SetupVersion
+  readonly builderIdentity?: VerifiedSetupBuilderIdentity | undefined
   readonly priority: number
   readonly schedule: SessionSchedule
   readonly inputs: EvidenceRequirements
@@ -346,6 +353,7 @@ export interface SetupDefinition<
 
 export interface AnySetupDefinition {
   readonly ref: SetupVersion
+  readonly builderIdentity?: VerifiedSetupBuilderIdentity | undefined
   readonly priority: number
   readonly schedule: SessionSchedule
   readonly inputs: EvidenceRequirements

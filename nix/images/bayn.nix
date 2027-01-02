@@ -73,6 +73,14 @@ let
   # Canonical sandbox risk envelope (bayn.execution-risk-policy.v8) for the build-contract sentinel.
   # This records availability; runtime separately selects and verifies the account-bound activation policy.
   executionRiskPolicyHash = "96363befba281f354faa8d9491fd104315ff29343a554c3a253dbb9df1d6f779";
+  # Single source of truth for the derived incumbent setup builder identities (verified at build time and CI).
+  setupBuilderCommitment = builtins.fromJSON (
+    builtins.readFile (repoRoot + "/services/bayn/src/jev/setups/builder-revisions.json")
+  );
+  setupBuilderIdentityHash = setupBuilderCommitment.identityHash;
+  setupBuilderRevisionOpeningDirectional = setupBuilderCommitment.revisions."xenon-opening-directional";
+  setupBuilderRevisionOpeningPair = setupBuilderCommitment.revisions."xenon-opening-pair";
+  setupBuilderRevisionRolling = setupBuilderCommitment.revisions."xenon-rolling";
   forwardPerformanceCommand = pkgs.writeShellScriptBin "bayn-forward-performance" ''
     set -eu
     root="''${BAYN_IMAGE_ROOT:-}"
@@ -170,6 +178,10 @@ let
     (buildDefine "__BAYN_BUILD_STRATEGY_NAME__" strategyName)
     (buildDefine "__BAYN_BUILD_STRATEGY_PROTOCOL_HASH__" strategyProtocolHash)
     (buildDefine "__BAYN_BUILD_EXECUTION_RISK_POLICY_HASH__" executionRiskPolicyHash)
+    (buildDefine "__BAYN_BUILD_SETUP_BUILDER_IDENTITY_HASH__" setupBuilderIdentityHash)
+    (buildDefine "__BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_DIRECTIONAL__" setupBuilderRevisionOpeningDirectional)
+    (buildDefine "__BAYN_BUILD_SETUP_BUILDER_REVISION_OPENING_PAIR__" setupBuilderRevisionOpeningPair)
+    (buildDefine "__BAYN_BUILD_SETUP_BUILDER_REVISION_ROLLING__" setupBuilderRevisionRolling)
   ];
   dependencySource = import ./bun-workspace-deps-source.nix { inherit lib repoRoot; };
   depsHash = import ./bayn-deps-hash.nix;
@@ -231,6 +243,7 @@ let
         grep -Fq -- ${lib.escapeShellArg strategyName} services/bayn/dist/verify-build-contract.js
         grep -Fq -- ${lib.escapeShellArg strategyProtocolHash} services/bayn/dist/verify-build-contract.js
         grep -Fq -- ${lib.escapeShellArg executionRiskPolicyHash} services/bayn/dist/verify-build-contract.js
+        grep -Fq -- ${lib.escapeShellArg setupBuilderIdentityHash} services/bayn/dist/verify-build-contract.js
         rm services/bayn/dist/verify-build-contract.js
 
         help_status=0
@@ -272,6 +285,7 @@ let
         grep -Fq -- ${lib.escapeShellArg repoRevision} services/bayn/dist/restate-execution-activate.js
         grep -Fq -- ${lib.escapeShellArg strategyBehaviorHash} services/bayn/dist/index.js
         grep -Fq -- ${lib.escapeShellArg strategyParameterHash} services/bayn/dist/index.js
+        grep -Fq -- ${lib.escapeShellArg setupBuilderIdentityHash} services/bayn/dist/index.js
         ''}
       }
 
@@ -401,5 +415,6 @@ import ./bun-workspace-service.nix {
     "proompteng.ai/bayn.strategy-name" = strategyName;
     "proompteng.ai/bayn.strategy-protocol-hash" = strategyProtocolHash;
     "proompteng.ai/bayn.execution-risk-policy-hash" = executionRiskPolicyHash;
+    "proompteng.ai/bayn.setup-builder-identity-hash" = setupBuilderIdentityHash;
   };
 }

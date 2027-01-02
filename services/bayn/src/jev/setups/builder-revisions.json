@@ -1,0 +1,9 @@
+{
+  "schemaVersion": "bayn.setup-builder-revisions.v1",
+  "identityHash": "76efbde07776cb395f4d58e14513dd7151890455cd570a70d08100301ba7513d",
+  "revisions": {
+    "xenon-opening-directional": "54bcf62da2c724a013e15d96c3eb559eebca6440f7a7b1e0512c77b3ccc23081",
+    "xenon-opening-pair": "db1da8648f02e0a13b110bb9b5e45fda2b2d8fef95e80a0a50784384916816b4",
+    "xenon-rolling": "c4c03ee38346744848436762cd4d0be039bf9c2716bbc9d63373db94f8c94151"
+  }
+}
