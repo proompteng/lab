@@ -31,6 +31,7 @@ import { readIntentBindings } from './intent-bindings'
 import { MutationOperation, unknownOutcome, type SubmitReceipt } from '../broker/alpaca-mutations/model'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { ExecutionFailure, recover } from '../execution/coordinator'
+import { defaultSubmitLeaseDurationMs } from '../execution/coordinator-decisions'
 import { MutationEventType, MutationStore, MutationStoreError } from '../execution/mutations/model'
 import { makeMutationEventPostgres } from '../execution/mutations/postgres/events'
 import { makeMutationStartPostgres } from '../execution/mutations/postgres/start'
@@ -2145,7 +2146,21 @@ describeNativeJevPostgres((postgres) => {
       await postgres.restartRuntime()
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
-          const eligible = Date.parse(latest.occurredAt) + latest.consistencyDelayMs
+          const mutations = yield* MutationStore
+          const submitLeaseExpiresAt =
+            mutations.readSubmitLease === undefined ? undefined : yield* mutations.readSubmitLease(intent.intentId)
+          if (scenario === 'process crash') {
+            if (submitLeaseExpiresAt === undefined) throw new Error('Expected durable submit lease after process crash')
+            expect(Date.parse(submitLeaseExpiresAt)).toBeGreaterThanOrEqual(
+              Date.parse(latest.occurredAt) + defaultSubmitLeaseDurationMs - 1_000,
+            )
+          } else {
+            expect(submitLeaseExpiresAt).toBeUndefined()
+          }
+          const eligible = Math.max(
+            Date.parse(latest.occurredAt) + latest.consistencyDelayMs,
+            submitLeaseExpiresAt === undefined ? 0 : Date.parse(submitLeaseExpiresAt),
+          )
           yield* TestClock.setTime(eligible - 1)
           const observedAt = utcInstantFromEpochMillis(eligible)
           const sql = yield* PgClient.PgClient
