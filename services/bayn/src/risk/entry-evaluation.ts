@@ -298,7 +298,14 @@ const evaluateDecoded = (
         const gates = buildRiskGates(facts, metrics, reconciledHash)
         const reasonCodes = gates.filter((gate) => !gate.passed).map((gate) => gate.reason)
         const outcome = reasonCodes.length === 0 ? RiskOutcome.Approved : RiskOutcome.Blocked
-        const expiresAt = deriveRiskExpiry(facts, metrics, outcome)
+        const expiresAt = deriveRiskExpiry(
+          facts,
+          metrics,
+          outcome,
+          state.protocolSchemaVersion === undefined
+            ? undefined
+            : { protocolSchemaVersion: state.protocolSchemaVersion },
+        )
         return Result.flatMap(deriveRiskBindingHashes(facts), (hashes) =>
           Result.flatMap(makeRiskInput(facts, hashes, expiresAt), (input) =>
             Result.flatMap(makeRiskDecision(facts, hashes, input, outcome, reasonCodes, expiresAt), (decision) =>

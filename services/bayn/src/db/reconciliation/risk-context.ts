@@ -1,6 +1,7 @@
 import { entryFeatureFlagsVersion } from '../../feature-flags/catalog'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
+import type { Fragment } from 'effect/sql/Statement'
 
 import {
   CryptoFeeTierSchema,
@@ -24,7 +25,7 @@ import {
   isRetiredOneShotMandateRestriction,
 } from '../../execution/mandate'
 import { JEV_PROTOCOL_VERSIONS } from '../../jev/protocol-registry'
-import { v60EquityPolicyHashes, v61EquityPolicyHash } from '../../jev/protocol-schema'
+import { v60EquityPolicyHashes, v61EquityPolicyHash, v62EquityPolicyHash } from '../../jev/protocol-schema'
 import { riskContextFromRow } from '../../reconciliation/algebra'
 import {
   IsoDateSchema,
@@ -143,6 +144,38 @@ const cryptoFeeTierJevProtocolVersions = [
   ...archivedCryptoFeeTierJevProtocolVersions,
   ...JEV_PROTOCOL_VERSIONS,
 ] as const
+
+const verifiedCommittedEntryProtocolPolicies = Object.freeze([
+  ...v60EquityPolicyHashes.map((equityPolicyHash) => ({
+    protocolVersion: 'bayn.jev.protocol.v60' as const,
+    equityPolicyHash,
+  })),
+  { protocolVersion: 'bayn.jev.protocol.v61' as const, equityPolicyHash: v61EquityPolicyHash },
+  { protocolVersion: 'bayn.jev.protocol.v62' as const, equityPolicyHash: v62EquityPolicyHash },
+])
+
+const verifiedCommittedEntryProtocolVersions = verifiedCommittedEntryProtocolPolicies.map(
+  (entry) => entry.protocolVersion,
+)
+const verifiedCommittedEntryEquityPolicyHashes = verifiedCommittedEntryProtocolPolicies.map(
+  (entry) => entry.equityPolicyHash,
+)
+
+const verifiedCommittedEntryProtocolMatch = (
+  sql: PgClient.PgClient,
+  protocolVersionSql: Fragment,
+  equityPolicyHashSql: Fragment,
+): Fragment => sql`
+  EXISTS (
+    SELECT 1
+    FROM unnest(
+      ${verifiedCommittedEntryProtocolVersions}::text[],
+      ${verifiedCommittedEntryEquityPolicyHashes}::text[]
+    ) AS verified(protocol_version, equity_policy_hash)
+    WHERE verified.protocol_version = ${protocolVersionSql}
+      AND verified.equity_policy_hash = ${equityPolicyHashSql}
+  )
+`
 
 export const restrictAuthority = (
   sql: PgClient.PgClient,
@@ -296,12 +329,11 @@ export const readFinalExecutionRiskContext = (
                 AND (leg.risk ->> 'referencePriceMicros') IS NOT NULL
                 AND meta.risk_policy_schema_version = 'bayn.execution-risk-policy.v8'
                 AND meta.strategy_decision_schema_version = 'bayn.jev-entry-target.v7'
-                AND (
-                  (meta.protocol_schema_version = 'bayn.jev.protocol.v60'
-                    AND meta.strategy_observation_equity_policy_hash = ANY(${v60EquityPolicyHashes}::text[]))
-                  OR (meta.protocol_schema_version = 'bayn.jev.protocol.v61'
-                    AND meta.strategy_observation_equity_policy_hash = ${v61EquityPolicyHash})
-                )
+                AND ${verifiedCommittedEntryProtocolMatch(
+                  sql,
+                  sql`meta.protocol_schema_version`,
+                  sql`meta.strategy_observation_equity_policy_hash`,
+                )}
               UNION ALL
               SELECT
                 (${jsonbValue('decision.document', DecisionDocumentPaths.strategyFeatureFlags)}) IN (
@@ -344,12 +376,11 @@ export const readFinalExecutionRiskContext = (
                 AND ${jsonbText('leg.risk', DecisionDeltaRiskPaths.referencePriceMicros)} IS NOT NULL
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.riskPolicySchemaVersion)} = 'bayn.execution-risk-policy.v8'
                 AND ${jsonbText('decision.document', DecisionDocumentPaths.strategySchemaVersion)} = 'bayn.jev-entry-target.v7'
-                AND (
-                  (${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} = 'bayn.jev.protocol.v60'
-                    AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ANY(${v60EquityPolicyHashes}::text[]))
-                  OR (${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion)} = 'bayn.jev.protocol.v61'
-                    AND ${jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash)} = ${v61EquityPolicyHash})
-                )`
+                AND ${verifiedCommittedEntryProtocolMatch(
+                  sql,
+                  jsonbText('decision.document', DecisionDocumentPaths.strategyObservationProtocolVersion),
+                  jsonbText('decision.document', DecisionDocumentPaths.strategyObservationEquityPolicyHash),
+                )}`
       const [row] = yield* sql<Record<string, unknown>>`
         WITH boundary AS (
           SELECT (${observedAt}::timestamptz AT TIME ZONE 'America/New_York')::date AS trading_date

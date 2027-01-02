@@ -1,6 +1,19 @@
 import { jevProtocolDescriptor, jevProtocolSessionSchedule } from './protocol-registry'
 
 type Version = { readonly schemaVersion: string }
+export type ProtocolVersionInput = string | Version
+
+const JEV_PROTOCOL_VERSION_PATTERN = /^bayn\.jev\.protocol\.v(\d+)$/
+
+const schemaVersionOf = (protocol: ProtocolVersionInput): string =>
+  typeof protocol === 'string' ? protocol : protocol.schemaVersion
+
+const parsedProtocolVersionNumber = (schemaVersion: string): number => {
+  const match = JEV_PROTOCOL_VERSION_PATTERN.exec(schemaVersion)
+  if (match === null) return -1
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) ? parsed : -1
+}
 
 const versionNumber = (protocol: Version): number => jevProtocolDescriptor(protocol)?.versionNumber ?? -1
 
@@ -18,6 +31,8 @@ export const isJevProtocolV58 = (protocol: Version) => protocol.schemaVersion ==
 export const isJevProtocolV59 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v59'
 export const isJevProtocolV60 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v60'
 export const isJevProtocolV61 = (protocol: Version) => protocol.schemaVersion === 'bayn.jev.protocol.v61'
+export const isJevProtocolV62 = (protocol: ProtocolVersionInput) =>
+  schemaVersionOf(protocol) === 'bayn.jev.protocol.v62'
 
 export const usesRollingXenon = (protocol: Version & { readonly entryMaxMinutesFromOpen?: number }) =>
   jevProtocolSessionSchedule(protocol) === 'ROLLING_15M'
@@ -32,6 +47,18 @@ export const supportsXenonTripleRiskSizing = (protocol: Version) =>
 export const usesSetupPolicyBinding = (protocol: Version) =>
   jevProtocolDescriptor(protocol)?.capabilities.setupPolicyBound === true
 
+export const isJevProtocolV62OrNewer = (protocol: ProtocolVersionInput): boolean => {
+  const version = schemaVersionOf(protocol)
+  const registered = jevProtocolDescriptor({ schemaVersion: version })?.versionNumber
+  if (registered !== undefined) return registered >= 62
+  return parsedProtocolVersionNumber(version) >= 62
+}
+export const isJevProtocolV61OrNewer = (protocol: ProtocolVersionInput): boolean => {
+  const version = schemaVersionOf(protocol)
+  const registered = jevProtocolDescriptor({ schemaVersion: version })?.versionNumber
+  if (registered !== undefined) return registered >= 61
+  return parsedProtocolVersionNumber(version) >= 62
+}
 export const isJevProtocolV60OrNewer = (protocol: Version) => versionNumber(protocol) >= 60
 export const isJevProtocolV59OrNewer = (protocol: Version) => versionNumber(protocol) >= 59
 export const isJevProtocolV57OrNewer = (protocol: Version) => versionNumber(protocol) >= 57
