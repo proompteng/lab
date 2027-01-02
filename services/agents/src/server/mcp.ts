@@ -533,6 +533,21 @@ const payloadRepository = (payload: Record<string, unknown>) => {
   return recordString(parameters, 'repository')
 }
 
+const payloadInlineVcsRef = (payload: Record<string, unknown>) => {
+  const implementation = isRecord(payload.implementation) ? payload.implementation : null
+  const vcsRef = isRecord(implementation?.vcsRef) ? implementation.vcsRef : null
+  return recordString(vcsRef, 'name')
+}
+
+const shouldDefaultNoVcsForAuthorizedJob = (payload: Record<string, unknown>) => {
+  const runtime = isRecord(payload.runtime) ? payload.runtime : null
+  if (recordString(runtime, 'type') !== 'job') return false
+  if (payload.vcsRef != null || payload.vcsPolicy != null || payload.implementationSpecRef != null) return false
+  if (payloadInlineVcsRef(payload)) return false
+  if (payloadSecretBindingRef(payload) || payloadRequestsSecrets(payload)) return false
+  return true
+}
+
 const withSecretBindingRef = (payload: Record<string, unknown>, secretBindingRef: string | null) => {
   const current = payloadSecretBindingRef(payload)
   if (secretBindingRef && current && current !== secretBindingRef) {
@@ -572,7 +587,7 @@ const validateCreateAgentRunPayloadForMcp = (payload: Record<string, unknown>) =
   }
 }
 
-const parseCreateAgentRunInput = (args: Record<string, unknown>) =>
+const parseCreateAgentRunInput = (args: Record<string, unknown>, options: { defaultNoVcs?: boolean } = {}) =>
   parseWithErrors<AgentsAgentRunSubmitInput>(() => {
     const rawDryRun = args.dryRun
     let dryRun: string | null
@@ -584,7 +599,11 @@ const parseCreateAgentRunInput = (args: Record<string, unknown>) =>
       dryRun = requiredString(args, 'dryRun')
     }
     const rawPayload = withSecretBindingRef(requiredRecord(args, 'payload'), optionalString(args, 'secretBindingRef'))
-    const payload = rawPayload.runtime == null ? { ...rawPayload, runtime: { type: 'job' } } : rawPayload
+    const withRuntimeDefault = rawPayload.runtime == null ? { ...rawPayload, runtime: { type: 'job' } } : rawPayload
+    const payload =
+      options.defaultNoVcs && shouldDefaultNoVcsForAuthorizedJob(withRuntimeDefault)
+        ? { ...withRuntimeDefault, vcsPolicy: { required: false, mode: 'none' } }
+        : withRuntimeDefault
     validateCreateAgentRunPayloadForMcp(payload)
     return {
       deliveryId: requiredString(args, 'deliveryId'),
@@ -789,11 +808,11 @@ const handleToolCallEffect = (
     }
 
     if (toolName === 'create_agent_run') {
-      const parsed = parseCreateAgentRunInput(args)
-      if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
       // Only forward the incoming HTTP Authorization header for direct control-plane /mcp callers.
       // Agents Shell supplies `actor` and authenticates to /v1/agent-runs with its projected token.
       const authorization = actor ? null : request.headers.get('authorization')?.trim() || null
+      const parsed = parseCreateAgentRunInput(args, { defaultNoVcs: Boolean(actor || authorization) })
+      if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
       const result = yield* Effect.result(agents.create(parsed.value, actor, authorization))
       if (result._tag === 'Failure') {
         const status = result.failure instanceof AgentsMcpToolError ? result.failure.status : undefined

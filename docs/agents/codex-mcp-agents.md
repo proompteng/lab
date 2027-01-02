@@ -25,15 +25,15 @@ credential. Successful creation or `get_agent_run` does not prove steering acces
 
 ## Authenticated submission, inspection, and steering
 
-For a desktop connector that uses OAuth, use the **private Agents Shell** connection
-(`https://agents-shell.proompteng.ai/mcp`) or **Agents Shell Tunnel**, signed in as the existing
-allowlisted operator. Select `inspect_agent_run` and `steer_agent_run` from that connector, not
-from the URL-only Agents connection. If either tool is missing, refresh the connector's tool
-catalog and compare it with the server's `tools/list`. The private tools enforce the existing
-Agents Shell OAuth scopes and namespace limits.
+For `agy-ultra` `create_agent_run` submissions (and desktop OAuth connectors), **prefer the private authenticated
+Agents Shell** (`https://agents-shell.proompteng.ai/mcp`) or **Agents Shell Tunnel**, signed in as the existing
+allowlisted operator. It works live today using its rotating projected submission token
+(`agents.proompteng.ai/agent-run-submit`). Select `create_agent_run`, `inspect_agent_run`, and `steer_agent_run` from
+that connector, not from the standalone URL-only `agents` connection (which sends no bearer header and returns `401`
+for workload-isolated providers). If any tool is missing, refresh the connector's tool catalog and compare it with the
+server's `tools/list`. The private tools enforce the existing Agents Shell OAuth scopes and namespace limits.
 
-If your local Codex process can supply a bearer header, use a separate registration for the
-control-plane operator connection:
+As a local bearer-token alternative, register the control-plane operator connection:
 
 ```bash
 codex mcp add agents-operator --url https://agents.k8s.proompteng.ai/mcp \
@@ -229,9 +229,11 @@ the authenticated control-plane `POST /mcp` (`agents-operator`) endpoint, then c
 operators continue to use their own bearer credentials.
 
 Use a stable `deliveryId` for retries. Submit `payload.runtime.type: job` (also the MCP default when `payload.runtime`
-is omitted) and put the complete task in `payload.implementation.text`. Omit `payload.workload.image` for pinned-runner
-providers such as `agy-ultra`, and use `vcsPolicy: { required: false, mode: "none" }` when the agent has no
-`SecretBinding`. Omit `goal.tokenBudget` unless the user requests a token budget. Keep the returned projection ID for
+is omitted) and put the complete task in `payload.implementation.text`. For authorized credentialless inline job calls
+(no `vcsRef`, `vcsPolicy`, `implementationSpecRef`, `implementation.vcsRef`, `secrets`, or `secretBindingRef`), MCP
+defaults `vcsPolicy` to `{ required: false, mode: "none" }`. Omit `payload.workload.image` for pinned-runner providers
+such as `agy-ultra`. Explicit `vcsRef` / `secrets` still require an authorized `secretBindingRef` (`codex-github-token`
+omits `agy-ultra`). Omit `goal.tokenBudget` unless the user requests a token budget. Keep the returned projection ID for
 subsequent status and cancellation calls. The old `agent_start`, `agent_status`, `agent_read`, and `agent_cancel` tools
 are removed.
 

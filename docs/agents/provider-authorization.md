@@ -5,11 +5,13 @@ opted into `spec.authorization.mode: ofz`), its enforcement boundaries across Of
 deployment prerequisites, staged fail-closed rollout, and safe rollback.
 
 > **Current live `agents/agy-ultra` posture (`#17480`, `96f3d98b19`):** `AgentProvider/agy-ultra` currently runs with
-> `spec.authorization.mode: none` and `protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode). Authenticated
-> callers with `create agentruns` RBAC in `agents` (including signed-in Agents Shell via `MCP_DEPLOYMENT_BINDINGS` and
-> direct bearer-token callers on `POST /v1/agent-runs` or `POST /mcp`) may submit `agy-ultra` `job` runs without Ofz
-> leases/launch receipts, while `job`-only runtime, pinned runner image, immutable `spec`, read-only
-> `agy-ultra-shared-session` mounts, and service-account bans on `pods/exec` and PVC copy/snapshot remain enforced. See
+> `spec.authorization.mode: none` and `protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode). The
+> **preferred default** submission path is **authenticated Agents Shell** (`create_agent_run` via
+> `MCP_DEPLOYMENT_BINDINGS`). Authenticated callers with `create agentruns` RBAC in `agents` (including direct
+> bearer-token callers on `POST /v1/agent-runs` or `POST /mcp`) may also submit `agy-ultra` `job` runs without Ofz
+> leases/launch receipts; standalone unauthenticated `agents` MCP returns `401`. `job`-only runtime, pinned runner image,
+> immutable `spec`, read-only `agy-ultra-shared-session` mounts, `SecretBinding` enforcement, and service-account bans
+> on `pods/exec` and PVC copy/snapshot remain enforced. See
 > [agentrun-creation-guide.md](agentrun-creation-guide.md#run-antigravity-with-personal-google-ai) for the default
 > submission path.
 
