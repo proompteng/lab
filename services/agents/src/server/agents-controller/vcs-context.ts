@@ -196,6 +196,37 @@ const resolveVcsPrRateLimits = () => {
 
 const { buildEventContext } = createImplementationContractTools(resolveParam)
 
+export const resolveVcsRepository = (implementation: Record<string, unknown>, parameters: Record<string, string>) =>
+  asString(buildEventContext(implementation, parameters).metadata.repository) ?? ''
+
+export type VcsRepositoryPolicyDecision =
+  | { ok: true; explicitlyAllowed: boolean }
+  | { ok: false; reason: 'denied' | 'not-allowed'; message: string }
+
+export const evaluateVcsRepositoryPolicy = (
+  provider: Record<string, unknown>,
+  repository: string,
+): VcsRepositoryPolicyDecision => {
+  const repositoryPolicy = asRecord(readNested(provider, ['spec', 'repositoryPolicy'])) ?? {}
+  const allowList = parseStringList(repositoryPolicy.allow)
+  const denyList = parseStringList(repositoryPolicy.deny)
+  if (matchesAnyPattern(repository, denyList)) {
+    return {
+      ok: false,
+      reason: 'denied',
+      message: `repository ${repository} is denied by policy`,
+    }
+  }
+  if (allowList.length > 0 && !matchesAnyPattern(repository, allowList)) {
+    return {
+      ok: false,
+      reason: 'not-allowed',
+      message: `repository ${repository} is not in the allow list`,
+    }
+  }
+  return { ok: true, explicitlyAllowed: allowList.length > 0 }
+}
+
 export const resolveVcsContext = async ({
   kube,
   namespace,
@@ -313,16 +344,14 @@ export const resolveVcsContext = async ({
     }
   }
 
-  const repositoryPolicy = asRecord(providerSpec.repositoryPolicy) ?? {}
-  const allowList = parseStringList(repositoryPolicy.allow)
-  const denyList = parseStringList(repositoryPolicy.deny)
-  if (matchesAnyPattern(repository, denyList)) {
+  const repositoryPolicyDecision = evaluateVcsRepositoryPolicy(provider, repository)
+  if (!repositoryPolicyDecision.ok) {
     if (desiredMode !== 'none') {
       return {
         ok: false,
         skip: false,
         reason: 'VcsPolicyDenied',
-        message: `repository ${repository} is denied by policy`,
+        message: repositoryPolicyDecision.message,
         mode: 'none',
         status: { provider: vcsRefName, repository, mode: 'none' },
         requiredSecrets: [],
@@ -333,29 +362,7 @@ export const resolveVcsContext = async ({
       skip: true,
       mode: 'none',
       reason: 'VcsPolicyDenied',
-      message: `repository ${repository} is denied by policy`,
-      status: { provider: vcsRefName, repository, mode: 'none' },
-      requiredSecrets: [],
-    }
-  }
-  if (allowList.length > 0 && !matchesAnyPattern(repository, allowList)) {
-    if (desiredMode !== 'none') {
-      return {
-        ok: false,
-        skip: false,
-        reason: 'VcsPolicyDenied',
-        message: `repository ${repository} is not in the allow list`,
-        mode: 'none',
-        status: { provider: vcsRefName, repository, mode: 'none' },
-        requiredSecrets: [],
-      }
-    }
-    return {
-      ok: true,
-      skip: true,
-      mode: 'none',
-      reason: 'VcsPolicyDenied',
-      message: `repository ${repository} is not in the allow list`,
+      message: repositoryPolicyDecision.message,
       status: { provider: vcsRefName, repository, mode: 'none' },
       requiredSecrets: [],
     }

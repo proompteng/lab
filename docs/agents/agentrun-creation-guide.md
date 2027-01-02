@@ -128,8 +128,9 @@ mode). Shared API submissions are allowed for authenticated callers with `create
   (`Kubernetes bearer token required to submit workload-isolated provider agy-ultra`).
 - **Direct HTTP API** (`POST /v1/agent-runs` with `Idempotency-Key` and `Authorization: Bearer <k8s-token>`).
 
-Minimal MCP `create_agent_run` dry-run payload (`runtime` defaults to `{ type: "job" }` when omitted; omit
-`workload.image` to keep the pinned runner image):
+Minimal MCP `create_agent_run` GitHub VCS dry-run payload (`runtime` defaults to `{ type: "job" }` when omitted; omit
+`workload.image` to keep the pinned runner image; `secretBindingRef` defaults to `agy-ultra-github-token` for
+`agents/agy-ultra` with `vcsRef.name: "github"` on an allowed repository such as `proompteng/lab`):
 
 ```json
 {
@@ -141,8 +142,12 @@ Minimal MCP `create_agent_run` dry-run payload (`runtime` defaults to `{ type: "
     "implementation": {
       "text": "Reply with exactly AGY_READY. Do not use tools."
     },
+    "parameters": {
+      "repository": "proompteng/lab"
+    },
     "runtime": { "type": "job" },
-    "vcsPolicy": { "required": false, "mode": "none" }
+    "vcsRef": { "name": "github" },
+    "vcsPolicy": { "required": true, "mode": "read-write" }
   }
 }
 ```
@@ -158,15 +163,24 @@ Workload isolation remains enforced on every submission:
 - Unauthenticated callers, runner steering tokens, unrelated service accounts, and principals without
   `create agentruns` RBAC in `agents` are denied (`401`/`403`).
 
-**VCS and `SecretBinding` rule:** `VersionControlProvider/github` references `github-token`, so any run with
-`vcsRef: { name: "github" }` and `vcsPolicy.mode` other than `"none"` requires a `SecretBinding` that explicitly lists
-`Agent/agy-ultra` in `spec.subjects`. The existing `SecretBinding/codex-github-token` intentionally omits `agy-ultra`.
-Use `vcsPolicy: { required: false, mode: "none" }` unless an operator approves a dedicated least-privilege
-`SecretBinding` for `Agent/agy-ultra`.
+**VCS and `SecretBinding` rule:** `SecretBinding/agy-ultra-github-token` (`argocd/applications/agents/agy-ultra-secretbinding.yaml`)
+authorizes only `Agent/agy-ultra` in namespace `agents` to use `github-token`. When an authenticated `POST /v1/agent-runs`,
+`POST /mcp`, or signed-in Agents Shell `create_agent_run` request targets `agents/agy-ultra` with `vcsRef: { name: "github" }`
+(token auth using `github-token`), no explicit `secrets` or `secretBindingRef`, and a repository allowed by
+`VersionControlProvider/github` (such as `proompteng/lab`), the submission API defaults `secretBindingRef` to
+`agy-ultra-github-token` and still runs full `SecretBinding` and repository policy validation. The existing
+`SecretBinding/codex-github-token` still omits `agy-ultra` and must not be reused for it. Explicit `secretBindingRef`
+values are always validated as-is, and no default is inferred for arbitrary `secrets`, other agents, other namespaces,
+or non-GitHub VCS providers. For credentialless runs, set `vcsPolicy: { required: false, mode: "none" }`.
 
 Direct Kubernetes submission remains available as an alternative:
 
 ```bash
+agentctl --kube --context galactic-tailscale -n agents run submit \
+  --agent agy-ultra --runtime job --vcs github --repo proompteng/lab \
+  --inline-prompt 'Open a bounded PR for the requested change.' --wait
+
+# Credentialless run without VCS:
 agentctl --kube --context galactic-tailscale -n agents run submit \
   --agent agy-ultra --runtime job --vcs-mode none \
   --inline-prompt 'Reply with exactly AGY_READY. Do not use tools.' --wait
