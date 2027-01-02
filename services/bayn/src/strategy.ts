@@ -6,12 +6,16 @@ import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
 import {
   activeJevProtocolDocument,
+  candidateJevProtocolV60OrderFlowDocument,
   decodeJevProtocol,
   defaultJevProtocolDocument,
-  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
+  jevServingBehaviorHash,
   type JevProtocol,
 } from './jev/protocol'
 import { isJevProtocolV52OrNewer } from './jev/protocol-features'
+import { makeStrategyProtocolHashResult } from './contracts'
+import { canonicalHashV1Result } from './hash'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
 import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
@@ -39,10 +43,53 @@ export const loadIntradayAlphaV4Policy = () =>
     Result.flatMap((shared) => decodeIntradayAlphaV4Policy(makeIntradayAlphaV4Policy(shared))),
   )
 
-/** The application root composes exactly one reviewed strategy implementation. */
+/** The application root composes exactly one ordered serving strategy set. */
 export const activeStrategyName = 'jev' as const
-export const activeStrategyBehaviorHash = jevBehaviorHash
+export const activeStrategyBehaviorHash = jevServingBehaviorHash
 export const loadActiveStrategyProtocol = () => decodeJevProtocol(activeJevProtocolDocument)
+
+/** Ordered serving definitions eligible to authorize live/paper account writes. */
+export const servingJevProtocolDocuments = Object.freeze([activeJevProtocolDocument] as const)
+
+/**
+ * Installed Jev definitions resolvable for offline research/replay verification.
+ * Only members of `servingJevProtocolDocuments` are eligible for serving.
+ */
+export const installedJevResearchProtocolDocuments = Object.freeze([
+  activeJevProtocolDocument,
+  candidateJevProtocolV60OrderFlowDocument,
+  defaultJevProtocolDocument,
+] as const)
+
+const jevProtocolHashForDocument = (document: (typeof installedJevResearchProtocolDocuments)[number]) =>
+  Result.gen(function* () {
+    const protocol = yield* decodeJevProtocol(document)
+    const parameterHash = yield* canonicalHashV1Result(protocol)
+    const protocolHash = yield* makeStrategyProtocolHashResult({
+      name: activeStrategyName,
+      behaviorHash: jevBehaviorHashForProtocol(protocol),
+      parameterHash,
+      parameterSchemaVersion: protocol.schemaVersion,
+    })
+    return { protocol, protocolHash }
+  })
+
+const servingEligibleProtocolHashes: ReadonlySet<string> = new Set(
+  servingJevProtocolDocuments.map((doc) => Result.getOrThrow(jevProtocolHashForDocument(doc)).protocolHash),
+)
+
+const installedResearchProtocolsByHash: ReadonlyMap<string, JevProtocol> = new Map(
+  installedJevResearchProtocolDocuments.map((doc) => {
+    const resolved = Result.getOrThrow(jevProtocolHashForDocument(doc))
+    return [resolved.protocolHash, resolved.protocol]
+  }),
+)
+
+export const isServingEligibleJevProtocolHash = (protocolHash: string): boolean =>
+  servingEligibleProtocolHashes.has(protocolHash)
+
+export const resolveInstalledJevProtocolByHash = (protocolHash: string): JevProtocol | undefined =>
+  installedResearchProtocolsByHash.get(protocolHash)
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<

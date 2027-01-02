@@ -9,7 +9,7 @@ change or waive any live protection, execution, or capital requirement.
 
 ## Control and freeze
 
-The [protocol](protocol.md) preceded the development run. The [development receipt](freeze.json) was committed
+The [protocol](protocol.md) preceded the development run. The [development receipt](../archived-results.md#november-27-research-files) was committed
 and pushed in [`405c783b49`](https://github.com/proompteng/lab/commit/405c783b49b53cdec68338f682e73e73814326ce)
 before Holdout or SHY price access. The score command verified the published revision and regenerated the
 receipt on all 2,012 Train and Validation sessions before requesting either tape. Train's finalists were

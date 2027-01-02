@@ -100,7 +100,7 @@ internal fun configureTechnicalAnalysisJob(
       .assignTimestampsAndWatermarks(
         tradeWatermarkStrategy(
           maxOutOfOrderMs = config.maxOutOfOrderMs,
-          idleTimeoutMs = config.watermarkIdleTimeoutMs,
+          idleTimeoutMs = normalizeWatermarkIdleTimeoutMs(config.watermarkIdleTimeoutMs),
         ),
       )
 
@@ -487,7 +487,7 @@ private fun applyS3SystemProperties(config: FlinkTaConfig) {
 private fun <T> watermarkStrategy(config: FlinkTaConfig): WatermarkStrategy<Envelope<T>> =
   WatermarkStrategy
     .forBoundedOutOfOrderness<Envelope<T>>(Duration.ofMillis(config.maxOutOfOrderMs))
-    .withIdleness(Duration.ofMillis(config.watermarkIdleTimeoutMs))
+    .withIdleness(Duration.ofMillis(normalizeWatermarkIdleTimeoutMs(config.watermarkIdleTimeoutMs)))
     .withTimestampAssigner(SerializableTimestampAssigner<Envelope<T>> { event, _ -> event.eventTs.toEpochMilli() })
 
 private fun <T> emptyWatermarks(): WatermarkStrategy<T> = WatermarkStrategy.noWatermarks()

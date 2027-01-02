@@ -5,6 +5,7 @@ import { createTemporalClient, loadTemporalConfig } from '@proompteng/temporal-b
 import { createPostgresDeploymentReceiptStore } from '../../deployment-mcp/receipts'
 import { isSwarmPrimitiveEnabled } from '../controller-runtime-config'
 import { getDb } from '../db'
+import { isStandaloneRestateRun } from '../durable-agent-run/launch'
 import {
   createManagedWorkflowControlClient,
   isManagedExecutionEnabled,
@@ -1008,6 +1009,10 @@ const wakeCapacityWaiters = (
   }
 }
 
+const canScheduleRunRetry = (run: Record<string, unknown>) =>
+  !readNested(run, ['metadata', 'deletionTimestamp']) &&
+  (isQueuedRun(run) || readNested(run, ['status', 'phase']) === 'Running')
+
 const enqueueRun = (
   kube: ReturnType<typeof createKubernetesClient>,
   namespace: string,
@@ -1053,12 +1058,7 @@ const enqueueRun = (
       const retryAt = await reconcileAgentRunWithMetrics(kube, run, namespace, memories, state.runs, concurrency)
       if (lifecycleToken !== runtimeMutableState.lifecycleToken) return
       const current = state.runs.get(namespace, name)
-      if (
-        typeof retryAt === 'number' &&
-        current &&
-        isQueuedRun(current) &&
-        !readNested(current, ['metadata', 'deletionTimestamp'])
-      ) {
+      if (typeof retryAt === 'number' && current && canScheduleRunRetry(current)) {
         scheduleRunRetry(kube, namespace, name, state, concurrency, retryAt)
       } else {
         cancelRunRetry(namespace, name)
@@ -1214,6 +1214,11 @@ const resyncAgentRunsForNamespace = async (
       readNested(run, ['status', 'runtimeRef', 'managed']) === true &&
       (readNested(run, ['status', 'phase']) === 'Running' ||
         readNested(run, ['status', 'phase']) === DURABLE_NEEDS_RECONCILIATION_PHASE)
+    const isStandaloneDurableActive = isStandaloneRestateRun(run) && readNested(run, ['status', 'phase']) === 'Running'
+    const isRunningJobWatchRestart =
+      reason === 'watch_restart' &&
+      readNested(run, ['status', 'phase']) === 'Running' &&
+      readNested(run, ['status', 'runtimeRef', 'type']) === 'job'
     if (reasons.length > 0) {
       candidateRuns.push({ name, reasons })
     } else if (
@@ -1221,6 +1226,8 @@ const resyncAgentRunsForNamespace = async (
       (readNested(run, ['metadata', 'deletionTimestamp']) && hasRuntimeFinalizer) ||
       hasPendingWorkflowStep ||
       isManagedActive ||
+      isStandaloneDurableActive ||
+      isRunningJobWatchRestart ||
       isQueuedRun(run)
     ) {
       // Relists may advance runListVersion past watch events for updated non-terminal runs,
@@ -1728,7 +1735,7 @@ const startNamespaceWatches = async (
     nsState.runChangesDuringRead?.set(runName, { resource, deleted })
     const next = deleted ? null : resource
     state.runs.update(namespace, runName, next)
-    if (!next || !isQueuedRun(next) || readNested(next, ['metadata', 'deletionTimestamp'])) {
+    if (!next || !canScheduleRunRetry(next)) {
       cancelRunRetry(namespace, runName)
     }
     if (releasesRunCapacity(previous, next)) wakeCapacityWaiters(kube, state, concurrency)
@@ -1877,6 +1884,10 @@ const startNamespaceWatches = async (
       labelSelector: 'agents.proompteng.ai/agent-run',
       onEvent: handleJobEvent,
       onError: (error) => console.warn('[agents] agent job watch failed', error),
+      onRestart: (restartReason) => {
+        if (restartReason === 'closed') return
+        queueAgentRunResync(kube, namespace, state, concurrency, 'watch_restart')
+      },
     }),
   )
 

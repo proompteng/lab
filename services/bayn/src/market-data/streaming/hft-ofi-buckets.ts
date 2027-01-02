@@ -16,7 +16,7 @@ import {
   type TimedTrailing5sTradeBucket,
 } from '../../jev/trade-anchored-entry'
 import { quantityFromNumber, quantityScale } from '../../quantity'
-import { isUtcSourceTimestamp, PositiveIntegerSchema, SymbolSchema } from '../../schemas'
+import { isUtcSourceTimestamp, PositiveIntegerSchema } from '../../schemas'
 import type { IntradayQuote, IntradayTrade } from '../intraday/model'
 import { intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 
@@ -32,8 +32,10 @@ const MAX_BUCKET_DURATION_MS = 60_000
 const MAX_BUCKETS_PER_SYMBOL = 120
 const MAX_SOURCE_PARTITION = 2_147_483_647
 const UNSIGNED_INT_PATTERN = /^(?:0|[1-9][0-9]*)$/
+// Exact pattern match to InstrumentSymbolSchema / SymbolSchema without per-tick Effect Schema AST overhead.
+const SYMBOL_PATTERN = /^(?!(?:BTCUSD|ETHUSD|SOLUSD)$)(?:[A-Z][A-Z0-9.-]{0,15}|(?:BTC|ETH|SOL)\/USD)$/
 
-const isSymbol = Schema.is(SymbolSchema)
+const isSymbol = (value: unknown): value is string => typeof value === 'string' && SYMBOL_PATTERN.test(value)
 
 export const HftOfiBucketConfigSchema = Schema.Struct({
   bucketDurationMs: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(MAX_BUCKET_DURATION_MS)),
@@ -579,6 +581,416 @@ export const incorporateStreamingTrade = (
       sourceOffset: trade.sourceOffset,
     },
   })
+}
+
+interface MutableHftOfiSymbolQuoteState {
+  lastEventAtNanos: string
+  lastUtcDay: number
+  lastCoordinate?: HftOfiSourceCoordinate
+  lastBidPriceMicros: string
+  lastAskPriceMicros: string
+  lastBidSizeAtoms: string
+  lastAskSizeAtoms: string
+  buckets: InternalHftOfiQuoteBucket[]
+}
+
+interface MutableHftOfiSymbolTradeState {
+  lastEventAtNanos: string
+  lastUtcDay: number
+  lastCoordinate?: HftOfiSourceCoordinate
+  lastPriceMicros: string
+  buckets: InternalHftOfiTradeBucket[]
+}
+
+/**
+ * Single-owner mutable HFT OFI projection used exclusively inside live Kafka ingestion.
+ * Supports O(1) in-place updates with true Copy-on-Write isolation for `snapshot()`
+ * and detached cloning for `readCompact()`.
+ */
+export class MutableHftOfiProjection {
+  readonly bucketDurationMs: number
+  readonly maxBucketsPerSymbol: number
+  private readonly bucketDurationNanos: bigint
+  private quotes = new Map<string, MutableHftOfiSymbolQuoteState>()
+  private trades = new Map<string, MutableHftOfiSymbolTradeState>()
+  private quotesShared = false
+  private tradesShared = false
+  private readonly ownedQuoteSymbols = new Set<string>()
+  private readonly ownedTradeSymbols = new Set<string>()
+  private snapshotCache: HftOfiProjection | undefined
+
+  constructor(config: HftOfiBucketConfig = defaultHftOfiBucketConfig) {
+    if (!isValidBucketConfig(config)) {
+      throw new RangeError(
+        `Invalid HftOfiBucketConfig: bucketDurationMs must be in [1, ${MAX_BUCKET_DURATION_MS}] and maxBucketsPerSymbol in [1, ${MAX_BUCKETS_PER_SYMBOL}]`,
+      )
+    }
+    this.bucketDurationMs = config.bucketDurationMs
+    this.maxBucketsPerSymbol = config.maxBucketsPerSymbol
+    this.bucketDurationNanos = millisecondsAsNanos(config.bucketDurationMs)
+  }
+
+  incorporateQuoteTick(tick: HftOfiQuoteTick): void {
+    if (
+      !isSymbol(tick.symbol) ||
+      tick.eventAtNanos < 0n ||
+      !isValidAvailableAtMs(tick.availableAtMs) ||
+      tick.bidPriceMicros <= 0n ||
+      tick.askPriceMicros <= 0n ||
+      tick.askPriceMicros < tick.bidPriceMicros ||
+      tick.bidSizeAtoms < 0n ||
+      tick.askSizeAtoms < 0n ||
+      tick.bidSizeAtoms + tick.askSizeAtoms <= 0n ||
+      !isValidCoordinate(tick.coordinate)
+    ) {
+      return
+    }
+
+    const prev = this.quotes.get(tick.symbol)
+    if (prev !== undefined) {
+      const prevEventAtNanos = BigInt(prev.lastEventAtNanos)
+      if (
+        tick.eventAtNanos < prevEventAtNanos ||
+        (tick.eventAtNanos === prevEventAtNanos &&
+          (isCoordinateOutOfOrder(prev.lastCoordinate, tick.coordinate) ||
+            (tick.bidPriceMicros === BigInt(prev.lastBidPriceMicros) &&
+              tick.askPriceMicros === BigInt(prev.lastAskPriceMicros) &&
+              tick.bidSizeAtoms === BigInt(prev.lastBidSizeAtoms) &&
+              tick.askSizeAtoms === BigInt(prev.lastAskSizeAtoms))))
+      ) {
+        return
+      }
+    }
+
+    const utcDay = Number(tick.eventAtNanos / NANOS_PER_UTC_DAY)
+    const cksDelta =
+      prev === undefined || prev.lastUtcDay !== utcDay
+        ? 0n
+        : computeCksOfiDeltaAtoms(
+            {
+              bidPriceMicros: BigInt(prev.lastBidPriceMicros),
+              askPriceMicros: BigInt(prev.lastAskPriceMicros),
+              bidSizeAtoms: BigInt(prev.lastBidSizeAtoms),
+              askSizeAtoms: BigInt(prev.lastAskSizeAtoms),
+            },
+            tick,
+          )
+
+    const bucketStartNanos = (tick.eventAtNanos / this.bucketDurationNanos) * this.bucketDurationNanos
+    const bucketStartNanosText = bucketStartNanos.toString()
+    const bidPriceMicrosText = tick.bidPriceMicros.toString()
+    const askPriceMicrosText = tick.askPriceMicros.toString()
+    const bidSizeAtomsText = tick.bidSizeAtoms.toString()
+    const askSizeAtomsText = tick.askSizeAtoms.toString()
+    const prevBuckets = prev?.buckets
+    const tail = prevBuckets === undefined || prevBuckets.length === 0 ? undefined : prevBuckets[prevBuckets.length - 1]
+    const sameBucket = tail !== undefined && tail.bucketStartNanos === bucketStartNanosText
+    const nextBucket: InternalHftOfiQuoteBucket = sameBucket
+      ? {
+          bucketStartNanos: tail.bucketStartNanos,
+          bucketStartAt: tail.bucketStartAt,
+          lastBidPriceMicros: bidPriceMicrosText,
+          lastAskPriceMicros: askPriceMicrosText,
+          lastBidSizeAtoms: bidSizeAtomsText,
+          lastAskSizeAtoms: askSizeAtomsText,
+          cksOfiAtoms: (BigInt(tail.cksOfiAtoms) + cksDelta).toString(),
+          quoteCount: tail.quoteCount + 1,
+          ...flowClock(tick, tail.flowAvailableAtNanos),
+        }
+      : {
+          bucketStartNanos: bucketStartNanosText,
+          bucketStartAt: formatBucketStartAt(bucketStartNanos),
+          lastBidPriceMicros: bidPriceMicrosText,
+          lastAskPriceMicros: askPriceMicrosText,
+          lastBidSizeAtoms: bidSizeAtomsText,
+          lastAskSizeAtoms: askSizeAtomsText,
+          cksOfiAtoms: cksDelta.toString(),
+          quoteCount: 1,
+          ...flowClock(tick, prev?.lastUtcDay === utcDay ? tail?.lastTickAvailableAtNanos : undefined),
+        }
+
+    this.snapshotCache = undefined
+    if (this.quotesShared) {
+      this.quotes = new Map(this.quotes)
+      this.quotesShared = false
+    }
+    const eventAtNanosText = tick.eventAtNanos.toString()
+    if (prev !== undefined && this.ownedQuoteSymbols.has(tick.symbol)) {
+      prev.lastEventAtNanos = eventAtNanosText
+      prev.lastUtcDay = utcDay
+      if (tick.coordinate !== undefined) prev.lastCoordinate = tick.coordinate
+      else if ('lastCoordinate' in prev) delete prev.lastCoordinate
+      prev.lastBidPriceMicros = bidPriceMicrosText
+      prev.lastAskPriceMicros = askPriceMicrosText
+      prev.lastBidSizeAtoms = bidSizeAtomsText
+      prev.lastAskSizeAtoms = askSizeAtomsText
+      if (sameBucket) {
+        prev.buckets[prev.buckets.length - 1] = nextBucket
+      } else {
+        if (prev.buckets.length >= this.maxBucketsPerSymbol) prev.buckets.shift()
+        prev.buckets.push(nextBucket)
+      }
+      return
+    }
+    let nextBuckets: InternalHftOfiQuoteBucket[]
+    if (prevBuckets === undefined || prevBuckets.length === 0) {
+      nextBuckets = [nextBucket]
+    } else if (sameBucket) {
+      nextBuckets = prevBuckets.slice()
+      nextBuckets[nextBuckets.length - 1] = nextBucket
+    } else if (prevBuckets.length < this.maxBucketsPerSymbol) {
+      nextBuckets = prevBuckets.slice()
+      nextBuckets.push(nextBucket)
+    } else {
+      nextBuckets = prevBuckets.slice(prevBuckets.length - this.maxBucketsPerSymbol + 1)
+      nextBuckets.push(nextBucket)
+    }
+    const nextSymbolState: MutableHftOfiSymbolQuoteState = {
+      lastEventAtNanos: eventAtNanosText,
+      lastUtcDay: utcDay,
+      ...(tick.coordinate === undefined ? {} : { lastCoordinate: tick.coordinate }),
+      lastBidPriceMicros: bidPriceMicrosText,
+      lastAskPriceMicros: askPriceMicrosText,
+      lastBidSizeAtoms: bidSizeAtomsText,
+      lastAskSizeAtoms: askSizeAtomsText,
+      buckets: nextBuckets,
+    }
+    this.quotes.set(tick.symbol, nextSymbolState)
+    this.ownedQuoteSymbols.add(tick.symbol)
+  }
+
+  incorporateTradeTick(tick: HftOfiTradeTick): void {
+    if (
+      !isSymbol(tick.symbol) ||
+      tick.eventAtNanos < 0n ||
+      !isValidAvailableAtMs(tick.availableAtMs) ||
+      tick.priceMicros <= 0n ||
+      tick.sizeAtoms <= 0n ||
+      !isValidCoordinate(tick.coordinate)
+    ) {
+      return
+    }
+
+    const prev = this.trades.get(tick.symbol)
+    if (prev !== undefined) {
+      const prevEventAtNanos = BigInt(prev.lastEventAtNanos)
+      if (
+        tick.eventAtNanos < prevEventAtNanos ||
+        (tick.eventAtNanos === prevEventAtNanos && isCoordinateOutOfOrder(prev.lastCoordinate, tick.coordinate))
+      ) {
+        return
+      }
+    }
+
+    const utcDay = Number(tick.eventAtNanos / NANOS_PER_UTC_DAY)
+    const { uptickAtoms, downtickAtoms } = classifyTickSignedVolumeAtoms(
+      prev === undefined || prev.lastUtcDay !== utcDay ? null : BigInt(prev.lastPriceMicros),
+      tick.priceMicros,
+      tick.sizeAtoms,
+    )
+
+    const bucketStartNanos = (tick.eventAtNanos / this.bucketDurationNanos) * this.bucketDurationNanos
+    const bucketStartNanosText = bucketStartNanos.toString()
+    const deliveredAtNanos = millisecondsAsNanos(tick.availableAtMs)
+    const tickAvailableAtNanos =
+      tick.ingestedAtNanos !== undefined && tick.ingestedAtNanos > deliveredAtNanos
+        ? tick.ingestedAtNanos
+        : deliveredAtNanos
+    const prevBuckets = prev?.buckets
+    const tail = prevBuckets === undefined || prevBuckets.length === 0 ? undefined : prevBuckets[prevBuckets.length - 1]
+    const sameBucket = tail !== undefined && tail.bucketStartNanos === bucketStartNanosText
+    const priceText = tick.priceMicros.toString()
+    const nextBucket: InternalHftOfiTradeBucket = sameBucket
+      ? (() => {
+          const prevHigh = BigInt(tail.highPriceMicros)
+          const prevLow = BigInt(tail.lowPriceMicros)
+          const prevMaxTickAvailableAtNanos = BigInt(tail.maxTickAvailableAtNanos)
+          return {
+            bucketStartNanos: tail.bucketStartNanos,
+            bucketStartAt: tail.bucketStartAt,
+            volumeAtoms: (BigInt(tail.volumeAtoms) + tick.sizeAtoms).toString(),
+            uptickVolumeAtoms: (BigInt(tail.uptickVolumeAtoms) + uptickAtoms).toString(),
+            downtickVolumeAtoms: (BigInt(tail.downtickVolumeAtoms) + downtickAtoms).toString(),
+            highPriceMicros: (tick.priceMicros > prevHigh ? tick.priceMicros : prevHigh).toString(),
+            lowPriceMicros: (tick.priceMicros < prevLow ? tick.priceMicros : prevLow).toString(),
+            closePriceMicros: priceText,
+            tradeCount: tail.tradeCount + 1,
+            maxAvailableAtMs: Math.max(tail.maxAvailableAtMs, tick.availableAtMs),
+            maxTickAvailableAtNanos: (tickAvailableAtNanos > prevMaxTickAvailableAtNanos
+              ? tickAvailableAtNanos
+              : prevMaxTickAvailableAtNanos
+            ).toString(),
+            ...flowClock(tick, tail.flowAvailableAtNanos),
+          }
+        })()
+      : {
+          bucketStartNanos: bucketStartNanosText,
+          bucketStartAt: formatBucketStartAt(bucketStartNanos),
+          volumeAtoms: tick.sizeAtoms.toString(),
+          uptickVolumeAtoms: uptickAtoms.toString(),
+          downtickVolumeAtoms: downtickAtoms.toString(),
+          highPriceMicros: priceText,
+          lowPriceMicros: priceText,
+          closePriceMicros: priceText,
+          tradeCount: 1,
+          maxAvailableAtMs: tick.availableAtMs,
+          maxTickAvailableAtNanos: tickAvailableAtNanos.toString(),
+          ...flowClock(tick, prev?.lastUtcDay === utcDay ? tail?.lastTickAvailableAtNanos : undefined),
+        }
+
+    this.snapshotCache = undefined
+    if (this.tradesShared) {
+      this.trades = new Map(this.trades)
+      this.tradesShared = false
+    }
+    const eventAtNanosText = tick.eventAtNanos.toString()
+    if (prev !== undefined && this.ownedTradeSymbols.has(tick.symbol)) {
+      prev.lastEventAtNanos = eventAtNanosText
+      prev.lastUtcDay = utcDay
+      if (tick.coordinate !== undefined) prev.lastCoordinate = tick.coordinate
+      else if ('lastCoordinate' in prev) delete prev.lastCoordinate
+      prev.lastPriceMicros = priceText
+      if (sameBucket) {
+        prev.buckets[prev.buckets.length - 1] = nextBucket
+      } else {
+        if (prev.buckets.length >= this.maxBucketsPerSymbol) prev.buckets.shift()
+        prev.buckets.push(nextBucket)
+      }
+      return
+    }
+    let nextBuckets: InternalHftOfiTradeBucket[]
+    if (prevBuckets === undefined || prevBuckets.length === 0) {
+      nextBuckets = [nextBucket]
+    } else if (sameBucket) {
+      nextBuckets = prevBuckets.slice()
+      nextBuckets[nextBuckets.length - 1] = nextBucket
+    } else if (prevBuckets.length < this.maxBucketsPerSymbol) {
+      nextBuckets = prevBuckets.slice()
+      nextBuckets.push(nextBucket)
+    } else {
+      nextBuckets = prevBuckets.slice(prevBuckets.length - this.maxBucketsPerSymbol + 1)
+      nextBuckets.push(nextBucket)
+    }
+    const nextSymbolState: MutableHftOfiSymbolTradeState = {
+      lastEventAtNanos: eventAtNanosText,
+      lastUtcDay: utcDay,
+      ...(tick.coordinate === undefined ? {} : { lastCoordinate: tick.coordinate }),
+      lastPriceMicros: priceText,
+      buckets: nextBuckets,
+    }
+    this.trades.set(tick.symbol, nextSymbolState)
+    this.ownedTradeSymbols.add(tick.symbol)
+  }
+
+  incorporateStreamingQuote(
+    quote: IntradayQuote,
+    availableAtMs: number,
+    validatedTimestamps = false,
+    precomputedIngestedAtNanos?: bigint,
+    sizeScale: bigint = HFT_OFI_SIZE_ATOMS_SCALE,
+  ): void {
+    if (!validatedTimestamps && (!isUtcSourceTimestamp(quote.eventAt) || !isUtcSourceTimestamp(quote.ingestedAt)))
+      return
+    const bidPriceMicros = priceNumberToExactMicros(quote.bidPrice)
+    const askPriceMicros = priceNumberToExactMicros(quote.askPrice)
+    const bidSizeAtoms = sizeNumberToExactAtoms(quote.bidSize, sizeScale)
+    const askSizeAtoms = sizeNumberToExactAtoms(quote.askSize, sizeScale)
+    if (bidPriceMicros === null || askPriceMicros === null || bidSizeAtoms === null || askSizeAtoms === null) {
+      return
+    }
+    this.incorporateQuoteTick({
+      symbol: quote.symbol,
+      eventAtNanos: intradayInstantNanos(quote.eventAt),
+      ingestedAtNanos: precomputedIngestedAtNanos ?? intradayInstantNanos(quote.ingestedAt),
+      availableAtMs,
+      bidPriceMicros,
+      askPriceMicros,
+      bidSizeAtoms,
+      askSizeAtoms,
+      coordinate: {
+        sourceTopic: quote.sourceTopic,
+        sourcePartition: quote.sourcePartition,
+        sourceOffset: quote.sourceOffset,
+      },
+    })
+  }
+
+  incorporateStreamingTrade(
+    trade: IntradayTrade,
+    availableAtMs: number,
+    validatedTimestamps = false,
+    precomputedIngestedAtNanos?: bigint,
+    sizeScale: bigint = HFT_OFI_SIZE_ATOMS_SCALE,
+  ): void {
+    if (!validatedTimestamps && (!isUtcSourceTimestamp(trade.eventAt) || !isUtcSourceTimestamp(trade.ingestedAt)))
+      return
+    const priceMicros = priceNumberToExactMicros(trade.price)
+    const sizeAtoms = sizeNumberToExactAtoms(trade.size, sizeScale)
+    if (priceMicros === null || sizeAtoms === null) return
+    this.incorporateTradeTick({
+      symbol: trade.symbol,
+      eventAtNanos: intradayInstantNanos(trade.eventAt),
+      ingestedAtNanos: precomputedIngestedAtNanos ?? intradayInstantNanos(trade.ingestedAt),
+      availableAtMs,
+      priceMicros,
+      sizeAtoms,
+      coordinate: {
+        sourceTopic: trade.sourceTopic,
+        sourcePartition: trade.sourcePartition,
+        sourceOffset: trade.sourceOffset,
+      },
+    })
+  }
+
+  /** Transient synchronous read view that does not mark internal maps as CoW-shared. */
+  readView(): HftOfiProjection {
+    return {
+      bucketDurationMs: this.bucketDurationMs,
+      maxBucketsPerSymbol: this.maxBucketsPerSymbol,
+      quotes: this.quotes,
+      trades: this.trades,
+    }
+  }
+
+  /** CoW-isolated immutable snapshot for `readCut`. */
+  snapshot(): HftOfiProjection {
+    if (this.snapshotCache !== undefined) return this.snapshotCache
+    this.quotesShared = true
+    this.tradesShared = true
+    this.ownedQuoteSymbols.clear()
+    this.ownedTradeSymbols.clear()
+    this.snapshotCache = {
+      bucketDurationMs: this.bucketDurationMs,
+      maxBucketsPerSymbol: this.maxBucketsPerSymbol,
+      quotes: this.quotes,
+      trades: this.trades,
+    }
+    return this.snapshotCache
+  }
+
+  /** Detached copy for `readCompact` without disturbing single-owner live write ownership. */
+  cloneIsolated(): HftOfiProjection {
+    const quotes = new Map<string, HftOfiSymbolQuoteState>()
+    for (const [symbol, state] of this.quotes) {
+      quotes.set(symbol, {
+        ...state,
+        buckets: state.buckets.slice(),
+      })
+    }
+    const trades = new Map<string, HftOfiSymbolTradeState>()
+    for (const [symbol, state] of this.trades) {
+      trades.set(symbol, {
+        ...state,
+        buckets: state.buckets.slice(),
+      })
+    }
+    return {
+      bucketDurationMs: this.bucketDurationMs,
+      maxBucketsPerSymbol: this.maxBucketsPerSymbol,
+      quotes,
+      trades,
+    }
+  }
 }
 
 /**

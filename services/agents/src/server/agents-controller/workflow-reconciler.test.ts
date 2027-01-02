@@ -25,6 +25,7 @@ const agent = {
   metadata: { name: 'codex-linear-agent' },
   spec: {
     providerRef: { name: 'codex-linear' },
+    defaults: { systemPrompt: 'fixture system prompt' },
     security: {
       allowedSecrets: ['codex-auth'],
       allowedServiceAccounts: ['codex-linear-runner'],
@@ -83,5 +84,96 @@ describe('workflow source and workload identity policy', () => {
       reason: 'ImplementationSourceProviderNotAllowed',
       message: 'implementation source provider github is not allowlisted',
     })
+  })
+
+  it('classifies a workflow step Job with FailureTarget=True, Suspended=True, and terminated worker as failed', async () => {
+    const setStatus = vi.fn(async () => undefined)
+    const applyJobTtlAfterStatus = vi.fn(async () => undefined)
+    const dependencies = makeDependencies({ setStatus, applyJobTtlAfterStatus })
+    const reconciler = createWorkflowReconciler(dependencies)
+    const stepJob = {
+      metadata: { name: 'wf-ft-step-1', namespace: 'agents', uid: 'wf-job-uid-1' },
+      spec: { suspend: true },
+      status: {
+        active: 0,
+        terminating: 0,
+        failed: 0,
+        conditions: [
+          {
+            type: 'FailureTarget',
+            status: 'True',
+            reason: 'PodFailurePolicy',
+            message: 'Pod matched FailJob on exit code 143',
+          },
+          { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+        ],
+      },
+    }
+    const stepPod = {
+      metadata: {
+        name: 'wf-ft-step-1-pod',
+        uid: 'wf-pod-uid-1',
+        labels: { 'job-name': 'wf-ft-step-1' },
+        ownerReferences: [{ kind: 'Job', name: 'wf-ft-step-1', uid: 'wf-job-uid-1' }],
+      },
+      status: {
+        phase: 'Failed',
+        containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+      },
+    }
+    const wfRun = {
+      metadata: { name: 'wf-ft', namespace: 'agents', generation: 1 },
+      spec: {
+        agentRef: { name: 'codex-linear-agent' },
+        implementation: {
+          inline: {
+            text: 'Run step.',
+            source: { provider: 'linear', externalId: 'PROOMPT-456' },
+          },
+        },
+        runtime: { type: 'workflow', config: {} },
+        secrets: ['codex-auth'],
+        workflow: { steps: [{ name: 'step-1', timeoutSeconds: 600, maxAttempts: 1 }] },
+      },
+      status: {
+        phase: 'Running',
+        workflow: {
+          steps: [
+            {
+              name: 'step-1',
+              phase: 'Running',
+              attempt: 1,
+              startedAt: '2026-07-19T23:59:00.000Z',
+              jobRef: { name: 'wf-ft-step-1', namespace: 'agents' },
+            },
+          ],
+        },
+      },
+    }
+    const wfKube = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === RESOURCE_MAP.Agent) return agent
+        if (resource === RESOURCE_MAP.AgentProvider) return provider
+        if (resource === 'job') return stepJob
+        return null
+      }),
+      list: vi.fn(async (resource: string) => (resource === 'pods' ? { items: [stepPod] } : { items: [] })),
+      logs: vi.fn(async () => ''),
+    }
+
+    await reconciler.reconcileWorkflowRun(wfKube as never, wfRun, 'agents', [])
+
+    expect(setStatus).toHaveBeenCalledWith(
+      wfKube,
+      wfRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        workflow: expect.objectContaining({
+          steps: [expect.objectContaining({ name: 'step-1', phase: 'Failed' })],
+        }),
+      }),
+      expect.anything(),
+    )
+    expect(applyJobTtlAfterStatus).toHaveBeenCalledTimes(1)
   })
 })

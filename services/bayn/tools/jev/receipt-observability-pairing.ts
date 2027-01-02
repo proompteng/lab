@@ -7,9 +7,10 @@ import { canonicalHashV1Result } from '@/src/hash'
 import { JevCandidateResultStatus } from '@/src/jev/batch'
 import { JevOutcome } from '@/src/jev/evidence'
 import {
-  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
   jevDocumentsByVersion,
   candidateJevProtocolV60Document,
+  candidateJevProtocolV61Document,
   retainedMorningV59Document,
   retainedRollingV59Document,
   retainedVetoV59Document,
@@ -443,6 +444,7 @@ const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtoco
   const documents = [
     ...Object.values(jevDocumentsByVersion),
     candidateJevProtocolV60Document,
+    candidateJevProtocolV61Document,
     retainedMorningV59Document,
     retainedRollingV59Document,
     retainedVetoV59Document,
@@ -452,7 +454,7 @@ const protocolIdentityByStrategyHash = ((): ReadonlyMap<string, CanonicalProtoco
     if (Result.isFailure(paramHash)) continue
     const protocolHash = makeStrategyProtocolHashResult({
       name: 'jev',
-      behaviorHash: jevBehaviorHash,
+      behaviorHash: jevBehaviorHashForProtocol(doc),
       parameterHash: paramHash.success,
       parameterSchemaVersion: doc.schemaVersion,
     })

@@ -46,7 +46,7 @@ import { measureControllerLatency } from './controller-latency'
 import { measureRegisteredDecisionLatency } from './native-decision-latency'
 import { decisionMarketScopeSupported } from './decision-work'
 import { prepareValuationInventory, requiredValuationTimes } from './valuation'
-import { executableValuationQuote, readValuationQuotes } from './valuation-quotes'
+import { executableValuationQuote, acquireValuationQuotes } from './valuation-quotes'
 import { captureExecutionOrders, captureExecutionFills } from './execution-evidence'
 import { readSystemExecutionOrders, readSystemExecutionFills, readSystemProtectionIntents } from './execution-capture'
 import { executionOrderPlans } from './execution-plans'
@@ -256,39 +256,52 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
               ? []
               : [{ at, symbols: holdings.map((position) => position.symbol) }],
           )
-          const quotes = yield* readValuationQuotes(definition, quoteRequests)
-          const accountMarks = yield* Effect.forEach(observations, (cash) =>
-            Effect.gen(function* () {
-              const holdings = holdingsByTime.get(cash.at)
-              const positions =
-                holdings?.map((position) => {
-                  const quote = executableValuationQuote(
-                    quotes.get(cash.at)?.get(position.symbol),
-                    position.symbol,
-                    cash.at,
-                    registration.obligations.configuration.protocol.maximumQuoteAgeMs,
-                    registration.obligations.configuration.protocol.marketProfiles.find(
-                      (profile) => profile.market === instrumentMarket(position.symbol),
-                    ),
-                    position.quantityAtoms,
-                  )
-                  return quote === null ? null : { ...position, ...quote }
-                }) ?? null
-              const supported = positions?.filter((position) => position !== null) ?? []
-              const valuation =
-                positions === null || supported.length !== positions.length
-                  ? null
-                  : {
-                      inventorySourceHash: inventory.sourceHash,
-                      positions: supported,
-                    }
-              return {
-                ...cash,
-                valuation,
-                sourceHash: yield* Effect.fromResult(canonicalHashV1Result({ cash, valuation })),
-              }
-            }),
-          )
+          const quoteSnapshot = yield* acquireValuationQuotes(definition, quoteRequests)
+          const verifyValuation = Effect.gen(function* () {
+            const quotes = yield* quoteSnapshot.verify
+            const accountMarks = yield* Effect.forEach(observations, (cash) =>
+              Effect.gen(function* () {
+                const holdings = holdingsByTime.get(cash.at)
+                const positions =
+                  holdings?.map((position) => {
+                    const quote = executableValuationQuote(
+                      quotes.get(cash.at)?.get(position.symbol),
+                      position.symbol,
+                      cash.at,
+                      registration.obligations.configuration.protocol.maximumQuoteAgeMs,
+                      registration.obligations.configuration.protocol.marketProfiles.find(
+                        (profile) => profile.market === instrumentMarket(position.symbol),
+                      ),
+                      position.quantityAtoms,
+                    )
+                    return quote === null ? null : { ...position, ...quote }
+                  }) ?? null
+                const supported = positions?.filter((position) => position !== null) ?? []
+                const valuation =
+                  positions === null || supported.length !== positions.length
+                    ? null
+                    : {
+                        inventorySourceHash: inventory.sourceHash,
+                        positions: supported,
+                      }
+                return {
+                  ...cash,
+                  valuation,
+                  sourceHash: yield* Effect.fromResult(canonicalHashV1Result({ cash, valuation })),
+                }
+              }),
+            )
+            return {
+              accountMarks,
+              valuationQuoteSources: [
+                ...new Map(
+                  [...quotes.values()].flatMap((bySymbol) =>
+                    [...bySymbol.values()].map((quote) => [quote.recordHash, quote.source]),
+                  ),
+                ).values(),
+              ],
+            }
+          })
           const inferenceSources = yield* Effect.forEach(registration.calendar.sessions, ({ sessionDate }) =>
             acquireInferenceExpenseSnapshot(sql, accountIdentity.accountId, sessionDate),
           )
@@ -341,16 +354,9 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
             protectionIntents,
             fills,
             ...(incumbentExecution === undefined ? {} : { execution: incumbentExecution }),
-            accountMarks,
+            verifyValuation,
             cashObservations,
             ...(settlementAnchors === undefined ? {} : { settlementAnchors }),
-            valuationQuoteSources: [
-              ...new Map(
-                [...quotes.values()].flatMap((bySymbol) =>
-                  [...bySymbol.values()].map((quote) => [quote.recordHash, quote.source]),
-                ),
-              ).values(),
-            ],
             inferenceSources,
             financial,
           }
@@ -479,7 +485,7 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
       const incumbentLedger =
         incumbentConfig === undefined ? undefined : yield* makeTigerBeetleRequestClient(incumbentConfig)
       const capturedAccounts = incumbentAccount === null ? captured.accounts : [...captured.accounts, incumbentAccount]
-      const accounts = yield* Effect.forEach(capturedAccounts, ({ inferenceSources, ...account }) =>
+      const accounts = yield* Effect.forEach(capturedAccounts, ({ inferenceSources, verifyValuation, ...account }) =>
         Effect.gen(function* () {
           const owner = account.policy === JevResearchPolicy.Incumbent ? peer : sql
           const client = account.policy === JevResearchPolicy.Incumbent ? incumbentLedger : candidateLedger
@@ -500,7 +506,7 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
               return { ...captureInferenceSnapshot(snapshot, registration.program), ledger }
             }),
           )
-          return { ...account, inferenceSnapshots }
+          return { ...account, ...(yield* verifyValuation), inferenceSnapshots }
         }),
       )
       const sourceAccounts = accounts.map(({ inferenceSnapshots, ...account }) => ({

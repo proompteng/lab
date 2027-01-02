@@ -87,23 +87,31 @@ The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_AR
 `BAYN_NATIVE_ARRIVAL_CAPTURE=true` on a Kafka-configured execution worker opts that worker into the existing scoped
 single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
 outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
-upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
-Optionally setting `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` to a canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`) bounds
-that single capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or
-after the deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without
-stalling Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable
-raw-byte capture on later deliveries, reconnects, or post-expiry boots. Alternatively, setting
-`BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS` (mutually exclusive with `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`) to comma-separated
-canonical UTC intervals (`<startAt>/<until>`, strictly ordered, disjoint, and at most 24 hours each) arms bounded
-multi-session capture without restarting the trading service: outside every window the worker keeps live projection
-running with zero `bayn-native-arrival` database connections and zero arrival writes; when an upcoming window starts,
-the worker cleanly rotates its Kafka consumer into a fresh epoch with fresh bootstrap bounds, empty projection state,
-and a new `captureId` so every sealed epoch preserves exact original-capture provenance (never labeling a mid-stream
-journal on an older consumer epoch as a full original source); at each window's `until`, it seals that epoch and closes
-its archive pool while keeping live projection uninterrupted; after the final window ends, capture remains permanently
-disabled. Absent both `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` and `BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS`, opt-in capture
-runs until worker shutdown. Historical research can use original delivery files that were exported from these tables,
-preserving consumer order, bytes, and availability times.
+each epoch has an immutable identity.
+An enabled worker requires `BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS`. Supply comma-separated canonical UTC intervals
+(`<startAt>/<until>`) in increasing order, with a gap between intervals and a maximum duration of 24 hours each.
+At each start the worker rotates its Kafka consumer into a fresh epoch and records the new bootstrap bounds. At
+the exclusive end it freezes the observed prefix, seals the journal and closes the capture pool. Projection stays
+live between windows and after the final seal. Reconnects outside a window cannot start a new capture.
+
+Use the research image for archive maintenance. The command needs PostgreSQL access to the arrival journal,
+qualification registrations and archive receipts. It uses the existing `BAYN_RESEARCH_CAPTURE_ENDPOINT`,
+`BAYN_RESEARCH_CAPTURE_BUCKET`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` settings. Keep these credentials
+off the trading controller.
+
+1. Preview one classified capture with `node dist/archive-native-arrivals.js --capture-id "$CAPTURE_ID"`.
+   The default minimum seal age is 14 days. Matching qualifications protect captures through seven days after
+   the last close. An eligible ID still needs a retention decision.
+2. For a retained capture, add `--apply` to upload its original compressed frames, export metadata and frame index.
+   The command verifies the uploaded bytes, chunk chain, partition cuts and reducer outcomes before recording
+   the receipt. A mixed-codec capture stays in PostgreSQL. An incomplete seal proves only its durable prefix.
+3. Compare the required exports and valuation quotes before authorizing a purge. Once a receipt exists,
+   both readers use only its archive. A missing or corrupt object stops the read even when journal rows remain.
+4. For an approved transfer, add `--purge` to the same `--apply` command. It checks the archive again before
+   deleting the covered journal rows in batches. The epoch, seal and immutable receipt remain in PostgreSQL.
+
+The journal retains epoch and seal metadata for retired captures. If a sealed capture has a durable prefix
+but lacks its first or final chunk and has no archive receipt, replay and valuation fail explicitly.
 
 The projection retains 391 equity bar minutes (121 for crypto), four revisions per minute, 512 quote and trade updates
 each, and 64 feature revisions per symbol. Valid historical bars older than a full window advance the consumer offset

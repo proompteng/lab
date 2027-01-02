@@ -68,7 +68,7 @@ export class CycleStoreError extends Data.TaggedError('CycleStoreError')<{
 }> {}
 
 export interface ReadDecisionDocumentOptions {
-  readonly includeStoreEvidence?: boolean
+  readonly includeStoreEvidence?: boolean | 'completion-only'
 }
 
 export interface CycleStoreShape {

@@ -1,5 +1,6 @@
 import { ArtifactStorageError, ArtifactVerificationError, readS3ObjectBytes } from '../../artifact-storage'
 import { isRunScopedArtifactKey, MAX_RUNNER_ARTIFACT_BYTES } from '../../runner-artifacts'
+import { isJobTerminallyFailed } from '../agents-controller/job-status'
 import { observeJobRunner } from '../agents-controller/runner-status'
 import {
   assertMatchingInputDigest,
@@ -273,7 +274,10 @@ export const createWorkflowDurableExecutionHooks = (
             ref.attemptGeneration ??
             parseAttemptGeneration(annotations[WORKFLOW_ATTEMPT_GENERATION_ANNOTATION]) ??
             expectedFence.attemptGeneration
-          const phase = observeJobPhase(job)
+          let phase = observeJobPhase(job)
+          if (phase === 'Running' && (await isJobTerminallyFailed(options.kube, identity.namespace, job))) {
+            phase = 'Failed'
+          }
 
           let resultRef: OpaqueResultRef | undefined
           if (phase === 'Succeeded' || phase === 'Failed') {

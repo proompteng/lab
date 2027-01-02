@@ -15,7 +15,18 @@ import { intradayInstantNanos } from '../intraday/time'
 import type { StreamingProjection } from './projection'
 import { marketSourceKind, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import {
+  BoundedRingBuffer,
+  LIVE_ACCEPTED_SILENT,
+  LIVE_IGNORED_SEQ_CHANGED,
+  LIVE_IGNORED_UNCHANGED,
+  LIVE_REJECTED_TA_SIGNAL_SEQ_CHANGED,
+  LIVE_REJECTED_TA_SIGNAL_UNCHANGED,
+  type LiveIncorporationResult,
+  type MutableProjectionHost,
+} from './ring-buffer'
+import {
   decodeTaSignal,
+  decodeTaSignalForUniverse,
   isTaSignalOffset,
   isTaSignalPartition,
   TaSignalOffsetSchema,
@@ -359,12 +370,14 @@ export const incorporateTaSignalRecord = (
   }
   const bytes = decodeCanonicalBase64(record.value)
   if (bytes === null) return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-base64')
-  const parsed = decodeTaSignal(bytes, { observedAtMs: availableAtMs })
+  const parsed = decodeTaSignalForUniverse(bytes, {
+    observedAtMs: availableAtMs,
+    allowedSymbols: universe.symbols,
+  })
   if (Result.isFailure(parsed)) return rejectTaSignal(state, record, availableAtMs, parsed.failure.reason)
-  const signal = parsed.success
-  if (!universe.symbols.includes(signal.symbol) || signal.session !== 'regular') {
-    return state
-  }
+  if (parsed.success.kind === 'ignored') return state
+  const signal = parsed.success.signal
+  if (signal.session !== 'regular') return state
   const windowSize: TaSignalWindowSize = signal.window.size
   const windowStartMs = signal.window.startMs
   const windowEndMs = signal.window.endMs
@@ -402,6 +415,244 @@ export const incorporateTaSignalRecord = (
       ...state.taSignals,
       symbols: new Map(state.taSignals.symbols).set(signal.symbol, nextWindows),
     },
+  }
+}
+
+const findRetainedTaSignalInSymbols = (
+  symbols: ReadonlyMap<string, SymbolTaSignalWindows>,
+  topic: string,
+  partition: number,
+  offset: string,
+): ObservedTaSignal | undefined => {
+  for (const windows of symbols.values()) {
+    for (const entry of windows.pt1s) {
+      if (entry.topic === topic && entry.partition === partition && entry.offset === offset) return entry
+    }
+    for (const entry of windows.pt1m) {
+      if (entry.topic === topic && entry.partition === partition && entry.offset === offset) return entry
+    }
+  }
+  return undefined
+}
+
+const emptyTaRecentRecordHashes: ReadonlyMap<string, readonly RetainedTaSignalRecordHash[]> = new Map()
+
+/** Single-owner mutable TA signals projection with O(1) hash ring buffers and CoW snapshots. */
+export class MutableTaSignalsProjection {
+  private topic: string | undefined
+  private symbols = new Map<string, SymbolTaSignalWindows>()
+  private readonly rejections = new BoundedRingBuffer<TaSignalRejection>(taSignalMaximumRejections)
+  private conflictsByPartition = new Map<string, PartitionTaSignalConflicts>()
+  private readonly recentRecordHashes = new Map<string, BoundedRingBuffer<RetainedTaSignalRecordHash>>()
+  private symbolsShared = false
+  private conflictsShared = false
+  private snapshotCache: TaSignalsProjection | undefined
+
+  constructor(topic?: string) {
+    this.topic = topic
+  }
+
+  lastRejection(): TaSignalRejection | undefined {
+    return this.rejections.last()
+  }
+
+  private reject(
+    sequence: number,
+    record: KafkaMarketRecord,
+    availableAtMs: number,
+    reason: string,
+    conflict: boolean,
+    sequenceChanged: boolean,
+  ): LiveIncorporationResult {
+    this.snapshotCache = undefined
+    this.rejections.push({
+      availableAtMs,
+      sequence,
+      topic: record.topic,
+      partition: record.partition,
+      offset: record.offset,
+      reason,
+      ...(conflict ? { conflict: true } : {}),
+    })
+    if (conflict) {
+      const key = `${record.topic}:${record.partition}`
+      const prior = this.conflictsByPartition.get(key)
+      const nextConflict: TaSignalConflict = { availableAtMs, sequence, offset: record.offset }
+      let nextPartition: PartitionTaSignalConflicts
+      if (prior === undefined) {
+        nextPartition = { recent: [nextConflict] }
+      } else if (prior.recent.length < taSignalMaximumRejections) {
+        nextPartition = { ...prior, recent: [...prior.recent, nextConflict] }
+      } else {
+        const evicted = prior.recent[0]!
+        const discarded: DiscardedTaSignalConflict =
+          prior.discarded === undefined
+            ? { sequence: evicted.sequence, earliestAvailableAtMs: evicted.availableAtMs }
+            : {
+                sequence: Math.max(prior.discarded.sequence, evicted.sequence),
+                earliestAvailableAtMs: Math.min(prior.discarded.earliestAvailableAtMs, evicted.availableAtMs),
+              }
+        const recent = prior.recent.slice(1)
+        recent.push(nextConflict)
+        nextPartition = { recent, discarded }
+      }
+      if (this.conflictsShared) {
+        this.conflictsByPartition = new Map(this.conflictsByPartition)
+        this.conflictsShared = false
+      }
+      this.conflictsByPartition.set(key, nextPartition)
+    }
+    return sequenceChanged ? LIVE_REJECTED_TA_SIGNAL_SEQ_CHANGED : LIVE_REJECTED_TA_SIGNAL_UNCHANGED
+  }
+
+  incorporate(
+    host: MutableProjectionHost,
+    record: KafkaMarketRecord,
+    universe: StreamingUniverse,
+    availableAtMs: number,
+  ): LiveIncorporationResult {
+    if (
+      !Number.isSafeInteger(availableAtMs) ||
+      availableAtMs < 0 ||
+      availableAtMs > maximumTimestampMs ||
+      !isTaSignalPartition(record.partition) ||
+      !isTaSignalOffset(record.offset) ||
+      (record.timestampMs !== undefined &&
+        (!Number.isSafeInteger(record.timestampMs) ||
+          record.timestampMs < 0 ||
+          record.timestampMs > maximumTimestampMs ||
+          record.timestampMs > availableAtMs + marketFeatureClockSkewAllowanceMs))
+    ) {
+      return this.reject(host.getSequence(), record, availableAtMs, 'invalid-ta-signal-transport', false, false)
+    }
+    if (marketSourceKind(universe) !== MarketKind.Equity) {
+      return this.reject(host.getSequence(), record, availableAtMs, 'ta-signal-equity-only', false, false)
+    }
+    const key = `${record.topic}:${record.partition}`
+    const recordHash = sha256(record.value)
+    const priorOffset = host.getOffset(key)
+    if (priorOffset !== undefined && compareCanonicalOffsets(record.offset, priorOffset) <= 0) {
+      const recent = this.recentRecordHashes.get(key)
+      const recentHash = recent?.find((entry) => entry.offset === record.offset)?.recordHash
+      const priorHash =
+        recentHash ??
+        findRetainedTaSignalInSymbols(this.symbols, record.topic, record.partition, record.offset)?.recordHash
+      if (priorHash !== undefined) {
+        return priorHash !== recordHash
+          ? this.reject(
+              host.getSequence(),
+              record,
+              availableAtMs,
+              'conflicting-immutable-ta-signal-record',
+              true,
+              false,
+            )
+          : LIVE_IGNORED_UNCHANGED
+      }
+      if (
+        recent !== undefined &&
+        recent.length > 0 &&
+        compareCanonicalOffsets(record.offset, recent.at(0)!.offset) >= 0
+      ) {
+        return this.reject(
+          host.getSequence(),
+          record,
+          availableAtMs,
+          'conflicting-immutable-ta-signal-record',
+          true,
+          false,
+        )
+      }
+      return LIVE_IGNORED_UNCHANGED
+    }
+    const sequence = host.advanceSequenceAndOffset(key, record.offset, universe)
+    this.snapshotCache = undefined
+    this.topic = record.topic
+    let recentRing = this.recentRecordHashes.get(key)
+    if (recentRing === undefined) {
+      recentRing = new BoundedRingBuffer<RetainedTaSignalRecordHash>(taSignalMaximumRecentRecordHashesPerPartition)
+      this.recentRecordHashes.set(key, recentRing)
+    }
+    recentRing.push({ offset: record.offset, recordHash })
+
+    const bytes = decodeCanonicalBase64(record.value)
+    if (bytes === null) return this.reject(sequence, record, availableAtMs, 'invalid-ta-signal-base64', false, true)
+    const parsed = decodeTaSignalForUniverse(bytes, {
+      observedAtMs: availableAtMs,
+      allowedSymbols: universe.symbols,
+    })
+    if (Result.isFailure(parsed))
+      return this.reject(sequence, record, availableAtMs, parsed.failure.reason, false, true)
+    if (parsed.success.kind === 'ignored') return LIVE_IGNORED_SEQ_CHANGED
+    const signal = parsed.success.signal
+    if (signal.session !== 'regular') return LIVE_IGNORED_SEQ_CHANGED
+    const windowSize: TaSignalWindowSize = signal.window.size
+    const windowStartMs = signal.window.startMs
+    const windowEndMs = signal.window.endMs
+    const windowStartNanos = BigInt(windowStartMs) * nanosPerMillisecond
+    const windowEndNanos = BigInt(windowEndMs) * nanosPerMillisecond
+    const ingestNanos = intradayInstantNanos(signal.ingestTs)
+    const incoming: ObservedTaSignal = {
+      value: signal,
+      rawValue: record.value,
+      recordHash,
+      topic: record.topic,
+      partition: record.partition,
+      offset: record.offset,
+      sequence,
+      availableAtMs,
+      windowSize,
+      windowStartMs,
+      windowEndMs,
+      windowStartNanos,
+      windowEndNanos,
+      ingestNanos,
+    }
+    const prior = this.symbols.get(signal.symbol) ?? { pt1s: [], pt1m: [] }
+    const nextList =
+      windowSize === 'PT1M'
+        ? retainWindowRevision(prior.pt1m, incoming, taSignalMaximumRetainedPt1mWindows)
+        : retainWindowRevision(prior.pt1s, incoming, taSignalMaximumRetainedPt1sWindows)
+    const currentList = windowSize === 'PT1M' ? prior.pt1m : prior.pt1s
+    if (nextList === currentList) return LIVE_IGNORED_SEQ_CHANGED
+    const nextWindows: SymbolTaSignalWindows =
+      windowSize === 'PT1M' ? { ...prior, pt1m: nextList } : { ...prior, pt1s: nextList }
+    if (this.symbolsShared) {
+      this.symbols = new Map(this.symbols)
+      this.symbolsShared = false
+    }
+    this.symbols.set(signal.symbol, nextWindows)
+    return LIVE_ACCEPTED_SILENT
+  }
+
+  /** Transient synchronous read view that does not mark internal maps as CoW-shared. */
+  readView(): TaSignalsProjection {
+    return {
+      ...(this.topic === undefined ? {} : { topic: this.topic }),
+      symbols: this.symbols,
+      rejections: this.rejections.toArray(),
+      conflictsByPartition: this.conflictsByPartition,
+      recentRecordHashes: emptyTaRecentRecordHashes,
+    }
+  }
+
+  /** CoW-isolated immutable snapshot for `readCut`. */
+  snapshot(): TaSignalsProjection {
+    if (this.snapshotCache !== undefined) return this.snapshotCache
+    this.symbolsShared = true
+    this.conflictsShared = true
+    const materializedRecent = new Map<string, readonly RetainedTaSignalRecordHash[]>()
+    for (const [key, ring] of this.recentRecordHashes) {
+      materializedRecent.set(key, ring.toArray())
+    }
+    this.snapshotCache = {
+      ...(this.topic === undefined ? {} : { topic: this.topic }),
+      symbols: this.symbols,
+      rejections: this.rejections.toArray(),
+      conflictsByPartition: this.conflictsByPartition,
+      recentRecordHashes: materializedRecent,
+    }
+    return this.snapshotCache
   }
 }
 

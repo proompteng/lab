@@ -11,6 +11,7 @@ import type { reproduceJevCandidateObservation } from './observation'
 import { JevPurpose } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
+import { incumbentFamilyForTag, requireIncumbentLeg } from './setups/incumbent-metadata'
 import { jevTradeAnchoredQuoteExclusion } from './trading-signals'
 import { tradeAnchoredEntryPolicyForProtocol } from './v47-equity-policy'
 import { applyV59BasketHedgePolicy } from './v59-xenon-jev-questions'
@@ -67,13 +68,15 @@ export const planObservedOpening = (observation: Observation) =>
       rejected[order.symbol] = reason.success
       return false
     }
-    const basket = baseline.some((o) => o.tag.startsWith('F1_'))
+    const basket = baseline.some((o) => incumbentFamilyForTag(o.tag) === 'OPENING_DIRECTIONAL')
       ? yield* evaluateXenonPlanWithFullBasket(observation, {
           graceMinutes: 2,
           eligibleF1Hedge: (order) => (pinned === undefined ? eligible(order) : order.symbol === pinned),
         })
       : original
-    const candidates = basket.featureContexts.filter((ctx) => ctx.order.tag === 'F1_MEGA_HEDGE' || eligible(ctx.order))
+    const candidates = basket.featureContexts.filter(
+      (ctx) => requireIncumbentLeg(ctx.order.tag).isHedgeLeg || eligible(ctx.order),
+    )
     if (errors[0] !== undefined) return yield* Result.fail(errors[0])
     const available = new Set([...filledSymbols, ...candidates.map((ctx) => ctx.order.symbol)])
     const orders = basket.fullOriginatingOrders.filter(
@@ -90,7 +93,7 @@ export const planObservedOpening = (observation: Observation) =>
       rejected,
       orders: paired ? orders : [],
       contexts: paired ? candidates : [],
-      hedge: paired ? (orders.find((o) => o.tag === 'F1_MEGA_HEDGE')?.symbol ?? null) : null,
+      hedge: paired ? (orders.find((o) => requireIncumbentLeg(o.tag).isHedgeLeg)?.symbol ?? null) : null,
     }
   })
 

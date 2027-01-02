@@ -5,6 +5,10 @@ import io.ktor.client.call.body
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -129,6 +133,13 @@ internal fun signBrokerNotification(
   return SignedBrokerNotification(message, signature, "bayn.signed-broker-notification.v1")
 }
 
+private data class PendingTradeNotification(
+  val identityHash: String,
+  val delivery: BrokerDeliveryIdentity,
+  val notification: SignedBrokerNotification,
+  val marksReady: Boolean,
+)
+
 internal class VerifiedBrokerFeed(
   private val connection: BrokerFeedConnection,
   private val client: HttpClient,
@@ -136,6 +147,7 @@ internal class VerifiedBrokerFeed(
   private val now: () -> Instant = Instant::now,
   private val newSessionId: () -> String = { UUID.randomUUID().toString() },
   private val onReady: () -> Unit = {},
+  private val queueCapacity: Int = DEFAULT_BROKER_QUEUE_CAPACITY,
 ) {
   suspend fun collect() {
     connection.verifyAccount(client)
@@ -143,67 +155,93 @@ internal class VerifiedBrokerFeed(
     val identityHash = brokerFeedIdentityHash(connection.accountId)
     val sessionId = newSessionId()
     var session: VerifiedBrokerSession? = null
-    client.streamAlpacaTradeUpdates(
-      streamUrl = connection.streamUrl,
-      keyId = connection.keyId,
-      secretKey = connection.secretKey,
-      now = now,
-      onReady = { subscription ->
-        check(verifiedAt <= subscription.authenticatedAt && subscription.authenticatedAt <= subscription.subscribedAt) {
-          "broker session clock regressed"
+    // Decouple WebSocket frame reading from serial Restate HTTP POSTs while preserving strict
+    // per-session FIFO ordering and failing the session immediately if any durable publish fails.
+    coroutineScope {
+      val queue = OrderedBrokerQueue<PendingTradeNotification>(capacity = queueCapacity)
+      val publisher =
+        launch {
+          while (true) {
+            val next = queue.receiveOrNull() ?: break
+            publish(next.identityHash, next.delivery, next.notification)
+            if (next.marksReady) onReady()
+          }
         }
-        val proof =
-          VerifiedBrokerSession(
-            identityHash = identityHash,
-            accountId = connection.accountId,
-            environment = "sandbox",
-            credentialHash = brokerFeedSha256(connection.keyId),
-            sessionId = sessionId,
-            sourceRevision = connection.sourceRevision,
-            verifiedAt = brokerFeedTime.format(verifiedAt),
-            authenticatedAt = brokerFeedTime.format(subscription.authenticatedAt),
-            subscribedAt = brokerFeedTime.format(subscription.subscribedAt),
-          )
-        val eventId = brokerFeedSha256("$identityHash\n$sessionId\nready")
-        publish(
-          identityHash,
-          brokerDeliveryIdentity(connection.sourceRevision, proof.credentialHash, sessionId, "notify", eventId),
-          signBrokerNotification(
-            BrokerFeedNotification.SessionReady(
-              eventId = eventId,
-              session = proof,
-              receivedAt = brokerFeedTime.format(subscription.subscribedAt),
-            ),
-            connection.secretKey,
-          ),
+      try {
+        client.streamAlpacaTradeUpdates(
+          streamUrl = connection.streamUrl,
+          keyId = connection.keyId,
+          secretKey = connection.secretKey,
+          now = now,
+          onReady = { subscription ->
+            check(verifiedAt <= subscription.authenticatedAt && subscription.authenticatedAt <= subscription.subscribedAt) {
+              "broker session clock regressed"
+            }
+            val proof =
+              VerifiedBrokerSession(
+                identityHash = identityHash,
+                accountId = connection.accountId,
+                environment = "sandbox",
+                credentialHash = brokerFeedSha256(connection.keyId),
+                sessionId = sessionId,
+                sourceRevision = connection.sourceRevision,
+                verifiedAt = brokerFeedTime.format(verifiedAt),
+                authenticatedAt = brokerFeedTime.format(subscription.authenticatedAt),
+                subscribedAt = brokerFeedTime.format(subscription.subscribedAt),
+              )
+            val eventId = brokerFeedSha256("$identityHash\n$sessionId\nready")
+            session = proof
+            queue.enqueue(
+              PendingTradeNotification(
+                identityHash = identityHash,
+                delivery = brokerDeliveryIdentity(connection.sourceRevision, proof.credentialHash, sessionId, "notify", eventId),
+                notification =
+                  signBrokerNotification(
+                    BrokerFeedNotification.SessionReady(
+                      eventId = eventId,
+                      session = proof,
+                      receivedAt = brokerFeedTime.format(subscription.subscribedAt),
+                    ),
+                    connection.secretKey,
+                  ),
+                marksReady = true,
+              ),
+            )
+          },
+          onUpdate = { update ->
+            val proof = checkNotNull(session) { "broker session proof was not published" }
+            check(brokerFeedTime.format(update.receivedAt) >= proof.subscribedAt) { "broker receipt clock regressed" }
+            val notification =
+              BrokerFeedNotification.TradeUpdate(
+                eventId = brokerFeedSha256("$identityHash\n${update.frameJson}"),
+                session = proof,
+                receivedAt = brokerFeedTime.format(update.receivedAt),
+                frameJson = update.frameJson,
+              )
+            queue.enqueue(
+              PendingTradeNotification(
+                identityHash = identityHash,
+                delivery =
+                  brokerDeliveryIdentity(
+                    connection.sourceRevision,
+                    proof.credentialHash,
+                    proof.sessionId,
+                    "notify",
+                    notification.eventId,
+                  ),
+                notification = signBrokerNotification(notification, connection.secretKey),
+                marksReady = false,
+              ),
+            )
+          },
         )
-        session = proof
-        onReady()
-      },
-      onUpdate = { update ->
-        val proof = checkNotNull(session) { "broker session proof was not published" }
-        check(brokerFeedTime.format(update.receivedAt) >= proof.subscribedAt) { "broker receipt clock regressed" }
-        val notification =
-          BrokerFeedNotification.TradeUpdate(
-            eventId = brokerFeedSha256("$identityHash\n${update.frameJson}"),
-            session = proof,
-            receivedAt = brokerFeedTime.format(update.receivedAt),
-            frameJson = update.frameJson,
-          )
-        // Publication must finish durably before consuming the next update. A failure ends the
-        // session; its replacement publishes a new verified readiness event for canonical gap repair.
-        publish(
-          identityHash,
-          brokerDeliveryIdentity(
-            connection.sourceRevision,
-            proof.credentialHash,
-            proof.sessionId,
-            "notify",
-            notification.eventId,
-          ),
-          signBrokerNotification(notification, connection.secretKey),
-        )
-      },
-    )
+        queue.close()
+        publisher.join()
+        currentCoroutineContext().ensureActive()
+      } catch (failure: Throwable) {
+        publisher.cancel()
+        throw failure
+      }
+    }
   }
 }

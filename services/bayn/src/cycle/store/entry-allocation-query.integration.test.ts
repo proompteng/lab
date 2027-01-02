@@ -1,3 +1,5 @@
+import { SqlClient } from 'effect/sql'
+import { cycleEvidenceReaders } from '../../../migrations/0295_cycle_evidence_references'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, ManagedRuntime, Redacted, Schema } from 'effect'
@@ -29,6 +31,7 @@ describePostgres('retained entry allocation SQL attribution', () => {
         const sql = yield* PgClient.PgClient
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* Effect.provideService(cycleEvidenceReaders, SqlClient.SqlClient, sql)
             yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions (
               cycle_id text, created_at timestamptz, document jsonb
             ) ON COMMIT DROP`

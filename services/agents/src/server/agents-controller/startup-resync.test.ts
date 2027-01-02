@@ -1091,4 +1091,333 @@ describe('agents controller startup resync', () => {
 
     expect(kube.applyStatus).not.toHaveBeenCalled()
   })
+
+  it('retries a Running Job on FailureTarget teardown race without a second Job watch event', async () => {
+    vi.useFakeTimers()
+    const run = makeJobRun('ft-race', 'agents', {
+      phase: 'Running',
+      runtimeRef: {
+        type: 'job',
+        name: 'ft-race-job',
+        namespace: 'agents',
+        uid: 'job-uid-ft-race',
+        jobObservedAt: '2026-12-28T23:44:00.000Z',
+      },
+    })
+    const job = {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'ft-race-job',
+        namespace: 'agents',
+        uid: 'job-uid-ft-race',
+        labels: { 'agents.proompteng.ai/agent-run': 'ft-race', 'agents.proompteng.ai/run-uid': run.metadata.uid },
+      },
+      spec: { suspend: true },
+      status: {
+        active: 0,
+        terminating: 0,
+        conditions: [
+          { type: 'FailureTarget', status: 'True', reason: 'PodFailurePolicy', message: 'exit 143' },
+          { type: 'Suspended', status: 'True', reason: 'JobSuspended' },
+        ],
+      },
+    }
+    let pods: Record<string, unknown>[] = [
+      {
+        metadata: {
+          name: 'ft-race-job-pod-1',
+          uid: 'pod-ft-1',
+          labels: { 'job-name': 'ft-race-job', 'agents.proompteng.ai/run-uid': run.metadata.uid },
+          ownerReferences: [{ kind: 'Job', name: 'ft-race-job', uid: 'job-uid-ft-race' }],
+        },
+        status: {
+          phase: 'Running',
+          containerStatuses: [{ name: 'agent-runner', state: { running: {} } }],
+        },
+      },
+    ]
+    const kube = buildKube({
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'job' && name === 'ft-race-job') return job
+        if (kind === RESOURCE_MAP.AgentRun && name === 'ft-race') return run
+        return null
+      }),
+      list: vi.fn(async (kind: string) => {
+        if (kind === RESOURCE_MAP.AgentRun) return { metadata: { resourceVersion: '10' }, items: [run] }
+        if (kind === 'pods') return { items: pods }
+        return { items: [] }
+      }),
+    })
+    const state = createControllerState()
+    await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles, {
+      agentRunResourceVersion: '10',
+    })
+    await awaitNamespaceIdle('agents')
+
+    const jobWatch = getWatch('job')
+    void jobWatch.onEvent({ type: 'MODIFIED', object: job })
+    await awaitNamespaceIdle('agents')
+    expect(kube.applyStatus).not.toHaveBeenCalled()
+
+    // Pod finishes exiting 143 with no further Job watch event -> scheduled 2s retry converges to Failed.
+    pods = [
+      {
+        metadata: {
+          name: 'ft-race-job-pod-1',
+          uid: 'pod-ft-1',
+          labels: { 'job-name': 'ft-race-job', 'agents.proompteng.ai/run-uid': run.metadata.uid },
+          ownerReferences: [{ kind: 'Job', name: 'ft-race-job', uid: 'job-uid-ft-race' }],
+        },
+        status: {
+          phase: 'Failed',
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143, reason: 'Error' } } }],
+        },
+      },
+    ]
+    await vi.advanceTimersByTimeAsync(2_100)
+    await awaitNamespaceIdle('agents')
+    expect(kube.applyStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: { name: 'ft-race', namespace: 'agents', resourceVersion: '10' },
+        status: expect.objectContaining({
+          phase: 'Failed',
+          reason: 'PodFailurePolicy',
+          message: 'exit 143',
+        }),
+      }),
+    )
+  })
+
+  it('re-enqueues active standalone durable Running runs on periodic resync and preserves operator-suspended Jobs', async () => {
+    vi.useFakeTimers()
+    const runUid = '22222222-3333-4444-8555-666666666601'
+    const suspendedRunUid = '22222222-3333-4444-8555-666666666602'
+    const invocationId = 'inv_wired_resync'
+    let rv = 10
+
+    let run: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'durable-resync',
+        namespace: 'agents',
+        uid: runUid,
+        generation: 1,
+        resourceVersion: String(rv),
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'agent' },
+        implementation: { inline: { text: 'durable resync test' } },
+        runtime: { type: 'job', config: { execution: 'restate', maxRecoveryAttempts: 2 } },
+      },
+      status: {
+        observedGeneration: 1,
+        phase: 'Running',
+        specHash: '',
+        runtimeRef: {
+          type: 'job',
+          name: 'durable-resync-job',
+          namespace: 'agents',
+          uid: 'job-uid-r1',
+          restateInvocationId: invocationId,
+          workspaceUid: 'pvc-uid-r1',
+          attemptGeneration: 1,
+          operationId: `run:${runUid}:execute`,
+          jobObservedAt: '2026-12-28T23:00:00.000Z',
+        },
+        conditions: [
+          {
+            type: 'RecoveryPending',
+            status: 'True',
+            reason: 'DisruptionTarget',
+            message: 'evicted',
+            lastTransitionTime: '2020-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+    }
+    const specHash = hashAgentRunImmutableSpec(run)
+    ;(run.status as Record<string, unknown>).specHash = specHash
+
+    const suspendedRun: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'durable-suspended',
+        namespace: 'agents',
+        uid: suspendedRunUid,
+        generation: 1,
+        resourceVersion: '10',
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'agent' },
+        implementation: { inline: { text: 'operator suspended' } },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+      },
+      status: {
+        observedGeneration: 1,
+        phase: 'Running',
+        specHash: '',
+        runtimeRef: {
+          type: 'job',
+          name: 'durable-suspended-job',
+          namespace: 'agents',
+          uid: 'job-uid-s1',
+          restateInvocationId: 'inv_suspended',
+          workspaceUid: 'pvc-uid-s1',
+          attemptGeneration: 1,
+          operationId: `run:${suspendedRunUid}:execute`,
+          jobObservedAt: '2026-12-28T23:00:00.000Z',
+        },
+      },
+    }
+    ;(suspendedRun.status as Record<string, unknown>).specHash = hashAgentRunImmutableSpec(suspendedRun)
+
+    const jobs = new Map<string, Record<string, unknown>>([
+      [
+        'durable-resync-job',
+        {
+          apiVersion: 'batch/v1',
+          kind: 'Job',
+          metadata: {
+            name: 'durable-resync-job',
+            namespace: 'agents',
+            uid: 'job-uid-r1',
+            resourceVersion: '1',
+            ownerReferences: [
+              { apiVersion: 'agents.proompteng.ai/v1alpha1', kind: 'AgentRun', name: 'durable-resync', uid: runUid },
+            ],
+            labels: {
+              'agents.proompteng.ai/agent-run': 'durable-resync',
+              'agents.proompteng.ai/run-uid': runUid,
+              'agents.proompteng.ai/attempt-generation': '1',
+            },
+            annotations: {
+              'agents.proompteng.ai/spec-hash': specHash,
+              'agents.proompteng.ai/workspace-uid': 'pvc-uid-r1',
+              'agents.proompteng.ai/restate-invocation': invocationId,
+              'agents.proompteng.ai/attempt-generation': '1',
+              'agents.proompteng.ai/operation-id': `run:${runUid}:execute`,
+              'agents.proompteng.ai/restate-dispatch': invocationId,
+            },
+          },
+          spec: { suspend: false, backoffLimit: 0 },
+          status: {
+            failed: 1,
+            active: 0,
+            terminating: 0,
+            conditions: [{ type: 'Failed', status: 'True', reason: 'PodFailurePolicy', message: 'DisruptionTarget' }],
+          },
+        },
+      ],
+      [
+        'durable-suspended-job',
+        {
+          apiVersion: 'batch/v1',
+          kind: 'Job',
+          metadata: {
+            name: 'durable-suspended-job',
+            namespace: 'agents',
+            uid: 'job-uid-s1',
+            resourceVersion: '1',
+            ownerReferences: [
+              {
+                apiVersion: 'agents.proompteng.ai/v1alpha1',
+                kind: 'AgentRun',
+                name: 'durable-suspended',
+                uid: suspendedRunUid,
+              },
+            ],
+            labels: {
+              'agents.proompteng.ai/agent-run': 'durable-suspended',
+              'agents.proompteng.ai/run-uid': suspendedRunUid,
+            },
+            annotations: {
+              'agents.proompteng.ai/spec-hash': (suspendedRun.status as Record<string, unknown>).specHash,
+              'agents.proompteng.ai/workspace-uid': 'pvc-uid-s1',
+              'agents.proompteng.ai/restate-invocation': 'inv_suspended',
+              'agents.proompteng.ai/restate-dispatch': 'inv_suspended',
+            },
+          },
+          spec: { suspend: true, backoffLimit: 0 },
+          status: {
+            active: 0,
+            terminating: 0,
+            conditions: [{ type: 'Suspended', status: 'True', reason: 'JobSuspended' }],
+          },
+        },
+      ],
+    ])
+    const pods = [
+      {
+        metadata: {
+          name: 'durable-resync-job-pod-1',
+          uid: 'pod-r1',
+          labels: {
+            'job-name': 'durable-resync-job',
+            'agents.proompteng.ai/run-uid': runUid,
+            'agents.proompteng.ai/attempt-generation': '1',
+          },
+          ownerReferences: [{ kind: 'Job', name: 'durable-resync-job', uid: 'job-uid-r1' }],
+        },
+        status: {
+          phase: 'Failed',
+          reason: 'Evicted',
+          conditions: [{ type: 'DisruptionTarget', status: 'True' }],
+          containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143 } } }],
+        },
+      },
+    ]
+
+    const createManifest = vi.fn()
+    const state = createControllerState()
+    const kube = buildKube({
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === RESOURCE_MAP.AgentRun && name === 'durable-resync') return structuredClone(run)
+        if (kind === RESOURCE_MAP.AgentRun && name === 'durable-suspended') return structuredClone(suspendedRun)
+        if (kind === 'job') return jobs.has(name) ? structuredClone(jobs.get(name)!) : null
+        return null
+      }),
+      list: vi.fn(async (kind: string) => {
+        if (kind === RESOURCE_MAP.AgentRun) {
+          return {
+            metadata: { resourceVersion: String(rv) },
+            items: [structuredClone(run), structuredClone(suspendedRun)],
+          }
+        }
+        if (kind === 'pods') return { items: structuredClone(pods) }
+        return { items: [] }
+      }),
+      createManifest,
+      patch: vi.fn(),
+      applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
+        const nextStatus = structuredClone(resource.status as Record<string, unknown>)
+        const nextRef = nextStatus.runtimeRef as Record<string, unknown> | undefined
+        if (nextRef && nextRef.recovery === null) delete nextRef.recovery
+        rv += 1
+        run = {
+          ...run,
+          metadata: { ...(run.metadata as Record<string, unknown>), resourceVersion: String(rv) },
+          status: nextStatus,
+        }
+        state.runs.update('agents', 'durable-resync', structuredClone(run))
+        void getWatch(RESOURCE_MAP.AgentRun, 'agents').onEvent({ type: 'MODIFIED', object: structuredClone(run) })
+        return structuredClone(run)
+      }),
+    })
+
+    await __test.startNamespaceWatches(kube as never, 'agents', state, defaultConcurrency, handles, {
+      agentRunResourceVersion: String(rv),
+    })
+    await awaitNamespaceIdle('agents')
+    await __test.resyncAgentRunsForNamespace(kube as never, 'agents', state, defaultConcurrency, 'periodic')
+    await awaitNamespaceIdle('agents')
+    expect(run.status).toMatchObject({ phase: 'NeedsReconciliation', reason: 'InterruptedTurnNeedsReconciliation' })
+    expect(jobs.get('durable-suspended-job')?.spec).toMatchObject({ suspend: true })
+    expect(kube.patch).not.toHaveBeenCalled()
+    expect(createManifest).not.toHaveBeenCalled()
+  })
 })

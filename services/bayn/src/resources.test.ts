@@ -3,6 +3,8 @@ import { describe, expect, test } from 'bun:test'
 import { Data, Deferred, Effect, Exit, Fiber, Layer, Redacted, Result } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 
+import { ErrorCodes, RequestError } from 'tigerbeetle-node'
+
 import { BrokerObservations } from './broker/alpaca/observed-snapshot'
 import { AlpacaBrokerResourcesLive } from './broker/alpaca/composition'
 import { BrokerProvider, decodeBrokerConnection, type BrokerConnection } from './broker/connection'
@@ -15,6 +17,8 @@ import { config as fixtureConfig } from './testing/runtime-fixtures'
 import {
   parseReplicaEndpoints,
   resolveReplicaAddresses,
+  TigerBeetleTransportError,
+  unresolvedReplicaPlaceholder,
   validateResolvedReplicaAddresses,
   validateResolvedReplicaEndpoint,
   type ReplicaAddressValidationError,
@@ -124,6 +128,29 @@ describe('TigerBeetle replica address decisions', () => {
     expect(Exit.isFailure(interruptedExit)).toBeTrue()
     expect(interrupted).toBeTrue()
   })
+
+  test('resolves whenever at least 2 of 3 headless replicas succeed and fails below quorum', async () => {
+    const configured = ['replica-0.test:3000', 'replica-1.test:3000', 'replica-2.test:3000']
+    const quorum = await Effect.runPromise(
+      resolveReplicaAddresses(configured, (hostname) => {
+        if (hostname === 'replica-1.test') {
+          return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', 'ENOTFOUND'))
+        }
+        return Effect.succeed([hostname === 'replica-0.test' ? '10.0.0.1' : '10.0.0.3'])
+      }),
+    )
+    expect(quorum).toEqual(['10.0.0.1:3000', unresolvedReplicaPlaceholder(1), '10.0.0.3:3000'])
+
+    const belowQuorum = await Effect.runPromise(
+      Effect.flip(
+        resolveReplicaAddresses(configured, (hostname) => {
+          if (hostname === 'replica-0.test') return Effect.succeed(['10.0.0.1'])
+          return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', 'ENOTFOUND'))
+        }),
+      ),
+    )
+    expect(belowQuorum).toBeInstanceOf(TigerBeetleTransportError)
+  })
 })
 
 describe('Bayn resource lifecycle', () => {
@@ -215,6 +242,119 @@ describe('Bayn resource lifecycle', () => {
     expect(services.session.read.projection).toBeDefined()
     expect(acquisitions).toBe(1)
     expect(finalizations).toBe(1)
+  })
+
+  test('isolates dedicated Alpaca mutation HTTP client from session read pool when provided separately', async () => {
+    const accountId = 'e6fe16f3-64a4-4921-8928-cadf02f92f98'
+    const connection = Result.getOrThrow(
+      decodeBrokerConnection({
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        baseUrl: 'https://paper-api.alpaca.markets',
+        expectedAccountId: accountId,
+        key: Redacted.make('paper-key'),
+        secret: Redacted.make('paper-secret'),
+        proxyUrl: 'http://bayn-egress-proxy:3128',
+        operationTimeoutMs: 1_000,
+        retryAttempts: 0,
+      }),
+    ) as BrokerConnection
+    let readAcquisitions = 0
+    let readFinalizations = 0
+    let mutationAcquisitions = 0
+    let mutationFinalizations = 0
+    let readRequests = 0
+    let mutationRequests = 0
+    const responseHeaders = {
+      'content-type': 'application/json',
+      'x-request-id': 'resource-lifecycle-dedicated',
+      'x-ratelimit-limit': '200',
+      'x-ratelimit-remaining': '199',
+      'x-ratelimit-reset': '1784664000',
+    }
+    const accountResponse = {
+      id: accountId,
+      account_number: '010203ABCD',
+      status: 'ACTIVE',
+      currency: 'USD',
+      cash: '1000',
+      equity: '1000',
+      last_equity: '1000',
+      buying_power: '1000',
+      account_blocked: false,
+      trading_blocked: false,
+      trade_suspended_by_user: false,
+      options_buying_power: '0',
+    }
+    const readClient = HttpClient.make((request, target) => {
+      readRequests += 1
+      const url = new URL(target)
+      const body =
+        url.pathname === '/v2/account'
+          ? accountResponse
+          : url.pathname === '/v2/account/configurations'
+            ? { fractional_trading: true, no_shorting: true, suspend_trade: false }
+            : url.pathname === '/v2/orders' ||
+                url.pathname === '/v2/positions' ||
+                url.pathname === '/v2/account/activities/FILL' ||
+                url.pathname === '/v2/account/activities' ||
+                url.pathname === '/v2/calendar'
+              ? []
+              : { code: 40410000, message: 'order not found' }
+      const status =
+        url.pathname.startsWith('/v2/orders/') || url.pathname === '/v2/orders:by_client_order_id' ? 404 : 200
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body), { status, headers: responseHeaders })),
+      )
+    })
+    const mutationClient = HttpClient.make((request) => {
+      mutationRequests += 1
+      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response('{}', { status: 200 })))
+    })
+    const readHttp = Layer.effect(
+      HttpClient.HttpClient,
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          readAcquisitions += 1
+          return readClient
+        }),
+        () => Effect.sync(() => void (readFinalizations += 1)),
+      ),
+    )
+    const mutationHttp = Layer.effect(
+      HttpClient.HttpClient,
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          mutationAcquisitions += 1
+          return mutationClient
+        }),
+        () => Effect.sync(() => void (mutationFinalizations += 1)),
+      ),
+    )
+
+    const services = await Effect.runPromise(
+      Effect.scoped(
+        Effect.all({ session: BrokerSession, httpClient: AlpacaHttpClient }).pipe(
+          Effect.provide(AlpacaBrokerResourcesLive(connection, readHttp, mutationHttp)),
+          Effect.provideService(BrokerObservations, {
+            read: Effect.die('not read by acquisition'),
+            readForReconciliation: Effect.die('not reconciled by acquisition'),
+            readState: Effect.die('not read by acquisition'),
+            readForSubmit: () => Effect.die('not submitted by acquisition'),
+            invalidate: Effect.void,
+          }),
+        ),
+      ),
+    )
+
+    expect(services.httpClient).toBe(mutationClient)
+    expect(services.httpClient).not.toBe(readClient)
+    expect(readRequests).toBeGreaterThan(0)
+    expect(mutationRequests).toBe(0)
+    expect(readAcquisitions).toBe(1)
+    expect(readFinalizations).toBe(1)
+    expect(mutationAcquisitions).toBe(1)
+    expect(mutationFinalizations).toBe(1)
   })
 
   test('finalizes the shared Alpaca HTTP layer once when session acquisition is interrupted', async () => {
@@ -405,12 +545,18 @@ describe('Bayn resource lifecycle', () => {
   })
 
   test.each(['caller', 'transport'] as const)(
-    'invalidates a TigerBeetle client after a %s deadline and defers replacement to the next request',
+    'keeps the shared TigerBeetle client alive after a single %s deadline and only replaces on unrecoverable failure',
     async (deadline) => {
       const closeCounts = [0, 0]
+      let firstClientCalls = 0
       const pendingLookup = Deferred.makeUnsafe<never, TestFailure>()
-      const interruptedClient = makeTigerBeetleClient({
-        lookupAccounts: () => Effect.runPromise(Deferred.await(pendingLookup)),
+      const activeClient = makeTigerBeetleClient({
+        lookupAccounts: () => {
+          firstClientCalls += 1
+          if (firstClientCalls === 1) return Effect.runPromise(Deferred.await(pendingLookup))
+          if (firstClientCalls === 2) return Promise.resolve([])
+          return Promise.reject(new RequestError(ErrorCodes.ERR_CLIENT_CLOSED))
+        },
         getAccountTransfers: async () => {
           throw new Error('unexpected account transfer history read')
         },
@@ -429,12 +575,13 @@ describe('Bayn resource lifecycle', () => {
       let clientAcquisitions = 0
       const createClient = (): TigerBeetleClient => {
         clientAcquisitions += 1
-        if (clientAcquisitions === 1) return interruptedClient
+        if (clientAcquisitions === 1) return activeClient
         if (clientAcquisitions === 2) throw new Error('replacement unavailable')
         if (clientAcquisitions === 3) return recoveredClient
         throw new Error('unexpected TigerBeetle client acquisition')
       }
-      let acquisitionsAfterInterrupt = 0
+      let acquisitionsAfterDeadline = 0
+      let acquisitionsAfterEviction = 0
       let acquisitionsAfterReplacementFailure = 0
 
       const replacementError = await Effect.runPromise(
@@ -446,7 +593,18 @@ describe('Bayn resource lifecycle', () => {
             )
             if (deadline === 'transport')
               expect(timeout.message).toContain('TigerBeetle connectivity-check timed out after 5ms')
-            acquisitionsAfterInterrupt = clientAcquisitions
+            acquisitionsAfterDeadline = clientAcquisitions
+            expect(closeCounts).toEqual([0, 0])
+
+            // Next request reuses the intact shared client without recreating it.
+            yield* journal.check
+            expect(clientAcquisitions).toBe(1)
+            expect(closeCounts).toEqual([0, 0])
+
+            // An unrecoverable client error invalidates and defers replacement to the next request.
+            const closedError = yield* Effect.flip(journal.check)
+            expect(closedError.message).toContain('Client was closed')
+            acquisitionsAfterEviction = clientAcquisitions
             const error = yield* Effect.flip(journal.check)
             acquisitionsAfterReplacementFailure = clientAcquisitions
             yield* journal.check
@@ -465,11 +623,58 @@ describe('Bayn resource lifecycle', () => {
         ),
       )
 
-      expect(acquisitionsAfterInterrupt).toBe(1)
+      expect(acquisitionsAfterDeadline).toBe(1)
+      expect(acquisitionsAfterEviction).toBe(1)
       expect(acquisitionsAfterReplacementFailure).toBe(2)
       expect(clientAcquisitions).toBe(3)
       expect(closeCounts).toEqual([1, 1])
       expect(replacementError.message).toContain('replacement unavailable')
     },
   )
+
+  test('rotates a wedged TigerBeetle client after 3 consecutive transport timeouts and re-resolves headless DNS', async () => {
+    const closeCounts = [0, 0]
+    let resolveCalls = 0
+    const wedgedClient = makeTigerBeetleClient({
+      lookupAccounts: () => new Promise<never>(() => {}),
+      destroy: () => void (closeCounts[0] += 1),
+    })
+    const rotatedClient = makeTigerBeetleClient({
+      lookupAccounts: async () => [],
+      destroy: () => void (closeCounts[1] += 1),
+    })
+    let clientAcquisitions = 0
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const journal = yield* Journal
+          yield* Effect.flip(journal.check)
+          yield* Effect.flip(journal.check)
+          expect(closeCounts).toEqual([0, 0])
+          expect(clientAcquisitions).toBe(1)
+
+          yield* Effect.flip(journal.check)
+          expect(closeCounts).toEqual([1, 0])
+          expect(clientAcquisitions).toBe(1)
+
+          yield* journal.check
+          expect(clientAcquisitions).toBe(2)
+          expect(resolveCalls).toBe(2)
+        }).pipe(
+          Effect.provide(
+            JournalLive(
+              { ...config, operationTimeoutMs: 5 },
+              {
+                createClient: () => (++clientAcquisitions === 1 ? wedgedClient : rotatedClient),
+                resolveReplicaAddresses: () => Effect.sync(() => [`10.0.0.${++resolveCalls}:3000`]),
+              },
+            ),
+          ),
+        ),
+      ),
+    )
+
+    expect(closeCounts).toEqual([1, 1])
+  })
 })

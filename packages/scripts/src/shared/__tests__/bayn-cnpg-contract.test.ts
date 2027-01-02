@@ -9,7 +9,7 @@ const repoRoot = new URL('../../../../../', import.meta.url)
 const readRepoFile = (path: string): string => readFileSync(new URL(path, repoRoot), 'utf8')
 const readManifest = (path: string): Record<string, any> => YAML.parse(readRepoFile(path))
 
-test('Bayn data and scratch volumes stay off node-local storage', () => {
+test('Bayn workloads retain two revisions and use bounded memory scratch on read-only roots', () => {
   const valkey = readManifest('argocd/applications/bayn-valkey/valkey.yaml')
   expect(valkey.spec.storage).toMatchObject({ storageClassName: 'ssd', capacity: '10Gi', retainAfterDeleted: false })
   for (const name of [
@@ -24,17 +24,24 @@ test('Bayn data and scratch volumes stay off node-local storage', () => {
     const resources = YAML.parseAllDocuments(readRepoFile(`argocd/applications/bayn/${name}.yaml`)).map((doc) =>
       doc.toJS(),
     )
-    const workload = resources.find((resource) => resource.spec?.template?.spec?.volumes)
-    const volumes = workload.spec.template.spec.volumes
-    expect(volumes.some((volume: { name: string }) => volume.name === 'tmp')).toBe(true)
+    const workload = resources.find((resource) => ['Deployment', 'RestateDeployment'].includes(resource.kind))
+    expect(workload.spec.revisionHistoryLimit).toBe(2)
+    const { containers, volumes } = workload.spec.template.spec
+    for (const container of containers) {
+      expect(container.securityContext.readOnlyRootFilesystem).toBe(true)
+      expect(container.volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' })
+    }
+    expect(volumes).toContainEqual({
+      name: 'tmp',
+      emptyDir: { medium: 'Memory', sizeLimit: expect.stringMatching(/^[1-9]\d*(Mi|Gi)$/) },
+    })
     for (const volume of volumes) {
       expect(volume.hostPath).toBeUndefined()
+      expect(volume.ephemeral).toBeUndefined()
+      expect(volume.persistentVolumeClaim).toBeUndefined()
       if (volume.emptyDir) {
         expect(volume.emptyDir.medium).toBe('Memory')
-        expect(volume.emptyDir.sizeLimit).toBeTruthy()
-      }
-      if (volume.ephemeral) {
-        expect(volume.ephemeral.volumeClaimTemplate.spec.storageClassName).toBe('ssd')
+        expect(volume.emptyDir.sizeLimit).toMatch(/^[1-9]\d*(Mi|Gi)$/)
       }
     }
   }
@@ -119,17 +126,32 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
           ],
         },
       },
-      podAntiAffinityType: 'required',
+      podAntiAffinityType: 'preferred',
       topologyKey: 'kubernetes.io/hostname',
     },
+    topologySpreadConstraints: [
+      {
+        maxSkew: 1,
+        minDomains: 2,
+        topologyKey: 'kubernetes.io/hostname',
+        whenUnsatisfiable: 'DoNotSchedule',
+        nodeTaintsPolicy: 'Honor',
+        labelSelector: {
+          matchLabels: {
+            'cnpg.io/cluster': 'bayn-db',
+            'cnpg.io/podRole': 'instance',
+          },
+        },
+      },
+    ],
     storage: {
       storageClass: 'ssd',
       size: '500Gi',
       resizeInUseVolumes: false,
     },
     resources: {
-      requests: { cpu: '250m', memory: '2Gi' },
-      limits: { cpu: '2', memory: '8Gi' },
+      requests: { cpu: '250m', memory: '4Gi' },
+      limits: { cpu: '4', memory: '12Gi' },
     },
     bootstrap: {
       initdb: {
@@ -211,9 +233,11 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   )
   expect(cluster.spec.postgresql.shared_preload_libraries).toEqual(['pg_stat_statements'])
   expect(cluster.spec.postgresql.parameters).toMatchObject({
-    shared_buffers: '2GB',
-    effective_cache_size: '6GB',
-    work_mem: '16MB',
+    max_connections: '250',
+    shared_buffers: '3GB',
+    effective_cache_size: '9GB',
+    work_mem: '64MB',
+    default_toast_compression: 'lz4',
     random_page_cost: '1.5',
     min_wal_size: '4GB',
     max_wal_size: '12GB',
@@ -221,8 +245,8 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     checkpoint_completion_target: '0.9',
     autovacuum_vacuum_scale_factor: '0.02',
     autovacuum_analyze_scale_factor: '0.01',
-    autovacuum_vacuum_cost_limit: '100',
-    autovacuum_vacuum_cost_delay: '10ms',
+    autovacuum_vacuum_cost_limit: '1000',
+    autovacuum_vacuum_cost_delay: '2ms',
     log_autovacuum_min_duration: '1000ms',
     'pg_stat_statements.track': 'top',
     log_lock_waits: 'on',
@@ -260,6 +284,8 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   expect(queries.bayn_native_arrivals.target_databases).toEqual(['bayn'])
   expect(queries.bayn_table_storage.primary).toBe(true)
   expect(queries.bayn_table_storage.target_databases).toEqual(['bayn'])
+  expect(queries.bayn_table_storage.query).toContain("'autonomous_cycle_paper_closures'")
+  expect(queries.bayn_table_storage.query).toContain("'native_protection_cancel_commands'")
   expect(queries.bayn_table_storage.metrics.map((entry: Record<string, unknown>) => Object.keys(entry)[0])).toEqual([
     'table_name',
     'total_bytes',

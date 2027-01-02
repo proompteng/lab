@@ -4,6 +4,7 @@ import { canonicalHashV1Result } from '../hash'
 import { StrictNonEmptyStringSchema, SymbolSchema, strictParseOptions } from '../schemas'
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
+import { lookupIncumbentLeg, requireIncumbentLeg } from './setups/incumbent-metadata'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { XenonMarketContextAnySchema } from './xenon-market-context'
 import { XenonTapeContextAnySchema } from './xenon-tape-context'
@@ -227,63 +228,6 @@ export const resolveXenonChartLegend = (scaleLayout?: XenonChartScaleLayout): Si
   return built
 }
 
-const TAG_SEMANTICS: Readonly<
-  Record<
-    XenonOrderTag,
-    {
-      readonly sleeveFamily: XenonSleeveFamily
-      readonly basketRole: XenonBasketRole
-      readonly sessionWindow: XenonSessionWindow
-    }
-  >
-> = Object.freeze({
-  F1_DIR_SEMI: {
-    sleeveFamily: 'OPENING_TREND_BASKET',
-    basketRole: 'DIRECTIONAL_CORE',
-    sessionWindow: 'MARKET_OPEN',
-  },
-  F1_DIR_ETF: {
-    sleeveFamily: 'OPENING_TREND_BASKET',
-    basketRole: 'INDEX_ANCHOR',
-    sessionWindow: 'MARKET_OPEN',
-  },
-  F1_MEGA_HEDGE: {
-    sleeveFamily: 'OPENING_TREND_BASKET',
-    basketRole: 'COUNTER_HEDGE',
-    sessionWindow: 'MARKET_OPEN',
-  },
-  F3_W1A_L: {
-    sleeveFamily: 'OPENING_MEAN_REVERSION_PAIR',
-    basketRole: 'NEUTRAL_PAIR_LEG',
-    sessionWindow: 'MARKET_OPEN',
-  },
-  F3_W1A_S: {
-    sleeveFamily: 'OPENING_MEAN_REVERSION_PAIR',
-    basketRole: 'NEUTRAL_PAIR_LEG',
-    sessionWindow: 'MARKET_OPEN',
-  },
-  F3_W1B_ETF: {
-    sleeveFamily: 'MORNING_EFFICIENCY_OVERLAY',
-    basketRole: 'INDEX_ANCHOR',
-    sessionWindow: 'MORNING_SETTLE',
-  },
-  P2_MID_SEMI: {
-    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
-    basketRole: 'DIRECTIONAL_CORE',
-    sessionWindow: 'MIDDAY_SESSION',
-  },
-  P2_MID_MEGA: {
-    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
-    basketRole: 'DIRECTIONAL_CORE',
-    sessionWindow: 'MIDDAY_SESSION',
-  },
-  P2_MID_ETF: {
-    sleeveFamily: 'MIDDAY_CONTINUATION_BASKET',
-    basketRole: 'INDEX_ANCHOR',
-    sessionWindow: 'MIDDAY_SESSION',
-  },
-})
-
 export interface XenonFeatureInputs {
   readonly observedMarket?: typeof ObservedMarketSchema.Type
   readonly marketContext?: typeof XenonMarketContextAnySchema.Type
@@ -318,14 +262,18 @@ export const mapXenonTagToSemantics = (
   },
   JevContractError
 > => {
-  if (!Object.hasOwn(TAG_SEMANTICS, tag)) {
-    return Result.fail(new JevContractError({ message: `Unknown Xenon order tag: ${tag}` }))
-  }
-  const base = TAG_SEMANTICS[tag as XenonOrderTag]
-  if (options?.openingMomentumPairLabel === true && base.sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR') {
-    return Result.succeed({ ...base, sleeveFamily: 'OPENING_MOMENTUM_PAIR' })
-  }
-  return Result.succeed(base)
+  const resolved = lookupIncumbentLeg(tag)
+  if (Result.isFailure(resolved)) return Result.fail(resolved.failure)
+  const leg = resolved.success
+  const sleeveFamily =
+    options?.openingMomentumPairLabel === true && leg.sleeveFamily === 'OPENING_MEAN_REVERSION_PAIR'
+      ? 'OPENING_MOMENTUM_PAIR'
+      : leg.sleeveFamily
+  return Result.succeed({
+    sleeveFamily,
+    basketRole: leg.role,
+    sessionWindow: leg.baseSessionWindow,
+  })
 }
 
 export const bucketXenonSignalStrength = (
@@ -384,7 +332,8 @@ export const resolveXenonV60SessionWindow = (input: {
   readonly effectiveHoldMinutes: number
   readonly policyBaseHoldMinutes: number
 }): XenonSessionWindow => {
-  if (!input.tag.startsWith('P2_')) return TAG_SEMANTICS[input.tag].sessionWindow
+  const leg = requireIncumbentLeg(input.tag)
+  if (leg.requiresOpeningWindowMinute !== 'ROLLING') return leg.baseSessionWindow
   if (input.effectiveHoldMinutes <= 45) return 'LATE_SESSION'
   if (input.effectiveHoldMinutes < input.policyBaseHoldMinutes) return 'AFTERNOON_SESSION'
   if (input.signalMinute !== undefined && input.signalMinute < 120) return 'LATE_MORNING'

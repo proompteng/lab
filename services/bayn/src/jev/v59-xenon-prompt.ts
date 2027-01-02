@@ -209,7 +209,10 @@ const TA_SIGNALS_STATE_PATH = '`candidate.taSignals`'
 
 export const resolveXenonQuestionSetVersion = (protocol?: {
   readonly schemaVersion: string
-}): XenonQuestionSetVersion => (protocol?.schemaVersion === 'bayn.jev.protocol.v60' ? 'v60' : 'v59')
+}): XenonQuestionSetVersion =>
+  protocol?.schemaVersion === 'bayn.jev.protocol.v60' || protocol?.schemaVersion === 'bayn.jev.protocol.v61'
+    ? 'v60'
+    : 'v59'
 
 export const resolveXenonV60EvidenceMode = (candidate: { readonly observedMarket?: unknown }): XenonV60EvidenceMode =>
   candidate.observedMarket !== undefined ? 'CHART_WITH_OBSERVED_MARKET' : 'CHART_ONLY'

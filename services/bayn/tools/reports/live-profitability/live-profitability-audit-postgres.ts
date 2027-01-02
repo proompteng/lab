@@ -7,6 +7,7 @@ import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { readJevConsultationMetrics } from '@/src/db/jev-exit-advice-postgres'
 import { checkPinnedChartPngRuntime } from '@/src/jev/chart-runtime'
 import {
   JevPositionMarkSchema,
@@ -58,7 +59,18 @@ import {
   type V59XenonJevRequest,
 } from '@/src/jev/v59-xenon-jev-questions'
 import { fundV59Order, resolveV59XenonAdmissionMode } from '@/src/jev/xenon-basket'
-import { isV60PaperXenonProtocol } from '@/src/jev/xenon-rolling-flags'
+import { incumbentXenonServingPolicy } from '@/src/jev/setups/incumbent'
+import { compileSetupSchedule } from '@/src/jev/setups/schedule'
+import { isPaperXenonV60OrNewerProtocol } from '@/src/jev/xenon-rolling-flags'
+import {
+  auditSavedJevBatchRecord,
+  emptyBatchAuditIntegrity,
+  recordBatchAuditFailure,
+  recordBatchReplayGap,
+  resolveAuditProtocolForHashes,
+  type AuditedJevBatchAttempt,
+  type BatchDecisionOutcome,
+} from '@/tools/reports/live-profitability/selection-exclusions'
 import {
   effectiveXenonRiskMultiplier,
   evaluateXenonPlanWithFullBasket,
@@ -71,6 +83,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { quantityFromNumber, quantityScale } from '@/src/quantity'
 import {
   StrictNonEmptyStringSchema,
+  UtcDatabaseInstantSchema,
   UtcInstantSchema,
   UtcSourceTimestampSchema,
   strictParseOptions,
@@ -164,7 +177,7 @@ const verifyAuditDecision = ({ cycle_id, decision_hash, created_at, document_jso
   return verified === undefined ? undefined : { document: verified, verifiedJevEvidence: undefined }
 }
 
-const ControllerRef = Schema.Struct({ id: Id, version: Id })
+const ControllerRef = Schema.Struct({ id: Id, recordedAt: UtcDatabaseInstantSchema, version: Id })
 const ControllerPass = Session.fields.controller.value
 const ControllerRow = Schema.Struct({
   ...ControllerPass.fields,
@@ -276,7 +289,7 @@ const decisionIdentity = ({ source, key, cycle_id, decision_hash, created_at }: 
 
 const readDecisionBatch = (sql: PgClient.PgClient, refs: readonly (typeof DecisionRef.Type)[]) =>
   sql`
-    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,document::text AS document_json
+    SELECT 'entry' AS source,cycle_id AS key,cycle_id,decision_hash,created_at,public.audit_cycle_decision_document(cycle_id,decision_hash)::text AS document_json
     FROM autonomous_cycle_shadow_decisions
     WHERE cycle_id=ANY(${refs.filter(({ source }) => source === 'entry').map(({ key }) => key)}::text[])
     UNION ALL
@@ -371,7 +384,7 @@ const recordedXenonPolicy = (
   strategyProtocol,
   admissionMode: resolveV59XenonAdmissionMode({ protocol: observation.protocol, tag }),
   riskMultiplier: effectiveXenonRiskMultiplier(observation.protocol, featureFlags),
-  observedRanking: isV60PaperXenonProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
+  observedRanking: isPaperXenonV60OrNewerProtocol(observation.protocol) && featureFlags?.xenonObservedRanking === true,
 })
 
 export const extractXenonSystemOneDecisionAudit = (
@@ -1023,6 +1036,7 @@ export interface ProjectedAuditDecision {
   readonly entries: readonly (typeof Entry.Type)[]
   readonly skippedEntries: readonly AuditSkippedEntry[]
   readonly jevEvaluations: readonly AuditJevEvaluation[]
+  readonly batchOutcomes: readonly (readonly [string, BatchDecisionOutcome])[]
   readonly entryBindings: readonly (readonly [string, string])[]
   readonly decisions: readonly (readonly [string, string])[]
   readonly unverifiedIntentCount: number
@@ -1041,6 +1055,7 @@ export const projectAuditDecisionRow = (
     entries: [],
     skippedEntries: [],
     jevEvaluations: [],
+    batchOutcomes: [],
     entryBindings: [],
     decisions: [],
     unverifiedIntentCount: 0,
@@ -1117,7 +1132,39 @@ export const projectAuditDecisionRow = (
   let systemOneContext: XenonSystemOneDecisionAuditContext | null = null
   const jevEvaluations: AuditJevEvaluation[] = []
   const skippedEntries: AuditSkippedEntry[] = []
+  const batchOutcomes: (readonly [string, BatchDecisionOutcome])[] = []
   if (isXenonAuditSleeve(sleeve) && target.schemaVersion === 'bayn.jev-entry-target.v7') {
+    const rawTargetPlanStatus = document.dispatchable ? document.targetPlan.status : 'BLOCKED'
+    const targetPlanStatus: BatchDecisionOutcome['targetPlanStatus'] =
+      rawTargetPlanStatus === 'PLANNED' || rawTargetPlanStatus === 'BLOCKED' ? rawTargetPlanStatus : 'NO_TRADE'
+    const targetPlanReason = document.dispatchable
+      ? document.targetPlan.reason
+      : document.riskBlock != null && document.riskBlock.reasonCodes.length > 0
+        ? document.riskBlock.reasonCodes.join(',')
+        : document.targetPlan.reason
+    const selectedSymbols =
+      document.dispatchable && document.targetPlan.status === 'PLANNED'
+        ? document.targetPlan.intentTargets.flatMap((leg, index) =>
+            document.orderedIntentIds[index] === undefined ? [] : [leg.symbol],
+          )
+        : []
+    const strategySelectedSymbols = [
+      ...new Set([...target.selectedSymbols, ...document.targetPlan.intentTargets.map((leg) => leg.symbol)]),
+    ]
+    batchOutcomes.push([
+      `${document.bindings.cycleId}:${target.evidence.batchPlan.batchId}`,
+      {
+        targetPlanStatus,
+        targetPlanReason,
+        selectedSymbols,
+        strategySelectedSymbols,
+        entryPlanRejections: { ...target.entryPlanRejections },
+        ...(target.featureFlags === undefined ? {} : { featureFlags: target.featureFlags }),
+        ...(target.sessionClosedRoundTrips === undefined
+          ? {}
+          : { sessionClosedRoundTrips: target.sessionClosedRoundTrips }),
+      },
+    ])
     systemOneContext = usesXenonJevSystemOneFilter(target.evidence.observation.protocol)
       ? extractXenonSystemOneDecisionAudit(
           document.bindings.cycleId,
@@ -1144,7 +1191,7 @@ export const projectAuditDecisionRow = (
     )
   }
   if (!document.dispatchable || document.targetPlan.intentTargets.length === 0) {
-    return { ...empty, ...base, jevEvaluations, skippedEntries }
+    return { ...empty, ...base, jevEvaluations, skippedEntries, batchOutcomes }
   }
   const observation = target.evidence.observation
   const end = observation.manifest['rangeEndAt']
@@ -1221,6 +1268,7 @@ export const projectAuditDecisionRow = (
     entries,
     skippedEntries,
     jevEvaluations,
+    batchOutcomes,
     entryBindings,
     decisions,
     unverifiedIntentCount,
@@ -1371,6 +1419,7 @@ const readDecisions = (
       const seenSkippedIds = new Set<string>()
       const jevEvaluations: AuditJevEvaluation[] = []
       const seenJevEvalIds = new Set<string>()
+      const batchOutcomes = new Map<string, BatchDecisionOutcome>()
       const calendars: Calendar[] = []
       const decisions = new Map<string, string>()
       const nextOpens = new Set<string>()
@@ -1398,6 +1447,9 @@ const readDecisions = (
           if (seenSkippedIds.has(skip.id)) continue
           seenSkippedIds.add(skip.id)
           skippedEntries.push(skip)
+        }
+        for (const [batchId, outcome] of projected.batchOutcomes) {
+          if (!batchOutcomes.has(batchId)) batchOutcomes.set(batchId, outcome)
         }
         unverifiedDecisions += projected.unverifiedIntentCount
         for (const [key, id] of projected.entryBindings) entryBindings.set(key, entryBindings.has(key) ? null : id)
@@ -1447,6 +1499,7 @@ const readDecisions = (
         entries,
         skippedEntries,
         jevEvaluations,
+        batchOutcomes,
         calendars,
         exits,
         unverifiedDecisions,
@@ -1586,20 +1639,34 @@ const readController = (
     let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
-      const expected = new Map(batch.map(({ id, version }) => [id, version]))
+      const expected = new Map(batch.map(({ id, recordedAt, version }) => [id, { recordedAt, version }]))
+      let minBatchRecordedAt = batch[0]!.recordedAt
+      let maxBatchRecordedAt = batch[0]!.recordedAt
+      for (const ref of batch) {
+        if (ref.recordedAt < minBatchRecordedAt) minBatchRecordedAt = ref.recordedAt
+        if (ref.recordedAt > maxBatchRecordedAt) maxBatchRecordedAt = ref.recordedAt
+      }
       const rows = yield* auditSnapshot(sql)(
         sql`
           WITH projected AS (
-            SELECT e.observation_id,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
+            SELECT e.observation_id,e.recorded_at,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
               CASE WHEN r.active AND r.expected_session->>'date'=${calendar === null ? date : null}
                 THEN r.expected_session END AS "expectedSession",
               CASE WHEN e.recorded_at>=${startAt} AND r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
                 THEN r.completed_at::timestamptz END AS completed
-            FROM execution_controller_observations e
+            FROM unnest(${batch.map(({ id }) => id)}::bigint[], ${batch.map(({ recordedAt }) => recordedAt)}::timestamptz[]) AS batch_ref(observation_id, recorded_at)
+            JOIN execution_controller_observations e
+              ON e.observation_id = batch_ref.observation_id
+             AND e.recorded_at = batch_ref.recorded_at
+             AND e.recorded_at >= ${minBatchRecordedAt}::timestamptz
+             AND e.recorded_at <= ${maxBatchRecordedAt}::timestamptz
             CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb,active boolean,expected_session jsonb)
-            WHERE e.observation_id=ANY(${batch.map(({ id }) => id)}::bigint[])
           )
-          SELECT jsonb_build_object('id',observation_id::text,'version',version) AS observation,
+          SELECT jsonb_build_object(
+              'id',observation_id::text,
+              'recordedAt',to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+              'version',version
+            ) AS observation,
             controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
@@ -1627,7 +1694,12 @@ const readController = (
         expectedSession: schedule,
         ...pass
       } of rows) {
-        if (expected.get(observation.id) !== observation.version)
+        const expectedRef = expected.get(observation.id)
+        if (
+          expectedRef === undefined ||
+          expectedRef.version !== observation.version ||
+          expectedRef.recordedAt !== observation.recordedAt
+        )
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
         if (schedule !== null) {
@@ -1962,18 +2034,21 @@ const readSession = (
     // Controller payloads are large. Capture their row identities with the ledger before reading the payloads in batches.
     const controllerRefs = yield* sql`
       WITH retained AS (
-        SELECT observation_id,xmin FROM execution_controller_observations
+        SELECT observation_id,recorded_at,xmin FROM execution_controller_observations
         WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
         UNION ALL
         -- A complete outage can leave the final prediction from the preceding day as the sole schedule.
         SELECT prior.* FROM unnest(${calendar === undefined ? controllerKeys : []}::text[]) AS owner(key)
         CROSS JOIN LATERAL (
-          SELECT observation_id,xmin FROM execution_controller_observations
+          SELECT observation_id,recorded_at,xmin FROM execution_controller_observations
           WHERE controller_key=owner.key AND recorded_at<${startAt}
           ORDER BY recorded_at DESC, observation_id DESC LIMIT 1
         ) AS prior
       )
-      SELECT observation_id::text AS id,xmin::text AS version FROM retained ORDER BY observation_id
+      SELECT observation_id::text AS id,
+        to_char(recorded_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "recordedAt",
+        xmin::text AS version
+      FROM retained ORDER BY observation_id
     `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`
@@ -2025,6 +2100,24 @@ const readSession = (
       return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
     })
 
+    const jevMetrics = yield* readJevConsultationMetrics(sql, account, date, endAt).pipe(
+      Effect.mapError((cause) => new AuditScopeError({ message: cause.message })),
+    )
+    const jevConsultationFields =
+      jevMetrics.status === 'UNAVAILABLE'
+        ? {
+            jevConsultations: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+            jevHttpStatusByPurpose: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+          }
+        : {
+            ...(jevMetrics.jevConsultations.total > 0 ? { jevConsultations: jevMetrics.jevConsultations } : {}),
+            ...(jevMetrics.jevHttpStatusByPurpose.ENTRY.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.MANAGE.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.OTHER.total > 0
+              ? { jevHttpStatusByPurpose: jevMetrics.jevHttpStatusByPurpose }
+              : {}),
+          }
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -2038,6 +2131,7 @@ const readSession = (
       entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
+      ...jevConsultationFields,
       orders,
       fills,
       available,
@@ -2140,6 +2234,202 @@ const readControllerKeys = (sql: PgClient.PgClient, account: string, environment
     }),
   )
 
+const BatchSelectionPrivilegeRow = Schema.Struct({
+  jev_batch_plans: Schema.Boolean,
+  jev_batch_results: Schema.Boolean,
+  intraday_candidate_observations: Schema.Boolean,
+  autonomous_cycles: Schema.Boolean,
+  audit_observation_fn: Schema.Boolean,
+})
+
+const BatchSelectionRefRow = Schema.Struct({
+  batchId: StrictNonEmptyStringSchema,
+  cycleId: StrictNonEmptyStringSchema,
+  observationHash: StrictNonEmptyStringSchema,
+  strategyProtocolHash: StrictNonEmptyStringSchema,
+})
+
+const BatchSelectionPayloadRow = Schema.Struct({
+  batchId: StrictNonEmptyStringSchema,
+  cycleId: StrictNonEmptyStringSchema,
+  observationHash: StrictNonEmptyStringSchema,
+  strategyProtocolHash: StrictNonEmptyStringSchema,
+  plan: Schema.Unknown,
+  result: Schema.NullOr(Schema.Unknown),
+  observation: Schema.NullOr(Schema.Unknown),
+})
+
+const maximumSelectionAuditBatches = 1000
+
+const readJevBatchSelectionAudit = (
+  sql: PgClient.PgClient,
+  account: string,
+  date: string,
+  endAt: Date,
+  calendar: typeof Calendar.Type,
+  strategyProtocols: readonly string[],
+  batchOutcomes: ReadonlyMap<string, BatchDecisionOutcome>,
+) =>
+  Effect.gen(function* () {
+    const [privilege] = yield* auditSnapshot(sql)(
+      sql`
+        SELECT
+          has_table_privilege('public.jev_batch_plans', 'SELECT') AS jev_batch_plans,
+          has_table_privilege('public.jev_batch_results', 'SELECT') AS jev_batch_results,
+          has_table_privilege('public.intraday_candidate_observations', 'SELECT') AS intraday_candidate_observations,
+          has_table_privilege('public.autonomous_cycles', 'SELECT') AS autonomous_cycles,
+          coalesce(has_function_privilege('public.audit_candidate_observation_payload(text,text)', 'EXECUTE'), false) AS audit_observation_fn
+      `.pipe(read(BatchSelectionPrivilegeRow)),
+    )
+    if (
+      privilege === undefined ||
+      !privilege.jev_batch_plans ||
+      !privilege.jev_batch_results ||
+      !privilege.intraday_candidate_observations ||
+      !privilege.autonomous_cycles
+    ) {
+      return { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const }
+    }
+
+    const batchRefs = yield* auditSnapshot(sql)(
+      sql`
+        SELECT
+          p.batch_id AS "batchId",
+          p.cycle_id AS "cycleId",
+          p.observation_hash AS "observationHash",
+          c.strategy_protocol_hash AS "strategyProtocolHash"
+        FROM jev_batch_plans p
+        JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
+        LEFT JOIN intraday_candidate_observations o
+          ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
+        WHERE c.account_id = ${account}
+          AND c.execution_session_date = ${date}::date
+          AND c.execution_calendar_source = 'alpaca-v2-calendar'
+          AND c.strategy_name = 'jev'
+          AND c.strategy_protocol_hash = ANY(${xenonStrategyProtocols}::text[])
+          AND coalesce(p.observed_at, (p.payload->>'observedAt')::timestamptz) < ${endAt}
+          AND coalesce(o.portfolio_purpose, o.payload #>> '{portfolio,purpose}') IS DISTINCT FROM 'MANAGE'
+        ORDER BY coalesce(p.observed_at, (p.payload->>'observedAt')::timestamptz) ASC, p.batch_id COLLATE "C" ASC
+        LIMIT ${maximumSelectionAuditBatches + 1}
+      `.pipe(read(BatchSelectionRefRow)),
+    )
+    if (batchRefs.length > maximumSelectionAuditBatches) {
+      return yield* new AuditScopeError({
+        message: `Saved Jev batch inventory exceeded ${maximumSelectionAuditBatches} rows for ${date}`,
+      })
+    }
+
+    const { strategyProtocolHash: resolvedHash, protocol: resolvedProtocol } = resolveAuditProtocolForHashes(
+      batchRefs[0]?.strategyProtocolHash,
+      strategyProtocols,
+    )
+    const hasXenonProtocol = strategyProtocols.some((hash) => xenonStrategyProtocols.includes(hash))
+    if (batchRefs.length === 0 && !hasXenonProtocol) return undefined
+
+    const baseSession = calendar === null ? undefined : { date, openAt: calendar.openAt, closeAt: calendar.closeAt }
+    const defaultSchedule =
+      resolvedProtocol !== undefined ? compileSetupSchedule(incumbentXenonServingPolicy, resolvedProtocol) : undefined
+    const decisionDelaySeconds: 1 | 2 = resolvedProtocol?.decisionDelaySeconds === 1 ? 1 : 2
+    const attempts: AuditedJevBatchAttempt[] = []
+    const integrity = emptyBatchAuditIntegrity()
+
+    for (let offset = 0; offset < batchRefs.length; offset += batchSize) {
+      const slice = batchRefs.slice(offset, offset + batchSize)
+      const batchIds = slice.map((row) => row.batchId)
+      const rows = yield* auditSnapshot(sql)(
+        (privilege.audit_observation_fn
+          ? sql`
+              SELECT
+                p.batch_id AS "batchId",
+                p.cycle_id AS "cycleId",
+                p.observation_hash AS "observationHash",
+                c.strategy_protocol_hash AS "strategyProtocolHash",
+                p.payload AS plan,
+                r.payload AS result,
+                CASE WHEN o.content_hash IS NOT NULL
+                  THEN public.audit_candidate_observation_payload(o.cycle_id, o.content_hash)
+                END AS observation
+              FROM jev_batch_plans p
+              JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
+              LEFT JOIN intraday_candidate_observations o
+                ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
+              LEFT JOIN jev_batch_results r
+                ON r.batch_id = p.batch_id
+                AND coalesce(r.completed_at, (r.payload->>'completedAt')::timestamptz) < ${endAt}
+              WHERE p.batch_id = ANY(${batchIds}::text[])
+              ORDER BY p.batch_id COLLATE "C" ASC
+            `
+          : sql`
+              SELECT
+                p.batch_id AS "batchId",
+                p.cycle_id AS "cycleId",
+                p.observation_hash AS "observationHash",
+                c.strategy_protocol_hash AS "strategyProtocolHash",
+                p.payload AS plan,
+                r.payload AS result,
+                CASE WHEN o.content_hash IS NOT NULL
+                  THEN public.candidate_observation_payload(o.payload)
+                END AS observation
+              FROM jev_batch_plans p
+              JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
+              LEFT JOIN intraday_candidate_observations o
+                ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
+              LEFT JOIN jev_batch_results r
+                ON r.batch_id = p.batch_id
+                AND coalesce(r.completed_at, (r.payload->>'completedAt')::timestamptz) < ${endAt}
+              WHERE p.batch_id = ANY(${batchIds}::text[])
+              ORDER BY p.batch_id COLLATE "C" ASC
+            `
+        ).pipe(read(BatchSelectionPayloadRow)),
+      )
+      const pending = new Set(batchIds)
+      for (const row of rows) {
+        if (!pending.delete(row.batchId)) {
+          return yield* new AuditScopeError({
+            message: `Saved Jev batch identity changed during audit for ${date}`,
+          })
+        }
+        const rowProtocol = resolveAuditProtocolForHashes(row.strategyProtocolHash, undefined).protocol
+        const schedule =
+          rowProtocol !== undefined ? compileSetupSchedule(incumbentXenonServingPolicy, rowProtocol) : defaultSchedule
+        const outcome = auditSavedJevBatchRecord({
+          record: {
+            batchId: row.batchId,
+            cycleId: row.cycleId,
+            observationHash: row.observationHash,
+            strategyProtocolHash: row.strategyProtocolHash,
+            plan: row.plan,
+            result: row.result,
+            observation: row.observation,
+            decision: batchOutcomes.get(`${row.cycleId}:${row.batchId}`) ?? null,
+          },
+          ...(baseSession === undefined ? {} : { session: baseSession }),
+          ...(schedule === undefined ? {} : { schedule }),
+        })
+        if (!outcome.ok) {
+          recordBatchAuditFailure(integrity, outcome.failure)
+          continue
+        }
+        if (outcome.skippedNonEntry) continue
+        recordBatchReplayGap(integrity, outcome.attempt.replayStatus)
+        attempts.push(outcome.attempt)
+      }
+      if (pending.size !== 0) {
+        return yield* new AuditScopeError({
+          message: `Saved Jev batches disappeared during audit for ${date}`,
+        })
+      }
+    }
+
+    return {
+      status: 'AUDITED_ATTEMPTS' as const,
+      decisionDelaySeconds,
+      ...(resolvedHash === undefined ? {} : { strategyProtocolHash: resolvedHash }),
+      attempts,
+      integrity,
+    }
+  })
+
 export const readTimedProfitability = (
   sql: PgClient.PgClient,
   account: string,
@@ -2164,6 +2454,15 @@ export const readTimedProfitability = (
         const { observations, controllerRefs, available, exitTiming, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
+        const candidateSelection = yield* readJevBatchSelectionAudit(
+          sql,
+          account,
+          date,
+          cut.endAt,
+          session.calendar,
+          decisions.strategyProtocols,
+          decisions.batchOutcomes,
+        )
         const { positionMarks, origins, ...timing } = yield* readController(
           sql,
           date,
@@ -2181,7 +2480,12 @@ export const readTimedProfitability = (
         ]
         const market = yield* readMarket(sql, date, cut, observations, marketSymbols, session.orders.length > 0)
         return {
-          session: { ...session, ...timing, market },
+          session: {
+            ...session,
+            ...(candidateSelection === undefined ? {} : { candidateSelection }),
+            ...timing,
+            market,
+          },
           clocks: {
             // Absence means no retained quotes. Null flags invalid evidence.
             ...(positionMarks?.length === 0 ? {} : { positionMarks }),

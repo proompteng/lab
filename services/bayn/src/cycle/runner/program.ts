@@ -235,11 +235,23 @@ export const discoverAutonomousCyclePass = <R>(
             }),
           ),
         )
-      recoveredBlockedCycle = Option.isNone(prior)
-        ? canRearmUnusedCycle(effectiveExisting.value, candidate, hours, executionSession, observedAt)
-        : prior.value.mode === Authority.Execution &&
-          prior.value.contentHash === effectiveExisting.value.bindings.decisionHash &&
-          prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash
+      if (Option.isNone(prior)) {
+        recoveredBlockedCycle = canRearmUnusedCycle(
+          effectiveExisting.value,
+          candidate,
+          hours,
+          executionSession,
+          observedAt,
+        )
+      } else if (
+        prior.value.mode === Authority.Execution &&
+        prior.value.contentHash === effectiveExisting.value.bindings.decisionHash
+      ) {
+        recoveredBlockedCycle =
+          prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash ||
+          (context.canRearmSameGenerationBlockedCycle !== undefined &&
+            (yield* context.canRearmSameGenerationBlockedCycle(effectiveExisting.value, prior.value)))
+      }
     }
     const entryAttemptOrdinal = Option.isSome(effectiveExisting)
       ? nextIntradayEntryAttemptOrdinal(
@@ -255,36 +267,61 @@ export const discoverAutonomousCyclePass = <R>(
         ? ({ outcome: 'ALREADY_TERMINAL', observedAt, cycle: effectiveExisting.value } as const)
         : ({ outcome: 'ALREADY_ACQUIRED', observedAt, cycle: effectiveExisting.value } as const)
     }
-    if (
-      Option.isSome(effectiveExisting) &&
-      matchesIntradayEntryWindowLineage(effectiveExisting.value, candidate, hours, executionSession)
-    ) {
-      const nextWindow = yield* context
-        .nextEntryWindowReadiness(effectiveExisting.value.identity.cycleId, {
-          calendar: hours,
-          sessionDate: executionSessionDate,
-          observedAt,
-        })
-        .pipe(
-          Effect.mapError((cause) =>
-            runnerError({
-              operation: 'build-decision',
-              failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
-              message: 'durable entry-window consumption could not be read before successor admission',
-              cause,
-            }),
-          ),
-        )
-      if (Option.isSome(nextWindow)) {
-        const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
-        const nowMs = parseUtcMillis(observedAt)
-        if (nextAvailableMs === undefined || nowMs === undefined || nextAvailableMs > nowMs)
-          return {
-            outcome: 'ALREADY_TERMINAL',
+    if (Option.isSome(effectiveExisting)) {
+      if (matchesIntradayEntryWindowLineage(effectiveExisting.value, candidate, hours, executionSession)) {
+        const nextWindow = yield* context
+          .nextEntryWindowReadiness(effectiveExisting.value.identity.cycleId, {
+            calendar: hours,
+            sessionDate: executionSessionDate,
             observedAt,
-            cycle: effectiveExisting.value,
-            readiness: nextWindow.value,
-          } as const
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              runnerError({
+                operation: 'build-decision',
+                failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
+                message: 'durable entry-window consumption could not be read before successor admission',
+                cause,
+              }),
+            ),
+          )
+        if (Option.isSome(nextWindow)) {
+          const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
+          const nowMs = parseUtcMillis(observedAt)
+          if (nextAvailableMs === undefined || nowMs === undefined || nextAvailableMs > nowMs)
+            return {
+              outcome: 'ALREADY_TERMINAL',
+              observedAt,
+              cycle: effectiveExisting.value,
+              readiness: nextWindow.value,
+            } as const
+        }
+      } else {
+        const nextWindow = yield* context
+          .nextEntryWindowReadiness(undefined, {
+            calendar: hours,
+            sessionDate: executionSessionDate,
+            observedAt,
+          })
+          .pipe(
+            Effect.mapError((cause) =>
+              runnerError({
+                operation: 'build-decision',
+                failure: cause.failure === 'not-ready' ? 'contract' : cause.failure,
+                message: 'entry-window checkpoint readiness could not be evaluated before successor admission',
+                cause,
+              }),
+            ),
+          )
+        if (Option.isSome(nextWindow)) {
+          const nextAvailableMs = parseUtcMillis(nextWindow.value.availableAt)
+          if (nextAvailableMs === undefined || nextAvailableMs > observedAtMs)
+            return {
+              outcome: 'WINDOW_CLOSED',
+              observedAt,
+              readiness: nextWindow.value,
+            } as const
+        }
       }
     }
     const draft =

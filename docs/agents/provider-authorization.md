@@ -1,8 +1,17 @@
 # Provider Authorization for AgentRuns and Native Swarms
 
-This document describes the provider-neutral authorization architecture for sensitive `AgentProvider` resources (starting
-with `agents/agy-ultra`), its enforcement boundaries across Ofz and Kubernetes admission, explicit deployment
-prerequisites, staged fail-closed rollout, and safe rollback.
+This document describes the provider-neutral authorization architecture for sensitive `AgentProvider` resources (when
+opted into `spec.authorization.mode: ofz`), its enforcement boundaries across Ofz and Kubernetes admission, explicit
+deployment prerequisites, staged fail-closed rollout, and safe rollback.
+
+> **Current live `agents/agy-ultra` posture (`#17480`, `96f3d98b19`):** `AgentProvider/agy-ultra` currently runs with
+> `spec.authorization.mode: none` and `protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode). Authenticated
+> callers with `create agentruns` RBAC in `agents` (including signed-in Agents Shell via `MCP_DEPLOYMENT_BINDINGS` and
+> direct bearer-token callers on `POST /v1/agent-runs` or `POST /mcp`) may submit `agy-ultra` `job` runs without Ofz
+> leases/launch receipts, while `job`-only runtime, pinned runner image, immutable `spec`, read-only
+> `agy-ultra-shared-session` mounts, and service-account bans on `pods/exec` and PVC copy/snapshot remain enforced. See
+> [agentrun-creation-guide.md](agentrun-creation-guide.md#run-antigravity-with-personal-google-ai) for the default
+> submission path.
 
 ## Authority Split
 
@@ -18,8 +27,12 @@ prerequisites, staged fail-closed rollout, and safe rollback.
 - **No inferred owner authority and no general controller bypass.** Owner authority is never inferred from user-supplied
   names (such as `agy-ultra-*`), labels, annotations, or controller identity. Reserved control-plane service accounts are
   explicitly rejected by Ofz from principal binding and human authority assertions.
-- **Open providers remain unaffected.** Providers that omit `spec.authorization` or set `spec.authorization.mode: none`
-  (such as `codex` and `anypi`) continue using existing namespace RBAC and control-plane flows without calling Ofz.
+- **Open and workload-isolated providers do not call Ofz.** Providers that omit `spec.authorization` or set
+  `spec.authorization.mode: none` (such as `codex`, `anypi`, and currently `agy-ultra`) continue using Kubernetes RBAC
+  and authenticated control-plane flows without calling Ofz. Providers with `mode: none` that declare
+  `protectedVolumes` (such as `agy-ultra` with `agy-ultra-shared-session`) still enforce workload isolation: `job`-only
+  runtime, pinned runner image (no `spec.workload.image` override), immutable `spec`, read-only credential mounts, and
+  `POST /v1/agent-runs` TokenReview + `SubjectAccessReview` (`create agentruns`) verification.
 
 ## Provider Contract (`AgentProvider.spec.authorization`)
 
@@ -76,8 +89,11 @@ reconciliation, and Swarm operations.
 
 Shared `agents-sa` control-plane APIs (`v1/agent-run-submit`, `v1/typed-resources`, `v1/agents`, `agentctl-grpc`,
 `supporting-schedule-runner`, `orchestration-controller`) reject submissions and mutations targeting Ofz-authorized
-providers. Workflow runtime reconciliation (`workflow-reconciler.ts`) fails closed with `ProviderRuntimeNotAllowed` for
-providers with `requireJobRuntime: true`.
+(`mode: ofz`) providers. For workload-isolated `mode: none` providers (such as `agy-ultra`), `POST /v1/agent-runs`
+accepts authenticated operator bearer tokens and bound `MCP_DEPLOYMENT_BINDINGS` deployments (such as `agents-shell`)
+after `TokenReview`, runner-token rejection, and `SubjectAccessReview` (`create agentruns` in the target namespace),
+while enforcing `job`-only runtime and rejecting `spec.workload.image` overrides. Workflow runtime reconciliation
+(`workflow-reconciler.ts`) fails closed with `ProviderRuntimeNotAllowed` for providers with `requireJobRuntime: true`.
 
 ## Deployment Prerequisites and Required Approvals
 

@@ -40,7 +40,9 @@ import {
   candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
+  candidateJevProtocolV61Document,
   v60OrderFlowEquityPolicyHash,
+  v61EquityPolicyHash,
   type JevProtocol,
 } from '../../jev/protocol'
 import { jevPricingQuery } from '../../jev/runtime'
@@ -178,7 +180,8 @@ const makeAdmissionFixture = (
   protocolDocument:
     | typeof candidateJevProtocolV59Document
     | typeof candidateJevProtocolV60Document
-    | typeof candidateJevProtocolV60OrderFlowDocument,
+    | typeof candidateJevProtocolV60OrderFlowDocument
+    | typeof candidateJevProtocolV61Document,
   options?: { readonly equityMicros?: string; readonly buyingPowerMicros?: string },
 ) => {
   const minute = 1
@@ -1159,6 +1162,69 @@ describe('V60 3x Flipt runtime admission through observe-composition', () => {
       expect(v59Run.document.strategyDecision.featureFlags).toBeUndefined()
     }
     verifyColdReplay(v59Run.document, v59Fixture.protocol)
+  })
+
+  test('v61 admits normalized 210bp sizing and observed ranking under V8 sandbox Execution authority and fails closed on faults', async () => {
+    const v61Fixture = makeAdmissionFixture(candidateJevProtocolV61Document)
+    const v61Policy = Result.getOrThrow(
+      strategyExecutionRiskPolicy(v61Fixture.accountId, v61Fixture.strategy, BrokerEnvironment.Sandbox),
+    )
+    expect(v61Policy.schemaVersion).toBe('bayn.execution-risk-policy.v8')
+
+    const offRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v61Fixture,
+        policy: v61Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, makeControlledFliptTransport(false, false).transport),
+      }),
+    )
+    expect(offRun.compiled.featureFlags).toEqual({
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    })
+
+    const onFlipt = makeControlledFliptTransport(false, true)
+    const onRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v61Fixture,
+        policy: v61Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, onFlipt.transport),
+      }),
+    )
+    expect(onFlipt.calls).toHaveLength(1)
+    expect(onRun.compiled.featureFlags).toEqual({
+      xenonTripleRisk: true,
+      xenonObservedRanking: true,
+    })
+    if (onRun.document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
+      expect(onRun.document.strategyDecision.featureFlags).toEqual({
+        schemaVersion: entryFeatureFlagsVersion,
+        xenonTripleRisk: true,
+        xenonObservedRanking: true,
+      })
+      const obsProtocol = onRun.document.strategyDecision.evidence.observation.protocol
+      expect(obsProtocol.schemaVersion).toBe('bayn.jev.protocol.v61')
+      expect('equityPolicyHash' in obsProtocol ? obsProtocol.equityPolicyHash : undefined).toBe(v61EquityPolicyHash)
+    } else {
+      throw new Error('expected bayn.jev-entry-target.v7 decision')
+    }
+    const wire = verifyColdReplay(onRun.document, v61Fixture.protocol)
+    const tampered = structuredClone(wire) as Record<string, Record<string, Record<string, unknown>>>
+    tampered['strategyDecision']!['featureFlags']!['xenonObservedRanking'] = false
+    expect(Result.isFailure(decodeRegisteredJevExecutionDecisionDocument(tampered, v61Fixture.protocol))).toBe(true)
+
+    const errRun = Result.getOrThrow(
+      await runAdmissionPipeline({
+        fixture: v61Fixture,
+        policy: v61Policy,
+        featureFlagsLayer: BaynFeatureFlagsLive(fliptConfig, () => Promise.reject(new Error('flipt unavailable'))),
+      }),
+    )
+    expect(errRun.compiled.featureFlags).toEqual({
+      xenonTripleRisk: true,
+      xenonObservedRanking: false,
+    })
+    verifyColdReplay(errRun.document, v61Fixture.protocol)
   })
 
   test('never promotes V60 + V8 entries without verified Execution authority and matching account binding', async () => {

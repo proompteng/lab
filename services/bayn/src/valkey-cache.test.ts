@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { NodeRedis } from '@effect/platform-node'
-import { ConfigProvider, Effect, Fiber, Layer, Metric, Option, Result } from 'effect'
+import { ConfigProvider, Effect, Fiber, FileSystem, Layer, Metric, Option, Result } from 'effect'
 import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 import { ConnectionTimeoutError, SocketClosedUnexpectedlyError, SocketTimeoutError, TimeoutError } from 'redis'
@@ -13,6 +13,8 @@ import {
   ValkeyCacheInputError,
   ValkeyCacheLive,
   ValkeyFailureCategory,
+  ValkeyReplicaRedis,
+  valkeyReplicaClientOptions,
 } from './valkey-cache'
 
 const transportFixture = async (
@@ -29,23 +31,39 @@ const transportFixture = async (
     | 'set-timeout'
     | 'partial-write-error'
     | 'disconnect'
-    | 'tracking',
+    | 'tracking'
+    | 'wait-barrier',
 ) => {
   const { createServer } = await import('node:net')
-  const outerDeadline = ['replica-timeout', 'unreplicated', 'first-wait-timeout', 'set-timeout'].includes(mode)
+  const outerDeadline = [
+    'replica-timeout',
+    'unreplicated',
+    'first-wait-timeout',
+    'set-timeout',
+    'wait-barrier',
+  ].includes(mode)
   let response = mode
   const received = Promise.withResolvers<void>()
   const secondWriteReceived = Promise.withResolvers<void>()
-  let closed = Promise.withResolvers<void>()
+  let waitReceived = Promise.withResolvers<void>()
+  const pendingWaitReleases: PromiseWithResolvers<number>[] = []
+  const closedPromises: Promise<void>[] = []
+  let connections = 0
   let closes = 0
   let writes = 0
   const waits: string[][] = []
   const values = new Map<string, string>()
   const trackedCommands: string[] = []
+  const existsCommands: string[][] = []
+  const getCommands: string[] = []
+  const mgetCommands: string[][] = []
   let nextExists: { readonly reply: string; readonly value?: string } | undefined
+  let nextReadError: string | undefined
+  let nextWriteError: string | undefined
   const server = createServer((socket) => {
+    connections++
     const connectionClosed = Promise.withResolvers<void>()
-    closed = connectionClosed
+    closedPromises.push(connectionClosed.promise)
     let buffer = ''
     socket.on('data', (data) => {
       buffer += data.toString()
@@ -64,7 +82,7 @@ const transportFixture = async (
           offset = end + 2 + length + 2
         }
         buffer = buffer.slice(offset)
-        if (args[0] === 'HELLO' && mode === 'tracking') {
+        if (args[0] === 'HELLO' && (mode === 'tracking' || mode === 'wait-barrier')) {
           socket.write('%2\r\n+proto\r\n:3\r\n+id\r\n:1\r\n')
         } else if (args[0]?.toUpperCase() === 'CLIENT') {
           if (args[1] === 'TRACKING') trackedCommands.push(args.join(' '))
@@ -72,36 +90,80 @@ const transportFixture = async (
           else socket.write('+OK\r\n')
         } else if (args[0]?.toUpperCase() === 'GET') {
           received.resolve()
-          if (response === 'miss') socket.write('$-1\r\n')
-          if (
+          getCommands.push(args[1] ?? '')
+          if (nextReadError !== undefined) {
+            const errorReply = nextReadError
+            nextReadError = undefined
+            socket.write(errorReply)
+          } else if (response === 'miss') socket.write('$-1\r\n')
+          else if (
             response === 'write' ||
             response === 'unreplicated' ||
             response === 'delayed-replica' ||
-            mode === 'tracking'
+            mode === 'tracking' ||
+            mode === 'wait-barrier'
           ) {
             const value = values.get(args[1] ?? '')
-            if (mode === 'tracking') trackedCommands.push('GET')
+            if (mode === 'tracking' || mode === 'wait-barrier') trackedCommands.push('GET')
             socket.write(
               value === undefined
-                ? mode === 'tracking'
+                ? mode === 'tracking' || mode === 'wait-barrier'
                   ? '_\r\n'
                   : '$-1\r\n'
                 : `$${Buffer.byteLength(value)}\r\n${value}\r\n`,
             )
+          } else if (response === 'error') socket.write('-WRONGTYPE fixture\r\n')
+          else if (response === 'disconnect') socket.end()
+        } else if (args[0]?.toUpperCase() === 'MGET') {
+          received.resolve()
+          const keys = args.slice(1)
+          mgetCommands.push(keys)
+          if (nextReadError !== undefined) {
+            const errorReply = nextReadError
+            nextReadError = undefined
+            socket.write(errorReply)
+          } else if (response === 'error') {
+            socket.write('-WRONGTYPE fixture\r\n')
+          } else if (response === 'disconnect') {
+            socket.end()
+          } else {
+            const parts = [`*${keys.length}\r\n`]
+            for (const key of keys) {
+              const value = values.get(key)
+              parts.push(
+                value === undefined
+                  ? mode === 'tracking' || mode === 'wait-barrier'
+                    ? '_\r\n'
+                    : '$-1\r\n'
+                  : `$${Buffer.byteLength(value)}\r\n${value}\r\n`,
+              )
+            }
+            socket.write(parts.join(''))
           }
-          if (response === 'error') socket.write('-WRONGTYPE fixture\r\n')
-          if (response === 'disconnect') socket.end()
-        } else if (args[0] === 'EXISTS' && mode === 'tracking') {
-          trackedCommands.push('EXISTS')
-          const key = args[1]!
-          if (nextExists?.value !== undefined) values.set(key, nextExists.value)
-          socket.write(nextExists?.reply ?? (values.has(key) ? ':1\r\n' : ':0\r\n'))
-          nextExists = undefined
+        } else if (args[0]?.toUpperCase() === 'EXISTS') {
+          const keys = args.slice(1)
+          existsCommands.push(keys)
+          if (mode === 'tracking' || mode === 'wait-barrier') trackedCommands.push('EXISTS')
+          if (nextExists !== undefined) {
+            if (nextExists.value !== undefined && keys[0] !== undefined) values.set(keys[0], nextExists.value)
+            socket.write(nextExists.reply)
+            nextExists = undefined
+          } else {
+            let existing = 0
+            for (const key of keys) {
+              if (values.has(key)) existing++
+            }
+            socket.write(`:${existing}\r\n`)
+          }
         } else if (args[0]?.toUpperCase() === 'SET') {
           writes++
           if (writes === 2) secondWriteReceived.resolve()
           values.set(args[1] ?? '', args[2] ?? '')
-          if (response === 'error' || (response === 'partial-write-error' && writes === 2))
+          if (nextWriteError !== undefined) {
+            const errorReply = nextWriteError
+            nextWriteError = undefined
+            socket.write(errorReply)
+          } else if (response === 'error' || (response === 'partial-write-error' && writes === 2))
             socket.write('-WRONGTYPE fixture\r\n')
           else if (response !== 'set-timeout') socket.write('+OK\r\n')
         } else if (args[0]?.toUpperCase() === 'DEL') {
@@ -109,7 +171,16 @@ const transportFixture = async (
           socket.write(':1\r\n')
         } else if (args[0]?.toUpperCase() === 'WAIT') {
           waits.push(args.slice(1))
-          if (response !== 'first-wait-timeout' && (response !== 'replica-timeout' || waits.length === 1))
+          if (mode === 'wait-barrier') {
+            const currentRelease = Promise.withResolvers<number>()
+            pendingWaitReleases.push(currentRelease)
+            const currentWait = waitReceived
+            waitReceived = Promise.withResolvers<void>()
+            currentWait.resolve()
+            void currentRelease.promise.then((acked) => {
+              if (!socket.destroyed) socket.write(`:${acked}\r\n`)
+            })
+          } else if (response !== 'first-wait-timeout' && (response !== 'replica-timeout' || waits.length === 1))
             socket.write(
               response === 'unreplicated' ||
                 response === 'replica-timeout' ||
@@ -123,7 +194,8 @@ const transportFixture = async (
             response !== 'handshake-hold' &&
             response !== 'replica-timeout' &&
             response !== 'first-wait-timeout' &&
-            response !== 'set-timeout'
+            response !== 'set-timeout' &&
+            response !== 'wait-barrier'
           )
             socket.write('+PONG\r\n')
         } else socket.write('-ERR unsupported fixture command\r\n')
@@ -137,45 +209,64 @@ const transportFixture = async (
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   if (address === null || typeof address === 'string') throw new Error('Expected a TCP test listener')
+  const redisLayer = NodeRedis.layer({
+    ...(mode === 'tracking' || mode === 'wait-barrier' ? { RESP: 3, emitInvalidate: true } : { RESP: 2 }),
+    disableOfflineQueue: true,
+    commandOptions: { timeout: outerDeadline ? 2000 : 100 },
+    pingInterval: 100,
+    socket: {
+      host: '127.0.0.1',
+      port: address.port,
+      reconnectStrategy: false,
+      connectTimeout: 100,
+      socketTimeout: outerDeadline ? 3000 : 250,
+    },
+  })
   return {
     received: received.promise,
     secondWriteReceived: secondWriteReceived.promise,
-    closed: () => closed.promise,
+    nextWaitReceived: () => waitReceived.promise,
+    releaseWait: (acked = 1) => {
+      const next = pendingWaitReleases.shift()
+      if (next === undefined) throw new Error('No pending WAIT command to release')
+      next.resolve(acked)
+    },
+    closed: () => Promise.all(closedPromises).then(() => undefined),
+    connections: () => connections,
     closes: () => closes,
     writes: () => writes,
     waits: () => waits,
     trackedCommands,
+    existsCommands,
+    getCommands,
+    mgetCommands,
     setValue: (key: string, value: string) => values.set(key, value),
     replyToNextExists: (reply: string, value?: string) => {
       nextExists = { reply, ...(value === undefined ? {} : { value }) }
+    },
+    failNextRead: (reply = '-ERR fixture read failure\r\n') => {
+      nextReadError = reply
+    },
+    failNextWrite: (reply = '-ERR fixture write failure\r\n') => {
+      nextWriteError = reply
     },
     resumeReads: () => {
       response = 'miss'
     },
     stop: () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
-    layer: Layer.effect(ValkeyCache, makeValkeyCache).pipe(
-      Layer.provide(
-        NodeRedis.layer({
-          ...(mode === 'tracking' ? { RESP: 3, emitInvalidate: true } : { RESP: 2 }),
-          disableOfflineQueue: true,
-          commandOptions: { timeout: outerDeadline ? 2000 : 100 },
-          pingInterval: 100,
-          socket: {
-            host: '127.0.0.1',
-            port: address.port,
-            reconnectStrategy: false,
-            connectTimeout: 100,
-            socketTimeout: outerDeadline ? 3000 : 250,
-          },
-        }),
-      ),
-    ),
+    redisLayer,
+    replicaLayer: Layer.effect(
+      ValkeyReplicaRedis,
+      Effect.map(NodeRedis.NodeRedis, ({ client }) => ValkeyReplicaRedis.of({ client })),
+    ).pipe(Layer.provide(redisLayer)),
+    layer: Layer.effect(ValkeyCache, makeValkeyCache).pipe(Layer.provide(redisLayer)),
   }
 }
 
 const runTransport = async <A, E>(
   mode: 'miss' | 'hold' | 'error' | 'handshake-hold' | 'write' | 'unreplicated' | 'delayed-replica' | 'disconnect',
   effect: Effect.Effect<A, E, ValkeyCache>,
+  expectedCloses?: number,
 ) => {
   const fixture = await transportFixture(mode)
   try {
@@ -186,7 +277,7 @@ const runTransport = async <A, E>(
       Effect.runPromise,
     )
     await fixture.closed()
-    expect(fixture.closes()).toBe(1)
+    expect(fixture.closes()).toBe(expectedCloses ?? fixture.connections())
     return result
   } finally {
     await fixture.stop()
@@ -238,6 +329,154 @@ describe('required native Effect Valkey binding', () => {
       ).pipe(Effect.provide(fixture.layer), Effect.runPromise)
       await fixture.closed()
       expect(fixture.closes()).toBe(2)
+    } finally {
+      await fixture.stop()
+    }
+  })
+
+  test('verifies multiple distinct keys in one EXISTS RTT and enforces RESP3 tracking on existsAll', async () => {
+    const fixture = await transportFixture('tracking')
+    const snapshotKey = 'bayn:snapshot:v2'
+    const historyKey = 'bayn:history:v1'
+    fixture.setValue(snapshotKey, 'envelope')
+    fixture.setValue(historyKey, 'gz1:core')
+    try {
+      await operation((cache) =>
+        Effect.gen(function* () {
+          // Deduplicates repeated keys so EXISTS returning count === uniqueKeys.length is exact.
+          expect(yield* cache.existsAll([snapshotKey, 'bayn:missing', snapshotKey])).toBe(false)
+          expect(fixture.existsCommands.at(-1)).toEqual([snapshotKey, 'bayn:missing'])
+          expect(yield* cache.existsAll([snapshotKey, historyKey, snapshotKey])).toBe(true)
+          expect(fixture.existsCommands.at(-1)).toEqual([snapshotKey, historyKey])
+
+          const snap = yield* cache.getVersioned(snapshotKey)
+          const hist = yield* cache.getVersioned(historyKey)
+          if (snap._tag !== 'Value' || hist._tag !== 'Value') throw new Error('expected both payloads')
+          const existsBefore = fixture.existsCommands.length
+          const trackedBefore = fixture.trackedCommands.length
+
+          expect(yield* cache.existsAll([snapshotKey, historyKey], [snap.version, hist.version])).toBe(true)
+          expect(fixture.existsCommands.slice(existsBefore)).toEqual([[snapshotKey, historyKey]])
+          expect(fixture.trackedCommands.slice(trackedBefore)).toEqual(['EXISTS'])
+
+          // Touching tracked versions via existsAll keeps long-lived keys hot in the 16-entry LRU.
+          for (let index = 0; index < 15; index++) {
+            const rotatingKey = `bayn:rotating:${index}`
+            fixture.setValue(rotatingKey, `v-${index}`)
+            yield* cache.getVersioned(rotatingKey)
+            expect(yield* cache.existsAll([snapshotKey, historyKey], [snap.version, hist.version])).toBe(true)
+          }
+
+          // A RESP3 invalidation push for the history key revokes existsAll even when both keys still exist.
+          fixture.replyToNextExists(`>2\r\n+invalidate\r\n*1\r\n$${historyKey.length}\r\n${historyKey}\r\n:2\r\n`)
+          expect(yield* cache.existsAll([snapshotKey, historyKey], [snap.version, hist.version])).toBe(false)
+
+          // Subsequent check with the now-revoked version short-circuits in 0 RTTs.
+          const countAfterInvalidation = fixture.existsCommands.length
+          expect(yield* cache.existsAll([snapshotKey, historyKey], [snap.version, hist.version])).toBe(false)
+          expect(fixture.existsCommands.length).toBe(countAfterInvalidation)
+        }),
+      ).pipe(Effect.provide(fixture.layer), Effect.runPromise)
+      await fixture.closed()
+      expect(fixture.closes()).toBe(1)
+    } finally {
+      await fixture.stop()
+    }
+  })
+
+  test('isolates read commands from in-flight putAll WAIT barriers and preserves read-your-own-writes', async () => {
+    const fixture = await transportFixture('wait-barrier')
+    const trackedKey = 'bayn:tracked-state'
+    const writeKey = 'bayn:written-snapshot'
+    fixture.setValue(trackedKey, 'state-v1')
+    try {
+      await operation((cache) =>
+        Effect.gen(function* () {
+          const initial = yield* cache.getVersioned(trackedKey)
+          if (initial._tag !== 'Value') throw new Error('expected initial tracked value')
+
+          // Start a write batch that commits SET and then blocks on WAIT 1 250.
+          const firstWait = fixture.nextWaitReceived()
+          const writeFiber = yield* cache
+            .putAll([
+              { key: writeKey, value: 'snap-v1', ttlMs: 60_000 },
+              { key: 'bayn:written-state', value: 'state-v2', ttlMs: 60_000 },
+            ])
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.promise(() => firstWait)
+
+          // Concurrent reads MUST complete on the read lane while the write lane is blocked on WAIT.
+          expect(Option.getOrNull(yield* cache.get(writeKey))).toBe('snap-v1')
+          expect(yield* cache.getVersioned(trackedKey, initial.version)).toEqual({ _tag: 'Unchanged' })
+          expect(yield* cache.existsAll([trackedKey], [initial.version])).toBe(true)
+
+          // Complete the blocked WAIT barrier cleanly.
+          fixture.releaseWait(1)
+          yield* Fiber.join(writeFiber)
+          expect(fixture.connections()).toBe(2)
+
+          // Read-your-own-writes: overwriting a tracked key via the write lane invalidates its read-lane version.
+          const secondWait = fixture.nextWaitReceived()
+          const overwriteFiber = yield* cache
+            .put({ key: trackedKey, value: 'state-v2', ttlMs: 60_000 })
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.promise(() => secondWait)
+          fixture.releaseWait(1)
+          yield* Fiber.join(overwriteFiber)
+          expect(yield* cache.existsAll([trackedKey], [initial.version])).toBe(false)
+          const updated = yield* cache.getVersioned(trackedKey, initial.version)
+          expect(updated).toMatchObject({ _tag: 'Value', value: 'state-v2' })
+          if (updated._tag !== 'Value') throw new Error('expected updated payload')
+
+          // Removing a tracked key via the write lane also revokes its read-lane version immediately.
+          yield* cache.remove(trackedKey)
+          expect(yield* cache.getVersioned(trackedKey, updated.version)).toEqual({ _tag: 'Missing' })
+          expect(Option.isNone(yield* cache.get(trackedKey))).toBe(true)
+        }),
+      ).pipe(Effect.provide(fixture.layer), Effect.runPromise)
+      await fixture.closed()
+      expect(fixture.closes()).toBe(fixture.connections())
+      // Only the read connection enabled CLIENT TRACKING ON; the duplicated write connection did not.
+      expect(fixture.trackedCommands.filter((cmd) => cmd === 'CLIENT TRACKING ON')).toHaveLength(1)
+    } finally {
+      await fixture.stop()
+    }
+  })
+
+  test('write and read connection faults stay isolated across lanes and reconnect independently', async () => {
+    const fixture = await transportFixture('wait-barrier')
+    const trackedKey = 'bayn:isolated-read'
+    fixture.setValue(trackedKey, 'stable')
+    try {
+      await operation((cache) =>
+        Effect.gen(function* () {
+          const initial = yield* cache.getVersioned(trackedKey)
+          if (initial._tag !== 'Value') throw new Error('expected tracked read')
+
+          // A write failure destroys only the write socket; the read socket keeps its tracked version.
+          fixture.failNextWrite()
+          const failedWrite = yield* cache.put({ key: 'bayn:other-key', value: 'x', ttlMs: 60_000 }).pipe(Effect.result)
+          expect(Result.isFailure(failedWrite)).toBe(true)
+          expect(yield* cache.getVersioned(trackedKey, initial.version)).toEqual({ _tag: 'Unchanged' })
+
+          // Reconnect write lane and hold it on WAIT while a read failure destroys and reconnects only the read lane.
+          const waitReady = fixture.nextWaitReceived()
+          const writeFiber = yield* cache
+            .put({ key: 'bayn:other-key', value: 'recovered', ttlMs: 60_000 })
+            .pipe(Effect.forkChild({ startImmediately: true }))
+          yield* Effect.promise(() => waitReady)
+
+          fixture.failNextRead()
+          expect(Result.isFailure(yield* cache.get(trackedKey).pipe(Effect.result))).toBe(true)
+          expect(Option.getOrNull(yield* cache.get(trackedKey))).toBe('stable')
+
+          fixture.releaseWait(1)
+          yield* Fiber.join(writeFiber)
+          expect(Option.getOrNull(yield* cache.get('bayn:other-key'))).toBe('recovered')
+        }),
+      ).pipe(Effect.provide(fixture.layer), Effect.runPromise)
+      await fixture.closed()
+      expect(fixture.closes()).toBe(fixture.connections())
     } finally {
       await fixture.stop()
     }
@@ -307,7 +546,7 @@ describe('required native Effect Valkey binding', () => {
         expect(fixture.waits()).toHaveLength(mode === 'write' ? 1 : 3)
         expect(fixture.waits().every((args) => args[0] === '1' && args[1] === '250')).toBe(true)
         await fixture.closed()
-        expect(fixture.closes()).toBe(1)
+        expect(fixture.closes()).toBe(2)
       } finally {
         await fixture.stop()
       }
@@ -355,7 +594,7 @@ describe('required native Effect Valkey binding', () => {
       ).pipe(Effect.provide(fixture.layer), Effect.runPromise)
       expect(fixture.waits()).toHaveLength(0)
       await fixture.closed()
-      expect(fixture.closes()).toBe(1)
+      expect(fixture.closes()).toBe(2)
     } finally {
       await fixture.stop()
     }
@@ -420,7 +659,7 @@ describe('required native Effect Valkey binding', () => {
         ['1', '250'],
       ])
       await fixture.closed()
-      expect(fixture.closes()).toBe(1)
+      expect(fixture.closes()).toBe(2)
     } finally {
       await fixture.stop()
     }
@@ -495,7 +734,7 @@ describe('required native Effect Valkey binding', () => {
       expect(fixture.waits().length).toBeGreaterThan(2)
       expect(fixture.waits().every((args) => args.length === 2 && args[0] === '1' && args[1] === '250')).toBe(true)
       await fixture.closed()
-      expect(fixture.closes()).toBe(1)
+      expect(fixture.closes()).toBe(2)
     } finally {
       await fixture.stop()
     }
@@ -521,7 +760,7 @@ describe('required native Effect Valkey binding', () => {
         ['1', '250'],
       ])
       await fixture.closed()
-      expect(fixture.closes()).toBe(1)
+      expect(fixture.closes()).toBe(2)
     } finally {
       await fixture.stop()
     }
@@ -548,7 +787,7 @@ describe('required native Effect Valkey binding', () => {
         expect(fixture.writes()).toBe(1)
         expect(fixture.waits()).toEqual(mode === 'set-timeout' ? [] : [['1', '250']])
         await fixture.closed()
-        expect(fixture.closes()).toBe(1)
+        expect(fixture.closes()).toBe(2)
       } finally {
         await fixture.stop()
       }
@@ -651,6 +890,7 @@ describe('required native Effect Valkey binding', () => {
         Effect.provideService(ValkeyCache, {
           get: () => Effect.die('startup must fail'),
           getVersioned: () => Effect.die('startup must fail'),
+          existsAll: () => Effect.die('startup must fail'),
           put: () => Effect.die('startup must fail'),
           putAll: () => Effect.die('startup must fail'),
           remove: () => Effect.die('startup must fail'),
@@ -761,6 +1001,10 @@ describe('Valkey command boundary', () => {
   test('rejects foreign, empty and multiline keys', async () => {
     for (const key of ['other:private', 'bayn:', 'bayn:\n']) await rejected((cache) => cache.get(key))
     await rejected((cache) => cache.getVersioned('other:private'))
+    await rejected((cache) => cache.existsAll([]))
+    await rejected((cache) => cache.existsAll(['other:private']))
+    await rejected((cache) => cache.existsAll(Array.from({ length: 17 }, (_, index) => `bayn:k${index}`)))
+    await rejected((cache) => cache.existsAll(['bayn:a', 'bayn:b'], [Symbol()]))
     await rejected((cache) => cache.remove('other:private'))
   })
   test('requires finite positive bounded expiry', async () => {
@@ -803,5 +1047,237 @@ describe('Valkey command boundary', () => {
     } finally {
       await fixture.stop()
     }
+  })
+})
+
+describe('Valkey replica routing, concurrency counter, and healthy-timeout preservation', () => {
+  test('routes read-only get and getAll to replica, falls back to primary on miss or error, and preserves read-your-writes', async () => {
+    const primary = await transportFixture('write')
+    const replica = await transportFixture('write')
+    primary.setValue('bayn:shared', 'from-primary')
+    replica.setValue('bayn:shared', 'from-replica')
+    primary.setValue('bayn:primary-only', 'only-on-primary')
+    primary.setValue('bayn:batch-a', 'primary-a')
+    primary.setValue('bayn:batch-b', 'primary-b')
+    replica.setValue('bayn:batch-a', 'replica-a')
+    try {
+      const layer = Layer.effect(ValkeyCache, makeValkeyCache).pipe(
+        Layer.provide(Layer.merge(primary.redisLayer, replica.replicaLayer)),
+      )
+      const metrics = await operation((cache) =>
+        Effect.gen(function* () {
+          // 1) Read-only get hits replica directly without touching primary.
+          expect(Option.getOrNull(yield* cache.get('bayn:shared'))).toBe('from-replica')
+          expect(replica.getCommands).toEqual(['bayn:shared'])
+          expect(primary.getCommands).toEqual([])
+
+          // 2) Replica miss falls back cleanly to primary.
+          expect(Option.getOrNull(yield* cache.get('bayn:primary-only'))).toBe('only-on-primary')
+          expect(replica.getCommands).toEqual(['bayn:shared', 'bayn:primary-only'])
+          expect(primary.getCommands).toEqual(['bayn:primary-only'])
+
+          // 3) Replica error falls back cleanly to primary without failing the caller or incrementing primary failures.
+          replica.failNextRead('-ERR replica restarting\r\n')
+          expect(Option.getOrNull(yield* cache.get('bayn:shared'))).toBe('from-primary')
+          expect(primary.getCommands).toEqual(['bayn:primary-only', 'bayn:shared'])
+
+          // 4) getAll fetches hits from replica and only missed keys from primary.
+          const getAll = cache.getAll
+          if (getAll === undefined) throw new Error('expected getAll on ValkeyCache')
+          const batch = yield* getAll(['bayn:batch-a', 'bayn:batch-b'])
+          expect(batch.map(Option.getOrNull)).toEqual(['replica-a', 'primary-b'])
+          expect(replica.mgetCommands).toEqual([['bayn:batch-a', 'bayn:batch-b']])
+          expect(primary.mgetCommands).toEqual([['bayn:batch-b']])
+
+          // 5) Read-your-writes: local put/remove fence the key to primary so stale replica bytes are never served.
+          replica.setValue('bayn:ryow', 'stale-replica-value')
+          yield* cache.put({ key: 'bayn:ryow', value: 'fresh-primary-value', ttlMs: 60_000 })
+          expect(Option.getOrNull(yield* cache.get('bayn:ryow'))).toBe('fresh-primary-value')
+          expect(replica.getCommands).not.toContain('bayn:ryow')
+
+          const batchWithRyow = yield* getAll(['bayn:batch-a', 'bayn:ryow'])
+          expect(batchWithRyow.map(Option.getOrNull)).toEqual(['primary-a', 'fresh-primary-value'])
+
+          yield* cache.remove('bayn:ryow')
+          expect(Option.isNone(yield* cache.get('bayn:ryow'))).toBe(true)
+          expect(replica.getCommands).not.toContain('bayn:ryow')
+
+          return yield* PrometheusMetrics.format()
+        }),
+      ).pipe(Effect.provide(layer), Effect.provideService(Metric.MetricRegistry, new Map()), Effect.runPromise)
+      expect(metrics).toMatch(/bayn_valkey_replica_fallbacks_total\{(?=[^\n]*reason="miss")[^\n]*\} 2/)
+      expect(metrics).toMatch(/bayn_valkey_replica_fallbacks_total\{(?=[^\n]*reason="error")[^\n]*\} 1/)
+      expect(metrics).not.toContain('bayn_valkey_failures_total')
+      await Promise.all([primary.closed(), replica.closed()])
+    } finally {
+      await Promise.all([primary.stop(), replica.stop()])
+    }
+  })
+
+  test('valkeyReplicaClientOptions resolves None when unset or matching primary and Some when configured', async () => {
+    const readOptions = (env: Record<string, unknown>) =>
+      valkeyReplicaClientOptions.pipe(
+        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env)),
+        Effect.provide(FileSystem.layerNoop({ readFileString: () => Effect.succeed('tls-material') })),
+        Effect.runPromise,
+      )
+
+    const base = {
+      VALKEY_HOST: 'valkey-primary.bayn.svc.cluster.local',
+      VALKEY_PORT: 6379,
+      VALKEY_PASSWORD: 'secret',
+      VALKEY_TLS_SERVER_NAME: 'valkey.bayn.svc.cluster.local',
+    }
+    expect(Option.isNone(await readOptions(base))).toBe(true)
+    expect(Option.isNone(await readOptions({ ...base, VALKEY_REPLICA_HOST: base.VALKEY_HOST }))).toBe(true)
+
+    const configured = await readOptions({
+      ...base,
+      VALKEY_REPLICA_HOST: 'valkey-replica.bayn.svc.cluster.local',
+      VALKEY_REPLICA_PORT: 6380,
+      VALKEY_REPLICA_TLS_SERVER_NAME: 'valkey-ro.bayn.svc.cluster.local',
+    })
+    expect(Option.isSome(configured)).toBe(true)
+    if (Option.isSome(configured)) {
+      expect(configured.value.emitInvalidate).toBe(false)
+      expect(configured.value.socket.host).toBe('valkey-replica.bayn.svc.cluster.local')
+      expect(configured.value.socket.port).toBe(6380)
+      expect(configured.value.socket.servername).toBe('valkey-ro.bayn.svc.cluster.local')
+    }
+  })
+
+  test('tracks concurrent putAll in-flight SETs with a counter so partial completion cannot hide stuck writes on interrupt', async () => {
+    const allThreeStarted = Promise.withResolvers<void>()
+    const firstCompleted = Promise.withResolvers<void>()
+    let started = 0
+    let destroys = 0
+    let open = true
+    const client = {
+      get isOpen() {
+        return open
+      },
+      get isReady() {
+        return open
+      },
+      connect: async () => {
+        open = true
+      },
+      destroy: () => {
+        open = false
+        destroys += 1
+      },
+      withAbortSignal: () => ({
+        set: async (key: string) => {
+          started += 1
+          if (started === 3) allThreeStarted.resolve()
+          if (key === 'bayn:k1') {
+            await allThreeStarted.promise
+            queueMicrotask(() => firstCompleted.resolve())
+            return 'OK'
+          }
+          return await new Promise<never>(() => {})
+        },
+        wait: async () => 1,
+      }),
+    } as unknown as NodeRedis.NodeRedis['Service']['client']
+
+    await operation((cache) =>
+      Effect.gen(function* () {
+        const fiber = yield* cache
+          .putAll([
+            { key: 'bayn:k1', value: 'v1', ttlMs: 60_000 },
+            { key: 'bayn:k2', value: 'v2', ttlMs: 60_000 },
+            { key: 'bayn:k3', value: 'v3', ttlMs: 60_000 },
+          ])
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.promise(() => firstCompleted.promise)
+        // k1 settled, but k2 and k3 remain on the wire; interrupting MUST still destroy the stuck socket.
+        yield* Fiber.interrupt(fiber)
+        expect(destroys).toBe(1)
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.effect(ValkeyCache, makeValkeyCache).pipe(
+          Layer.provide(Layer.succeed(NodeRedis.NodeRedis, { client, use: () => Effect.die('unused') })),
+        ),
+      ),
+      Effect.runPromise,
+    )
+  })
+
+  test('preserves the shared socket and RESP3 tracking table on a healthy single-command TimeoutError', async () => {
+    let open = true
+    let destroys = 0
+    let getCalls = 0
+    let existsCalls = 0
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const client = {
+      options: { emitInvalidate: true },
+      get isOpen() {
+        return open
+      },
+      get isReady() {
+        return open
+      },
+      on(event: string, listener: (...args: unknown[]) => void) {
+        const set = listeners.get(event) ?? new Set()
+        set.add(listener)
+        listeners.set(event, set)
+        return this
+      },
+      off(event: string, listener: (...args: unknown[]) => void) {
+        listeners.get(event)?.delete(listener)
+        return this
+      },
+      connect: async () => {
+        open = true
+      },
+      destroy: () => {
+        open = false
+        destroys += 1
+      },
+      withAbortSignal: () => ({
+        get: async (key: string) => {
+          getCalls += 1
+          if (key === 'bayn:slow-command') throw new TimeoutError()
+          return 'tracked-value'
+        },
+        exists: async () => {
+          existsCalls += 1
+          return 1
+        },
+      }),
+    } as unknown as NodeRedis.NodeRedis['Service']['client']
+
+    await operation((cache) =>
+      Effect.gen(function* () {
+        const loaded = yield* cache.getVersioned('bayn:tracked')
+        if (loaded._tag !== 'Value') throw new Error('expected initial tracked value')
+        expect(getCalls).toBe(1)
+
+        // Single-command queue TimeoutError while socket is open & ready must NOT destroy the socket or tracking table.
+        const timedOut = yield* cache.get('bayn:slow-command').pipe(Effect.flip)
+        expect(timedOut).toBeInstanceOf(ValkeyCacheError)
+        if (timedOut instanceof ValkeyCacheError) {
+          expect(timedOut.category).toBe(ValkeyFailureCategory.NativeTimeout)
+        }
+        expect(destroys).toBe(0)
+        expect(open).toBe(true)
+
+        // RESP3 tracking version survives intact: next getVersioned verifies via EXISTS without reloading GET.
+        expect(yield* cache.getVersioned('bayn:tracked', loaded.version)).toEqual({ _tag: 'Unchanged' })
+        expect(existsCalls).toBe(1)
+        expect(getCalls).toBe(2)
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.effect(ValkeyCache, makeValkeyCache).pipe(
+          Layer.provide(Layer.succeed(NodeRedis.NodeRedis, { client, use: () => Effect.die('unused') })),
+        ),
+      ),
+      Effect.runPromise,
+    )
+    // Scope teardown destroys once at exit.
+    expect(destroys).toBe(1)
   })
 })

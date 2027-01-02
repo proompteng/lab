@@ -41,6 +41,7 @@ import {
 } from '../execution/legacy-wire'
 import { compareReconciliation } from './broker-compare'
 import {
+  partitionBrokerOrders,
   reconciledStateHash,
   renderReconciliationDecisionError,
   type DurableFill,
@@ -49,6 +50,7 @@ import {
   type ReconciliationComparison,
   type ReconciliationDecisionError,
   type ReconciliationRiskContext,
+  type SettledOrderTail,
 } from './broker-model'
 import { strictParseOptions, type IsoDate } from '../schemas'
 
@@ -91,6 +93,7 @@ export interface ReconciliationSnapshotMaterial {
   readonly positions: readonly Position[]
   readonly positionsObservedAt: string
   readonly orders: readonly Order[]
+  readonly orderOccurredAtById?: ReadonlyMap<string, string>
   readonly ordersObservedAt: string
   readonly fills: readonly Fill[]
   readonly valuation: Valuation
@@ -112,6 +115,9 @@ type AccountingLedgerIdentity = {
 export interface AccountingComparison {
   readonly accountingHash: string
   readonly comparison: ReconciliationComparison
+  readonly brokerOrders: readonly Order[]
+  readonly settledOrderTail?: SettledOrderTail
+  readonly settledTailOrders?: readonly Order[]
 }
 
 export interface AgedDiscrepancies {
@@ -997,13 +1003,28 @@ export const compareOpeningCash = (input: {
         }
       }
     }
+    const partitioned = yield* Result.mapError(
+      partitionBrokerOrders({
+        accountId: input.accountId,
+        orders: input.snapshot.orders,
+        ...(input.snapshot.orderOccurredAtById === undefined
+          ? {}
+          : { orderOccurredAtById: input.snapshot.orderOccurredAtById }),
+        positions: input.snapshot.positions,
+        fills: input.snapshot.fills,
+        intents: input.intents,
+        reconciledAt: input.snapshot.reconciledAt,
+      }),
+      (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
+    )
     const stateHash = yield* Result.mapError(
       reconciledStateHash({
         account: input.snapshot.account,
         positions: input.snapshot.positions,
         positionsObservedAt: input.snapshot.positionsObservedAt,
-        orders: input.snapshot.orders,
+        orders: partitioned.workingOrders,
         ordersObservedAt: input.snapshot.ordersObservedAt,
+        ...(partitioned.settledOrderTail === undefined ? {} : { settledOrderTail: partitioned.settledOrderTail }),
         accountingHash: accountingHashValue,
       }),
       (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
@@ -1034,7 +1055,17 @@ export const compareOpeningCash = (input: {
       }),
       (error): ReconciliationAlgebraFailure => ({ _tag: 'ReconciliationDecisionFailed', error }),
     )
-    return { accountingHash: accountingHashValue, comparison }
+    return {
+      accountingHash: accountingHashValue,
+      comparison,
+      brokerOrders: partitioned.workingOrders,
+      ...(partitioned.settledOrderTail === undefined
+        ? {}
+        : {
+            settledOrderTail: partitioned.settledOrderTail,
+            settledTailOrders: partitioned.settledTailOrders,
+          }),
+    }
   })
 
 export const ageDiscrepancies = (

@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect } from 'effect'
+import { Effect, Option } from 'effect'
 
 import { prepareAccounting, AccountingInventorySide } from '../../accounting/domain'
 import { renderAccountingFailure } from '../../accounting/failure'
@@ -7,28 +7,26 @@ import type { PositionCost, PreparedAccounting } from '../../accounting/model'
 import type { AccountingTransaction } from '../../accounting/schema'
 import type { FillEventInput } from '../../broker/observations'
 import type { JournalService } from '../../ledger'
-import { currentUtcInstant } from '../../time'
 import type { AccountingReceipt } from '../../execution/contracts'
 import type { WriterFenceService } from '../../execution/writer-fence'
-import { accountingReceiptFromRow, accountingTransactionFromRow } from '../../reconciliation/accounting-rows'
+import { accountingTransactionFromRow } from '../../reconciliation/accounting-rows'
+import {
+  CurrentDeferredFillLedgerPost,
+  recordAccountingReceiptsInTransaction,
+} from '../reconciliation/accounting-phase'
 import type { BrokerEventInterpreter } from './broker-events'
 import type { ExecutionStoreError, ExecutionStoreRuntimeConfig } from './contract'
 import {
-  decideAccountingReceipt,
-  decideAccountingReceiptReplay,
   decidePredecessorCoverage,
   decidePreparedAccountingReplay,
   decidePreparedTransaction,
   decideSuccessorAbsence,
-  planAccountingReceipt,
 } from '../../execution/store-decisions'
 import { liftStoreDecision, executionStoreError, failExecutionStore, runExecutionOperation } from './errors'
 import {
   decodeFillInput,
   decodeIntentProtectionBatchRows,
   decodeInventoryDebitBatchRows,
-  decodeReceipt,
-  decodeReceiptRows,
   decodeSymbolPositionBatchRows,
   decodeTransaction,
   decodeTransactionRows,
@@ -480,145 +478,11 @@ export const makeAccountingInterpreter = (
   ): Effect.Effect<readonly AccountingReceipt[], ExecutionStoreError> =>
     runExecutionOperation(
       'receipt',
-      Effect.gen(function* () {
-        const plannedItems = yield* Effect.forEach(preparedItems, (prepared) =>
-          liftStoreDecision(
-            'receipt',
-            planAccountingReceipt(prepared, config.tigerBeetle.clusterId.toString(), config.tigerBeetle.ledger),
-          ),
-        )
-        return yield* writerFence.transaction(
-          Effect.gen(function* () {
-            const recordedAt = yield* currentUtcInstant
-            const candidates = yield* Effect.forEach(plannedItems, (planned) =>
-              decodeReceipt({ ...planned, recordedAt }),
-            )
-            const uniqueCandidates: AccountingReceipt[] = []
-            const seenBrokerEventIds = new Set<string>()
-            for (const candidate of candidates) {
-              if (seenBrokerEventIds.has(candidate.brokerEventId)) continue
-              seenBrokerEventIds.add(candidate.brokerEventId)
-              uniqueCandidates.push(candidate)
-            }
-
-            const insertPayload = uniqueCandidates.map((candidate) => ({
-              receipt_id: candidate.receiptId,
-              schema_version: candidate.schemaVersion,
-              intent_id: candidate.intentId ?? null,
-              broker_event_id: candidate.brokerEventId,
-              tigerbeetle_cluster_id: candidate.tigerBeetleClusterId,
-              tigerbeetle_ledger: candidate.tigerBeetleLedger,
-              account_ids: [...candidate.accountIds],
-              transfer_ids: [...candidate.transferIds],
-              debit_micros: candidate.debitMicros,
-              credit_micros: candidate.creditMicros,
-              content_hash: candidate.contentHash,
-              recorded_at: candidate.recordedAt,
-            }))
-
-            const inserted = yield* sql<Record<string, unknown>>`
-              INSERT INTO accounting_receipts (
-                receipt_id, schema_version, intent_id, broker_event_id, tigerbeetle_cluster_id, tigerbeetle_ledger,
-                account_ids, transfer_ids, debit_micros, credit_micros, content_hash, recorded_at
-              )
-              SELECT
-                r.receipt_id,
-                r.schema_version,
-                r.intent_id,
-                r.broker_event_id,
-                r.tigerbeetle_cluster_id::numeric,
-                r.tigerbeetle_ledger,
-                r.account_ids::numeric[],
-                r.transfer_ids::numeric[],
-                r.debit_micros::numeric,
-                r.credit_micros::numeric,
-                r.content_hash,
-                r.recorded_at::timestamptz
-              FROM jsonb_to_recordset(${JSON.stringify(insertPayload)}::jsonb) AS r(
-                receipt_id text,
-                schema_version text,
-                intent_id text,
-                broker_event_id text,
-                tigerbeetle_cluster_id text,
-                tigerbeetle_ledger bigint,
-                account_ids text[],
-                transfer_ids text[],
-                debit_micros text,
-                credit_micros text,
-                content_hash text,
-                recorded_at text
-              )
-              ON CONFLICT (broker_event_id) DO NOTHING
-              RETURNING
-                schema_version, receipt_id, intent_id, broker_event_id,
-                tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
-                tigerbeetle_ledger::integer AS tigerbeetle_ledger,
-                ARRAY(
-                  SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
-                ) AS account_ids,
-                ARRAY(
-                  SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
-                ) AS transfer_ids,
-                debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
-                content_hash, recorded_at
-            `.pipe(
-              Effect.flatMap(decodeReceiptRows),
-              Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
-            )
-
-            const storedByEventId = new Map<string, AccountingReceipt>()
-            for (const receipt of inserted) {
-              storedByEventId.set(receipt.brokerEventId, receipt)
-            }
-
-            const missingEventIds: string[] = []
-            for (const candidate of uniqueCandidates) {
-              if (!storedByEventId.has(candidate.brokerEventId)) missingEventIds.push(candidate.brokerEventId)
-            }
-            if (missingEventIds.length > 0) {
-              const existing = yield* sql<Record<string, unknown>>`
-                SELECT
-                  schema_version, receipt_id, intent_id, broker_event_id,
-                  tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
-                  tigerbeetle_ledger::integer AS tigerbeetle_ledger,
-                  ARRAY(
-                    SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
-                  ) AS account_ids,
-                  ARRAY(
-                    SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
-                  ) AS transfer_ids,
-                  debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
-                  content_hash, recorded_at
-                FROM accounting_receipts
-                WHERE broker_event_id = ANY(${missingEventIds}::text[])
-              `.pipe(
-                Effect.flatMap(decodeReceiptRows),
-                Effect.flatMap((rows) => Effect.all(rows.map((row) => decodeReceipt(accountingReceiptFromRow(row))))),
-              )
-              const grouped = new Map<string, AccountingReceipt[]>()
-              for (const receipt of existing) {
-                const list = grouped.get(receipt.brokerEventId)
-                if (list !== undefined) list.push(receipt)
-                else grouped.set(receipt.brokerEventId, [receipt])
-              }
-              for (const [brokerEventId, group] of grouped) {
-                const decided = yield* liftStoreDecision('receipt', decideAccountingReceipt(group))
-                if (decided !== undefined) storedByEventId.set(brokerEventId, decided)
-              }
-            }
-
-            const receipts: AccountingReceipt[] = []
-            for (const candidate of candidates) {
-              const verified = yield* liftStoreDecision(
-                'receipt',
-                decideAccountingReceiptReplay(storedByEventId.get(candidate.brokerEventId), candidate),
-              )
-              receipts.push(verified)
-            }
-            return receipts
-          }),
-        )
-      }),
+      writerFence.transaction(
+        recordAccountingReceiptsInTransaction(sql, config.tigerBeetle, preparedItems, (decision) =>
+          liftStoreDecision('receipt', decision),
+        ),
+      ),
     )
 
   const accountMany = (
@@ -628,34 +492,48 @@ export const makeAccountingInterpreter = (
       ? Effect.succeed([])
       : runExecutionOperation(
           'account',
-          Effect.forEach(rawInputs, (input) => decodeFillInput(input)).pipe(
-            Effect.flatMap((inputs) => {
-              const first = inputs[0]!
-              if (inputs.some((input) => input.broker !== first.broker || input.accountId !== first.accountId)) {
-                return failExecutionStore('account', 'invariant', 'broker history spans multiple accounts')
-              }
-              return prepareMany(inputs).pipe(
-                Effect.tap((preparedItems) =>
-                  Effect.forEach(
-                    preparedItems,
-                    (prepared) =>
-                      journal.post(prepared.ledger).pipe(
-                        Effect.mapError((cause) =>
-                          executionStoreError({
-                            operation: 'account',
-                            failure: 'ledger',
-                            message: 'TigerBeetle accounting post failed',
-                            cause,
-                          }),
-                        ),
-                      ),
-                    { discard: true },
+          Effect.gen(function* () {
+            const inputs = yield* Effect.forEach(rawInputs, (input) => decodeFillInput(input))
+            const first = inputs[0]!
+            if (inputs.some((input) => input.broker !== first.broker || input.accountId !== first.accountId)) {
+              return yield* failExecutionStore('account', 'invariant', 'broker history spans multiple accounts')
+            }
+            const currentTx = yield* Effect.serviceOption(sql.transactionService)
+            const deferredScope = yield* CurrentDeferredFillLedgerPost
+            const matchesDeferredScope =
+              deferredScope !== undefined &&
+              Option.isSome(currentTx) &&
+              currentTx.value === deferredScope.transaction &&
+              deferredScope.accountId === first.accountId
+            if (Option.isSome(currentTx) && !matchesDeferredScope) {
+              return yield* failExecutionStore(
+                'account',
+                'invariant',
+                'fill accounting must commit prepared transactions before TigerBeetle ledger posting',
+              )
+            }
+            const preparedItems = yield* prepareMany(inputs)
+            if (matchesDeferredScope) {
+              deferredScope.defer(preparedItems)
+              return []
+            }
+            yield* Effect.forEach(
+              preparedItems,
+              (prepared) =>
+                journal.post(prepared.ledger).pipe(
+                  Effect.mapError((cause) =>
+                    executionStoreError({
+                      operation: 'account',
+                      failure: 'ledger',
+                      message: 'TigerBeetle accounting post failed',
+                      cause,
+                    }),
                   ),
                 ),
-                Effect.flatMap(recordReceiptsMany),
-              )
-            }),
-          ),
+              { discard: true },
+            )
+            return yield* recordReceiptsMany(preparedItems)
+          }),
         )
 
   return { accountMany }

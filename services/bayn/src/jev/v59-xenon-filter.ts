@@ -35,9 +35,10 @@ import {
   type V59XenonJevRequest,
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { isTapeContextWithOrderFlow } from './xenon-tape-context'
+import { requireIncumbentLeg } from './setups/incumbent-metadata'
 
 export const bandForV59NoulMicros = (valueMicros: bigint): V59NoulBand =>
   valueMicros <= v59XenonJevPolicy.noulNoAtMostMicros
@@ -164,7 +165,7 @@ export const evaluateV59XenonJevFilter = (input: {
     return failClosed()
   }
 
-  const v60 = isV60PaperXenonProtocol(input.protocol)
+  const v60 = isPaperXenonV60OrNewerProtocol(input.protocol)
   const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
   if (
     input.protocol !== undefined &&
@@ -178,7 +179,7 @@ export const evaluateV59XenonJevFilter = (input: {
   if (v60) {
     const candidate = input.request.state?.candidate
     const expectedQuestionSet: XenonQuestionSetVersion = orderFlow ? 'v60_order_flow' : 'v60'
-    const isOpeningPair = input.tag === 'F3_W1A_L' || input.tag === 'F3_W1A_S'
+    const isOpeningPair = requireIncumbentLeg(input.tag).isPairLeg
     const hasCompatibleMarket =
       candidate?.marketContext === undefined ||
       isMarketContextWithBenchmarkTechnical(candidate.marketContext) === orderFlow
@@ -489,9 +490,9 @@ export const applyV59BasketHedgePolicy = (input: {
   }
 
   if (isF1) {
-    const plannedDir = enters.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
-    const admHedge = rawAdmitted.filter((o) => o.tag === 'F1_MEGA_HEDGE')
-    const admDir = rawAdmitted.filter((o) => o.tag !== 'F1_MEGA_HEDGE')
+    const plannedDir = enters.filter((o) => !requireIncumbentLeg(o.tag).isHedgeLeg)
+    const admHedge = rawAdmitted.filter((o) => requireIncumbentLeg(o.tag).isHedgeLeg)
+    const admDir = rawAdmitted.filter((o) => !requireIncumbentLeg(o.tag).isHedgeLeg)
 
     if (admDir.length === 0) {
       for (const ho of admHedge) {

@@ -812,6 +812,12 @@ describe('native Restate execution server', () => {
       idempotencyRetention: 7 * 24 * 60 * 60_000,
       journalRetention: 0,
     })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'tick')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[0]?.handlers?.find(({ name }) => name === 'wake')).toMatchObject({
       ty: 'EXCLUSIVE',
       ingressPrivate: true,
@@ -850,6 +856,18 @@ describe('native Restate execution server', () => {
       journalRetention: 0,
     })
     expect(services[4]?.handlers?.find(({ name }) => name === 'watch')).toMatchObject({ ingressPrivate: true })
+    expect(services[1]?.handlers?.find(({ name }) => name === 'notify')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
+    expect(services[1]?.handlers?.find(({ name }) => name === 'reconcile')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[1]?.handlers?.find(({ name }) => name === 'refresh')).toMatchObject({
       ty: 'EXCLUSIVE',
       ingressPrivate: true,

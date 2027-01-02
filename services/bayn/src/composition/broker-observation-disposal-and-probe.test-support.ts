@@ -31,6 +31,7 @@ let state = {
   startedAt: '',
   generation: 0,
   restoredAllowanceMs: null as number | null,
+  preservedCutTimestamps: null as boolean | null,
   pendingDiscoveryCalls: 0,
   committedClaimId: null as string | null,
   committedProof: null as { readonly proofId: string; readonly cycleId: string; readonly checkedAt: string } | null,
@@ -63,6 +64,8 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     if (query.includes('WITH failed AS')) {
       s.settlements++
       s.events.push('persistence.failed')
+      s.preservedCutTimestamps =
+        typeof values[2] === 'boolean' && typeof values[5] === 'boolean' ? values[2] && values[5] : null
       const idx = strings.findIndex((part) => part.includes('protection_read_expires_at'))
       if (idx >= 0) {
         const expiresAt = values[idx]
@@ -295,6 +298,7 @@ for (const mode of modes) {
     startedAt: '',
     generation: 0,
     restoredAllowanceMs: null,
+    preservedCutTimestamps: null,
     pendingDiscoveryCalls: 0,
     committedClaimId: null,
     committedProof: null,
@@ -360,6 +364,7 @@ for (const mode of modes) {
             mode: s.mode,
             pollTag: poll.poll._tag,
             restoredAllowanceMs: s.restoredAllowanceMs,
+            preservedCutTimestamps: s.preservedCutTimestamps,
             reservations: s.reservations,
             probeNextPollNotBeforeMs: probe?.nextPollNotBeforeMs ?? null,
           }

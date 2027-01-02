@@ -8,7 +8,11 @@ import { OBSERVED_ON_FLAGS } from './xenon-risk.test-support'
 import { observedMarketForCandidate } from './xenon-observed-market'
 import { prepareJevRequest } from './contract'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { candidateJevProtocolV59Document, candidateJevProtocolV60Document } from './protocol'
+import {
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV61Document,
+} from './protocol'
 import { v59EquityPolicyHash, v60EquityPolicyHash } from './protocol-schema'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response } from './v59-xenon-cutover.test-support'
@@ -209,6 +213,7 @@ describe('V60 Xenon System One question set', () => {
     expect(XENON_V60_QUESTION_SET_SCHEMA_VERSION).toBe('bayn.xenon-jev-v60-questions.v1')
     expect(resolveXenonQuestionSetVersion(candidateJevProtocolV59Document)).toBe('v59')
     expect(resolveXenonQuestionSetVersion(candidateJevProtocolV60Document)).toBe('v60')
+    expect(resolveXenonQuestionSetVersion(candidateJevProtocolV61Document)).toBe('v60')
     expect(resolveXenonQuestionSetVersion(undefined)).toBe('v59')
     expect(resolveXenonV60EvidenceMode({})).toBe('CHART_ONLY')
     expect(resolveXenonV60EvidenceMode({ observedMarket: alignedLongObserved })).toBe('CHART_WITH_OBSERVED_MARKET')

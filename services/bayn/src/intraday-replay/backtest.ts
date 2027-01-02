@@ -51,6 +51,7 @@ import {
   loadPureEtfPolicy,
   loadSharedJevProtocol,
   makeJevStrategyRuntime,
+  resolveInstalledJevProtocolByHash,
 } from '../strategy'
 import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
@@ -360,11 +361,11 @@ const prepareDecodedReplayInput = (
       const activeProtocol = yield* loadActiveStrategyProtocol()
       const activeParameterHash = yield* canonicalHashV1Result(activeProtocol)
       if (strategyBinding !== null) {
-        if (
-          strategyBinding.engine === ResearchStrategyEngine.Jev &&
-          (yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash
-        )
-          return activeProtocol
+        if (strategyBinding.engine === ResearchStrategyEngine.Jev) {
+          const installed = resolveInstalledJevProtocolByHash(strategyBinding.protocolHash)
+          if (installed !== undefined) return installed
+          if ((yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash) return activeProtocol
+        }
       } else if (
         (supplied.policy === JevResearchPolicy.Candidate || supplied.policy === JevResearchPolicy.Incumbent) &&
         supplied.build.strategyBehaviorHash === activeStrategyBehaviorHash &&
@@ -1311,7 +1312,7 @@ export const runBacktest = (
     (SELECT count(*)::int FROM fills WHERE account_id = ${broker.accountId}) AS fills,
     (SELECT count(*)::int FROM accounting_transactions WHERE account_id = ${broker.accountId}) AS txns`
       const decisionRows = yield* sql<{ document: unknown }>`
-      SELECT document FROM autonomous_cycle_shadow_decisions
+      SELECT cycle_decision_document(document) AS document FROM autonomous_cycle_shadow_decisions
       WHERE document #>> '{bindings,accountId}' = ${broker.accountId}
       ORDER BY created_at, cycle_id
     `
@@ -1396,7 +1397,7 @@ export const runBacktest = (
         }),
       )
       const observationRows = yield* sql<{ content_hash: string; payload: unknown }>`
-      SELECT source.content_hash, source.payload FROM intraday_candidate_observations AS source
+      SELECT source.content_hash, candidate_observation_payload(source.payload) AS payload FROM intraday_candidate_observations AS source
       JOIN autonomous_cycles AS cycle ON cycle.cycle_id = source.cycle_id
       WHERE cycle.account_id = ${broker.accountId} ORDER BY source.content_hash
     `

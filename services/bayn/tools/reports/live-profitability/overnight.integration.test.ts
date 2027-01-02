@@ -9,6 +9,7 @@ import { BrokerEnvironment } from '@/src/broker/identity'
 import { postgresMigrations } from '@/src/db/postgres-migrations'
 import { provideTestLayer } from '@/src/effect-test-support'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
+import { prepareClonedPostgres } from '@/src/testing/postgres-template.test-support'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import { readClosedDayFeeDebit, readOvernightCash } from '@/tools/reports/scorecard/execution-quality-postgres'
 import { decodeAuditInput } from './evidence'
@@ -20,8 +21,8 @@ const session = '2025-12-19'
 const midnight = '2025-12-20T05:00:00.000Z'
 const proof = '2025-12-20T08:28:54.498Z'
 
-const testLayer = () => {
-  const url = localPostgresTestUrl(baynTestPostgresUrl)
+const testLayer = (database = baynTestPostgresUrl) => {
+  const url = localPostgresTestUrl(database)
   return Layer.mergeAll(NodeServices.layer, PgClient.layer({ url: Redacted.make(url.toString()), maxConnections: 1 }))
 }
 
@@ -51,8 +52,10 @@ const rejectedXenonDecisions = Effect.gen(function* () {
   yield* sql`INSERT INTO authority_generations(account_id,broker_environment,broker_identity_hash)
     VALUES ('paper','sandbox','paper-key')`
   yield* sql`CREATE TEMP TABLE autonomous_cycles AS SELECT * FROM public.autonomous_cycles WITH NO DATA`
-  yield* sql`CREATE TEMP TABLE autonomous_cycle_shadow_decisions AS
-    SELECT * FROM public.autonomous_cycle_shadow_decisions WITH NO DATA`
+  // The audit reader resolves only persisted public rows. Isolate the malformed historical
+  // documents in the disposable database without touching the migrated table or its guards.
+  yield* sql`ALTER TABLE public.autonomous_cycle_shadow_decisions RENAME TO migrated_decisions`
+  yield* sql`CREATE TABLE public.autonomous_cycle_shadow_decisions AS SELECT * FROM public.migrated_decisions WITH NO DATA`
   yield* sql`INSERT INTO autonomous_cycles(cycle_id,decision_hash,account_id,execution_session_date,
       execution_calendar_source,state,strategy_protocol_hash)
     VALUES ('first','one','paper',${session},'alpaca-v2-calendar','NO_TRADE',${morning}),
@@ -70,7 +73,12 @@ const rejectedXenonDecisions = Effect.gen(function* () {
 
 postgresTest(
   'audits every historical Xenon no-trade decision and rejects protocol labels without supporting evidence',
-  () => Effect.runPromise(provideTestLayer(rejectedXenonDecisions, testLayer())),
+  async () => {
+    const db = await prepareClonedPostgres(localPostgresTestUrl(baynTestPostgresUrl).toString(), (url) =>
+      Effect.runPromise(provideTestLayer(rejectedXenonDecisions, testLayer(url))),
+    )
+    await db.dispose()
+  },
   60_000,
 )
 

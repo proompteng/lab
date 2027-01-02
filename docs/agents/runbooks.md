@@ -102,8 +102,14 @@ Both ServiceAccounts keep `automountServiceAccountToken: false`; their `AgentPro
 `automountServiceAccountToken: true` so kubelet mounts the in-cluster Kubernetes API token alongside their
 independent audience-bound MCP tokens. The shared runner image bundles `kubectl` for read-only cluster, Argo CD,
 and Kargo diagnostics.
-Use `agentctl run submit --agent agy-ultra --runtime job` for personal Antigravity subscription runs. The runner
-keeps its read-only session seed, ADC disabled, and owner-only admission isolation.
+For personal Antigravity subscription runs (`agy-ultra`), submit through the authorized shared AgentRun API
+(`create_agent_run` via signed-in Agents Shell or authenticated `POST /mcp` / `POST /v1/agent-runs`, with no
+`workload.image` override), or directly via `agentctl run submit --agent agy-ultra --runtime job`. In `agents`,
+GitHub VCS runs (`vcsRef.name: github` on an allowed repo such as `proompteng/lab`) default to
+`SecretBinding/agy-ultra-github-token` (`github-token` only; `codex-github-token` still omits `agy-ultra`) without an
+explicit `secretBindingRef`; credentialless runs use `vcsPolicy.mode: none` (`--vcs-mode none`). The runner keeps its
+read-only session seed, ADC disabled, `job`-only runtime, pinned runner image, immutable spec, and service-account
+isolation (no `pods/exec` or PVC copy/snapshot).
 The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
 to explicit query paths from `agents-auto-ontology-mcp-gateway` and `codex`/`agy-ultra` AgentRun Pods. It sets the
 Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and administration services are not replaced.

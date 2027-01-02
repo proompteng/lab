@@ -28,9 +28,9 @@ No strategy policy, capital authority, or deployment changes.
 
 The [protocol](protocol.md) and runner were pushed in
 [`a17abe4eb`](https://github.com/proompteng/lab/commit/a17abe4eb8e85a438a10caea4bd288ac2b24804a).
-The [Train/Validation receipt](freeze.json) was pushed in
+The [Train/Validation receipt](../archived-results.md#november-27-research-files) was pushed in
 [`f38e5ce65`](https://github.com/proompteng/lab/commit/f38e5ce654d22e9119a1f0b2beb63e29a49dcccf)
-and reproduced byte-for-byte **before** opening Holdout. [Results](results.json) bind that commit and
+and reproduced byte-for-byte **before** opening Holdout. [Results](../archived-results.md#november-27-research-files) bind that commit and
 receipt digest. The matched, authenticated SIP total-return panel contains **2,741 sessions**, **29 ETFs
 actually traded** including DIA and UUP, and no synthetic XLC or XLRE bars. The 2026 window ends November 25.
 Train / Validation / Holdout have 1,511 / 501 / 729 sessions. Passive SHY returns were

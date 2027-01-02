@@ -10,7 +10,9 @@ import {
   compareArrivalPositions,
   createHistoricalMarketCursor,
   replayHistoricalMarketArrivals,
+  verifyOriginalMarketArrivalPayload,
   type HistoricalMarketCursor,
+  type OriginalMarketArrivalV2,
 } from './historical'
 import { constructStreamingSnapshot } from './snapshot'
 import { selectStreamingInputs } from './inputs'
@@ -304,4 +306,34 @@ test('advanceHistoricalMarketCursorWithQuote returns the authoritative accepted 
   const redelivered = Result.getOrThrow(advanceHistoricalMarketCursorWithQuote(second.cursor, deliveries[2]))
   expect(redelivered.acceptedQuote).toBeNull()
   expect(redelivered.cursor).toEqual(Result.getOrThrow(advanceHistoricalMarketCursor(second.cursor, deliveries[2])))
+})
+
+test('original cursor replays legacy bayn.original-market-arrival.v2 deliveries identically to v3', () => {
+  const { empty, deliveries, equity } = interleavedOriginalFixture([0, 1, 1])
+  let v3Cursor: HistoricalMarketCursor = empty
+  for (const delivery of deliveries) v3Cursor = Result.getOrThrow(advanceHistoricalMarketCursor(v3Cursor, delivery))
+
+  const legacyV2Deliveries: OriginalMarketArrivalV2[] = deliveries.map((delivery) => {
+    const source = empty.marketSources.find((candidate) =>
+      Object.values(candidate.topics).includes(delivery.record.topic),
+    )
+    const verified = verifyOriginalMarketArrivalPayload(delivery, source)
+    if (verified === undefined || verified.rawBytes === null) throw new Error('Expected verified v3 delivery')
+    return {
+      schemaVersion: 'bayn.original-market-arrival.v2',
+      availableAtMs: delivery.availableAtMs,
+      record: { ...delivery.record, value: verified.value },
+      originalTransport: delivery.originalTransport,
+      rawValueBase64: verified.rawBytes.toString('base64'),
+      receipt: delivery.receipt,
+    }
+  })
+
+  let v2Cursor: HistoricalMarketCursor = empty
+  for (const delivery of legacyV2Deliveries)
+    v2Cursor = Result.getOrThrow(advanceHistoricalMarketCursor(v2Cursor, delivery))
+  expect(v2Cursor.projection).toEqual(v3Cursor.projection)
+  expect(v2Cursor.processedRecords).toBe(3)
+  expect(v2Cursor.projection.quotes.has(equity.symbol)).toBe(true)
+  expect(v2Cursor.projection.quotes.has('BTC/USD')).toBe(true)
 })

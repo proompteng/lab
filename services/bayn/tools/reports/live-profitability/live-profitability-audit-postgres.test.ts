@@ -157,6 +157,7 @@ test('rejects a late commit that adds a decision before the original session cut
             jevPrograms.JEV_V59.strategyProtocol,
             jevPrograms.JEV_V60.strategyProtocol,
             candidateJevProtocolV60OrderFlowIdentity.protocolHash,
+            jevPrograms.JEV_V61.strategyProtocol,
           ],
           endAt,
           endAt,
@@ -534,6 +535,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   const controllerPage = 2048
   const controllerRefs = Array.from({ length: controllerPage + 1 }, (_, index) => ({
     id: String(index + 1),
+    recordedAt: `${date}T15:02:02.000000Z`,
     version: '1',
   }))
   const receipt = {
@@ -603,6 +605,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
           statement.includes('FROM intents') ||
+          statement.includes('has_table_privilege') ||
           statement.startsWith('WITH movements') ||
           statement.includes('FROM account_snapshots') ||
           statement.includes('FROM reconciliations') ||
@@ -664,13 +667,15 @@ const readQuietSession = (
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         if (statement.startsWith('WITH retained')) {
           expect(values[3]).toEqual(['paper-fixture'])
-          return Effect.succeed(rows.map((_, i) => ({ id: String(i), version: '1' })))
+          return Effect.succeed(
+            rows.map((_, i) => ({ id: String(i), recordedAt: `${date}T15:01:01.000000Z`, version: '1' })),
+          )
         }
         if (statement.startsWith('WITH projected')) {
           expect(values[0]).toBe(date)
           return Effect.succeed(
             rows.map((row, i) => ({
-              observation: { id: String(i), version: '1' },
+              observation: { id: String(i), recordedAt: `${date}T15:01:01.000000Z`, version: '1' },
               id: row.id ?? null,
               at: row.at ?? null,
               expectedSession: row.expectedSession ?? null,
@@ -3705,3 +3710,145 @@ test('audit replays V60 targets with combined featureFlags and sessionClosedRoun
     projectAuditDecisionRow({ ...combined.row, document_json: JSON.stringify(strippedDoc) }, combined.account, h.date),
   ).toMatchObject({ verified: false, jevEvaluations: [], entries: [], skippedEntries: [] })
 }, 45_000)
+
+test('readTimedProfitability streams saved Xenon batch plans with strict privilege checks and decision outcome joins', async () => {
+  const { makeObservedEntryFixture, prepareObservedBatchRequests, xenonTestSession } =
+    await import('@/src/jev/xenon-observed.test-support')
+  const { OBSERVED_ON_FLAGS } = await import('@/src/jev/xenon-risk.test-support')
+  const { candidateJevProtocolV60Document } = await import('@/src/jev/protocol')
+  const { strictParseOptions } = await import('@/src/schemas')
+  const { AuditReceipt } = await import('@/tools/reports/scorecard/multi-horizon-scorecard-receipts')
+  const { renderAuditMarkdown } = await import('@/tools/reports/live-profitability/render')
+
+  const fixture = makeObservedEntryFixture({
+    minute: 180,
+    protocolDocument: candidateJevProtocolV60Document,
+    heldPosition: { symbol: 'NVDA', side: 'LONG' },
+  })
+  const built = prepareObservedBatchRequests(fixture, { featureFlags: OBSERVED_ON_FLAGS })
+  const date = xenonTestSession.sessionDate
+  const account = fixture.accountId
+  const protocolHash = jevPrograms.JEV_V60.strategyProtocol
+  const calendarJson = JSON.stringify({
+    providerSession: {
+      regularOpenAt: xenonTestSession.session.openAt,
+      regularCloseAt: xenonTestSession.session.closeAt,
+    },
+  })
+
+  // 1) Restricted role (e.g. bayn_audit_ro lacking SELECT on jev_batch_plans/results) reports explicit UNAVAILABLE.
+  const restrictedSql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T05:00:00.000Z`), endAt: new Date(`${date}T21:30:00.000Z`) },
+          ])
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (q.includes('has_table_privilege') && q.includes('jev_batch_plans')) {
+          return Effect.succeed([
+            {
+              jev_batch_plans: false,
+              jev_batch_results: false,
+              intraday_candidate_observations: true,
+              autonomous_cycles: true,
+              audit_observation_fn: true,
+            },
+          ])
+        }
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const restricted = await Effect.runPromise(
+    readTimedProfitability(restrictedSql, account, [date], BrokerEnvironment.Sandbox),
+  )
+  const restrictedReport = analyzeProfitability(Result.getOrThrow(decodeAuditInput(restricted.input)))
+  const restrictedParsed = Result.getOrThrow(
+    Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(restrictedReport),
+  )
+  expect(restrictedParsed.sessions[0]?.selectionExclusions).toEqual({
+    status: 'UNAVAILABLE',
+    reason: 'INSUFFICIENT_PRIVILEGES',
+  })
+  expect(renderAuditMarkdown(restrictedReport)).toContain('Candidate selection exclusions:** unavailable')
+
+  // 2) Privileged read streams saved batch plan + observation and produces reconciled AVAILABLE audit.
+  let payloadReads = 0
+  let cycleScopedObsJoins = 0
+  const privilegedSql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const q = parts.join('?').trimStart()
+        if (q.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (q.startsWith('WITH bounds'))
+          return Effect.succeed([
+            { startAt: new Date(`${date}T05:00:00.000Z`), endAt: new Date(`${date}T21:30:00.000Z`) },
+          ])
+        if (q.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (q.includes('FROM intraday_alpha_baseline_preparations'))
+          return Effect.succeed([
+            { openAt: xenonTestSession.session.openAt, closeAt: xenonTestSession.session.closeAt },
+          ])
+        if (q.includes('has_table_privilege') && q.includes('jev_batch_plans')) {
+          return Effect.succeed([
+            {
+              jev_batch_plans: true,
+              jev_batch_results: true,
+              intraday_candidate_observations: true,
+              autonomous_cycles: true,
+              audit_observation_fn: true,
+            },
+          ])
+        }
+        if (q.includes('FROM jev_batch_plans p') && q.includes('LIMIT')) {
+          if (q.includes('o.cycle_id = p.cycle_id')) cycleScopedObsJoins += 1
+          return Effect.succeed([
+            {
+              batchId: built.plan.batchId,
+              cycleId: built.plan.cycleId,
+              observationHash: built.plan.observationHash,
+              strategyProtocolHash: protocolHash,
+            },
+          ])
+        }
+        if (q.includes('FROM jev_batch_plans p') && q.includes('audit_candidate_observation_payload')) {
+          if (q.includes('o.cycle_id = p.cycle_id')) cycleScopedObsJoins += 1
+          payloadReads += 1
+          return Effect.succeed([
+            {
+              batchId: built.plan.batchId,
+              cycleId: built.plan.cycleId,
+              observationHash: built.plan.observationHash,
+              strategyProtocolHash: protocolHash,
+              plan: built.plan,
+              result: null,
+              observation: fixture.observation.payload,
+            },
+          ])
+        }
+        if (q.includes('scope_text')) return Effect.succeed([{ scope_text: calendarJson }])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const privileged = await Effect.runPromise(
+    readTimedProfitability(privilegedSql, account, [date], BrokerEnvironment.Sandbox),
+  )
+  expect(payloadReads).toBe(1)
+  expect(cycleScopedObsJoins).toBe(2)
+  const privReport = analyzeProfitability(Result.getOrThrow(decodeAuditInput(privileged.input)))
+  const privParsed = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(privReport))
+  const excl = privParsed.sessions[0]?.selectionExclusions
+  expect(excl?.status).toBe('AVAILABLE')
+  if (excl?.status !== 'AVAILABLE') throw new Error('Expected AVAILABLE selectionExclusions')
+  expect(excl.reconciled).toBe(true)
+  expect(excl.totalAttempts).toBe(1)
+  expect(excl.verifiedReplayAttempts).toBe(1)
+  expect(excl.totalRawCandidateChecks).toBe(built.plan.candidates.length)
+  expect(excl.rawAttemptCounts.OCCUPIED_SYMBOL).toBeGreaterThanOrEqual(1)
+})

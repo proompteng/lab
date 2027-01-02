@@ -7,7 +7,7 @@ import { isRollingXenonMinute, rollingXenonSchedule } from '../strategy/xenon-in
 import { isXenonMiddayContinuationPlan } from './entry-invalidation'
 import { usesRollingXenon } from './protocol-features'
 import { isXenonPaperParityV2Protocol } from './xenon-orders'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { observedRollingContinuationRejection, rollingCloseRejection, xenonDecisionWindow } from './xenon-signals'
 
 // Keep the originating checkpoint's lookback fixed. Only the end of the return
@@ -20,7 +20,7 @@ export const rollingEntryRejection = (
   const protocol = decision.evidence.observation.protocol
   if (!isXenonPaperParityV2Protocol(protocol) || !usesRollingXenon(protocol)) return undefined
   const observedRankingEnabled =
-    isV60PaperXenonProtocol(protocol) && decision.featureFlags?.xenonObservedRanking === true
+    isPaperXenonV60OrNewerProtocol(protocol) && decision.featureFlags?.xenonObservedRanking === true
   for (const symbol of decision.selectedSymbols) {
     const plan = decision.exitPolicy.plans[symbol]
     if (plan === undefined || !isXenonMiddayContinuationPlan(plan)) continue

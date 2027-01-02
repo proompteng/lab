@@ -731,6 +731,8 @@ export const executionRiskParityMode = (
   }
 }
 
+export const v60XenonAdmissionPolicy = Object.freeze({ opening: 'VETO_ONLY', rolling: 'CONVICTION' } as const)
+
 export const fundedRiskParityQuantity = (
   protocol: { readonly schemaVersion: string },
   sizingMode: Extract<EntrySizingMode, { mode: 'risk-parity' }>,

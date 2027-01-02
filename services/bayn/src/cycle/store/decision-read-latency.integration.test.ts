@@ -7,7 +7,13 @@ import type { Statement } from 'effect/sql/Statement'
 
 import { makeCycleDraft } from '../construction'
 import { CycleState, CycleTerminalReason } from '../model'
-import { CycleStore, cycleDecisionStoreEvidence, type CycleStoreShape, type ReadDecisionDocumentOptions } from './model'
+import {
+  CycleStore,
+  attachCycleDecisionStoreEvidence,
+  cycleDecisionStoreEvidence,
+  type CycleStoreShape,
+  type ReadDecisionDocumentOptions,
+} from './model'
 import { makeCycleQueries } from './queries'
 import { makeCycleReadPrograms } from './read-program'
 import { makeCycleLifecyclePrograms } from './lifecycle-program'
@@ -197,9 +203,42 @@ describe('decision-read pass cache evidence isolation', () => {
           yield* s.readDecisionDocument(cycle.identity.cycleId)
           expect(calls).toEqual([{ includeStoreEvidence: false }, undefined])
 
-          // Fresh read always bypasses both caches with includeStoreEvidence: true.
+          // Fresh read always bypasses both caches with includeStoreEvidence: 'completion-only'.
           yield* readFreshBoundMutationDocument(cycle)
-          expect(calls).toEqual([{ includeStoreEvidence: false }, undefined, { includeStoreEvidence: true }])
+          expect(calls).toEqual([
+            { includeStoreEvidence: false },
+            undefined,
+            { includeStoreEvidence: 'completion-only' },
+          ])
+
+          // Direct completion-only read also bypasses both caches and does not poison full-evidence cache.
+          yield* s.readDecisionDocument(cycle.identity.cycleId, { includeStoreEvidence: 'completion-only' })
+          expect(calls).toEqual([
+            { includeStoreEvidence: false },
+            undefined,
+            { includeStoreEvidence: 'completion-only' },
+            { includeStoreEvidence: 'completion-only' },
+          ])
+
+          // Direct includeStoreEvidence: true still bypasses both caches.
+          yield* s.readDecisionDocument(cycle.identity.cycleId, { includeStoreEvidence: true })
+          expect(calls).toEqual([
+            { includeStoreEvidence: false },
+            undefined,
+            { includeStoreEvidence: 'completion-only' },
+            { includeStoreEvidence: 'completion-only' },
+            { includeStoreEvidence: true },
+          ])
+
+          // Default read still reuses its retained full-evidence cache entry.
+          yield* s.readDecisionDocument(cycle.identity.cycleId)
+          expect(calls).toEqual([
+            { includeStoreEvidence: false },
+            undefined,
+            { includeStoreEvidence: 'completion-only' },
+            { includeStoreEvidence: 'completion-only' },
+            { includeStoreEvidence: true },
+          ])
         }),
       ).pipe(Effect.provideService(CycleStore, store)),
     )
@@ -336,6 +375,95 @@ describePostgres('PostgreSQL decision-read latency and integrity guarantees', ()
           executionGenerationIsSuperseded: false,
         })
         expect(observed.statements.at(-1)!).toContain('paper_cycle_completion_evidence_matches')
+      }),
+    )
+  }, 30_000)
+
+  test('completion-only reads omit supersession SQL, verify completion evidence, and fail closed in validateBlockedDecision', async () => {
+    const { doc, fixture } = v60
+    const cycleId = doc.bindings.cycleId
+    const cycle = {
+      ...Result.getOrThrow(makeCycleDraft(fixture.draft.identity, fixture.draft.window)),
+      state: CycleState.Active as const,
+      bindings: { snapshotId: doc.bindings.snapshotId, decisionHash: doc.contentHash },
+      stateVersion: 3,
+      createdAt: doc.createdAt,
+      updatedAt: doc.createdAt,
+    }
+
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const baseSql = yield* PgClient.PgClient
+        yield* seedBoundCycle(baseSql, fixture.draft, doc)
+        const observed = captureSql(baseSql)
+        const queries = makeCycleQueries(observed.sql)
+        const reads = makeCycleReadPrograms(queries)
+
+        // 1. Cold completion-only read evaluates completion evidence ONLY, never supersession.
+        const coldCompletion = Option.getOrThrow(
+          yield* reads.readDecisionDocument(cycleId, { includeStoreEvidence: 'completion-only' }),
+        )
+        const coldEvidence = cycleDecisionStoreEvidence(coldCompletion)
+        expect(coldEvidence).toEqual({ executionCompletionEvidenceMatches: false })
+        expect(coldEvidence !== undefined && 'executionGenerationIsSuperseded' in coldEvidence).toBe(false)
+        const coldSql = observed.statements.at(-1)!
+        expect(coldSql).toContain('paper_cycle_completion_evidence_matches')
+        expect(coldSql).not.toContain('paper_cycle_generation_is_superseded')
+
+        // 2. Warm completion-only read hits tuple guard while still refreshing completion evidence only.
+        const warmCompletion = Option.getOrThrow(
+          yield* reads.readDecisionDocument(cycleId, { includeStoreEvidence: 'completion-only' }),
+        )
+        expect(cycleDecisionStoreEvidence(warmCompletion)).toEqual({ executionCompletionEvidenceMatches: false })
+        expect(observed.rowsSeen.at(-1)?.[0]?.['document']).toBeNull()
+        expect(observed.rowsSeen.at(-1)?.[0]?.['matches_retained_document']).toBe(true)
+        expect(observed.rowsSeen.at(-1)?.[0]?.['execution_generation_is_superseded']).toBeNull()
+        const warmSql = observed.statements.at(-1)!
+        expect(warmSql).toContain('paper_cycle_completion_evidence_matches')
+        expect(warmSql).not.toContain('paper_cycle_generation_is_superseded')
+
+        // 3. Fail-closed safety in validateBlockedDecision & completion verification in validateCompletionDocument.
+        const completeDecision = Result.getOrThrow(decideCompletion(cycle, CycleState.Completed, doc.createdAt))
+        if (completeDecision._tag !== 'VerifyDecision') throw new Error('expected VerifyDecision')
+        expect(Result.isFailure(validateCompletionDocument(completeDecision, [warmCompletion]))).toBe(true)
+        const completionMatchedDoc = attachCycleDecisionStoreEvidence(warmCompletion, {
+          executionCompletionEvidenceMatches: true,
+        })
+        expect(Result.isSuccess(validateCompletionDocument(completeDecision, [completionMatchedDoc]))).toBe(true)
+
+        const blockDecision = Result.getOrThrow(
+          decideBlock(cycle, CycleTerminalReason.ProvenanceMismatch, doc.createdAt),
+        )
+        if (blockDecision._tag !== 'VerifyDecision') throw new Error('expected VerifyDecision')
+        expect(Result.isFailure(validateBlockedDecision(blockDecision, [warmCompletion]))).toBe(true)
+        expect(Result.isFailure(validateBlockedDecision(blockDecision, [completionMatchedDoc]))).toBe(true)
+
+        // 4. readFreshBoundMutationDocument inside withPassCycleDecisionDocumentRead bypasses pass cache with completion-only.
+        observed.statements.length = 0
+        const store: CycleStoreShape = {
+          acquire: () => Effect.die('unused'),
+          read: () => Effect.die('unused'),
+          readAuthoritySlot: () => Effect.die('unused'),
+          readDecisionDocument: reads.readDecisionDocument,
+          readOldestUnfinished: () => Effect.die('unused'),
+          activate: () => Effect.die('unused'),
+          bindDecision: () => Effect.die('unused'),
+          finish: () => Effect.die('unused'),
+          block: () => Effect.die('unused'),
+        }
+        yield* withPassCycleDecisionDocumentRead(
+          Effect.gen(function* () {
+            const boundDoc = yield* readBoundMutationDocument(cycle)
+            expect(cycleDecisionStoreEvidence(boundDoc)).toBeUndefined()
+            const freshDoc = yield* readFreshBoundMutationDocument(cycle)
+            expect(cycleDecisionStoreEvidence(freshDoc)).toEqual({ executionCompletionEvidenceMatches: false })
+          }),
+        ).pipe(Effect.provideService(CycleStore, store))
+        expect(observed.statements).toHaveLength(2)
+        expect(observed.statements[0]!).not.toContain('paper_cycle_completion_evidence_matches')
+        expect(observed.statements[0]!).not.toContain('paper_cycle_generation_is_superseded')
+        expect(observed.statements[1]!).toContain('paper_cycle_completion_evidence_matches')
+        expect(observed.statements[1]!).not.toContain('paper_cycle_generation_is_superseded')
       }),
     )
   }, 30_000)

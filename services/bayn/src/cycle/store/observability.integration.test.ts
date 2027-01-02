@@ -1626,4 +1626,735 @@ describePostgres('PostgreSQL intraday observability projection', () => {
 
     expect(error).toMatchObject({ operation: 'read', failure: 'invariant' })
   })
+
+  test('caches account history in one query, skips scanning history tables on hit, invalidates on all 5 tracked tables, keeps future fees live, and bypasses pg_temp shadows', async () => {
+    const prior = draft(1)
+    const candidate = draft(2)
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        const observer = yield* CycleObservability
+        yield* seedSafetyState
+        yield* store.acquire(prior, acquiredAt)
+        yield* store.activate(prior.identity.cycleId, activatedAt)
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`
+              UPDATE autonomous_cycles
+              SET state = 'COMPLETED',
+                  snapshot_id = ${'c'.repeat(64)},
+                  decision_hash = ${'d'.repeat(64)},
+                  updated_at = '2026-08-28T14:05:00.000Z',
+                  terminal_at = '2026-08-28T14:05:00.000Z'
+              WHERE cycle_id = ${prior.identity.cycleId}
+            `
+            yield* sql`SET LOCAL session_replication_role = origin`
+          }),
+        )
+        yield* store.acquire(candidate, '2026-08-28T14:10:00.000Z')
+        yield* store.activate(candidate.identity.cycleId, '2026-08-28T14:11:00.000Z')
+
+        // Seed a reconciliation with microsecond timestamp .123100Z and a mutation at .123456Z (same ms, 356us later)
+        // to prove cached mutation timestamps retain full microsecond precision.
+        yield* sql`
+          INSERT INTO reconciliations (
+            reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+            content_hash, status, discrepancies, reconciled_at
+          ) VALUES (
+            ${'b'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${stateHash}, ${stateHash},
+            ${reconciliationHash}, 'EXACT', ${sql.json([])}, '2026-08-28T14:32:00.123100Z'
+          )
+        `
+
+        // Seed 60 historical terminal intents, mutations, fills, accounting transactions, and receipts.
+        const historyCount = 60
+        for (let i = 1; i <= historyCount; i++) {
+          const hex = i.toString(16).padStart(8, '0')
+          const intentId = `1${hex}${'0'.repeat(55)}`
+          const fillEventId = `2${hex}${'0'.repeat(55)}`
+          const txId = `3${hex}${'0'.repeat(55)}`
+          const receiptId = `4${hex}${'0'.repeat(55)}`
+          const mutEventId = `5${hex}${'0'.repeat(55)}`
+          const mutId = `6${hex}${'0'.repeat(55)}`
+          const occurredAt = i === historyCount ? '2026-08-28T14:32:00.123456Z' : '2026-08-28T14:00:01.000000Z'
+          const side = i % 2 === 0 ? 'SELL' : 'BUY'
+          const pnl = side === 'SELL' ? 5000 : 0
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO intents (
+                  intent_id, schema_version, authority_generation_hash, risk_decision_id, strategy_name, cycle_id,
+                  decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type, time_in_force,
+                  quantity_atoms, notional_limit_micros, limit_price_micros, state, terminal_outcome, state_version, created_at, updated_at
+                ) VALUES (
+                  ${intentId}, 'bayn.execution-intent.v5', ${authorityGenerationHash}, NULL, 'intraday-momentum', ${prior.identity.cycleId},
+                  ${intentId}, ${'8'.repeat(64)}, ${accountId}, ${`hist-intent-${i}`}, 'SPY', ${side},
+                  'LIMIT', 'DAY', 1000000000, 100000000, 100000000, 'PLANNED', NULL, 1,
+                  '2026-08-28T14:00:00.000Z', '2026-08-28T14:00:00.000Z'
+                )
+              `
+              yield* sql`
+                INSERT INTO risk_decisions (
+                  decision_id, schema_version, input_hash, intent_id, policy_hash, outcome, reason_codes, decided_at, expires_at
+                ) VALUES (
+                  ${intentId}, 'bayn.paper-risk-decision.v1', ${intentId}, ${intentId},
+                  ${'8'.repeat(64)}, 'APPROVED', ARRAY[]::text[], '2026-08-28T14:00:00.000Z', '2999-01-01T00:00:00.000Z'
+                )
+              `
+              yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${intentId}, state_version = 2, updated_at = '2026-08-28T14:00:00.100Z' WHERE intent_id = ${intentId}`
+            }),
+          )
+          yield* sql`
+            INSERT INTO mutation_events (
+              event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+              request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+              response_content_hash, occurred_at
+            ) VALUES (
+              ${mutEventId}, 'bayn.paper-mutation-event.v1', ${mutId}, ${intentId}, 1,
+              'SUBMIT', 'SUBMIT_STARTED', ${'b'.repeat(64)}, 1000,
+              NULL, NULL, NULL, NULL, '2026-08-28T14:00:00.000000Z'
+            )
+          `
+          if (i % 10 === 0) {
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+                request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+                response_content_hash, occurred_at
+              ) VALUES (
+                ${`7${hex}${'0'.repeat(55)}`}, 'bayn.paper-mutation-event.v1', ${mutId}, ${intentId}, 2,
+                'SUBMIT', 'SUBMIT_UNKNOWN', ${'b'.repeat(64)}, 1000,
+                NULL, NULL, NULL, NULL, '2026-08-28T14:00:00.500000Z'
+              )
+            `
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+                request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+                response_content_hash, occurred_at
+              ) VALUES (
+                ${`8${hex}${'0'.repeat(55)}`}, 'bayn.paper-mutation-event.v1', ${mutId}, ${intentId}, 3,
+                'SUBMIT', 'RECOVERY_FOUND', ${'b'.repeat(64)}, 1000,
+                ${`order-${i}`}, ${`req-${i}`}, 200, ${'c'.repeat(64)}, ${occurredAt}
+              )
+            `
+          } else {
+            yield* sql`
+              INSERT INTO mutation_events (
+                event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+                request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+                response_content_hash, occurred_at
+              ) VALUES (
+                ${`7${hex}${'0'.repeat(55)}`}, 'bayn.paper-mutation-event.v1', ${mutId}, ${intentId}, 2,
+                'SUBMIT', 'SUBMIT_ACCEPTED', ${'b'.repeat(64)}, 1000,
+                ${`order-${i}`}, ${`req-${i}`}, 200, ${'c'.repeat(64)}, ${occurredAt}
+              )
+            `
+          }
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO broker_events (
+                  event_id, schema_version, content_hash, event_kind, broker, account_id,
+                  source_event_id, source_sequence, occurred_at, observed_at
+                ) VALUES (
+                  ${fillEventId}, 'bayn.paper-broker-event.v1', ${fillEventId}, 'FILL', 'ALPACA',
+                  ${accountId}, ${`hist-fill-src-${i}`}, ${100 + i}, '2026-08-28T14:00:02.000Z', '2026-08-28T14:00:02.000Z'
+                )
+              `
+              yield* sql`
+                INSERT INTO fills (
+                  event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id, intent_id,
+                  symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+                ) VALUES (
+                  ${fillEventId}, ${accountId}, 'bayn.fill.v2', ${`hist-fill-${i}`}, ${`order-${i}`},
+                  ${`hist-intent-${i}`}, ${intentId}, 'SPY', ${side}, 1000000000, 100000000, 100, '2026-08-28T14:00:02.000000000Z'
+                )
+              `
+            }),
+          )
+          yield* sql`
+            INSERT INTO accounting_transactions (
+              transaction_id, schema_version, broker_event_id, intent_id, account_id, symbol,
+              side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
+              quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at
+            ) VALUES (
+              ${txId}, 'bayn.accounting-transaction.v2', ${fillEventId}, ${intentId}, ${accountId}, 'SPY',
+              ${side}, 1000000000, 100000000, 100000000, 100, ${100000000 - pnl}, ${pnl},
+              ${side === 'BUY' ? 1000000000 : -1000000000}, ${side === 'BUY' ? 100000000 : -(100000000 - pnl)},
+              ${side === 'BUY' ? -100000100 : 99999900}, ${'d'.repeat(64)}, ${txId}, '2026-08-28T14:00:02.000Z'
+            )
+          `
+          yield* sql`
+            INSERT INTO accounting_receipts (
+              receipt_id, schema_version, broker_event_id, intent_id, tigerbeetle_cluster_id,
+              tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros, content_hash, recorded_at
+            ) VALUES (
+              ${receiptId}, 'bayn.paper-accounting-receipt.v1', ${fillEventId}, ${intentId}, 1,
+              1, ARRAY[1, 2]::numeric[], ARRAY[${i}]::numeric[], 100000000, 100000000, ${receiptId}, '2026-08-28T14:00:03.000Z'
+            )
+          `
+        }
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'FILLED', risk_decision_id = intent_id, state_version = 5, updated_at = '2026-08-28T14:00:04.000Z' WHERE account_id = ${accountId}`
+            yield* sql`SET LOCAL session_replication_role = origin`
+          }),
+        )
+        yield* sql`ANALYZE intents, mutation_events, fills, accounting_transactions, accounting_receipts, reconciliation_account_revisions`
+
+        // Seed a past posted broker fee and a near-future posted broker fee (400ms ahead of DB clock).
+        const [{ future_at: futureFeeAt }] = yield* sql<{ future_at: Date }>`
+          SELECT clock_timestamp() + interval '400 milliseconds' AS future_at
+        `
+        for (const fee of [
+          { id: 'obs-fee-past', net: '-500', at: reconciledAt },
+          { id: 'obs-fee-future', net: '-700', at: futureFeeAt.toISOString() },
+        ]) {
+          const data = { accountId, activityId: fee.id, date: sessionDate, netAmountMicros: fee.net }
+          yield* sql`
+            INSERT INTO broker_fee_accounting (
+              account_id, activity_id, fee_date, net_amount_micros, data, read_evidence,
+              content_hash, ledger_plan_hash, tigerbeetle_cluster_id, tigerbeetle_ledger, first_observed_at, posted_at
+            ) VALUES (
+              ${accountId}, ${fee.id}, ${sessionDate}, ${fee.net}, ${sql.json(data)},
+              ${sql.json({ requestId: fee.id, status: 200, contentHash: stateHash, observedAt: fee.at })},
+              ${stateHash}, ${stateHash}, 1, 1, ${fee.at}, ${fee.at}
+            )
+          `
+        }
+
+        const readCapturing = (explicitAccountId?: string) =>
+          Effect.gen(function* () {
+            const lookups: Statement<unknown>[] = []
+            const projection = yield* observer.read(qualificationRunId, explicitAccountId).pipe(
+              Effect.provideService(CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  lookups.push(statement)
+                  return statement
+                }),
+              ),
+            )
+            expect(lookups).toHaveLength(1)
+            return { projection, lookup: lookups[0]! }
+          })
+
+        const explainPlan = (lookup: Statement<unknown>) =>
+          Effect.gen(function* () {
+            const [query, parameters] = lookup.compile()
+            const explanation = yield* sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters)
+            const plans = yield* Schema.decodeUnknownEffect(
+              Schema.Array(Schema.Struct({ 'QUERY PLAN': Schema.Array(Schema.Struct({ Plan: Schema.Unknown })) })),
+            )(explanation)
+            return plans[0]?.['QUERY PLAN'][0]?.Plan as Readonly<Record<string, unknown>>
+          })
+
+        const collectRelationLoops = (root: unknown, relation: string): number[] => {
+          const loops: number[] = []
+          const walk = (node: unknown): void => {
+            if (node === null || typeof node !== 'object') return
+            const rec = node as Readonly<Record<string, unknown>>
+            if (rec['Relation Name'] === relation) {
+              loops.push(Number(rec['Actual Loops'] ?? 0))
+            }
+            if (Array.isArray(rec['Plans'])) rec['Plans'].forEach(walk)
+          }
+          walk(root)
+          return loops
+        }
+
+        const findSubplan = (root: unknown, subplanName: string): unknown => {
+          if (root === null || typeof root !== 'object') return undefined
+          const rec = root as Readonly<Record<string, unknown>>
+          if (rec['Subplan Name'] === subplanName) return rec
+          if (Array.isArray(rec['Plans'])) {
+            for (const child of rec['Plans']) {
+              const found = findSubplan(child, subplanName)
+              if (found !== undefined) return found
+            }
+          }
+          return undefined
+        }
+
+        // Total seeded mutation_events: 2 per non-10th intent + 3 per 10th intent = 60*2 + 6 = 126.
+        const initialMutationEventCount = historyCount * 2 + historyCount / 10
+        // 1. Cold read populates the LRU cache.
+        const cold = yield* readCapturing(accountId)
+        expect(cold.projection.economics?.accounting).toEqual({
+          scope: 'ACCOUNT_HISTORY',
+          fillCount: historyCount,
+          transactionCount: historyCount,
+          receiptCount: historyCount,
+          realizedCloseCount: historyCount / 2,
+          unaccountedFillCount: 0,
+          unreceiptedTransactionCount: 0,
+          grossRealizedPnlMicros: String((historyCount / 2) * 5000),
+          executionFeesMicros: String(historyCount * 100 + 500),
+          netRealizedPnlAfterExecutionFeesMicros: String((historyCount / 2) * 5000 - (historyCount * 100 + 500)),
+        })
+        expect(cold.projection.mutations).toMatchObject({
+          eventCount: initialMutationEventCount,
+          recoveryFoundCount: historyCount / 10,
+        })
+        // Microsecond precision: .123100Z is NOT > .123456Z.
+        expect(cold.projection.reconciliation?.coversLatestMutation).toBe(false)
+
+        // 2. Warm steady-state read executes in 1 query, hits cache, returns exact parity (including microseconds),
+        //    and skips scanning accounting_transactions, accounting_receipts, fills (history), and mutation_events (history).
+        const warm = yield* readCapturing(accountId)
+        expect(warm.projection).toEqual(cold.projection)
+        expect(warm.projection.reconciliation?.coversLatestMutation).toBe(false)
+
+        const coldPlan = yield* explainPlan(cold.lookup)
+        const warmPlan = yield* explainPlan(warm.lookup)
+        expect(collectRelationLoops(warmPlan, 'accounting_transactions').every((l) => l === 0)).toBe(true)
+        expect(collectRelationLoops(warmPlan, 'accounting_receipts').every((l) => l === 0)).toBe(true)
+        const warmFillSummary = findSubplan(warmPlan, 'CTE fill_summary')
+        expect(warmFillSummary).toBeDefined()
+        expect(collectRelationLoops(warmFillSummary, 'fills').every((l) => l === 0)).toBe(true)
+        const warmMutationSummary = findSubplan(warmPlan, 'CTE account_mutation_summary')
+        expect(warmMutationSummary).toBeDefined()
+        expect(collectRelationLoops(warmMutationSummary, 'mutation_events').every((l) => l === 0)).toBe(true)
+        expect(collectRelationLoops(warmMutationSummary, 'intents').every((l) => l === 0)).toBe(true)
+        // Warm plan skips the full-history scans so it touches strictly fewer shared blocks than cold.
+        const coldBlocks = Number(coldPlan['Shared Hit Blocks'] ?? 0) + Number(coldPlan['Shared Read Blocks'] ?? 0)
+        const warmBlocks = Number(warmPlan['Shared Hit Blocks'] ?? 0) + Number(warmPlan['Shared Read Blocks'] ?? 0)
+        expect(warmBlocks).toBeLessThan(coldBlocks)
+
+        // 3. Caller omitting accountId still reuses the cached history via the runId -> accountId hint.
+        const warmOmitted = yield* readCapturing(undefined)
+        expect(warmOmitted.projection).toEqual(cold.projection)
+        const omittedPlan = yield* explainPlan(warmOmitted.lookup)
+        expect(collectRelationLoops(omittedPlan, 'accounting_transactions').every((l) => l === 0)).toBe(true)
+        expect(collectRelationLoops(omittedPlan, 'accounting_receipts').every((l) => l === 0)).toBe(true)
+
+        // 4. Future-dated broker fee crossing CURRENT_TIMESTAMP is immediately reflected even on a history cache hit!
+        const waitMs = Math.max(50, futureFeeAt.getTime() - Date.now() + 100)
+        yield* Effect.sleep(`${waitMs} millis`)
+        const afterFutureFee = yield* readCapturing(accountId)
+        expect(afterFutureFee.projection.economics?.accounting).toMatchObject({
+          executionFeesMicros: String(historyCount * 100 + 500 + 700),
+          netRealizedPnlAfterExecutionFeesMicros: String((historyCount / 2) * 5000 - (historyCount * 100 + 500 + 700)),
+        })
+        const afterFeePlan = yield* explainPlan(afterFutureFee.lookup)
+        expect(collectRelationLoops(afterFeePlan, 'accounting_transactions').every((l) => l === 0)).toBe(true)
+
+        // 5. Mutations across EVERY ONE of the 5 tracked tables immediately invalidate the cache:
+        // (a) intents (INSERT + UPDATE)
+        const extraIntentId = `a${'0'.repeat(63)}`
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, authority_generation_hash, risk_decision_id, strategy_name, cycle_id,
+            decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type, time_in_force,
+            quantity_atoms, notional_limit_micros, limit_price_micros, state, terminal_outcome, state_version, created_at, updated_at
+          ) VALUES (
+            ${extraIntentId}, 'bayn.execution-intent.v5', ${authorityGenerationHash}, NULL, 'intraday-momentum', ${candidate.identity.cycleId},
+            ${extraIntentId}, ${'8'.repeat(64)}, ${accountId}, 'hist-extra-intent', 'SPY', 'SELL',
+            'LIMIT', 'DAY', 1000000000, 100000000, 100000000, 'PLANNED', NULL, 1,
+            '2026-08-28T14:35:00.000Z', '2026-08-28T14:35:00.000Z'
+          )
+        `
+        const afterIntent = yield* readCapturing(accountId)
+        expect(afterIntent.projection.execution?.plannedIntentCount).toBe(1)
+        const afterIntentPlan = yield* explainPlan(afterIntent.lookup)
+        expect(collectRelationLoops(afterIntentPlan, 'accounting_transactions').some((l) => l > 0)).toBe(true)
+
+        // Update intent to APPROVED via real risk_decision (invalidating cache via UPDATE trigger) and then TERMINAL.
+        const extraRiskDecisionId = `a${'1'.repeat(63)}`
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO risk_decisions (
+                decision_id, schema_version, input_hash, intent_id, policy_hash, outcome, reason_codes, decided_at, expires_at
+              ) VALUES (
+                ${extraRiskDecisionId}, 'bayn.paper-risk-decision.v1', ${extraRiskDecisionId}, ${extraIntentId},
+                ${'8'.repeat(64)}, 'APPROVED', ARRAY[]::text[], '2026-08-28T14:35:00.000Z', '2999-01-01T00:00:00.000Z'
+              )
+            `
+            yield* sql`UPDATE intents SET state = 'APPROVED', risk_decision_id = ${extraRiskDecisionId}, state_version = 2, updated_at = '2026-08-28T14:35:01.000Z' WHERE intent_id = ${extraIntentId}`
+          }),
+        )
+        const afterIntentUpdate = yield* readCapturing(accountId)
+        expect(afterIntentUpdate.projection.mutations.approvedIntentCount).toBe(1)
+        const afterIntentUpdatePlan = yield* explainPlan(afterIntentUpdate.lookup)
+        expect(collectRelationLoops(afterIntentUpdatePlan, 'accounting_transactions').some((l) => l > 0)).toBe(true)
+        yield* sql`UPDATE intents SET state = 'TERMINAL', terminal_outcome = 'CANCELED', state_version = 3, updated_at = '2026-08-28T14:35:04.000Z' WHERE intent_id = ${extraIntentId}`
+        const afterIntentTerminal = yield* readCapturing(accountId)
+        expect(afterIntentTerminal.projection.mutations.approvedIntentCount).toBe(0)
+
+        // (b) mutation_events (INSERT)
+        yield* sql`
+          INSERT INTO mutation_events (
+            event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+            request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+            response_content_hash, occurred_at
+          ) VALUES (
+            ${`b${'1'.repeat(63)}`}, 'bayn.paper-mutation-event.v1', ${`b${'2'.repeat(63)}`}, ${extraIntentId}, 1,
+            'SUBMIT', 'SUBMIT_STARTED', ${'b'.repeat(64)}, 1000,
+            NULL, NULL, NULL, NULL, '2026-08-28T14:35:58.000Z'
+          )
+        `
+        yield* sql`
+          INSERT INTO mutation_events (
+            event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+            request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+            response_content_hash, occurred_at
+          ) VALUES (
+            ${`b${'3'.repeat(63)}`}, 'bayn.paper-mutation-event.v1', ${`b${'2'.repeat(63)}`}, ${extraIntentId}, 2,
+            'SUBMIT', 'SUBMIT_UNKNOWN', ${'b'.repeat(64)}, 1000,
+            NULL, NULL, NULL, NULL, '2026-08-28T14:35:59.000Z'
+          )
+        `
+        yield* sql`
+          INSERT INTO mutation_events (
+            event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type,
+            request_hash, consistency_delay_ms, broker_order_id, request_id, response_status,
+            response_content_hash, occurred_at
+          ) VALUES (
+            ${`b${'4'.repeat(63)}`}, 'bayn.paper-mutation-event.v1', ${`b${'2'.repeat(63)}`}, ${extraIntentId}, 3,
+            'SUBMIT', 'RECOVERY_FOUND', ${'b'.repeat(64)}, 1000,
+            'order-extra', 'req-extra', 200, ${'c'.repeat(64)}, '2026-08-28T14:36:00.000Z'
+          )
+        `
+        const afterMutation = yield* readCapturing(accountId)
+        expect(afterMutation.projection.mutations).toMatchObject({
+          eventCount: initialMutationEventCount + 3,
+          recoveryFoundCount: historyCount / 10 + 1,
+          latestOccurredAt: '2026-08-28T14:36:00.000Z',
+        })
+
+        // (c) fills (INSERT)
+        const extraFillEventId = `c${'0'.repeat(63)}`
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO broker_events (
+                event_id, schema_version, content_hash, event_kind, broker, account_id,
+                source_event_id, source_sequence, occurred_at, observed_at
+              ) VALUES (
+                ${extraFillEventId}, 'bayn.paper-broker-event.v1', ${extraFillEventId}, 'FILL', 'ALPACA',
+                ${accountId}, 'hist-extra-fill-src', 9999, '2026-08-28T14:36:02.000Z', '2026-08-28T14:36:02.000Z'
+              )
+            `
+            yield* sql`
+              INSERT INTO fills (
+                event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id, intent_id,
+                symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+              ) VALUES (
+                ${extraFillEventId}, ${accountId}, 'bayn.fill.v2', 'hist-extra-fill', 'order-extra',
+                'hist-extra-intent', ${extraIntentId}, 'SPY', 'SELL', 1000000000, 100000000, 250, '2026-08-28T14:36:02.000000000Z'
+              )
+            `
+          }),
+        )
+        const afterFill = yield* readCapturing(accountId)
+        expect(afterFill.projection.economics?.accounting).toMatchObject({
+          fillCount: historyCount + 1,
+          unaccountedFillCount: 1,
+        })
+
+        // (d) accounting_transactions (INSERT)
+        const extraTxId = `d${'0'.repeat(63)}`
+        yield* sql`
+          INSERT INTO accounting_transactions (
+            transaction_id, schema_version, broker_event_id, intent_id, account_id, symbol,
+            side, quantity_atoms, price_atoms, notional_micros, fee_micros, cost_basis_micros, realized_pnl_micros,
+            quantity_delta_atoms, cost_basis_delta_micros, cash_delta_micros, ledger_plan_hash, content_hash, occurred_at
+          ) VALUES (
+            ${extraTxId}, 'bayn.accounting-transaction.v2', ${extraFillEventId}, ${extraIntentId}, ${accountId}, 'SPY',
+            'SELL', 1000000000, 100000000, 100000000, 250, 99990000, 10000,
+            -1000000000, -99990000, 99999750, ${'d'.repeat(64)}, ${extraTxId}, '2026-08-28T14:36:02.000Z'
+          )
+        `
+        const afterTx = yield* readCapturing(accountId)
+        expect(afterTx.projection.economics?.accounting).toMatchObject({
+          fillCount: historyCount + 1,
+          transactionCount: historyCount + 1,
+          receiptCount: historyCount,
+          realizedCloseCount: historyCount / 2 + 1,
+          unaccountedFillCount: 0,
+          unreceiptedTransactionCount: 1,
+          grossRealizedPnlMicros: String((historyCount / 2) * 5000 + 10000),
+          executionFeesMicros: String(historyCount * 100 + 250 + 500 + 700),
+        })
+
+        // (e) accounting_receipts (INSERT)
+        const extraReceiptId = `e${'0'.repeat(63)}`
+        yield* sql`
+          INSERT INTO accounting_receipts (
+            receipt_id, schema_version, broker_event_id, intent_id, tigerbeetle_cluster_id,
+            tigerbeetle_ledger, account_ids, transfer_ids, debit_micros, credit_micros, content_hash, recorded_at
+          ) VALUES (
+            ${extraReceiptId}, 'bayn.paper-accounting-receipt.v1', ${extraFillEventId}, ${extraIntentId}, 1,
+            1, ARRAY[1, 2]::numeric[], ARRAY[9999]::numeric[], 100000000, 100000000, ${extraReceiptId}, '2026-08-28T14:36:03.000Z'
+          )
+        `
+        const afterReceipt = yield* readCapturing(accountId)
+        expect(afterReceipt.projection.economics?.accounting).toMatchObject({
+          receiptCount: historyCount + 1,
+          unreceiptedTransactionCount: 0,
+        })
+
+        // 6. pg_temp shadow tables and disabled revision triggers bypass the cache without corrupting retained public cache.
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`CREATE TEMP TABLE fills ON COMMIT DROP AS TABLE public.fills`
+            yield* sql`DELETE FROM pg_temp.fills`
+            const shadowed = yield* readCapturing(accountId)
+            expect(shadowed.projection.economics?.accounting.fillCount).toBe(0)
+          }),
+        )
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`ALTER TABLE public.fills DISABLE TRIGGER reconciliation_rev_insert`
+            const triggerDisabled = yield* readCapturing(accountId)
+            expect(triggerDisabled.projection.economics?.accounting.fillCount).toBe(historyCount + 1)
+            const disabledPlan = yield* explainPlan(triggerDisabled.lookup)
+            expect(collectRelationLoops(disabledPlan, 'accounting_transactions').some((l) => l > 0)).toBe(true)
+            yield* sql`ALTER TABLE public.fills ENABLE TRIGGER reconciliation_rev_insert`
+          }),
+        )
+        const afterTempDrop = yield* readCapturing(accountId)
+        expect(afterTempDrop.projection.economics?.accounting.fillCount).toBe(historyCount + 1)
+      }),
+    )
+  }, 30_000)
+
+  test('rewrites broker_cash_fee_deltas and broker_inventory_debits with LEFT JOINs matching correlated semantics without SubPlan loops', async () => {
+    const candidate = draft()
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = yield* CycleStore
+        yield* seedSafetyState
+        yield* store.acquire(candidate, acquiredAt)
+        yield* store.activate(candidate.identity.cycleId, activatedAt)
+
+        const otherAccount = 'other-fee-view-account'
+        const accEventByAcct: Record<string, string> = {
+          [accountId]: `a${'a'.repeat(63)}`,
+          [otherAccount]: `b${'b'.repeat(63)}`,
+        }
+        const posSnapByAcct: Record<string, string> = {
+          [accountId]: `c${'c'.repeat(63)}`,
+          [otherAccount]: `d${'d'.repeat(63)}`,
+        }
+        // Seed parent account/position snapshots under normal origin triggers first.
+        for (const acct of [accountId, otherAccount]) {
+          const accEventId = accEventByAcct[acct]!
+          const posSnapId = posSnapByAcct[acct]!
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`
+                INSERT INTO broker_events (
+                  event_id, schema_version, content_hash, event_kind, broker, account_id,
+                  source_event_id, source_sequence, occurred_at, observed_at
+                ) VALUES (
+                  ${accEventId}, 'bayn.paper-broker-event.v1', ${accEventId}, 'ACCOUNT', 'ALPACA',
+                  ${acct}, ${`fee-view-acct-${acct}`}, 1, ${reconciledAt}, ${reconciledAt}
+                )
+              `
+              yield* sql`
+                INSERT INTO account_snapshots (
+                  event_id, account_id, schema_version, status, currency,
+                  cash_micros, equity_micros, buying_power_micros
+                ) VALUES (
+                  ${accEventId}, ${acct}, 'bayn.paper-account-snapshot.v2', 'ACTIVE', 'USD',
+                  1000000, 1000000, 1000000
+                )
+              `
+              yield* sql`
+                INSERT INTO position_snapshots (
+                  snapshot_id, schema_version, account_id, source_hash, observed_at, position_count, content_hash
+                ) VALUES (
+                  ${posSnapId}, 'bayn.paper-position-snapshot.v1', ${acct}, ${posSnapId}, ${reconciledAt}, 0, ${posSnapId}
+                )
+              `
+            }),
+          )
+        }
+        // Bypass domain guard triggers only to seed synthetic matched/unmatched/partial/correction rows cleanly across all branches.
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL session_replication_role = replica`
+            // Seed 40 cash fee activities + 40 coin debit activities + accruals + partial/multi matches + corrections.
+            for (let i = 1; i <= 40; i++) {
+              const cashActivityId = `cash-act-${i}`
+              const coinActivityId = `coin-act-${i}`
+              const acct = i <= 35 ? accountId : otherAccount
+              const accEventId = accEventByAcct[acct]!
+              const posSnapId = posSnapByAcct[acct]!
+              const postedAt = i % 5 === 0 ? null : reconciledAt
+              yield* sql`
+                INSERT INTO broker_fee_accounting (
+                  account_id, activity_id, fee_date, net_amount_micros, coin_cost_basis_micros,
+                  data, read_evidence, content_hash, ledger_plan_hash,
+                  tigerbeetle_cluster_id, tigerbeetle_ledger, first_observed_at, posted_at
+                ) VALUES (
+                  ${acct}, ${cashActivityId}, ${sessionDate}, ${-1000 * i}, NULL,
+                  ${sql.json({ accountId: acct, activityId: cashActivityId, date: sessionDate, netAmountMicros: String(-1000 * i), cryptoCashFee: true })},
+                  ${sql.json({ requestId: cashActivityId, status: 200, contentHash: stateHash, observedAt: reconciledAt })},
+                  ${stateHash}, ${stateHash}, 1, 1, ${reconciledAt}, ${postedAt}
+                )
+              `
+              yield* sql`
+                INSERT INTO broker_fee_accounting (
+                  account_id, activity_id, fee_date, net_amount_micros, coin_cost_basis_micros,
+                  data, read_evidence, content_hash, ledger_plan_hash,
+                  tigerbeetle_cluster_id, tigerbeetle_ledger, first_observed_at, posted_at
+                ) VALUES (
+                  ${acct}, ${coinActivityId}, ${sessionDate}, 0, ${500 * i},
+                  ${sql.json({ accountId: acct, activityId: coinActivityId, date: sessionDate, netAmountMicros: '0', coinDebit: { symbol: 'BTC/USD', quantityAtoms: String(10000 * i) } })},
+                  ${sql.json({ requestId: coinActivityId, status: 200, contentHash: stateHash, observedAt: reconciledAt })},
+                  ${stateHash}, ${stateHash}, 1, 1, ${reconciledAt}, ${postedAt}
+                )
+              `
+              // Create 2 accruals per activity for i <= 15 (multi-match + partial match); leave i > 15 unmatched.
+              if (i <= 15) {
+                for (const part of [1, 2]) {
+                  const cashAccrualId = `${i.toString(16).padStart(4, '0')}${part}a${'0'.repeat(58)}`
+                  const coinAccrualId = `${i.toString(16).padStart(4, '0')}${part}b${'0'.repeat(58)}`
+                  yield* sql`
+                    INSERT INTO broker_fee_accruals (
+                      accrual_id, account_id, kind, symbol, cycle_id, fee_date,
+                      account_event_id, observed_at, cash_debit_micros, expense_micros,
+                      data, content_hash, ledger_plan_hash, tigerbeetle_cluster_id, tigerbeetle_ledger, posted_at
+                    ) VALUES (
+                      ${cashAccrualId}, ${acct}, 'CASH', 'USD', ${candidate.identity.cycleId}, ${sessionDate},
+                      ${accEventId}, ${reconciledAt}, ${200 * i}, ${200 * i},
+                      ${sql.json({ schemaVersion: 'bayn.broker-fee-accrual.v2', accountId: acct, kind: 'CASH', symbol: 'USD', cycleId: candidate.identity.cycleId, date: sessionDate, observedAt: reconciledAt, accountEventId: accEventId, openingAccountEventId: accEventId, openingCashReportingQuantumMicros: '1', cashReportingQuantumMicros: '1', projectedCashMicros: '1000000', observedCashMicros: String(1000000 - 200 * i) })},
+                      ${stateHash}, ${stateHash}, 1, 1, ${postedAt}
+                    )
+                  `
+                  yield* sql`
+                    INSERT INTO broker_fee_accrual_matches (
+                      accrual_id, account_id, activity_id, activity_cash_micros, accrual_cash_micros
+                    ) VALUES (${cashAccrualId}, ${acct}, ${cashActivityId}, ${190 * i}, ${200 * i})
+                  `
+                  yield* sql`
+                    INSERT INTO broker_fee_accruals (
+                      accrual_id, account_id, kind, symbol, cycle_id, fee_date,
+                      position_snapshot_id, observed_at, coin_quantity_atoms, expense_micros,
+                      data, content_hash, ledger_plan_hash, tigerbeetle_cluster_id, tigerbeetle_ledger, posted_at
+                    ) VALUES (
+                      ${coinAccrualId}, ${acct}, 'COIN', 'BTC/USD', ${candidate.identity.cycleId}, ${sessionDate},
+                      ${posSnapId}, ${reconciledAt}, ${2500 * i}, ${100 * i},
+                      ${sql.json({ schemaVersion: 'bayn.broker-fee-accrual.v1', accountId: acct, kind: 'COIN', symbol: 'BTC/USD', cycleId: candidate.identity.cycleId, date: sessionDate, observedAt: reconciledAt, positionSnapshotId: posSnapId, projectedQuantityAtoms: '1000000', observedQuantityAtoms: String(1000000 - 2500 * i), projectedCostMicros: '1000000', observedCostMicros: String(1000000 - 100 * i) })},
+                      ${stateHash}, ${stateHash}, 1, 1, ${postedAt}
+                    )
+                  `
+                  yield* sql`
+                    INSERT INTO broker_fee_accrual_matches (
+                      accrual_id, account_id, activity_id, coin_quantity_atoms
+                    ) VALUES (${coinAccrualId}, ${acct}, ${coinActivityId}, ${2500 * i})
+                  `
+                  if (i === 1 && part === 1) {
+                    const correctionId = `f${'1'.repeat(63)}`
+                    yield* sql`
+                      INSERT INTO broker_fee_match_corrections (
+                        correction_id, account_id, activity_id, accrual_id, cash_debit_micros,
+                        data, content_hash, ledger_plan_hash, tigerbeetle_cluster_id, tigerbeetle_ledger, posted_at
+                      ) VALUES (
+                        ${correctionId}, ${acct}, ${cashActivityId}, ${cashAccrualId}, 200,
+                        ${sql.json({ schemaVersion: 'bayn.fee-match-correction.v1', accountId: acct, activityId: cashActivityId, accrualId: cashAccrualId, accrualCashMicros: '200', readEvidence: { status: '200', observedAt: reconciledAt } })},
+                        ${stateHash}, ${stateHash}, 1, 1, ${reconciledAt}
+                      )
+                    `
+                  }
+                }
+              }
+            }
+            yield* sql`SET LOCAL session_replication_role = origin`
+          }),
+        )
+        yield* sql`ANALYZE broker_fee_accounting, broker_fee_accruals, broker_fee_accrual_matches, broker_fee_match_corrections`
+
+        // 1. Exact multiset parity for broker_inventory_debits against original correlated subquery definition.
+        const viewInventory = yield* sql`
+          SELECT account_id, symbol, quantity_atoms::text, cost_basis_micros::text, effective_at, posted
+          FROM broker_inventory_debits
+          ORDER BY account_id, symbol, quantity_atoms, cost_basis_micros NULLS LAST, effective_at, posted
+        `
+        const referenceInventory = yield* sql`
+          SELECT account_id, symbol, quantity_atoms::text, cost_basis_micros::text, effective_at, posted
+          FROM (
+            SELECT
+              f.account_id,
+              f.data->'coinDebit'->>'symbol' AS symbol,
+              (f.data->'coinDebit'->>'quantityAtoms')::numeric - COALESCE((
+                SELECT sum(m.coin_quantity_atoms)
+                FROM broker_fee_accrual_matches m
+                WHERE m.account_id = f.account_id AND m.activity_id = f.activity_id
+              ), 0) AS quantity_atoms,
+              f.coin_cost_basis_micros AS cost_basis_micros,
+              f.first_observed_at AS effective_at,
+              f.posted_at IS NOT NULL AS posted
+            FROM broker_fee_accounting f
+            WHERE f.data ? 'coinDebit'
+            UNION ALL
+            SELECT account_id, symbol, coin_quantity_atoms, expense_micros, observed_at, posted_at IS NOT NULL
+            FROM broker_fee_accruals
+            WHERE kind = 'COIN'
+          ) AS ref
+          ORDER BY account_id, symbol, quantity_atoms, cost_basis_micros NULLS LAST, effective_at, posted
+        `
+        expect(viewInventory).toEqual(referenceInventory)
+        expect(viewInventory.length).toBe(40 + 30)
+
+        // 2. Exact multiset parity for broker_cash_fee_deltas against original correlated subquery definition.
+        const viewCash = yield* sql`
+          SELECT account_id, cash_delta_micros::text, effective_at, posted_at
+          FROM broker_cash_fee_deltas
+          ORDER BY account_id, cash_delta_micros, effective_at, posted_at NULLS LAST
+        `
+        const referenceCash = yield* sql`
+          SELECT account_id, cash_delta_micros::text, effective_at, posted_at
+          FROM (
+            SELECT
+              f.account_id,
+              f.net_amount_micros + COALESCE((
+                SELECT sum(m.accrual_cash_micros)
+                FROM broker_fee_accrual_matches m
+                WHERE m.account_id = f.account_id AND m.activity_id = f.activity_id
+              ), 0) AS cash_delta_micros,
+              f.first_observed_at AS effective_at,
+              f.posted_at
+            FROM broker_fee_accounting f
+            UNION ALL
+            SELECT account_id, -cash_debit_micros, observed_at, posted_at
+            FROM broker_fee_accruals
+            WHERE kind = 'CASH'
+            UNION ALL
+            SELECT account_id, -cash_debit_micros, (data->'readEvidence'->>'observedAt')::timestamptz, posted_at
+            FROM broker_fee_match_corrections
+          ) AS ref
+          ORDER BY account_id, cash_delta_micros, effective_at, posted_at NULLS LAST
+        `
+        expect(viewCash).toEqual(referenceCash)
+        expect(viewCash.length).toBe(80 + 30 + 1)
+
+        // 3. EXPLAIN (ANALYZE, BUFFERS) proves zero correlated SubPlan loops on both views.
+        const hasSubPlan = (node: unknown): boolean => {
+          if (node === null || typeof node !== 'object') return false
+          const rec = node as Readonly<Record<string, unknown>>
+          if (rec['Parent Relationship'] === 'SubPlan') return true
+          if (typeof rec['Subplan Name'] === 'string' && rec['Subplan Name'].startsWith('SubPlan')) return true
+          return Array.isArray(rec['Plans']) && rec['Plans'].some(hasSubPlan)
+        }
+        const [invExplain] = yield* sql<{ 'QUERY PLAN': ReadonlyArray<{ Plan: unknown }> }>`
+          EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+          SELECT * FROM broker_inventory_debits WHERE account_id = ${accountId}
+        `
+        const [cashExplain] = yield* sql<{ 'QUERY PLAN': ReadonlyArray<{ Plan: unknown }> }>`
+          EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+          SELECT * FROM broker_cash_fee_deltas WHERE account_id = ${accountId}
+        `
+        expect(hasSubPlan(invExplain?.['QUERY PLAN']?.[0]?.Plan)).toBe(false)
+        expect(hasSubPlan(cashExplain?.['QUERY PLAN']?.[0]?.Plan)).toBe(false)
+      }),
+    )
+  }, 30_000)
 })

@@ -108,6 +108,21 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [285, 'controller_status_fast_path'],
     [286, 'complete_history_revisions'],
     [287, 'bayn_critical_path_performance'],
+    [288, 'broker_fee_views_left_join'],
+    [289, 'native_arrival_chunk_v2'],
+    [290, 'broker_order_tails'],
+    [291, 'jev_direct_metadata_columns'],
+    [292, 'controller_observations_slimming_and_partitioning'],
+    [293, 'cold_archive_receipts'],
+    [294, 'broker_order_versions'],
+    [295, 'cycle_evidence_references'],
+    [296, 'compact_controller_status'],
+    [297, 'jev_exit_advice_v2'],
+    [298, 'jev_exit_advice_recovery'],
+    [299, 'v60_protocol_observe_settlement'],
+    [300, 'jev_setup_policy_cutover'],
+    [301, 'close_recovery_completion_evidence'],
+    [302, 'toast_preguard_and_trigger_order'],
   ])
 })
 

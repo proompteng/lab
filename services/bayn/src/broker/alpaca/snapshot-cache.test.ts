@@ -572,6 +572,7 @@ describe('durable broker observations', () => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
               return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
+            existsAll: () => Effect.die('unexpected existsAll'),
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
             remove: () => Effect.die('read-only probe'),
@@ -5420,6 +5421,13 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
         })
         expect(feePageCalls).toBe(2)
 
+        // Immediately retrying after transient HistoryChanged MUST retain the settled fee tail (2 pages, not 6 cold pages).
+        feePageCalls = 0
+        yield* TestClock.adjust(1_000)
+        const recoveredAfterTransient = yield* observe(5)
+        expect(recoveredAfterTransient.snapshot.history.fees).toHaveLength(256)
+        expect(feePageCalls).toBe(2)
+
         // Mid-capture witness drift between before and after still fails closed with FeeWitnessVersionChanged.
         driftAfterBefore = true
         witnessReads = 0
@@ -5431,6 +5439,73 @@ describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () =>
           'broker.poll_failure_reason': 'SNAPSHOT_REJECTED',
           'broker.snapshot_failure_reason': 'FeeWitnessVersionChanged',
         })
+      }),
+    )
+  })
+
+  test('retains immutable settled order tail across transient HistoryChanged invalidation without cold rebuild', async () => {
+    const { nowMs, read, counts, orders, filledIndex } = settledOrderFixture()
+    const { filledAt: _filledAt, filledAveragePriceMicros: _avgPrice, ...orderBase } = orders[filledIndex]!
+    let injectMidBracketOrder = false
+    let orderAllCalls = 0
+    const mutatingRead: BrokerReadShape = {
+      ...read,
+      orders: (query) =>
+        Effect.suspend(() => {
+          if (injectMidBracketOrder && query?.status === OrderCollection.All) {
+            orderAllCalls += 1
+            if (orderAllCalls === 2) {
+              injectMidBracketOrder = false
+              orders.unshift({
+                ...orderBase,
+                brokerOrderId: 'mid-bracket-transient-order',
+                clientOrderId: 'client-mid-bracket-transient-order',
+                status: OrderStatus.Canceled,
+                filledQuantityAtoms: '0',
+                createdAt: '2026-12-28T20:00:00.500Z',
+                submittedAt: '2026-12-28T20:00:00.500Z',
+                updatedAt: '2026-12-28T20:00:00.500Z',
+                canceledAt: '2026-12-28T20:00:00.500Z',
+              })
+            }
+          }
+          return read.orders(query)
+        }),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs)
+        const pages = makeBrokerPageHints()
+        const capture = yield* makeBrokerObservationCapture(pages)
+
+        const first = yield* capture(mutatingRead, { generation: 1, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(first.snapshot.history.orders.rows).toHaveLength(1_211)
+        expect(counts.pages).toBe(6)
+        expect(counts.predecessors).toBe(2)
+
+        // Inject a new live order mid-bracket on a generation gap (with sliding disabled) to trigger transient HistoryChanged.
+        counts.pages = 0
+        counts.predecessors = 0
+        injectMidBracketOrder = true
+        yield* TestClock.adjust(1_000)
+        const transient = yield* capture(mutatingRead, { generation: 3, startedAt: yield* currentUtcInstant }, 15_000, {
+          canSlideHistory: () => Effect.succeed(false),
+        }).pipe(Effect.result)
+        expect(transient).toMatchObject({
+          _tag: 'Failure',
+          failure: { cause: { failure: { reason: 'HistoryChanged' } } },
+        })
+        expect(counts.predecessors).toBe(0)
+
+        // Next capture MUST still reuse retainedTail (2 pages total, 0 predecessors, NOT 6 pages + 2 predecessors).
+        counts.pages = 0
+        counts.predecessors = 0
+        yield* TestClock.adjust(1_000)
+        const recovered = yield* capture(mutatingRead, { generation: 4, startedAt: yield* currentUtcInstant }, 15_000)
+        expect(recovered.snapshot.history.orders.rows).toHaveLength(1_212)
+        expect(counts.pages).toBe(2)
+        expect(counts.predecessors).toBe(0)
       }),
     )
   })

@@ -25,6 +25,7 @@ import type {
   ReconciliationComparison,
   ReconciliationMetrics,
   ReconciliationRiskContext,
+  SettledOrderTail,
 } from '../../reconciliation/broker-model'
 import type { SessionDrawdown } from '../../risk/account-protection'
 import type { Observed } from '../../reconciliation/broker-reconciler-model'
@@ -37,6 +38,7 @@ export interface BrokerSnapshot {
   readonly positionSnapshotId: string
   readonly accountEventId: string
   readonly orders: readonly Order[]
+  readonly orderOccurredAtById?: ReadonlyMap<string, string>
   readonly ordersObservedAt: string
   readonly fills: readonly Fill[]
   readonly fees: readonly Observed<FeeActivity>[]
@@ -53,6 +55,8 @@ export interface ReconciliationWriteResult extends ReconciliationReport {
   readonly equityFees: readonly SessionEquityFee[]
   readonly reentryFills: readonly SessionFill[]
   readonly accountingHash: string
+  readonly brokerOrders?: readonly Order[]
+  readonly settledOrderTail?: SettledOrderTail
   readonly riskContext: ReconciliationRiskContext
   readonly protectiveStopIntentIds?: readonly string[]
 }
@@ -111,6 +115,9 @@ export interface AccountingReadPhase {
 export interface ComparisonReadPhase {
   readonly accountingHash: string
   readonly comparison: ReconciliationComparison
+  readonly brokerOrders: readonly Order[]
+  readonly settledOrderTail?: SettledOrderTail
+  readonly settledTailOrders?: readonly Order[]
 }
 
 export interface DurableFillDecodedRow {

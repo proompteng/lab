@@ -5,7 +5,7 @@ cleared the final gates. Fifteen hourly variants were net positive in all three 
 none cleared the full holdout gate. No daily variant was net positive in Frozen Holdout at 50 bp. The study adds
 no strategy module or deployment binding and preserves the live policy hash and migrations.
 
-The [protocol](protocol.md) was committed before development was evaluated. The [development-only receipt](freeze.json)
+The [protocol](protocol.md) was committed before development was evaluated. The [development-only receipt](../archived-results.md#november-27-research-files)
 was separately committed at `56d775bf2bd83e07495ad9ed765e93bdb7a8001e` before loading holdout prices.
 [Results][archived-results] contain every trial and the BTC/USD and 10-coin passive benchmarks at 50/30/20 bp, on
 each split, each available calendar year, and the registered regimes. The strongest development rank within each
@@ -13,7 +13,7 @@ group is a diagnostic, not a substitute for a nominee.
 
 Review reproduced a stale channel/compression watermark that could reopen a position without a new breakout
 after missing data. The correction clears state when sizing evidence disappears. The
-[development-only correction receipt](freeze-correction.json) was committed before rerunning the score. It binds
+[development-only correction receipt](../archived-results.md#november-27-research-files) was committed before rerunning the score. It binds
 the corrected source and original receipt, keeps the same grid, gates, and nomination/diagnostic IDs, and
 records the corrected development ranking separately. The
 [original score](https://github.com/proompteng/lab/blob/48e8ba9708d8b05900bb4786e57821c8edc88b6f/docs/bayn/evidence/2026-11-27-3yr-crypto-24x7-trend/results.json)

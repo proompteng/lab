@@ -22,7 +22,7 @@ import {
   JevExitReason,
   type JevExitEvidenceMaterial,
 } from './exit'
-import { isV60PaperXenonProtocol } from './xenon-rolling-flags'
+import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { evaluateXenonPlanWithFullBasket, type XenonSignalOptions } from './xenon-signals'
 
 export const XENON_CONVERSION_POLICY_SCHEMA_VERSION = 'bayn.xenon-conversion-policy.v1' as const
@@ -296,7 +296,7 @@ export const evaluateXenonConversionBasket = (
   options?: XenonSignalOptions,
 ) => {
   const baseline = evaluateXenonPlanWithFullBasket(observation, options)
-  if (!isV60PaperXenonProtocol(observation.protocol)) return baseline
+  if (!isPaperXenonV60OrNewerProtocol(observation.protocol)) return baseline
   const admits = (order: XenonPlannedOrder) => admitsXenonPlannedOrderUnderConversionPolicy(order, policy).admitted
   return baseline.pipe(
     Result.map((plan) => ({
@@ -317,7 +317,7 @@ export const xenonConversionCheckpoint = (
   const protocol = args[0]
   return policy.retireMorningRebalance &&
     protocol.schemaVersion !== undefined &&
-    isV60PaperXenonProtocol({ schemaVersion: protocol.schemaVersion }) &&
+    isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion }) &&
     reason === JevExitReason.XenonRebalance
     ? undefined
     : reason
@@ -402,7 +402,7 @@ export const evaluateXenonMaximumHoldConversion = (input: {
   if (
     regularSession === undefined ||
     input.protocol.schemaVersion === undefined ||
-    !isV60PaperXenonProtocol({ schemaVersion: input.protocol.schemaVersion }) ||
+    !isPaperXenonV60OrNewerProtocol({ schemaVersion: input.protocol.schemaVersion }) ||
     compareIntradayInstants(input.firstFillAt, regularSession.openAt) < 0 ||
     compareIntradayInstants(input.firstFillAt, regularSession.closeAt) >= 0
   ) {

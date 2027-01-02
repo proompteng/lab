@@ -328,6 +328,7 @@ const makeState = (overrides: Partial<State> = {}): State => {
       positionsObservedAt: merged.positionsObservedAt,
       orders: merged.orders,
       ordersObservedAt: merged.ordersObservedAt,
+      ...(merged.settledOrderTail === undefined ? {} : { settledOrderTail: merged.settledOrderTail }),
       accountingHash: merged.accountingHash,
     }),
   )
@@ -1811,4 +1812,57 @@ test('property: fractional LIMIT buys honor a spending ceiling and sells honor a
       },
     ),
   )
+})
+
+test('broker-state.v2 settledOrderTail validates order observation bounds and binds reconciledStateHash and ordersHash', () => {
+  const earlierAt = '2026-07-21T19:29:29.000Z'
+  const futureAt = '2026-07-21T19:29:31.000Z'
+  const tailA = { tailHash: hash('b'), orderCount: 3_460, latestObservedAt: observedAt }
+  const tailB = { tailHash: hash('c'), orderCount: 3_460, latestObservedAt: observedAt }
+
+  // 1. Empty inline orders + settledOrderTail at ordersObservedAt passes decode and risk approval.
+  const emptyInlineV2 = makeState({ orders: [], ordersObservedAt: observedAt, settledOrderTail: tailA })
+  const approvedEmpty = evaluateSuccess(makeIntent(), emptyInlineV2, makePolicy())
+  expect(approvedEmpty.decision.outcome).toBe(RiskOutcome.Approved)
+
+  // 2. Paginated: inline order observed earlier than settledOrderTail.latestObservedAt === ordersObservedAt passes.
+  const inlineOlderV2 = makeState({
+    orders: [{ ...openOrder('broker-1'), observedAt: earlierAt }],
+    ordersObservedAt: observedAt,
+    settledOrderTail: tailA,
+  })
+  expect(evaluateSuccess(makeIntent(), inlineOlderV2, makePolicy()).decision.outcome).toBe(RiskOutcome.Approved)
+
+  // 3. Paginated: settledOrderTail observed earlier than inline order === ordersObservedAt passes.
+  const tailOlderV2 = makeState({
+    orders: [openOrder('broker-1')],
+    ordersObservedAt: observedAt,
+    settledOrderTail: { ...tailA, latestObservedAt: earlierAt },
+  })
+  expect(evaluateSuccess(makeIntent(), tailOlderV2, makePolicy()).decision.outcome).toBe(RiskOutcome.Approved)
+
+  // 4. Rejects settledOrderTail.latestObservedAt > ordersObservedAt and max(inline, tail) < ordersObservedAt.
+  expect(() => decodeState({ ...emptyInlineV2, settledOrderTail: { ...tailA, latestObservedAt: futureAt } })).toThrow()
+  expect(() => decodeState({ ...emptyInlineV2, settledOrderTail: { ...tailA, latestObservedAt: earlierAt } })).toThrow()
+  expect(() =>
+    decodeState({
+      ...inlineOlderV2,
+      settledOrderTail: { ...tailA, latestObservedAt: earlierAt },
+    }),
+  ).toThrow()
+
+  // 5. Changing settledOrderTail changes ordersHash and breaks reconciliation match when not re-hashed.
+  const approvedTailB = evaluateSuccess(
+    makeIntent(),
+    makeState({ orders: [], ordersObservedAt: observedAt, settledOrderTail: tailB }),
+    makePolicy(),
+  )
+  expect(approvedTailB.input.ordersHash).not.toBe(approvedEmpty.input.ordersHash)
+  const mismatchedReconciliation = evaluateSuccess(
+    makeIntent(),
+    decodeState({ ...emptyInlineV2, settledOrderTail: tailB }),
+    makePolicy(),
+  )
+  expect(mismatchedReconciliation.decision.outcome).toBe(RiskOutcome.Blocked)
+  expect(mismatchedReconciliation.decision.reasonCodes).toContain(Reason.ReconciliationNotExact)
 })

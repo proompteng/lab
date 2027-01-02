@@ -22,7 +22,7 @@ import {
   ReconciliationSchema,
   ReconciliationStatus,
 } from '../execution/contracts'
-import { reconciledStateHash } from '../reconciliation/broker-model'
+import { SettledOrderTailSchema, reconciledStateHash } from '../reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import {
   defaultXenonIntradayCorePolicy as xenon,
@@ -57,6 +57,7 @@ const ReconciledStateSchema = Schema.Struct({
   positionsObservedAt: UtcInstantSchema,
   orders: Schema.Array(OrderSchema),
   ordersObservedAt: UtcInstantSchema,
+  settledOrderTail: Schema.optionalKey(SettledOrderTailSchema),
   accountingHash: Sha256Schema,
   reconciliation: ReconciliationSchema,
   unknownOrderCount: Schema.Literal(0),
@@ -259,6 +260,7 @@ export const JevPortfolioSchema = Base.check(
       state.orders.some(
         (order) => order.accountId !== state.account.accountId || order.observedAt > state.ordersObservedAt,
       ) ||
+      (state.settledOrderTail !== undefined && state.settledOrderTail.latestObservedAt > state.ordersObservedAt) ||
       new Set(state.positions.map((position) => position.symbol)).size !== state.positions.length ||
       new Set(state.orders.map((order) => order.brokerOrderId)).size !== state.orders.length
     )

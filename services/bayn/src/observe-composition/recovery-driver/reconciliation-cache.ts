@@ -1,4 +1,4 @@
-import { Clock, Effect, Exit, Ref } from 'effect'
+import { Clock, Effect, Exit, Option, Ref } from 'effect'
 import { getNextSnapshot, initialTransition, type SnapshotFrom } from 'xstate'
 
 import type { AutonomousCycleStartupInput } from '../../app'
@@ -29,6 +29,7 @@ import {
   reconstructBoundIntradaySnapshot,
   type CycleDecisionDocument,
 } from '../../shadow-decision-contract'
+import { verifiedExecutionMarketDataRowsSnapshot } from '../../shadow-decision-contract/market-data-binding'
 import { isReconciliationPreparationContention } from '../../reconciliation/broker-containment'
 import { reconciliationObservationCut } from '../../reconciliation/broker-reconciler-program'
 import { currentUtcInstant, newYorkDateFromEpochMillis } from '../../time'
@@ -82,7 +83,7 @@ export const reconciliationReusableUntil = (
   return Math.min(...observations.map((at) => Date.parse(at ?? ''))) + maximumAgeMs
 }
 
-export const sourceWaitReconciliationVersion = (
+export const unchangedCutReconciliationVersion = (
   previous: ReconciliationPassResult,
   now: number,
   maximumAgeMs: number,
@@ -93,11 +94,8 @@ export const sourceWaitReconciliationVersion = (
     authority === null ||
     freshUntil === undefined ||
     now >= freshUntil ||
-    previous.brokerState.positions.length !== 0 ||
     previous.brokerState.unknownOrderCount !== 0 ||
-    previous.brokerState.orders.some((order) =>
-      [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
-    )
+    previous.brokerState.orders.some((order) => order.status === OrderStatus.PartiallyFilled)
   )
     return undefined
   const { reconciliationId, reconciledAt } = previous.report.reconciliation
@@ -107,6 +105,21 @@ export const sourceWaitReconciliationVersion = (
     authorityGenerationHash: authority.generationHash,
     authorityVersion: authority.version,
   }
+}
+
+export const sourceWaitReconciliationVersion = (
+  previous: ReconciliationPassResult,
+  now: number,
+  maximumAgeMs: number,
+): BrokerStateVersion | undefined => {
+  if (
+    previous.brokerState.positions.length !== 0 ||
+    previous.brokerState.orders.some((order) =>
+      [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
+    )
+  )
+    return undefined
+  return unchangedCutReconciliationVersion(previous, now, maximumAgeMs)
 }
 
 /** Owned by one serialized pass, discarded before its post-mutation continuation. */
@@ -135,8 +148,46 @@ export const reconciliationForPreparation = <R>(
           : send({ type: 'REFRESH_FAILED' }),
       ),
     )
+    const refreshIfChanged = Effect.gen(function* () {
+      const current = yield* Ref.get(state)
+      const cached =
+        current.matches('PreflightFresh') || current.matches('ConfirmedFresh') ? current.context.cached : undefined
+      if (cached !== undefined) {
+        const maybeBroker = yield* Effect.serviceOption(BrokerRead)
+        const isReconciliationCurrent = Option.isSome(maybeBroker)
+          ? maybeBroker.value.projection?.isReconciliationCurrent
+          : undefined
+        const cut = reconciliationObservationCut(cached)
+        if (cut !== undefined && isReconciliationCurrent !== undefined) {
+          const now = yield* Clock.currentTimeMillis
+          const version = unchangedCutReconciliationVersion(cached, now, maximumAgeMs)
+          if (version !== undefined) {
+            const currentCut = yield* isReconciliationCurrent(cut, version).pipe(
+              Effect.tapError(() => send({ type: 'REFRESH_FAILED' })),
+            )
+            if (
+              currentCut &&
+              unchangedCutReconciliationVersion(cached, yield* Clock.currentTimeMillis, maximumAgeMs) !== undefined
+            ) {
+              const authority = yield* readAuthority
+              if (
+                cached.riskContext.authority !== null &&
+                cached.riskContext.authority.generationHash === authority.generationHash &&
+                cached.riskContext.authority.version === authority.version
+              ) {
+                if (current.matches('PreflightFresh')) {
+                  yield* send({ type: 'CONSUME_PREFLIGHT', authority })
+                }
+                return cached
+              }
+            }
+          }
+        }
+      }
+      return yield* refreshAndRemember
+    })
     return {
-      refresh: refreshAndRemember,
+      refresh: refreshIfChanged,
       read: Effect.gen(function* () {
         const currentBefore = yield* Ref.get(state)
         if (!currentBefore.matches('PreflightFresh') && !currentBefore.matches('ConfirmedFresh')) {
@@ -243,27 +294,30 @@ export const verifyDecisionBindingEvidence = (
       : undefined
   const retainedDecisionSnapshot =
     retainedObservation === undefined ? undefined : verifiedObservationSnapshot(retainedObservation)
+  const retainedPricingRows = document.executionMarketDataRows
+  const retainedPricingSnapshot =
+    retainedPricingRows === undefined ? undefined : verifiedExecutionMarketDataRowsSnapshot(retainedPricingRows)
   return Effect.forEach(inputs, ({ binding: source, rows }, index) => {
     const expectedSnapshotSchema =
       source.schemaVersion === 'bayn.execution-market-data-binding.v4'
         ? 'bayn.simulated-market-snapshot.v2'
         : 'bayn.streaming-market-snapshot.v1'
     const { schemaVersion: _bindingVersion, snapshotSchemaVersion, ...sourceMaterial } = source
-    const snapshot =
-      index === 0 &&
-      retainedObservation !== undefined &&
-      retainedDecisionSnapshot !== undefined &&
-      rows === retainedObservation.rows &&
-      snapshotSchemaVersion === expectedSnapshotSchema &&
-      retainedDecisionSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
-      retainedDecisionSnapshot.manifest.snapshotId === source.snapshotId &&
-      retainedDecisionSnapshot.manifest.contentHash === source.contentHash &&
-      retainedDecisionSnapshot.manifest.observedAt === source.observedAt &&
-      canonicalJsonEqualV1(
-        { ...sourceMaterial, schemaVersion: snapshotSchemaVersion },
-        retainedDecisionSnapshot.manifest,
-      )
+    const retainedSnapshot =
+      index === 0 && retainedObservation !== undefined && rows === retainedObservation.rows
         ? retainedDecisionSnapshot
+        : index === 1 && retainedPricingRows !== undefined && rows === retainedPricingRows
+          ? retainedPricingSnapshot
+          : undefined
+    const snapshot =
+      retainedSnapshot !== undefined &&
+      snapshotSchemaVersion === expectedSnapshotSchema &&
+      retainedSnapshot.manifest.schemaVersion === expectedSnapshotSchema &&
+      retainedSnapshot.manifest.snapshotId === source.snapshotId &&
+      retainedSnapshot.manifest.contentHash === source.contentHash &&
+      retainedSnapshot.manifest.observedAt === source.observedAt &&
+      canonicalJsonEqualV1({ ...sourceMaterial, schemaVersion: snapshotSchemaVersion }, retainedSnapshot.manifest)
+        ? retainedSnapshot
         : rows === undefined
           ? undefined
           : reconstructBoundIntradaySnapshot(source, rows)
@@ -428,7 +482,7 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
     if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
       const freshnessLimit = Math.min(maximumAgeMs, input.reconciliationIntervalMs)
       const now = yield* Clock.currentTimeMillis
-      const version = sourceWaitReconciliationVersion(previous, now, freshnessLimit)
+      const version = unchangedCutReconciliationVersion(previous, now, freshnessLimit)
       if (version !== undefined) {
         const current = yield* projection.isReconciliationCurrent(cut, version).pipe(
           Effect.mapError(reconciliationRunnerError),
@@ -440,7 +494,7 @@ export const reconcileMutationBeforeExternallyDrivenAdvance = (
         )
         if (
           current &&
-          sourceWaitReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
+          unchangedCutReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
         )
           return previous
       }

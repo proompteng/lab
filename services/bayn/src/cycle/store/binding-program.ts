@@ -25,8 +25,8 @@ import {
   type CycleStoreShape,
 } from './model'
 import type { CycleMutationPrimitives } from './mutations'
-import { getCombinedDecisionPersister, type CycleQueries } from './queries'
-import { decodeDecisionInput, decodeDecisionInputDigestRows, decodeStoredCycles } from './rows'
+import type { CycleQueries } from './queries'
+import { decodeDecisionInput, decodeStoredCycles } from './rows'
 
 export interface CycleBindingPrograms {
   readonly bindDecision: CycleStoreShape['bindDecision']
@@ -227,51 +227,9 @@ export const makeCycleBindingPrograms = (
       return { cycle, changed: true }
     })
 
-  const persistDecisionBinding = (
-    observedAt: string,
-    decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
-  ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
-    Effect.gen(function* () {
-      const [input] = yield* sql`
-        WITH decision_input AS MATERIALIZED (
-          SELECT ${sql.json(decision.document)}::jsonb AS document
-        ), decision_encoded AS MATERIALIZED (
-          SELECT document, convert_to(document::text, 'UTF8') AS utf8_bytes
-          FROM decision_input
-        )
-        INSERT INTO autonomous_cycle_shadow_decisions (
-          cycle_id,
-          schema_version,
-          document,
-          created_at
-        ) SELECT
-          ${decision.cycle.identity.cycleId},
-          ${decision.document.schemaVersion},
-          decision_encoded.document,
-          ${decision.document.createdAt}
-        FROM decision_encoded
-        RETURNING
-          decision_hash,
-          tableoid::text || ':' ||
-          pg_relation_filenode(tableoid)::text || ':' ||
-          ctid::text || ':' ||
-          xmin::text || ':' ||
-          cmin::text AS tuple_version,
-          (SELECT encode(sha256(utf8_bytes), 'hex') FROM decision_encoded) AS document_digest,
-          (SELECT octet_length(utf8_bytes)::integer FROM decision_encoded) AS document_bytes
-      `.pipe(Effect.flatMap(decodeDecisionInputDigestRows))
-      return yield* completeDecisionBinding(observedAt, decision, {
-        decisionHash: input.decision_hash,
-        tupleVersion: input.tuple_version,
-        digest: input.document_digest,
-        bytes: input.document_bytes,
-      })
-    })
-
   const persistDecisionBindingWithEvidence = (
     observedAt: string,
     decision: Extract<DecisionBindingDecision, { readonly _tag: 'Persist' }>,
-    combinedPersister: NonNullable<ReturnType<typeof getCombinedDecisionPersister>>,
     foldedStreamingSnapshotReference?: StreamingVerifiedSnapshotReference,
     foldedPricingSnapshotReference?: StreamingVerifiedSnapshotReference,
   ): Effect.Effect<CycleMutationReceipt, CycleStoreInternalError> =>
@@ -283,7 +241,11 @@ export const makeCycleBindingPrograms = (
               ...(foldedStreamingSnapshotReference === undefined ? {} : { foldedStreamingSnapshotReference }),
               ...(foldedPricingSnapshotReference === undefined ? {} : { foldedPricingSnapshotReference }),
             }
-      let inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document, options)
+      let inserted = yield* queries.persistDecisionWithEvidence(
+        decision.cycle.identity.cycleId,
+        decision.document,
+        options,
+      )
       const refDiverged =
         inserted.foldedSnapshotReferenceDiverged === true && foldedStreamingSnapshotReference !== undefined
       const pricingDiverged =
@@ -302,7 +264,7 @@ export const makeCycleBindingPrograms = (
             serializeJsonWithCachedFrozenSubtrees(foldedPricingSnapshotReference.manifest).json,
           )
         }
-        inserted = yield* combinedPersister(decision.cycle.identity.cycleId, decision.document)
+        inserted = yield* queries.persistDecisionWithEvidence(decision.cycle.identity.cycleId, decision.document)
       }
       if (inserted.mismatch !== null) {
         return yield* rejectDecisionEvidence(decision.document, inserted.mismatch)
@@ -377,13 +339,6 @@ export const makeCycleBindingPrograms = (
             Effect.as({ cycle, changed: false }),
           ),
         Persist: (persist) => {
-          const combinedPersister = getCombinedDecisionPersister(queries.decisionEvidenceMismatch)
-          if (combinedPersister === undefined) {
-            return persistDecisionEvidence(evidence).pipe(
-              Effect.andThen(requireDecisionEvidence(document)),
-              Effect.andThen(persistDecisionBinding(observedAt, persist)),
-            )
-          }
           const folded = findFoldableStreamingSnapshotReference(document, evidence)
           const foldedPricing = findFoldablePricingSnapshotReference(document, evidence, folded)
           const remainingStreamingRefs =
@@ -402,9 +357,7 @@ export const makeCycleBindingPrograms = (
                     : { streamingSnapshotReferences: remainingStreamingRefs }),
                 }
           return persistDecisionEvidence(remainingEvidence).pipe(
-            Effect.andThen(
-              persistDecisionBindingWithEvidence(observedAt, persist, combinedPersister, folded, foldedPricing),
-            ),
+            Effect.andThen(persistDecisionBindingWithEvidence(observedAt, persist, folded, foldedPricing)),
           )
         },
         Block: ({ cycle, reason }) => mutations.blockCycle('bind-decision', cycle, reason, observedAt),

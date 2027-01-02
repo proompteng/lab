@@ -9,7 +9,7 @@ import { CandidateObservationStoreLive } from '../db/candidate-observation-postg
 import { NativeAlphaBaselinePreparationLive } from '../db/alpha-baseline-preparation-postgres'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevExitAdviceStoreLive } from '../db/jev-exit-advice-postgres'
-import { JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
+import { JevInferenceDispatchListenerLive, JevInferenceWorkStoreLive } from '../db/jev-inference-work-postgres'
 import { JevPositionStoreLive } from '../db/jev-position-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
 import { EntryInferenceJournalLive } from '../db/entry-inference-postgres'
@@ -30,7 +30,7 @@ import type { LoadedRuntimeConfig } from '../config/model'
 import { WriterFencedCycleStoreLive } from '../cycle/store/postgres'
 import { ExecutionControllerStatusStoreLive } from '../db/execution-controller-status-postgres'
 import { ExecutionCycleClosureStoreLive as ExecutionCycleClosureStorePostgresLive } from '../db/execution-cycle-closure-postgres'
-import { PostgresClientLive } from '../db/postgres-client'
+import { SharedExecutionReadOnlyPostgresLive, SharedExecutionReadWritePostgresLive } from '../db/postgres-client'
 import { PostgresMigrationsLive } from '../db/postgres-migrations'
 import { ExecutionStoreLive } from '../db/execution-store'
 import { PersistedCapitalGrantStoreLive } from '../db/persisted-capital-grant'
@@ -43,7 +43,7 @@ import { IntradayMarketData } from '../market-data/intraday/model'
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import {
   hasRemainingNativeArrivalCaptureWindows,
-  resolveNativeArrivalCaptureWindows,
+  validateNativeArrivalCaptureWindows,
 } from '../market-data/streaming/native-arrival-schedule'
 import { makeThreadedKafkaProjection, projectionWorkerOptions } from '../market-data/streaming/worker'
 import type { DatabaseError } from '../db/database-error'
@@ -98,19 +98,14 @@ export const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSource
 export const selectWorkerNativeArrivalCapture = (
   config: Pick<
     LoadedRuntimeConfig,
-    | 'nativeArrivalCapture'
-    | 'nativeArrivalCaptureUntil'
-    | 'nativeArrivalCaptureWindows'
-    | 'operationTimeoutMs'
-    | 'postgres'
-    | 'build'
+    'nativeArrivalCapture' | 'nativeArrivalCaptureWindows' | 'operationTimeoutMs' | 'postgres' | 'build'
   >,
   nowMs: number,
 ) => {
   if (config.nativeArrivalCapture !== true) return undefined
-  const until = config.nativeArrivalCaptureUntil
   const windows = config.nativeArrivalCaptureWindows
-  const resolved = resolveNativeArrivalCaptureWindows({ until, windows })
+  if (windows === undefined) return undefined
+  const resolved = validateNativeArrivalCaptureWindows(windows)
   if (resolved._tag === 'Failure') {
     throw new Error(resolved.failure)
   }
@@ -118,8 +113,7 @@ export const selectWorkerNativeArrivalCapture = (
   return {
     database: config,
     build: config.build,
-    ...(until === undefined ? {} : { until }),
-    ...(windows === undefined ? {} : { windows }),
+    windows,
   }
 }
 
@@ -146,8 +140,7 @@ export const WorkerMarketProjectionLive = (
         yield* Effect.logInfo(
           'Native arrival capture deadline already reached at startup; starting projection without capture',
           {
-            captureUntil:
-              plan.config.nativeArrivalCaptureUntil ?? plan.config.nativeArrivalCaptureWindows?.at(-1)?.until,
+            captureUntil: plan.config.nativeArrivalCaptureWindows?.at(-1)?.until,
             observedAtMs: nowMs,
           },
         )
@@ -178,7 +171,7 @@ export const WorkerMarketProjectionLive = (
 
 const WorkerMarketDataLive = (
   plan: ApplicationIdentity,
-  postgres: ReturnType<typeof PostgresLive>,
+  postgres: ReturnType<typeof SharedExecutionReadOnlyPostgresLive>,
   prewarmedProjection?: Layer.Layer<KafkaMarketProjection>,
 ) => {
   if (plan.config.kafka === undefined)
@@ -197,7 +190,7 @@ const WorkerMarketDataLive = (
 }
 
 const PostgresLive = (config: PostgresResourceConfig) => {
-  const client = PostgresClientLive(config)
+  const client = SharedExecutionReadWritePostgresLive(config)
   const migrations = PostgresMigrationsLive(config)
   return Layer.merge(client, migrations)
 }
@@ -208,7 +201,7 @@ export const AutonomousWorkerApplicationResourcesLive = (
   featureFlags?: Layer.Layer<BaynFeatureFlagsService>,
 ) =>
   Layer.merge(
-    WorkerMarketDataLive(plan, PostgresLive(plan.config), prewarmedProjection),
+    WorkerMarketDataLive(plan, SharedExecutionReadOnlyPostgresLive(plan.config), prewarmedProjection),
     featureFlags ?? BaynFeatureFlagsLive(plan.config.featureFlags),
   ).pipe(Layer.provideMerge(ApplicationPlatformLive))
 
@@ -217,6 +210,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
     BaynFeatureFlagsLive(plan.config.featureFlags),
     JevBatchStoreLive.pipe(Layer.provideMerge(JevEvaluationStoreLive)),
     JevExitAdviceStoreLive,
+    JevInferenceDispatchListenerLive,
     JevInferenceWorkStoreLive,
     EntryInferenceJournalLive,
     plan.config.jevKey === undefined
@@ -245,7 +239,7 @@ export const JevRuntimeResourcesLive = (plan: ApplicationPlan) =>
             ),
           ),
         ),
-  ).pipe(Layer.provideMerge(PostgresClientLive(plan.config)), Layer.provide(ApplicationPlatformLive))
+  ).pipe(Layer.provideMerge(SharedExecutionReadWritePostgresLive(plan.config)), Layer.provide(ApplicationPlatformLive))
 
 export type JevRuntimeServices = Layer.Success<ReturnType<typeof JevRuntimeResourcesLive>>
 

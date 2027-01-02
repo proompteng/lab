@@ -1,4 +1,4 @@
-import { types } from 'node:util'
+import { isDeepStrictEqual, types } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { Context, Effect, Exit, Layer, Match, Result, Semaphore } from 'effect'
 
@@ -19,6 +19,7 @@ import {
 import {
   isOwnedExecutionMarketDataBinding,
   isSnapshotExecutionMarketDataBinding,
+  verifiedExecutionMarketDataRowsSnapshot,
 } from './shadow-decision-contract/market-data-binding'
 import { Authority } from './execution/contracts'
 import { withObservedStage } from './telemetry'
@@ -713,6 +714,15 @@ export const makeDecisionConstruction = (
                             },
                           }
                         }
+                      }
+                      const inputExecutionRows = request.input.executionMarketDataRows
+                      if (
+                        inputExecutionRows !== undefined &&
+                        verifiedExecutionMarketDataRowsSnapshot(inputExecutionRows) !== undefined &&
+                        document.executionMarketDataRows !== undefined &&
+                        isDeepStrictEqual(document.executionMarketDataRows, inputExecutionRows)
+                      ) {
+                        document = { ...document, executionMarketDataRows: inputExecutionRows }
                       }
                       return Effect.succeed<DecisionConstructionResponse>({ _tag: 'Executed', document })
                     }

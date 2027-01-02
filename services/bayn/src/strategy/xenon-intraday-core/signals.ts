@@ -9,6 +9,8 @@ import {
   selectObservedP2BasketLegs,
   selectObservedP2Candidates,
   type XenonExposurePreference,
+  type ObservedP2ExclusionCategory,
+  type ObservedP2SelectionExclusion,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
   type XenonObservedP2Selection,
@@ -28,6 +30,8 @@ import {
 } from './policy'
 
 export type {
+  ObservedP2ExclusionCategory,
+  ObservedP2SelectionExclusion,
   XenonObservedBarWindowStats,
   XenonObservedP2Input,
   XenonObservedQuote,
@@ -174,6 +178,10 @@ export interface XenonBarInput {
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
   readonly eligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
+  readonly classifyIneligible?: (
+    symbol: string,
+    side: XenonOrderSide,
+  ) => { readonly category: ObservedP2ExclusionCategory; readonly detail: string } | undefined
   readonly eligibleObservedP2Order?: (
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
@@ -597,6 +605,7 @@ export class XenonIntradayCorePlanner {
   private lastObservedAtr10Bps: readonly number[] | null = null
   private lastObservedDvol10Usd: readonly number[] | null = null
   private lastObservedP2: XenonObservedP2Selection | undefined
+  private lastSelectionExclusions: readonly ObservedP2SelectionExclusion[] = []
 
   constructor(
     policy: XenonIntradayCorePolicy,
@@ -661,6 +670,10 @@ export class XenonIntradayCorePlanner {
 
   exportObservedP2(): XenonObservedP2Selection | undefined {
     return this.lastObservedP2
+  }
+
+  exportSelectionExclusions(): readonly ObservedP2SelectionExclusion[] {
+    return this.lastSelectionExclusions
   }
 
   private projectNum(arr: readonly (number | null)[] | undefined): number[] {
@@ -1741,6 +1754,7 @@ export class XenonIntradayCorePlanner {
       const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
       const vsc = this.volScale(atr)
       this.lastObservedP2 = undefined
+      this.lastSelectionExclusions = []
 
       if (input.observedRanking !== undefined) {
         const obsQuotes = this.projectObserved(input.observedRanking.quotes)
@@ -1781,11 +1795,13 @@ export class XenonIntradayCorePlanner {
             ? { preferIndependent: input.preferIndependent }
             : {}),
           ...(input.eligibleCandidate === undefined ? {} : { eligibleCandidate: input.eligibleCandidate }),
+          ...(input.classifyIneligible === undefined ? {} : { classifyIneligible: input.classifyIneligible }),
           ...(input.pinnedSymbols === undefined ? {} : { pinnedSymbols: input.pinnedSymbols }),
         })
         this.lastRqBps = selected.rqBps
         this.lastRqBenchmarkAtr10Bps = selected.rqBenchmarkAtr10Bps
         this.lastObservedP2 = selected
+        this.lastSelectionExclusions = selected.exclusions
         if (selected.side !== null) {
           const side = selected.side
           const budget = this.sizing.p2NetBudgetEquityFraction * this.equityUsd
@@ -1894,6 +1910,7 @@ export class XenonIntradayCorePlanner {
               readonly passCoreLegs: XenonObservedRankedCandidate[]
               readonly passEtfOrders: XenonPlannedEnterOrder[]
               readonly passEtfLegs: XenonObservedRankedCandidate[]
+              readonly passExcluded: ReadonlySet<string>
               readonly passTested: Map<string, boolean>
               readonly passTestedEtf: Map<string, boolean>
               readonly passCoreUsed: number
@@ -1983,6 +2000,7 @@ export class XenonIntradayCorePlanner {
                     passCoreLegs,
                     passEtfOrders,
                     passEtfLegs,
+                    passExcluded: excluded,
                     passTested,
                     passTestedEtf,
                     passCoreUsed,
@@ -1996,6 +2014,7 @@ export class XenonIntradayCorePlanner {
                 passCoreLegs: [],
                 passEtfOrders: [],
                 passEtfLegs: [],
+                passExcluded: excluded,
                 passTested,
                 passTestedEtf,
                 passCoreUsed: 0.0,
@@ -2029,6 +2048,7 @@ export class XenonIntradayCorePlanner {
                   const stablePinned = buildPinnedOrders(prior.chosen.passCoreUsed)
                   const stableCoreOrders: XenonPlannedEnterOrder[] = []
                   const stableCoreLegs: XenonObservedRankedCandidate[] = []
+                  const stableExcluded = new Set(prior.chosen.passExcluded)
                   const stableTested = new Map(prior.chosen.passTested)
                   const stableTestedEtf = new Map(prior.chosen.passTestedEtf)
                   let stableCoreUsed = 0.0
@@ -2039,7 +2059,10 @@ export class XenonIntradayCorePlanner {
                     if (!leg.pinned) {
                       const ok = eligibleOrder(order, stablePinned.pinnedOrders)
                       if (ok || nU === probeCap) stableTested.set(leg.sym, ok)
-                      if (!ok) continue
+                      if (!ok) {
+                        stableExcluded.add(leg.sym)
+                        continue
+                      }
                     }
                     stableCoreOrders.push(order)
                     stableCoreLegs.push(leg)
@@ -2052,13 +2075,19 @@ export class XenonIntradayCorePlanner {
                     const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - stableTotalUsed)
                     const o = makeEtfOrder(etf, nU)
                     if (o === null) {
-                      if (!etf.pinned && nU === etfProbeCap) stableTestedEtf.set(etf.sym, false)
+                      if (!etf.pinned) {
+                        stableExcluded.add(etf.sym)
+                        if (nU === etfProbeCap) stableTestedEtf.set(etf.sym, false)
+                      }
                       continue
                     }
                     if (!etf.pinned) {
                       const ok = eligibleOrder(o, stablePinned.pinnedOrders)
                       if (ok || nU === etfProbeCap) stableTestedEtf.set(etf.sym, ok)
-                      if (!ok) continue
+                      if (!ok) {
+                        stableExcluded.add(etf.sym)
+                        continue
+                      }
                     }
                     stableEtfOrders.push(o)
                     stableEtfLegs.push(etf)
@@ -2070,6 +2099,7 @@ export class XenonIntradayCorePlanner {
                     passCoreLegs: stableCoreLegs,
                     passEtfOrders: stableEtfOrders,
                     passEtfLegs: stableEtfLegs,
+                    passExcluded: stableExcluded,
                     passTested: stableTested,
                     passTestedEtf: stableTestedEtf,
                     passCoreUsed: stableCoreUsed,
@@ -2088,6 +2118,36 @@ export class XenonIntradayCorePlanner {
             const testedCoreEligibility = chosen.passTested
             const testedEtfEligibility = chosen.passTestedEtf
             const pinnedOrders = chosenPinned.pinnedOrders
+            const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
+            const admittedSyms = new Set([
+              ...admittedCoreLegs.map((leg) => leg.sym),
+              ...admittedEtfLegs.map((leg) => leg.sym),
+            ])
+            const fundingRejectedSyms = new Set<string>()
+            for (const sym of chosen.passExcluded) {
+              if (!admittedSyms.has(sym)) fundingRejectedSyms.add(sym)
+            }
+            const survivingCore = selected.rankedCoreCandidates.filter(
+              (leg) => leg.pinned || !fundingRejectedSyms.has(leg.sym),
+            )
+            const survivingEtf = selected.rankedEtfCandidates.filter(
+              (etf) => etf.pinned || !fundingRejectedSyms.has(etf.sym),
+            )
+            const { displacements: finalDisplacements } = selectLegs(survivingCore, survivingEtf)
+            const preRankingExclusions = selected.exclusions.filter((entry) => entry.category !== 'RANK_DISPLACED')
+            const fundingExclusions: ObservedP2SelectionExclusion[] = [...fundingRejectedSyms].map((sym) => ({
+              symbol: sym,
+              side: orderSide,
+              category: 'FUNDING_REJECTION',
+              stage: 'ORDER_FUNDING_GATE',
+              detail: 'Excluded by observed P2 order funding or sizing gate',
+            }))
+            const finalExclusions: readonly ObservedP2SelectionExclusion[] = [
+              ...preRankingExclusions,
+              ...fundingExclusions,
+              ...finalDisplacements,
+            ]
+            this.lastSelectionExclusions = finalExclusions
             const plannedEntries: {
               readonly leg: XenonObservedRankedCandidate
               readonly order: XenonPlannedEnterOrder
@@ -2138,6 +2198,7 @@ export class XenonIntradayCorePlanner {
               etfLegs: admittedEtfLegs,
               shortEligibilitySymbols,
               netSignalBpsBySymbol,
+              exclusions: finalExclusions,
             }
           }
         }

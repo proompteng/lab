@@ -26,6 +26,18 @@ export const valkeyFixture = () => {
         versions.set(entry, version)
         return version === expected ? { _tag: 'Unchanged' } : { _tag: 'Value', value: entry.value, version }
       }),
+    existsAll: (keys, expectedVersions) =>
+      Effect.gen(function* () {
+        for (let index = 0; index < keys.length; index++) {
+          const entry = yield* current(keys[index]!)
+          if (entry === undefined) return false
+          if (expectedVersions !== undefined) {
+            const expected = expectedVersions[index]
+            if (expected === undefined || versions.get(entry) !== expected) return false
+          }
+        }
+        return true
+      }),
     put,
     putAll: (writes) => Effect.forEach(writes, put, { discard: true }),
     remove: (key) =>

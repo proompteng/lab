@@ -2,6 +2,7 @@ import { Schema } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType, TerminalOutcome } from '@/src/execution/contracts'
 import { ExpectedExecutionSessionSchema } from '@/src/execution/controller-status'
+import { JevConsultationReportSchema, JevHttpStatusByPurposeReportSchema } from '@/src/jev/exit-advice-reporting'
 import { jevProtocolVersionsWithCapability } from '@/src/jev/protocol-registry'
 import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
@@ -17,6 +18,7 @@ import {
 } from '@/src/schemas'
 import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { CandidateSelectionEvidenceSchema } from '@/tools/reports/live-profitability/selection-exclusions-schema'
 
 export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
 export const atOrBefore = (left: string, right: string) => compareIntradayInstants(left, right) <= 0
@@ -55,12 +57,13 @@ const jevSleeves = {
   'bayn.jev.protocol.v58': 'JEV_V58',
   'bayn.jev.protocol.v59': 'JEV_V59',
   'bayn.jev.protocol.v60': 'JEV_V60',
+  'bayn.jev.protocol.v61': 'JEV_V61',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 const jevSleeveSet = new Set<string>(Object.values(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
 export const isJevAuditSleeve = (sleeve: string) => jevSleeveSet.has(sleeve)
-export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60'
+export type XenonAuditSleeve = 'JEV_V58' | 'JEV_V59' | 'JEV_V60' | 'JEV_V61'
 const xenonAuditSleeveSet = new Set<string>(
   jevProtocolVersionsWithCapability('xenon').flatMap((version) => {
     const sleeve = jevAuditSleeve(version)
@@ -313,6 +316,9 @@ const Session = Schema.Struct({
   entries: Schema.Array(Entry),
   skippedEntries: Schema.optionalKey(Schema.Array(SkippedEntry)),
   jevEvaluations: Schema.optionalKey(Schema.Array(JevEvaluation)),
+  jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
+  jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
+  candidateSelection: Schema.optionalKey(CandidateSelectionEvidenceSchema),
   orders: Schema.Array(Order),
   fills: Schema.Array(Fill),
   controller: Schema.Array(Controller),

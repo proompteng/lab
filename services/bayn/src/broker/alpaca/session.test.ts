@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
+import * as Undici from '@effect/platform-node/Undici'
 import { Clock, Deferred, Effect, Exit, Fiber, Layer, Logger, Redacted, Ref, References, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientResponse } from 'effect/http'
@@ -13,10 +14,12 @@ import { filledOrderResponse } from './order-response.fixture'
 import { makeBrokerObservationCapture } from './snapshot-cache'
 import { makeBrokerObservationBudget } from './poll-budget'
 import {
+  alpacaMutationProxyConnections,
   alpacaProxyAgentOptions,
   alpacaProxyConnectTimeoutMs,
   alpacaProxyKeepAliveMaxTimeoutMs,
   alpacaProxyKeepAliveTimeoutMs,
+  alpacaReadProxyConnections,
   make as makeBrokerRead,
 } from './http'
 import { layer as rawBrokerSessionLayer } from './session'
@@ -234,7 +237,7 @@ describe('Alpaca broker session acquisition retry', () => {
         expect(result.success.snapshot.history.fills).toHaveLength(2_002)
         expect(requests).toBe(50)
         expect(Date.parse(result.success.completedAt)).toBeLessThan(30_000)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(30_000)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(16_450)
         yield* budget.beginCapture
         const second = yield* captureBrokerObservation(
           read,
@@ -244,7 +247,7 @@ describe('Alpaca broker session acquisition retry', () => {
         yield* TestClock.adjust(30_000)
         expect((yield* Fiber.join(second)).snapshot.history.fills).toHaveLength(2_002)
         expect(requests).toBe(78)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(46_800)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(38_400)
         const last = fills.at(-1)
         if (last === undefined) throw new Error('Expected a complete fill fixture')
         const nextOrder = filledOrderResponse(
@@ -271,8 +274,9 @@ describe('Alpaca broker session acquisition retry', () => {
         yield* TestClock.adjust(30_000)
         expect((yield* Fiber.join(changed)).snapshot.history.fills).toHaveLength(2_003)
         // The invalidation probe is still charged before the new fill forces a full cold bracket.
+        // With remaining=71 (<= 50% of limit=200) and expired reset, live pacing scales to ceil(60_000 / 71) = 846ms.
         expect(requests).toBe(129)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(90_600)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(103_146)
       }).pipe(Effect.provide(TestClock.layer())),
     )
   })
@@ -332,13 +336,27 @@ describe('Alpaca broker session acquisition retry', () => {
   })
 
   test('proxy agent bounds connect timeout between Squid (4s) and read attempt (5s) and keeps tunnels warm', async () => {
-    const agentOptions = alpacaProxyAgentOptions(new URL('http://bayn-egress-proxy:3128'))
+    const proxyUrl = new URL('http://bayn-egress-proxy:3128')
+    const agentOptions = alpacaProxyAgentOptions(proxyUrl)
+    expect(agentOptions.allowH2).toBe(false)
+    expect(agentOptions.connections).toBe(alpacaReadProxyConnections)
+    expect(alpacaReadProxyConnections).toBe(16)
+    expect(alpacaProxyAgentOptions(proxyUrl, { connections: alpacaMutationProxyConnections }).connections).toBe(
+      alpacaMutationProxyConnections,
+    )
     expect(agentOptions.connectTimeout).toBe(alpacaProxyConnectTimeoutMs)
     expect(alpacaProxyConnectTimeoutMs).toBeGreaterThan(4_000)
     expect(alpacaProxyConnectTimeoutMs).toBeLessThan(5_000)
     expect(agentOptions.keepAliveTimeout).toBe(alpacaProxyKeepAliveTimeoutMs)
     expect(agentOptions.keepAliveMaxTimeout).toBe(alpacaProxyKeepAliveMaxTimeoutMs)
     expect(alpacaProxyKeepAliveTimeoutMs).toBeGreaterThan(60_000)
+    expect(typeof agentOptions.clientFactory).toBe('function')
+    const connectPool = agentOptions.clientFactory!(proxyUrl, {})
+    try {
+      expect(connectPool).toBeInstanceOf(Undici.Pool)
+    } finally {
+      if (typeof connectPool.destroy === 'function') await connectPool.destroy()
+    }
 
     const { makeProjectedBrokerRead } = await import('./snapshot-cache')
     const { normalizeMarketCalendarResult } = await import('./normalizers')

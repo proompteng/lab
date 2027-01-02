@@ -4,7 +4,7 @@ import { alpacaOrderSideToContract } from '../../broker/alpaca/wire-adapters'
 import type { Position } from '../../broker/alpaca/model'
 import { BrokerEnvironment } from '../../broker/identity'
 import { MarketKind, instrumentMarket } from '../../instruments'
-import { isJevProtocolV52OrNewer, isJevProtocolV60 } from '../../jev/protocol-features'
+import { isJevProtocolV52OrNewer, isJevProtocolV60OrNewer } from '../../jev/protocol-features'
 import { portfolioRiskPolicyForProtocol } from '../../jev/v47-equity-policy'
 import { cappedMicros, xenonPaperEntryLimits } from '../../jev/xenon-capital'
 import { quantityScale } from '../../quantity'
@@ -91,7 +91,7 @@ export const validateExecutionCapitalLimits = <E>(
   if (Result.isFailure(snapshotBinding)) return Result.fail(snapshotBinding.failure)
 
   const protocol = { schemaVersion: authority.strategy.parameterSchemaVersion }
-  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60(protocol)
+  const isJevV60 = authority.strategy.name === 'jev' && isJevProtocolV60OrNewer(protocol)
   const isV8RiskPolicy = context.riskPolicySchemaVersion === 'bayn.execution-risk-policy.v8'
   const isV8PaperEntry =
     !context.closeOnly &&

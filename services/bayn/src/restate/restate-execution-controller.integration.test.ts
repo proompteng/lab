@@ -364,16 +364,15 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
                 method: 'POST',
                 body: JSON.stringify({
                   query: `SELECT COUNT(*) AS journal_entries,
-                    (SELECT MIN(journal_size) FROM sys_invocation
+                    (SELECT COUNT(*) FROM sys_journal
+                      WHERE id IN (SELECT id FROM sys_invocation
+                        WHERE target_service_name = 'BaynExecutionController'
+                          AND target_service_key = '${config.controllerKey}' AND target_handler_name = 'tick'
+                          AND status = 'completed')) AS tick_journal_entries,
+                    (SELECT COUNT(*) FROM sys_invocation
                       WHERE target_service_name = 'BaynExecutionController'
                         AND target_service_key = '${config.controllerKey}' AND target_handler_name = 'tick'
-                        AND status = 'completed' AND id IN (
-                          SELECT id FROM sys_journal WHERE entry_type = 'Command: SetState')) AS minimum_tick_entries,
-                    (SELECT MAX(journal_size) FROM sys_invocation
-                      WHERE target_service_name = 'BaynExecutionController'
-                        AND target_service_key = '${config.controllerKey}' AND target_handler_name = 'tick'
-                        AND status = 'completed' AND id IN (
-                          SELECT id FROM sys_journal WHERE entry_type = 'Command: SetState')) AS maximum_tick_entries,
+                        AND status = 'completed') AS completed_ticks,
                     (SELECT COUNT(*) FROM sys_journal WHERE entry_type = 'Command: GetLazyState'
                       AND id IN (SELECT id FROM sys_invocation
                         WHERE target_service_name = 'BaynExecutionController'
@@ -388,10 +387,15 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             },
             catch: (cause) => cause,
           })
-          // The idle pass also reads deadline and recovery-probe ownership before completing without a successor timer.
+          // Completed activation and tick invocations drop their journals immediately while retaining idempotency.
           expect(journal).toMatchObject({
-            rows: [{ journal_entries: 0, lazy_tick_state_reads: 0, minimum_tick_entries: 8, maximum_tick_entries: 8 }],
+            rows: [{ journal_entries: 0, tick_journal_entries: 0, lazy_tick_state_reads: 0 }],
           })
+          expect(
+            Number(
+              (journal as { readonly rows: readonly [{ readonly completed_ticks: number }] }).rows[0].completed_ticks,
+            ),
+          ).toBeGreaterThanOrEqual(1)
           const replay = yield* sendRestateInvocation(url, body, options)
           expect(replay.invocationId).toBe(accepted.invocationId)
           expect(
