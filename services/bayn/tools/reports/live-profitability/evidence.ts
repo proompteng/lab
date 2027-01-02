@@ -18,6 +18,7 @@ import {
 } from '@/src/schemas'
 import { XENON_ORDER_TAGS } from '@/src/strategy/xenon-intraday-core/signals'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
+import { CandidateSelectionEvidenceSchema } from '@/tools/reports/live-profitability/selection-exclusions-schema'
 
 export const before = (left: string, right: string) => compareIntradayInstants(left, right) < 0
 export const atOrBefore = (left: string, right: string) => compareIntradayInstants(left, right) <= 0
@@ -317,6 +318,7 @@ const Session = Schema.Struct({
   jevEvaluations: Schema.optionalKey(Schema.Array(JevEvaluation)),
   jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
   jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
+  candidateSelection: Schema.optionalKey(CandidateSelectionEvidenceSchema),
   orders: Schema.Array(Order),
   fills: Schema.Array(Fill),
   controller: Schema.Array(Controller),

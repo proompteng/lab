@@ -61,6 +61,8 @@ export {
   type CandidateAuditDecisionInput,
   type CandidateAuditResultCandidate,
   type CandidateSelectionAttemptAudit,
+  type RankDisplacementInconclusiveReason,
+  type RawBatchPlanCounts,
   type SavedJevBatchAuditInput,
   type SessionExclusionAuditSummary,
 } from './exclusion-audit'
@@ -68,6 +70,7 @@ export type {
   AnySetupDefinition,
   CandidateExclusionCategory,
   CandidateSelectionExclusion,
+  SelectedCandidateOpportunity,
   CompiledServingPolicy,
   CompiledSessionSchedule,
   ConcurrentWindowRule,

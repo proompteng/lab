@@ -21,6 +21,7 @@ import {
   XenonEntryTagSchema,
   XenonPolicy,
 } from '@/tools/reports/live-profitability/evidence'
+import { SessionSelectionExclusionsReportSchema } from '@/tools/reports/live-profitability/selection-exclusions-schema'
 
 export const AccountId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/))
 export const Micros = Schema.String.check(Schema.isPattern(/^-?(?:0|[1-9]\d{0,39})$/))
@@ -391,6 +392,7 @@ const AuditSession = Schema.Struct({
   xenonAttribution: Schema.optionalKey(XenonAttributionSummary),
   jevConsultations: Schema.optionalKey(JevConsultationReportSchema),
   jevHttpStatusByPurpose: Schema.optionalKey(JevHttpStatusByPurposeReportSchema),
+  selectionExclusions: Schema.optionalKey(SessionSelectionExclusionsReportSchema),
   slippageGate: Schema.Struct({
     cohort: Schema.Literal('B0 (QQQ+SMH 1.4x)'),
     unmatchedFilledEntries: Count,
