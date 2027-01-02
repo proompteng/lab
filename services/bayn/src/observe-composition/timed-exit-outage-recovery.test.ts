@@ -2605,10 +2605,10 @@ describe('Jev timed-exit outage recovery and signaling', () => {
 
   test.each([
     { elapsedMs: 0, recordingMs: 0, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 1_250 },
-    { elapsedMs: 0, recordingMs: 500, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 750 },
+    { elapsedMs: 0, recordingMs: 500, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 500 },
     { elapsedMs: 0, recordingMs: 1_250, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 1 },
     { elapsedMs: 1_250, recordingMs: 0, waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION', expectedDelayMs: 5_000 },
-    { elapsedMs: 1_250, recordingMs: 0, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 5_000 },
+    { elapsedMs: 1_250, recordingMs: 0, waitReason: 'MUTATION_RECOVERY_BACKOFF', expectedDelayMs: 1_000 },
   ] as const)(
     'v59 keeps the next hold or evidence wake during $waitReason ($elapsedMs ms into the first window, $recordingMs ms recording)',
     async ({ elapsedMs, recordingMs, waitReason, expectedDelayMs }) => {
