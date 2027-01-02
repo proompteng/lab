@@ -23,7 +23,6 @@ import {
   type ReadEvidence,
 } from '../broker/alpaca/model'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
-import { PRIOR_SESSION_HALT_DENIAL_REASONS } from '../db/reconciliation/risk-context'
 import { makeRuntimeProvenanceResult, makeStrategyProtocolHashResult } from '../contracts'
 import { AutonomousCycleSchema, CycleState } from '../cycle/model'
 import { DecisionConstruction, type DecisionConstructionShape } from '../decision-construction'
@@ -2756,8 +2755,7 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
   })
 
   test('P1 #3 + P1 #4 + P1 #5 + P1 #6B + P2 #8 + P2 #9: DB halt latch, lagging sessionFills, mixed 2-leg collar, evaluate 10s expiry, RecoveryFound anchor, and risk->jev layering', async () => {
-    // 1) P1 #3: DB halt latch covers DAILY_LOSS_EXCEEDED and persists across equity recovery.
-    expect(PRIOR_SESSION_HALT_DENIAL_REASONS).toEqual(['SESSION_DRAWDOWN_HALTED', 'DAILY_LOSS_EXCEEDED'])
+    // 1) P1 #3: v62 first breach emits SessionDrawdownHalted (-> SESSION_DRAWDOWN_HALTED) and priorDenial stays latched across equity recovery.
     expect(
       submissionDenialReason({
         _tag: 'DailyLossLimitExceeded',

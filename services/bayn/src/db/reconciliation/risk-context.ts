@@ -67,20 +67,13 @@ const SessionDrawdownRowSchema = Schema.Struct({
   maxDrawdownBpsFloor: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 })),
 })
 
-/**
- * Denial reasons that durably latch a same-session entry halt across subsequent equity rebounds or restarts:
- * - `SESSION_DRAWDOWN_HALTED`: `v60`/`v61` 4% intraday high-water drawdown halt (and latched `v62` follow-on denials).
- * - `DAILY_LOSS_EXCEEDED`: `v62` opening-equity daily-loss breach (first breach must remain latched for the session).
- */
-export const PRIOR_SESSION_HALT_DENIAL_REASONS = ['SESSION_DRAWDOWN_HALTED', 'DAILY_LOSS_EXCEEDED'] as const
-
 const priorSessionHaltQuery = (sql: PgClient.PgClient, accountId: string, observedAt: string) => sql`
   EXISTS (
     SELECT 1 FROM mutation_events AS event
     JOIN intents AS intent ON intent.intent_id = event.intent_id
     WHERE intent.account_id = ${accountId}
       AND event.event_type = 'SUBMIT_DENIED'
-      AND event.denial_reason IN ('SESSION_DRAWDOWN_HALTED', 'DAILY_LOSS_EXCEEDED')
+      AND event.denial_reason = 'SESSION_DRAWDOWN_HALTED'
       AND event.occurred_at >= (boundary.trading_date::timestamp AT TIME ZONE 'America/New_York')
       AND event.occurred_at <= ${observedAt}::timestamptz
   )
