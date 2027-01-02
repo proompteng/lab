@@ -5,11 +5,30 @@ import { quantityScale } from '../quantity'
 import { absolute, divideUp } from '../risk/account-protection'
 import { jevExitLimitValue } from './liquidation-economics'
 import type { JevProtocolMaterial } from './protocol'
+import { isJevProtocolV62OrNewer } from './protocol-features'
 import { shortCoverCostMicros } from './short-entry'
+import { netV62SleeveStopRiskMicros, type V62SleeveStopRiskLeg } from './v62-risk-policy'
 
 export interface StopExitCosts {
   readonly protocol: JevProtocolMaterial
   readonly feeAt: string
+  /** Optional protocol version override used by dormant v62 callers prior to registry cutover. */
+  readonly protocolSchemaVersion?: string
+  /** Explicit symbols proven to belong to an F1/F3 hedged basket under v62. */
+  readonly hedgeEligibleSymbols?: ReadonlySet<string>
+  /** Optional persisted sleeve tags by symbol for F1/F3 hedge eligibility under v62. */
+  readonly symbolTags?: Readonly<Record<string, string>>
+}
+
+export interface HeldStopRiskBreakdown {
+  readonly longRiskMicros: bigint
+  readonly shortRiskMicros: bigint
+  readonly hedgedLongRiskMicros: bigint
+  readonly hedgedShortRiskMicros: bigint
+  readonly unhedgedRiskMicros: bigint
+  readonly grossRiskMicros: bigint
+  readonly nettedRiskMicros: bigint
+  readonly effectiveRiskMicros: bigint
 }
 
 type ProtectionOrder = Pick<
@@ -114,26 +133,52 @@ const heldLoss = (
   return covered === absolute(quantity) ? divideUp(loss, quantityScale) : null
 }
 
-export const heldStopRisk = (
+export const heldStopRiskBreakdown = (
   positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
   openOrders: readonly ProtectionOrder[],
   costs: StopExitCosts | undefined,
-): Result.Result<bigint, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> => {
+): Result.Result<HeldStopRiskBreakdown, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> => {
   const outstanding = new Map<string, ProtectionOrder>()
   for (const order of openOrders) {
     if (outstanding.has(order.brokerOrderId))
       return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: order.symbol })
     outstanding.set(order.brokerOrderId, order)
   }
-  let total = 0n
+  const legs: V62SleeveStopRiskLeg[] = []
   for (const position of positions) {
     const loss = heldLoss(position, outstanding, costs)
     if (loss === null) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: position.symbol })
-    total += loss
+    if (loss <= 0n) continue
+    const tag = costs?.symbolTags?.[position.symbol]
+    const hedgeEligible = costs?.hedgeEligibleSymbols?.has(position.symbol) === true
+    legs.push({
+      side: BigInt(position.quantityAtoms) < 0n ? 'SHORT' : 'LONG',
+      riskMicros: loss,
+      ...(tag === undefined ? {} : { tag }),
+      ...(hedgeEligible ? { hedgeEligible: true } : {}),
+    })
   }
   // An opening root can fill without a current position. Its loss is unknown
   // until its protection is reconciled, even when buying power is sufficient.
   const unverified = outstanding.values().next().value
   if (unverified !== undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: unverified.symbol })
-  return Result.succeed(total)
+  const summary = netV62SleeveStopRiskMicros(legs)
+  const isV62 = costs !== undefined && isJevProtocolV62OrNewer(costs.protocolSchemaVersion ?? costs.protocol)
+  return Result.succeed({
+    longRiskMicros: summary.longRiskMicros,
+    shortRiskMicros: summary.shortRiskMicros,
+    hedgedLongRiskMicros: summary.hedgedLongRiskMicros,
+    hedgedShortRiskMicros: summary.hedgedShortRiskMicros,
+    unhedgedRiskMicros: summary.unhedgedRiskMicros,
+    grossRiskMicros: summary.grossRiskMicros,
+    nettedRiskMicros: summary.nettedRiskMicros,
+    effectiveRiskMicros: isV62 ? summary.nettedRiskMicros : summary.grossRiskMicros,
+  })
 }
+
+export const heldStopRisk = (
+  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
+  openOrders: readonly ProtectionOrder[],
+  costs: StopExitCosts | undefined,
+): Result.Result<bigint, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> =>
+  Result.map(heldStopRiskBreakdown(positions, openOrders, costs), (breakdown) => breakdown.effectiveRiskMicros)

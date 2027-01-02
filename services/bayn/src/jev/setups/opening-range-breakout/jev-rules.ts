@@ -590,10 +590,9 @@ const renderOpeningRangeManagementChart = (facts: OpeningRangeManagementFacts): 
   ) {
     return null
   }
-  const stopBps = Math.max(
-    XENON_CHART_MIN_STOP_BPS,
-    Math.min(XENON_CHART_MAX_STOP_BPS, Math.round((Math.abs(referencePrice - stopPrice) / referencePrice) * 10_000)),
-  )
+  const rawStopBps = (Math.abs(referencePrice - stopPrice) / referencePrice) * 10_000
+  if (!Number.isFinite(rawStopBps) || rawStopBps <= 0) return null
+  const stopBps = Math.max(XENON_CHART_MIN_STOP_BPS, Math.min(XENON_CHART_MAX_STOP_BPS, Math.round(rawStopBps)))
   return renderOrbChartFromWindow({
     purpose: 'MANAGE',
     bars: facts.chartBars,

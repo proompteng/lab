@@ -2,6 +2,11 @@ import { Result } from 'effect'
 
 import { executionIntentSchemaVersion, OrderSide, OrderStatus, RiskOutcome } from '../execution/contracts'
 import { matchesProtectionCloseBook, protectionCloseReducesPosition } from '../execution/protection-close-basis'
+import {
+  computeV62BrokerRestingExpiresAt,
+  computeV62PreSubmitApprovalExpiresAt,
+  isV62OrNewerProtocolSchemaVersion,
+} from './v62-timing'
 import { ceilDiv } from '../strategy/execution-model/fixed-point'
 import { utcInstantFromEpochMillis } from '../time'
 import { absolute, accountLossMicros, divideAwayFromZero, divideUp, positiveDifference } from './account-protection'
@@ -247,20 +252,43 @@ export const isStrictlyExposureReducingClose = (facts: RiskFacts, metrics: Deriv
   metrics.postTradeSymbolExposureMagnitudeMicros < metrics.currentSymbolExposureMagnitudeMicros &&
   metrics.postTradeGrossExposureMicros <= metrics.currentGrossExposureMicros
 
-export const deriveRiskExpiry = (facts: RiskFacts, metrics: DerivedRiskMetrics, outcome: RiskOutcome): string => {
+export const deriveRiskExpiry = (
+  facts: RiskFacts,
+  metrics: DerivedRiskMetrics,
+  outcome: RiskOutcome,
+  options?: { readonly protocolSchemaVersion?: string },
+): string => {
   const submissionExpiry =
     facts.state.closeOnly === true && facts.state.closeOnlyExpiresAt !== undefined
       ? instant(facts.state.closeOnlyExpiresAt)
       : facts.submissionCutoffAt
-  const approvalExpiry = Math.min(
+  const baseApprovalExpiry = Math.min(
     facts.evaluatedAt + facts.policy.decisionTtlMs,
     facts.intentCreatedAt + facts.policy.maxIntentAgeMs,
     metrics.brokerFreshUntil,
     metrics.marketFreshUntil,
     submissionExpiry,
   )
+  const isV62EntryApproval =
+    outcome === RiskOutcome.Approved &&
+    facts.state.closeOnly !== true &&
+    isV62OrNewerProtocolSchemaVersion(options?.protocolSchemaVersion ?? facts.state.protocolSchemaVersion)
+  if (isV62EntryApproval) {
+    return computeV62PreSubmitApprovalExpiresAt({
+      evaluatedAt: facts.state.evaluatedAt,
+      quoteExpiresAt: utcInstantFromEpochMillis(baseApprovalExpiry),
+      submissionCutoffAt: utcInstantFromEpochMillis(submissionExpiry),
+    })
+  }
   const ordinaryBlockedExpiry = facts.evaluatedAt + Math.min(1_000, facts.policy.decisionTtlMs)
   const blockedExpiry =
     facts.evaluatedAt < submissionExpiry ? Math.min(ordinaryBlockedExpiry, submissionExpiry) : ordinaryBlockedExpiry
-  return utcInstantFromEpochMillis(outcome === RiskOutcome.Approved ? approvalExpiry : blockedExpiry)
+  return utcInstantFromEpochMillis(outcome === RiskOutcome.Approved ? baseApprovalExpiry : blockedExpiry)
 }
+
+export const deriveV62BrokerRestingExpiry = (input: {
+  readonly acceptedAt: string
+  readonly submissionCutoffAt: string
+  readonly rolloverAt?: string
+  readonly restingTtlMs?: number
+}): string => computeV62BrokerRestingExpiresAt(input)

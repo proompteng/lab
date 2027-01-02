@@ -1925,4 +1925,245 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       expect(lateManageLegend['blue_shaded_band']).not.toContain('recent breakout confirmation')
     }
   })
+
+  test('omits chart and legend instead of fabricating stops when ENTRY or MANAGE stop geometry is missing or invalid', () => {
+    const readyAt = minuteIso(regularSession.openAt, 17, 1_000)
+    const insideAt = minuteIso(regularSession.openAt, 21, 1_000)
+    const longBars = buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: [101.25, 101.4] })
+    const longRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: longBars,
+        latestQuotes: { AAPL: freshQuote('AAPL', readyAt, 101.39, 101.41) },
+      }),
+    )
+    expect(longRes.kind).toBe('PROPOSAL')
+    if (longRes.kind !== 'PROPOSAL') return
+    const longFacts = longRes.proposals[0]!.facts
+
+    const shortBars = buildBars({ symbol: 'NVDA', openAt: regularSession.openAt, postRangeCloses: [99.8, 99.6] })
+    const shortRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('NVDA'),
+      buildInput({
+        observedAt: readyAt,
+        bars: shortBars,
+        latestQuotes: { NVDA: freshQuote('NVDA', readyAt, 99.59, 99.61) },
+      }),
+    )
+    expect(shortRes.kind).toBe('PROPOSAL')
+    if (shortRes.kind !== 'PROPOSAL') return
+    const shortFacts = shortRes.proposals[0]!.facts
+
+    const longReentryBars = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: [101.25, 101.4, 101.6, 101.7, 101.5, 100.4],
+    })
+    const shortReentryBars = buildBars({
+      symbol: 'NVDA',
+      openAt: regularSession.openAt,
+      postRangeCloses: [99.8, 99.6, 99.5, 99.4, 99.6, 100.4],
+    })
+
+    const assertNoChartState = (
+      built: { readonly state: Readonly<Record<string, unknown>>; readonly request: JevRequest },
+      symbol: string,
+      isManage: boolean,
+    ) => {
+      expect(built.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in built.state).toBe(false)
+      expect(built.request.assets).toBeUndefined()
+      expect(built.state['opening_range']).toBeDefined()
+      expect(built.state['vwap']).toBeDefined()
+      expect(built.state['order_flow']).toBeDefined()
+      expect(built.state['rvol']).toBeDefined()
+      if (isManage) {
+        expect(built.state['position']).toBeDefined()
+        expect(Result.isSuccess(validateSetupExitAdviceRequest(built.request, symbol))).toBe(true)
+      }
+      const issues: SingleStageJaggednessLintIssue[] = []
+      checkSingleStageStateValue(built.state, '$.state', issues, new Set())
+      expect(issues).toEqual([])
+    }
+
+    // 1. Omitted stopPriceMicros with orphan stopDistanceBps in positionSourceMeta drops both and still interprets EXIT/HOLD.
+    const omittedWorkflow = openingRangeBreakoutSetup.workflow!.evaluateManagementCheckpoint({
+      symbol: 'AAPL',
+      direction: 'LONG',
+      tag: OPENING_RANGE_TAGS.long,
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: longReentryBars,
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+      positionSourceMeta: {
+        frozenRange: longFacts.frozenRange,
+        stopDistanceBps: 60,
+      },
+    })
+    expect(omittedWorkflow.kind).toBe('CHECKPOINT')
+    if (omittedWorkflow.kind !== 'CHECKPOINT') return
+    expect(omittedWorkflow.facts.stopPriceMicros).toBeUndefined()
+    expect(omittedWorkflow.facts.stopDistanceBps).toBeUndefined()
+    const coldOmitted = Result.getOrThrow(
+      openingRangeBreakoutSetup.workflow!.decodeManagementFacts(JSON.parse(JSON.stringify(omittedWorkflow.facts))),
+    )
+    expect(coldOmitted.stopPriceMicros).toBeUndefined()
+    expect(coldOmitted.stopDistanceBps).toBeUndefined()
+    const coldOmittedBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(coldOmitted))
+    assertNoChartState(coldOmittedBuilt, 'AAPL', true)
+    expect(
+      openingRangeBreakoutSetup.exit.interpret(dispatchVerified(coldOmittedBuilt, makeExitResponse(true)), coldOmitted)
+        .decision,
+    ).toBe('EXIT')
+    expect(
+      openingRangeBreakoutSetup.exit.interpret(dispatchVerified(coldOmittedBuilt, makeExitResponse(false)), coldOmitted)
+        .decision,
+    ).toBe('HOLD')
+
+    // 2. Non-positive stopDistanceBps is rejected by decodeManagementFacts.
+    expect(
+      Result.isFailure(
+        openingRangeBreakoutSetup.workflow!.decodeManagementFacts({
+          ...JSON.parse(JSON.stringify(omittedWorkflow.facts)),
+          stopDistanceBps: 0,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        openingRangeBreakoutSetup.workflow!.decodeManagementFacts({
+          ...JSON.parse(JSON.stringify(omittedWorkflow.facts)),
+          stopDistanceBps: -10,
+        }),
+      ),
+    ).toBe(true)
+
+    // 3. Invalid / inverted / malformed stopPriceMicros or missing fillPriceMicros on MANAGE (LONG & SHORT).
+    const validLongCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: '100800000',
+      stopDistanceBps: 60,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: longReentryBars,
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(validLongCheckpoint.kind).toBe('CHECKPOINT')
+    if (validLongCheckpoint.kind !== 'CHECKPOINT') return
+    const validLongBase = validLongCheckpoint.facts
+    const { stopPriceMicros: _longStop, ...validLongWithoutStop } = validLongBase
+    for (const invalidStop of ['101410000', '102000000', '0', 'abc', undefined]) {
+      const facts: OpeningRangeManagementFacts = {
+        ...validLongWithoutStop,
+        ...(invalidStop === undefined ? {} : { stopPriceMicros: invalidStop }),
+      }
+      assertNoChartState(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(facts)), 'AAPL', true)
+    }
+    const { fillPriceMicros: _omittedLongFill, ...longWithoutFill } = validLongBase
+    assertNoChartState(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(longWithoutFill)), 'AAPL', true)
+
+    const validShortCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: shortFacts.frozenRange,
+      direction: 'SHORT',
+      openedAt: readyAt,
+      fillPriceMicros: '99590000',
+      stopPriceMicros: '100200000',
+      stopDistanceBps: 60,
+      maximumHoldExitAt: shortFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: shortReentryBars,
+      quote: freshQuote('NVDA', insideAt, 100.39, 100.41),
+    })
+    expect(validShortCheckpoint.kind).toBe('CHECKPOINT')
+    if (validShortCheckpoint.kind !== 'CHECKPOINT') return
+    const validShortBase = validShortCheckpoint.facts
+    const { stopPriceMicros: _shortStop, ...validShortWithoutStop } = validShortBase
+    for (const invalidStop of ['99590000', '99000000', '0', 'abc', undefined]) {
+      const facts: OpeningRangeManagementFacts = {
+        ...validShortWithoutStop,
+        ...(invalidStop === undefined ? {} : { stopPriceMicros: invalidStop }),
+      }
+      assertNoChartState(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(facts)), 'NVDA', true)
+    }
+    const { fillPriceMicros: _omittedShortFill, ...shortWithoutFill } = validShortBase
+    assertNoChartState(Result.getOrThrow(openingRangeBreakoutSetup.exit.present(shortWithoutFill)), 'NVDA', true)
+
+    // 4. Two distinct valid stopPriceMicros render distinct valid 4-bit indexed PNG charts (LONG & SHORT).
+    const longChartA = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(validLongBase))
+    const longChartB = Result.getOrThrow(
+      openingRangeBreakoutSetup.exit.present({ ...validLongBase, stopPriceMicros: '100400000' }),
+    )
+    const longKeyA = longChartA.state['chart'] as string
+    const longKeyB = longChartB.state['chart'] as string
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(longKeyA)).toBe(true)
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(longKeyB)).toBe(true)
+    expect(longKeyA).not.toBe(longKeyB)
+    expect(
+      Result.getOrThrow(inspectIndexedPng(Buffer.from(longChartA.request.assets![longKeyA]!.data_base64, 'base64')))
+        .bitDepth,
+    ).toBe(4)
+
+    const shortChartA = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(validShortBase))
+    const shortChartB = Result.getOrThrow(
+      openingRangeBreakoutSetup.exit.present({ ...validShortBase, stopPriceMicros: '100600000' }),
+    )
+    const shortKeyA = shortChartA.state['chart'] as string
+    const shortKeyB = shortChartB.state['chart'] as string
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(shortKeyA)).toBe(true)
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(shortKeyB)).toBe(true)
+    expect(shortKeyA).not.toBe(shortKeyB)
+    expect(
+      Result.getOrThrow(inspectIndexedPng(Buffer.from(shortChartA.request.assets![shortKeyA]!.data_base64, 'base64')))
+        .bitDepth,
+    ).toBe(4)
+
+    // 5. Invalid stop ordering on ENTRY (LONG & SHORT) degrades cleanly to UNAVAILABLE instead of synthesizing a stop.
+    for (const badLongStop of [
+      longFacts.bracketMicros.entryLimitPriceMicros,
+      longFacts.bracketMicros.entryLimitPriceMicros + 500_000n,
+    ]) {
+      assertNoChartState(
+        Result.getOrThrow(
+          openingRangeBreakoutSetup.entry.present({
+            ...longFacts,
+            bracketMicros: { ...longFacts.bracketMicros, stopPriceMicros: badLongStop },
+          }),
+        ),
+        'AAPL',
+        false,
+      )
+    }
+    for (const badShortStop of [
+      shortFacts.bracketMicros.entryLimitPriceMicros,
+      shortFacts.bracketMicros.entryLimitPriceMicros - 500_000n,
+    ]) {
+      assertNoChartState(
+        Result.getOrThrow(
+          openingRangeBreakoutSetup.entry.present({
+            ...shortFacts,
+            bracketMicros: { ...shortFacts.bracketMicros, stopPriceMicros: badShortStop },
+          }),
+        ),
+        'NVDA',
+        false,
+      )
+    }
+  })
 })

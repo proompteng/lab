@@ -514,7 +514,7 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
     (rawPenetrationBps !== undefined && !isFiniteNumber(rawPenetrationBps)) ||
     (rawFillPriceMicros !== undefined && !isPositiveDecimalString(rawFillPriceMicros)) ||
     (rawStopPriceMicros !== undefined && !isPositiveDecimalString(rawStopPriceMicros)) ||
-    (rawStopDistanceBps !== undefined && !isFiniteNumber(rawStopDistanceBps))
+    (rawStopDistanceBps !== undefined && (!isFiniteNumber(rawStopDistanceBps) || rawStopDistanceBps <= 0))
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts evidence numeric fields' }))
   }
@@ -787,13 +787,16 @@ export const createOpeningRangeBreakoutSetup = (
       }
       const rawStopPriceMicros = input.positionSourceMeta?.['stopPriceMicros']
       const rawStopDistanceBps = input.positionSourceMeta?.['stopDistanceBps']
+      const hasValidStopPriceMicros = isPositiveDecimalString(rawStopPriceMicros)
       const checkpoint = evaluateFrozenRangeReentryCheckpoint({
         frozenRange: frozenRangeResult.success,
         direction: input.direction,
         openedAt: input.openedAt,
         fillPriceMicros: input.fillPriceMicros,
-        ...(isPositiveDecimalString(rawStopPriceMicros) ? { stopPriceMicros: rawStopPriceMicros } : {}),
-        ...(isFiniteNumber(rawStopDistanceBps) ? { stopDistanceBps: rawStopDistanceBps } : {}),
+        ...(hasValidStopPriceMicros ? { stopPriceMicros: rawStopPriceMicros } : {}),
+        ...(hasValidStopPriceMicros && isFiniteNumber(rawStopDistanceBps) && rawStopDistanceBps > 0
+          ? { stopDistanceBps: rawStopDistanceBps }
+          : {}),
         maximumHoldExitAt: input.maximumHoldExitAt,
         maximumQuoteAgeMs: input.maximumQuoteAgeMs,
         decisionDelaySeconds: input.decisionDelaySeconds,

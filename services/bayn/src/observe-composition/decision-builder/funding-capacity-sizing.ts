@@ -26,6 +26,8 @@ export interface FundingCapacityAllocationInput {
   readonly maximumBuyQuantityAtoms: Readonly<Record<string, string>>
   readonly maximumSellQuantityAtoms: Readonly<Record<string, string>>
   readonly entryLimitSlippageBps: number
+  /** Optional per-symbol entry limit slippage override (e.g. mixed trade-anchored + tight-quoted v62 baskets). */
+  readonly entryLimitSlippageBpsBySymbol?: Readonly<Record<string, number>>
   readonly buyCeilings?: Readonly<Record<string, bigint>>
   readonly sellFloors?: Readonly<Record<string, bigint>>
   readonly capitalLimits?: FundingCapacityCapitalLimits
@@ -125,7 +127,7 @@ export const constrainAllocationCapitalByBuyingPower = (
       timeInForce: cashSpotLimitTimeInForce(instrumentMarket(leg.symbol)),
       quantityAtoms: quantityScale,
       referencePriceMicros: leg.askPriceMicros,
-      limitSlippageBps: BigInt(input.entryLimitSlippageBps),
+      limitSlippageBps: BigInt(input.entryLimitSlippageBpsBySymbol?.[leg.symbol] ?? input.entryLimitSlippageBps),
       ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
     })
     if (Result.isFailure(pricing)) {
@@ -146,7 +148,7 @@ export const constrainAllocationCapitalByBuyingPower = (
       timeInForce: cashSpotLimitTimeInForce(instrumentMarket(leg.symbol)),
       quantityAtoms: quantityScale,
       referencePriceMicros: leg.bidPriceMicros,
-      limitSlippageBps: BigInt(input.entryLimitSlippageBps),
+      limitSlippageBps: BigInt(input.entryLimitSlippageBpsBySymbol?.[leg.symbol] ?? input.entryLimitSlippageBps),
       ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
     })
     if (Result.isFailure(pricing)) {
