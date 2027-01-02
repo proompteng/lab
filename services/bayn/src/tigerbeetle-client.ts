@@ -438,8 +438,13 @@ export interface TigerBeetleRequestClient {
   ) => Effect.Effect<A, OperationalError>
 }
 
-type AcquireTigerBeetleClient = Effect.Effect<TigerBeetleClient, OperationalError, Scope.Scope>
-type TigerBeetleClientRef = ScopedRef.ScopedRef<Option.Option<TigerBeetleClient>>
+interface ActiveTigerBeetleClient {
+  readonly client: TigerBeetleClient
+  consecutiveTimeouts: number
+}
+
+type AcquireTigerBeetleClient = Effect.Effect<ActiveTigerBeetleClient, OperationalError, Scope.Scope>
+type TigerBeetleClientRef = ScopedRef.ScopedRef<Option.Option<ActiveTigerBeetleClient>>
 
 const closeTigerBeetleClient = (client: TigerBeetleClient): Effect.Effect<void> =>
   Effect.try({
@@ -488,7 +493,7 @@ const connectTigerBeetleClient = (
 
 const requireInstalledTigerBeetleClient = (
   clients: TigerBeetleClientRef,
-): Effect.Effect<TigerBeetleClient, OperationalError> =>
+): Effect.Effect<ActiveTigerBeetleClient, OperationalError> =>
   ScopedRef.get(clients).pipe(
     Effect.flatMap(
       Option.match({
@@ -501,7 +506,7 @@ const requireInstalledTigerBeetleClient = (
 const installMissingTigerBeetleClient = (
   clients: TigerBeetleClientRef,
   acquireClient: AcquireTigerBeetleClient,
-): Effect.Effect<TigerBeetleClient, OperationalError> =>
+): Effect.Effect<ActiveTigerBeetleClient, OperationalError> =>
   ScopedRef.get(clients).pipe(
     Effect.flatMap(
       Option.match({
@@ -518,7 +523,7 @@ const getTigerBeetleClient = (
   clients: TigerBeetleClientRef,
   clientState: Semaphore.Semaphore,
   acquireClient: AcquireTigerBeetleClient,
-): Effect.Effect<TigerBeetleClient, OperationalError> =>
+): Effect.Effect<ActiveTigerBeetleClient, OperationalError> =>
   ScopedRef.get(clients).pipe(
     Effect.flatMap(
       Option.match({
@@ -531,7 +536,7 @@ const getTigerBeetleClient = (
 const invalidateTigerBeetleClient = (
   clients: TigerBeetleClientRef,
   clientState: Semaphore.Semaphore,
-  active: TigerBeetleClient,
+  active: ActiveTigerBeetleClient,
   trigger: string,
 ): Effect.Effect<void> =>
   clientState
@@ -539,7 +544,7 @@ const invalidateTigerBeetleClient = (
       ScopedRef.get(clients).pipe(
         Effect.flatMap((current) =>
           Option.isSome(current) && current.value === active
-            ? ScopedRef.set(clients, Effect.succeed(Option.none<TigerBeetleClient>())).pipe(
+            ? ScopedRef.set(clients, Effect.succeed(Option.none<ActiveTigerBeetleClient>())).pipe(
                 Effect.andThen(
                   Effect.logWarning('TigerBeetle client invalidated').pipe(Effect.annotateLogs({ trigger })),
                 ),
@@ -577,10 +582,10 @@ export const isUnrecoverableTigerBeetleClientError = (cause: unknown): boolean =
 export const tigerBeetleConsecutiveTimeoutRotationThreshold = 3
 
 const tigerBeetleRequest = <A>(
-  getClient: Effect.Effect<TigerBeetleClient, OperationalError>,
-  invalidateClient: (active: TigerBeetleClient, trigger: string) => Effect.Effect<void>,
-  recordSuccess: (active: TigerBeetleClient) => Effect.Effect<void>,
-  onAcquire: (active: TigerBeetleClient) => void,
+  getClient: Effect.Effect<ActiveTigerBeetleClient, OperationalError>,
+  invalidateClient: (active: ActiveTigerBeetleClient, trigger: string) => Effect.Effect<void>,
+  recordSuccess: (active: ActiveTigerBeetleClient) => Effect.Effect<void>,
+  onAcquire: (active: ActiveTigerBeetleClient) => void,
   operation: string,
   execute: (active: TigerBeetleClient) => Promise<A>,
 ): Effect.Effect<A, OperationalError> =>
@@ -588,7 +593,7 @@ const tigerBeetleRequest = <A>(
     Effect.flatMap((active) => {
       onAcquire(active)
       return Effect.tryPromise({
-        try: () => execute(active),
+        try: () => execute(active.client),
         catch: (cause) => new TigerBeetleTransportError(operation, `TigerBeetle ${operation} failed`, cause),
       }).pipe(
         Effect.tap(() => recordSuccess(active)),
@@ -611,37 +616,40 @@ export const makeTigerBeetleRequestClient = (
 ) =>
   Effect.gen(function* () {
     let generation = 0
-    const consecutiveTimeoutsByClient = new WeakMap<TigerBeetleClient, number>()
-    const acquireClient = Effect.acquireRelease(connectTigerBeetleClient(config, dependencies), (active) => {
-      generation += 1
-      consecutiveTimeoutsByClient.delete(active)
-      return closeTigerBeetleClient(active)
-    })
+    const acquireClient: AcquireTigerBeetleClient = Effect.acquireRelease(
+      connectTigerBeetleClient(config, dependencies).pipe(
+        Effect.map((client): ActiveTigerBeetleClient => ({ client, consecutiveTimeouts: 0 })),
+      ),
+      (active) => {
+        generation += 1
+        active.consecutiveTimeouts = 0
+        return closeTigerBeetleClient(active.client)
+      },
+    )
     const clients = yield* ScopedRef.fromAcquire(acquireClient.pipe(Effect.map(Option.some)))
     const clientState = yield* Semaphore.make(1)
     const getClient = getTigerBeetleClient(clients, clientState, acquireClient)
-    const invalidateClient = (active: TigerBeetleClient, trigger: string) =>
+    const invalidateClient = (active: ActiveTigerBeetleClient, trigger: string) =>
       invalidateTigerBeetleClient(clients, clientState, active, trigger)
-    const recordSuccess = (active: TigerBeetleClient) =>
+    const recordSuccess = (active: ActiveTigerBeetleClient) =>
       Effect.sync(() => {
-        consecutiveTimeoutsByClient.delete(active)
+        active.consecutiveTimeouts = 0
       })
-    const recordTransportTimeout = (active: TigerBeetleClient, operation: string) =>
+    const recordTransportTimeout = (active: ActiveTigerBeetleClient, operation: string) =>
       Effect.suspend(() => {
-        const streak = (consecutiveTimeoutsByClient.get(active) ?? 0) + 1
-        if (streak >= tigerBeetleConsecutiveTimeoutRotationThreshold) {
-          consecutiveTimeoutsByClient.delete(active)
+        active.consecutiveTimeouts += 1
+        if (active.consecutiveTimeouts >= tigerBeetleConsecutiveTimeoutRotationThreshold) {
+          active.consecutiveTimeouts = 0
           // Native tb_client holds static Pod IPs from initial DNS resolution; rotate after consecutive
           // transport timeouts without an intervening success so the next request re-resolves headless DNS.
           return invalidateClient(active, `consecutive-timeouts:${operation}`)
         }
-        consecutiveTimeoutsByClient.set(active, streak)
         return Effect.void
       })
     const client: TigerBeetleRequestClient = {
       request: <A>(operation: string, execute: (active: TigerBeetleClient) => Promise<A>) =>
         Effect.suspend(() => {
-          let observedClient: TigerBeetleClient | undefined
+          let observedClient: ActiveTigerBeetleClient | undefined
           return tigerBeetleRequest(
             getClient,
             invalidateClient,
