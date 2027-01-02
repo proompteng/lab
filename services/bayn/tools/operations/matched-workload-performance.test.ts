@@ -38,6 +38,7 @@ const makeSyntheticArmPhase = (overrides: {
   readonly cpuMs?: number
   readonly walBytes?: number
   readonly lostEligibleWork?: number
+  readonly incompleteCycles?: number
   readonly financialMismatches?: number
   readonly missedBeforeStart?: number
 }) => {
@@ -71,6 +72,7 @@ const makeSyntheticArmPhase = (overrides: {
       scheduledUnits: overrides.eligibleUnits,
       startedUnits: overrides.eligibleUnits - (overrides.missedBeforeStart ?? 0),
       missedBeforeStart: overrides.missedBeforeStart ?? 0,
+      releasedPreparedUnits: 0,
       lateStarts: 0,
       maxQueueWaitMs: 0,
       queueWaitMs: emptyLatency,
@@ -92,6 +94,7 @@ const makeSyntheticArmPhase = (overrides: {
       missedUnits: overrides.eligibleUnits - overrides.observedLatenciesMs.length,
       missedBeforeStart: overrides.missedBeforeStart ?? 0,
       lostEligibleWork,
+      incompleteCycles: overrides.incompleteCycles ?? 0,
       deadlineMisses: 0,
       stalledUnits: 0,
       duplicatePaidCalls: 0,
@@ -371,6 +374,209 @@ describe('matched-workload-core', () => {
       expect(res.errorCount).toBe(1)
       expect(res.report.completeness.completedUnits).toBe(1)
       expect(res.report.completeness.lostEligibleWork).toBe(1)
+    }
+
+    // 5. Post-prepare misses (postWaitSlot and startSlot) release prepared units without polluting SQL counter;
+    //    beforePrepSlot misses never prepare or release; release failures fail closed into errorCount.
+    {
+      let clock = 0
+      let counterPaused = true
+      const events: string[] = []
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'double',
+          phase: 'warm',
+          units: 5,
+          tailFloor: 1000,
+          counter: {
+            sql: {} as PgClient.PgClient,
+            rawSql: {} as PgClient.PgClient,
+            reset: () => (counterPaused = true),
+            resume: () => (counterPaused = false),
+            pause: () => (counterPaused = true),
+            setOp: () => {},
+            snapshot: () => ({ count: 2, byOp: { op: 2 } }),
+          },
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          prepareUnit: (u) =>
+            Effect.sync(() => {
+              events.push(`prep:${u}`)
+              if (u === 1) clock += 2_200 // triggers postWaitSlot.missedBeforeStart (2200 - 75 >= 2000)
+              return u
+            }),
+          onBeforeWalStart: (u) => {
+            events.push(`beforeWal:${u}`)
+            if (u === 3) clock += 50 // triggers startSlot.missedBeforeStart (2255 - 225 >= 2000), while unit 4 (2255 - 300 < 2000) still starts
+          },
+          releasePreparedUnit: (u) =>
+            Effect.sync(() => {
+              events.push(`release:${u}:paused=${counterPaused}`)
+            }),
+          executeUnit: (u) =>
+            Effect.sync(() => {
+              events.push(`exec:${u}`)
+              clock += 5
+              return { ok: true }
+            }),
+        }),
+      )
+      expect(events).toEqual([
+        'prep:0',
+        'beforeWal:0',
+        'exec:0',
+        'prep:1',
+        'release:1:paused=true',
+        'prep:3',
+        'beforeWal:3',
+        'release:3:paused=true',
+        'prep:4',
+        'beforeWal:4',
+        'exec:4',
+      ])
+      expect(res.errorCount).toBe(0)
+      expect(res.report.arrivalSchedule.startedUnits).toBe(2)
+      expect(res.report.arrivalSchedule.missedBeforeStart).toBe(3)
+      expect(res.report.arrivalSchedule.releasedPreparedUnits).toBe(2)
+      expect(res.report.completeness.completedUnits).toBe(2)
+      expect(res.report.completeness.lostEligibleWork).toBe(3)
+      expect(res.report.completeness.deadlineMisses).toBe(3)
+      expect(res.report.totalWallMs).toBe(2_260)
+    }
+
+    // 6. releasePreparedUnit failure increments errorCount without marking unit released
+    {
+      let clock = 0
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'double',
+          phase: 'warm',
+          units: 1,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          prepareUnit: (u) => Effect.sync(() => ((clock += 2_100), u)),
+          releasePreparedUnit: () => Effect.fail(new Error('release-failed') as never),
+          executeUnit: () => Effect.sync(() => ({ ok: true })),
+        }),
+      )
+      expect(res.errorCount).toBe(1)
+      expect(res.report.arrivalSchedule.missedBeforeStart).toBe(1)
+      expect(res.report.arrivalSchedule.releasedPreparedUnits).toBe(0)
+      expect(res.report.completeness.lostEligibleWork).toBe(1)
+    }
+
+    // 7. Separates incompleteCycles from financialMismatches in reports and comparison failures
+    {
+      let clock = 0
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'observed',
+          phase: 'warm',
+          units: 2,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          executeUnit: (u) =>
+            Effect.sync(() => {
+              clock += 5
+              return u === 0
+                ? {
+                    ok: false,
+                    verifiedReceipts: 1,
+                    transferIdsVerifiedCount: 1,
+                    incompleteCycles: 1,
+                    financialMismatches: 0,
+                  }
+                : {
+                    ok: false,
+                    verifiedReceipts: 0,
+                    transferIdsVerifiedCount: 0,
+                    incompleteCycles: 0,
+                    financialMismatches: 1,
+                  }
+            }),
+        }),
+      )
+      expect(res.report.completeness.incompleteCycles).toBe(1)
+      expect(res.report.completeness.financialMismatches).toBe(1)
+      expect(res.report.completeness.lostEligibleWork).toBe(2)
+
+      const base = makeSyntheticArmPhase({
+        scenario: 'fill-to-confirmation',
+        load: 'observed',
+        phase: 'warm',
+        eligibleUnits: 2,
+        observedLatenciesMs: [5, 5],
+        workIds: res.report.metrics.workIds,
+      })
+      const incompleteOnly = makeSyntheticArmPhase({
+        scenario: 'fill-to-confirmation',
+        load: 'observed',
+        phase: 'warm',
+        eligibleUnits: 2,
+        observedLatenciesMs: [5],
+        workIds: res.report.metrics.workIds,
+        incompleteCycles: 1,
+        financialMismatches: 0,
+      })
+      const cmpIncomplete = compareMatchedArmSeries({
+        scenario: 'fill-to-confirmation',
+        load: 'observed',
+        phase: 'warm',
+        basePhases: [base],
+        candidatePhases: [incompleteOnly],
+        tailFloor: 1000,
+      })
+      expect(cmpIncomplete.candidateCompleteness.incompleteCycles).toBe(1)
+      expect(cmpIncomplete.candidateCompleteness.financialMismatches).toBe(0)
+      expect(cmpIncomplete.comparison.verdict).toBe('FAIL')
+      expect(cmpIncomplete.comparison.failures).toContain('LOST_ELIGIBLE_WORK:pair-0')
+      expect(cmpIncomplete.comparison.failures).not.toContain('FINANCIAL_MISMATCH:pair-0')
+
+      const mismatchOnly = makeSyntheticArmPhase({
+        scenario: 'fill-to-confirmation',
+        load: 'observed',
+        phase: 'warm',
+        eligibleUnits: 2,
+        observedLatenciesMs: [5],
+        workIds: res.report.metrics.workIds,
+        incompleteCycles: 0,
+        financialMismatches: 1,
+      })
+      const cmpMismatch = compareMatchedArmSeries({
+        scenario: 'fill-to-confirmation',
+        load: 'observed',
+        phase: 'warm',
+        basePhases: [base],
+        candidatePhases: [mismatchOnly],
+        tailFloor: 1000,
+      })
+      expect(cmpMismatch.candidateCompleteness.incompleteCycles).toBe(0)
+      expect(cmpMismatch.candidateCompleteness.financialMismatches).toBe(1)
+      expect(cmpMismatch.comparison.verdict).toBe('FAIL')
+      expect(cmpMismatch.comparison.failures).toContain('LOST_ELIGIBLE_WORK:pair-0')
+      expect(cmpMismatch.comparison.failures).toContain('FINANCIAL_MISMATCH:pair-0')
     }
   })
 
