@@ -115,21 +115,26 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-The default operator submission path for `agy-ultra` in `agents` is the authorized shared AgentRun API
-(`POST /v1/agent-runs` or MCP `create_agent_run`). Per `#17480` (`96f3d98b19`), `AgentProvider/agy-ultra` runs with
-`spec.authorization.mode: none` and `protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode, not Ofz
-mode). Shared API submissions are allowed for authenticated callers with `create agentruns` RBAC in `agents`:
+The **preferred default** submission path for `agy-ultra` in `agents` is **authenticated Agents Shell**
+(`https://agents-shell.proompteng.ai/mcp` or `agents-shell-tunnel`) calling `create_agent_run`. Per `#17480`
+(`96f3d98b19`), `AgentProvider/agy-ultra` runs with `spec.authorization.mode: none` and
+`protectedVolumes: [agy-ultra-shared-session]` (workload-isolated mode, not Ofz mode). Authenticated callers with
+`create agentruns` RBAC in `agents` are supported:
 
-- **Signed-in Agents Shell** (`https://agents-shell.proompteng.ai/mcp` or `agents-shell-tunnel`): calls `create_agent_run`
-  using its rotating projected ServiceAccount token (`agents.proompteng.ai/agent-run-submit`).
-- **Authenticated Agents control-plane MCP** (`https://agents.k8s.proompteng.ai/mcp` with
+- **Preferred default — Authenticated Agents Shell** (`https://agents-shell.proompteng.ai/mcp` or
+  `agents-shell-tunnel`): works live today; calls `create_agent_run` using its rotating projected ServiceAccount token
+  (`agents.proompteng.ai/agent-run-submit`).
+- **Secondary alternative — Authenticated Agents control-plane MCP** (`https://agents.k8s.proompteng.ai/mcp` with
   `Authorization: Bearer $AGENTCTL_TOKEN`): forwards the caller's HTTP `Authorization` header to `POST /v1/agent-runs`.
-  Plaintext URL-only `/mcp` registrations send no bearer header and fail closed with HTTP `401`
-  (`Kubernetes bearer token required to submit workload-isolated provider agy-ultra`).
-- **Direct HTTP API** (`POST /v1/agent-runs` with `Idempotency-Key` and `Authorization: Bearer <k8s-token>`).
+  Standalone unauthenticated `agents` MCP (`http://agents.ide-newton.ts.net/mcp`) sends no bearer header, fails closed
+  with HTTP `401` (`Kubernetes bearer token required to submit workload-isolated provider agy-ultra`), and is not
+  supported for `agy-ultra`.
+- **Secondary alternative — Direct HTTP API** (`POST /v1/agent-runs` with `Idempotency-Key` and
+  `Authorization: Bearer <k8s-token>`).
 
-Minimal MCP `create_agent_run` dry-run payload (`runtime` defaults to `{ type: "job" }` when omitted; omit
-`workload.image` to keep the pinned runner image):
+Minimal authenticated Agents Shell `create_agent_run` dry-run payload (`runtime` defaults to `{ type: "job" }`, and
+credentialless inline job calls without `vcsRef`/`secretBindingRef` default `vcsPolicy` to
+`{ required: false, mode: "none" }`; omit `workload.image` to keep the pinned runner image):
 
 ```json
 {
@@ -140,12 +145,13 @@ Minimal MCP `create_agent_run` dry-run payload (`runtime` defaults to `{ type: "
     "agentRef": { "name": "agy-ultra" },
     "implementation": {
       "text": "Reply with exactly AGY_READY. Do not use tools."
-    },
-    "runtime": { "type": "job" },
-    "vcsPolicy": { "required": false, "mode": "none" }
+    }
   }
 }
 ```
+
+Passing `"runtime": { "type": "job" }` and `"vcsPolicy": { "required": false, "mode": "none" }` explicitly is also
+accepted and produces the same normalized `AgentRun` spec.
 
 Workload isolation remains enforced on every submission:
 
@@ -161,10 +167,12 @@ Workload isolation remains enforced on every submission:
 **VCS and `SecretBinding` rule:** `VersionControlProvider/github` references `github-token`, so any run with
 `vcsRef: { name: "github" }` and `vcsPolicy.mode` other than `"none"` requires a `SecretBinding` that explicitly lists
 `Agent/agy-ultra` in `spec.subjects`. The existing `SecretBinding/codex-github-token` intentionally omits `agy-ultra`.
-Use `vcsPolicy: { required: false, mode: "none" }` unless an operator approves a dedicated least-privilege
-`SecretBinding` for `Agent/agy-ultra`.
+Omitting `vcsRef`/`vcsPolicy` on an authorized credentialless inline job call defaults to
+`vcsPolicy: { required: false, mode: "none" }` without broadening rights. Explicitly requesting VCS credentials without
+`secretBindingRef` fails with `-32602`, and referencing `codex-github-token` fails closed (`403`) until an operator
+approves a dedicated least-privilege `SecretBinding` for `Agent/agy-ultra`.
 
-Direct Kubernetes submission remains available as an alternative:
+Direct Kubernetes submission remains available as a secondary alternative:
 
 ```bash
 agentctl --kube --context galactic-tailscale -n agents run submit \

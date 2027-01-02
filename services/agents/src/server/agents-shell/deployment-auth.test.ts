@@ -227,6 +227,12 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
   ).map((doc) => doc.toJS() as Record<string, unknown>)
   const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
   const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+  const codexSecretBinding = parseAllDocuments(
+    readFileSync(
+      new URL('../../../../../argocd/applications/agents/codex-secretbinding.yaml', import.meta.url),
+      'utf8',
+    ),
+  )[0]!.toJS() as Record<string, unknown>
 
   const shellSubject = 'system:serviceaccount:agents:agents-shell'
   const audience = 'agents.proompteng.ai/agent-run-submit'
@@ -266,6 +272,15 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
     if (ns !== 'agents') return null
     if (kind === kubernetes.RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
     if (kind === kubernetes.RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+    if (kind === kubernetes.RESOURCE_MAP.SecretBinding && name === 'codex-github-token') return codexSecretBinding
+    if (kind === kubernetes.RESOURCE_MAP.VersionControlProvider && name === 'github') {
+      return {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'VersionControlProvider',
+        metadata: { name: 'github', namespace: 'agents' },
+        spec: { auth: { method: 'token', token: { secretRef: { name: 'github-token', key: 'token' } } } },
+      }
+    }
     return resources[`${kind}/${name}`] ?? null
   })
   const kube = {
@@ -334,7 +349,6 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
     namespace: 'agents',
     agentRef: { name: 'agy-ultra' },
     implementation: { text: 'Reply with AGY_READY.' },
-    vcsPolicy: { required: false, mode: 'none' },
   })
   expect(ok.structuredContent).toMatchObject({
     ok: true,
@@ -342,10 +356,43 @@ it('submits agy-ultra through Agents Shell with default job runtime and pinned r
       dryRun: true,
       providerName: 'agy-ultra',
       resolvedWorkloadImage: 'registry.ide-newton.ts.net/lab/agents-runner:pinned',
-      resource: { spec: { runtime: { type: 'job' } } },
+      resource: { spec: { runtime: { type: 'job' }, vcsPolicy: { required: false, mode: 'none' } } },
     },
   })
   expect(reviewToken).toHaveBeenLastCalledWith(token('rotated-1', shellSubject), audience)
+
+  const callsBeforeVcsError = send.mock.calls.length
+  await expect(
+    invoke({
+      namespace: 'agents',
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Reply with AGY_READY.' },
+      vcsRef: { name: 'github' },
+      vcsPolicy: { required: true, mode: 'read-write' },
+    }),
+  ).rejects.toThrow('payload.policy.secretBindingRef is required')
+  expect(send).toHaveBeenCalledTimes(callsBeforeVcsError)
+
+  await expect(
+    invokeAgentRunMcpTool(
+      'create_agent_run',
+      {
+        deliveryId: 'ultra-shell-codex-binding',
+        dryRun: true,
+        secretBindingRef: 'codex-github-token',
+        payload: {
+          namespace: 'agents',
+          agentRef: { name: 'agy-ultra' },
+          implementation: { text: 'Reply with AGY_READY.' },
+          parameters: { repository: 'proompteng/lab' },
+          vcsRef: { name: 'github' },
+          vcsPolicy: { required: true, mode: 'read-write' },
+        },
+      },
+      gatewayUrl.href,
+      actor,
+    ),
+  ).rejects.toThrow('does not include subject Agent/agy-ultra')
 
   await expect(
     invoke({

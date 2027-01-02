@@ -707,11 +707,45 @@ describe('Agents MCP handler', () => {
     ])
     expect(calls.createAuth).toEqual(['Bearer operator-header-token'])
 
-    const unauth = await post(
+    const defaultNoVcs = await post(
       service,
       {
         jsonrpc: '2.0',
         id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent_run',
+          arguments: {
+            deliveryId: 'delivery-default-no-vcs',
+            payload: {
+              agentRef: { name: 'agy-ultra' },
+              implementation: { text: 'Reply with AGY_READY.' },
+            },
+          },
+        },
+      },
+      { authorization: 'Bearer operator-header-token' },
+      agentRunsService,
+    )
+    expect(defaultNoVcs.response.status).toBe(200)
+    expect(defaultNoVcs.json?.error).toBeUndefined()
+    expect(calls.create[1]).toEqual({
+      deliveryId: 'delivery-default-no-vcs',
+      dryRun: null,
+      payload: {
+        agentRef: { name: 'agy-ultra' },
+        implementation: { text: 'Reply with AGY_READY.' },
+        runtime: { type: 'job' },
+        vcsPolicy: { required: false, mode: 'none' },
+      },
+    })
+    expect(calls.createAuth[1]).toBe('Bearer operator-header-token')
+
+    const unauth = await post(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 3,
         method: 'tools/call',
         params: {
           name: 'create_agent_run',
@@ -729,11 +763,35 @@ describe('Agents MCP handler', () => {
       agentRunsService,
     )
     expect(unauth.response.status).toBe(200)
-    expect(calls.create[1]).toMatchObject({
+    expect(calls.create[2]).toMatchObject({
       deliveryId: 'delivery-no-header',
       payload: { runtime: { type: 'workflow' } },
     })
-    expect(calls.createAuth[1]).toBeNull()
+    expect(calls.createAuth[2]).toBeNull()
+
+    const unauthInline = await post(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'create_agent_run',
+          arguments: {
+            deliveryId: 'delivery-unauth-inline',
+            payload: {
+              agentRef: { name: 'agy-ultra' },
+              implementation: { text: 'Reply with AGY_READY.' },
+            },
+          },
+        },
+      },
+      {},
+      agentRunsService,
+    )
+    expect(unauthInline.response.status).toBe(200)
+    expect((calls.create[3] as { payload: Record<string, unknown> }).payload.vcsPolicy).toBeUndefined()
+    expect(calls.createAuth[3]).toBeNull()
   })
 
   it('forwards authenticated operator bearer tokens through POST /mcp to POST /v1/agent-runs for agy-ultra and fails closed otherwise', async () => {
@@ -904,7 +962,6 @@ describe('Agents MCP handler', () => {
         namespace: 'agents',
         agentRef: { name: 'agy-ultra' },
         implementation: { text: 'Reply with AGY_READY.' },
-        vcsPolicy: { required: false, mode: 'none' },
       }
 
       const dryRun = await callLive(
@@ -917,7 +974,7 @@ describe('Agents MCP handler', () => {
         dryRun: true,
         providerName: 'agy-ultra',
         resolvedWorkloadImage: 'registry.ide-newton.ts.net/lab/agents-runner:pinned',
-        resource: { spec: { runtime: { type: 'job' } } },
+        resource: { spec: { runtime: { type: 'job' }, vcsPolicy: { required: false, mode: 'none' } } },
       })
 
       const created = await callLive(
