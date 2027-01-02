@@ -4,10 +4,12 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import technicalFixture from '../features/fixtures/technical-indicators-v1.json'
 import technicalFixtureV3 from '../features/fixtures/technical-indicators-v3.json'
+import technicalFixtureV4 from '../features/fixtures/technical-indicators-v4.json'
 import rollingFixture from '../features/fixtures/observed-price-window-v1.json'
 import {
   decodeTechnicalMarketFeature,
   TechnicalFeatureDefinition,
+  technicalInputsDigest,
   TechnicalReadiness,
 } from '../features/technical-contract'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
@@ -910,4 +912,73 @@ test('scopes symbol-identified technicalRejections per symbol while keeping unid
     live.incorporate(rec, multiUniverse, end + 2200 + index * 10)
   }
   expect(live.snapshot().technicalRejections).toEqual(pureParity.technicalRejections)
+})
+
+test('accepts v4 compact receipts alongside v3 during rolling deploy and preserves inputCount repair dominance', () => {
+  const v3Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV3, computedAtMs: end + 1000 }))
+  const v4Feature = Result.getOrThrow(decodeTechnicalMarketFeature({ ...technicalFixtureV4, computedAtMs: end + 1000 }))
+  const base = initial()
+
+  // Rolling deploy: v3 accepted first, then v4 for the same window supersedes cleanly and reproduces in snapshots.
+  const withV3 = incorporateMarketRecord(base, record('0', v3Feature), universe, end + 2100)
+  expect(select(withV3).technical?.features[0]?.value.material.definitionId).toBe(
+    TechnicalFeatureDefinition.Indicators1mV3,
+  )
+  const withV4 = incorporateMarketRecord(withV3, record('1', v4Feature), universe, end + 2200)
+  expect(withV4.technicalRejections).toHaveLength(0)
+  expect(select(withV4).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
+  expect(select(withV4).technical?.features[0]?.value.material.definitionId).toBe(
+    TechnicalFeatureDefinition.Indicators1mV4,
+  )
+  expect(summarizeStreamingSymbol(withV4, 'AAPL', observed).technical?.matchedFeatures[0]?.featureId).toBe(
+    v4Feature.featureId,
+  )
+
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut(withV4), query))
+  expect(snapshot.manifest.streaming.technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
+  expect(
+    Result.getOrThrow(
+      reproduceStreamingSnapshot(snapshot.manifest, Result.getOrThrow(persistIntradayRecordRows(snapshot))),
+    ).manifest,
+  ).toEqual(snapshot.manifest)
+
+  // Stale gapped v4 (inputCount=60) arriving after complete v4 (inputCount=61) MUST NOT displace the complete v4.
+  const gap = { status: TechnicalReadiness.Gap, value: null }
+  const gappedInputs = v3Feature.material.inputs.filter((_, idx) => idx !== 5)
+  const gappedV4Material = {
+    ...v4Feature.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(gappedInputs)),
+    inputCount: 60,
+    suffixCount: 55,
+    openAnchored: true,
+    maxGap: 1,
+    vwapCarried: true,
+    barTraded: true,
+    values: {
+      ...v4Feature.material.values,
+      realizedVolatility60ReturnsPpm: gap,
+    },
+  }
+  const gappedV4 = Result.getOrThrow(
+    decodeTechnicalMarketFeature({
+      ...v4Feature,
+      material: gappedV4Material,
+      featureId: Result.getOrThrow(canonicalHashV1Result(gappedV4Material)),
+    }),
+  )
+  const afterStaleSubset = incorporateMarketRecord(withV4, record('2', gappedV4), universe, end + 2300)
+  expect(afterStaleSubset.technicalRejections).toHaveLength(0)
+  expect(select(afterStaleSubset).technical?.features[0]?.value.featureId).toBe(v4Feature.featureId)
+
+  // Conversely, complete v4 (inputCount=61) arriving AFTER gapped v4 (inputCount=60) supersedes it via inputCount dominance.
+  const live = createLiveStreamingProjection('live-v4-repair', topic)
+  let pure = emptyStreamingProjection('live-v4-repair', topic)
+  const r0 = record('0', gappedV4)
+  const r1 = record('1', v4Feature)
+  pure = incorporateMarketRecord(pure, r0, universe, end + 2100)
+  pure = incorporateMarketRecord(pure, r1, universe, end + 2200)
+  live.incorporate(r0, universe, end + 2100)
+  live.incorporate(r1, universe, end + 2200)
+  expect(live.snapshot().technicalFeatures.get('AAPL')?.[0]?.value.featureId).toBe(v4Feature.featureId)
+  expect(pure.technicalFeatures.get('AAPL')?.[0]?.value.featureId).toBe(v4Feature.featureId)
 })

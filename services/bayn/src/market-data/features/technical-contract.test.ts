@@ -2,12 +2,16 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import fixture from './fixtures/technical-indicators-v1.json'
 import fixtureV3 from './fixtures/technical-indicators-v3.json'
+import fixtureV4 from './fixtures/technical-indicators-v4.json'
 import { canonicalHashV1Result } from '../../hash'
 import type { IntradayBar } from '../intraday/model'
 import {
   decodeTechnicalMarketFeature,
+  isTechnicalFeatureV4,
   TechnicalFeatureDefinition,
+  technicalFeatureInputCount,
   technicalFeatureMatchesBars,
+  technicalInputsDigest,
   TechnicalReadiness,
   type TechnicalMarketFeature,
 } from './technical-contract'
@@ -231,4 +235,165 @@ test('v3 fixture decodes and allows post-gap recursive recovery while enforcing 
   expect(
     Result.getOrThrow(technicalFeatureMatchesBars(recoveredV3, sparseBars, recoveredV3.material.windowStartMs)),
   ).toBe(true)
+})
+
+test('v4 fixture decodes compactly, validates carried-forward session VWAP, and verifies full-session and partial-window bars', () => {
+  const v3 = Result.getOrThrow(decodeTechnicalMarketFeature(fixtureV3))
+  const v4 = Result.getOrThrow(decodeTechnicalMarketFeature(fixtureV4))
+  expect<unknown>(v4).toEqual(fixtureV4)
+  expect(isTechnicalFeatureV4(v4)).toBe(true)
+  expect(isTechnicalFeatureV4(v3)).toBe(false)
+  expect(v4.material.definitionId).toBe(TechnicalFeatureDefinition.Indicators1mV4)
+  expect(v4.material.definitionHash).not.toBe(v3.material.definitionHash)
+  expect(v4.material.inputs).toHaveLength(1)
+  expect(technicalFeatureInputCount(v4)).toBe(61)
+  expect(v4.material.suffixCount).toBe(61)
+  expect(v4.material.openAnchored).toBe(true)
+  expect(v4.material.maxGap).toBe(0)
+  expect(v4.material.vwapCarried).toBe(false)
+  expect(v4.material.barTraded).toBe(true)
+  expect(v4.material.values).toEqual(v3.material.values)
+  expect(v4.material.inputsDigest).toBe(Result.getOrThrow(technicalInputsDigest(v3.material.inputs)))
+  expect(Buffer.byteLength(JSON.stringify(v4))).toBeLessThan(2048)
+
+  const bars = rawBars()
+  const windowStartMs = v4.material.windowEndMs - 30 * 60_000
+  const last30 = bars.slice(-30)
+  // Full session cryptographically verifies inputsDigest over all 61 bars.
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars, v4.material.windowStartMs))).toBe(true)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars.toReversed(), v4.material.windowStartMs))).toBe(true)
+  // Tampering bar 0 (not in v4.material.inputs!) breaks full-session inputsDigest verification.
+  expect(
+    Result.getOrThrow(
+      technicalFeatureMatchesBars(
+        v4,
+        bars.map((bar, index) => (index === 0 ? { ...bar, close: 100.1 } : bar)),
+        v4.material.windowStartMs,
+      ),
+    ),
+  ).toBe(false)
+  // Partial 30m window matches and rejects dropped bars or latest-bar tampering.
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30, windowStartMs))).toBe(true)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, last30.slice(1), windowStartMs))).toBe(false)
+  expect(
+    Result.getOrThrow(
+      technicalFeatureMatchesBars(
+        v4,
+        last30.map((bar, index) => (index === last30.length - 1 ? { ...bar, sourceOffset: '999' } : bar)),
+        windowStartMs,
+      ),
+    ),
+  ).toBe(false)
+  expect(Result.getOrThrow(technicalFeatureMatchesBars(v4, bars.slice(0, 30)))).toBe(false)
+
+  const gap = { status: TechnicalReadiness.Gap, value: null }
+  const rehashV4 = (material: TechnicalMarketFeature['material']) => ({
+    ...fixtureV4,
+    material,
+    featureId: Result.getOrThrow(canonicalHashV1Result(material)),
+  })
+
+  // Isolated 1m gap at index 5 (open anchored): session VWAP stays READY with vwapCarried=true; rv60 is GAP.
+  const isolatedInputs = v3.material.inputs.filter((_, index) => index !== 5)
+  const isolatedBars = bars.filter((_, index) => index !== 5)
+  const isolatedMaterial: TechnicalMarketFeature['material'] = {
+    ...v4.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(isolatedInputs)),
+    inputCount: isolatedInputs.length,
+    suffixCount: 55,
+    openAnchored: true,
+    maxGap: 1,
+    vwapCarried: true,
+    barTraded: true,
+    values: {
+      ...v4.material.values,
+      realizedVolatility60ReturnsPpm: gap,
+    },
+  }
+  const isolatedV4 = Result.getOrThrow(decodeTechnicalMarketFeature(rehashV4(isolatedMaterial)))
+  expect(isolatedV4.material.values.vwapSessionPriceMicros.status).toBe(TechnicalReadiness.Ready)
+  expect(isolatedV4.material.vwapCarried).toBe(true)
+  expect(
+    Result.getOrThrow(technicalFeatureMatchesBars(isolatedV4, isolatedBars, isolatedV4.material.windowStartMs)),
+  ).toBe(true)
+
+  // Zero-volume current bar on complete session: vwapCarried=true, barTraded=false.
+  const zeroCurrentMaterial: TechnicalMarketFeature['material'] = {
+    ...v4.material,
+    vwapCarried: true,
+    barTraded: false,
+  }
+  expect(Result.isSuccess(decodeTechnicalMarketFeature(rehashV4(zeroCurrentMaterial)))).toBe(true)
+
+  // Unanchored opening (missing minute 0) and 2-minute continuity break MUST fail closed (session VWAP = GAP).
+  const unanchoredMaterial: TechnicalMarketFeature['material'] = {
+    ...v4.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(v3.material.inputs.slice(1))),
+    inputCount: 60,
+    suffixCount: 60,
+    openAnchored: false,
+    maxGap: 0,
+    vwapCarried: false,
+    barTraded: true,
+    values: {
+      ...v4.material.values,
+      weightedCloseSessionPriceMicros: gap,
+      vwapSessionPriceMicros: gap,
+      realizedVolatility60ReturnsPpm: gap,
+    },
+  }
+  expect(Result.isSuccess(decodeTechnicalMarketFeature(rehashV4(unanchoredMaterial)))).toBe(true)
+
+  const twoMinuteBreakMaterial: TechnicalMarketFeature['material'] = {
+    ...v4.material,
+    inputsDigest: Result.getOrThrow(technicalInputsDigest(v3.material.inputs.filter((_, i) => i !== 10 && i !== 11))),
+    inputCount: 59,
+    suffixCount: 49,
+    openAnchored: true,
+    maxGap: 2,
+    vwapCarried: false,
+    barTraded: true,
+    values: {
+      ...v4.material.values,
+      weightedCloseSessionPriceMicros: gap,
+      vwapSessionPriceMicros: gap,
+      realizedVolatility60ReturnsPpm: gap,
+    },
+  }
+  expect(Result.isSuccess(decodeTechnicalMarketFeature(rehashV4(twoMinuteBreakMaterial)))).toBe(true)
+
+  // Forgeries MUST fail closed.
+  const invalidV4 = [
+    // Missing v4 fields or extra inputs in v4
+    rehashV4({ ...v4.material, inputs: v3.material.inputs.slice(-2) }),
+    // Forged vwapCarried=false on isolated gap READY session VWAP
+    rehashV4({ ...isolatedMaterial, vwapCarried: false }),
+    // Forged READY session VWAP on unanchored opening
+    rehashV4({
+      ...unanchoredMaterial,
+      values: { ...unanchoredMaterial.values, vwapSessionPriceMicros: v4.material.values.vwapSessionPriceMicros },
+    }),
+    // Forged READY session VWAP on 2-minute continuity break
+    rehashV4({
+      ...twoMinuteBreakMaterial,
+      vwapCarried: true,
+      values: { ...twoMinuteBreakMaterial.values, vwapSessionPriceMicros: v4.material.values.vwapSessionPriceMicros },
+    }),
+    // Forged ZERO_VOLUME when barTraded=true
+    rehashV4({
+      ...v4.material,
+      values: { ...v4.material.values, vwapSessionPriceMicros: { status: TechnicalReadiness.ZeroVolume, value: null } },
+    }),
+    // Cross-version hash swap
+    rehashV4({ ...v4.material, definitionHash: v3.material.definitionHash }),
+    // Legacy v3 with injected v4 field
+    {
+      ...fixtureV3,
+      material: { ...v3.material, inputCount: 61 },
+      featureId: Result.getOrThrow(canonicalHashV1Result({ ...v3.material, inputCount: 61 })),
+    },
+  ]
+  for (const forged of invalidV4) {
+    expect(Result.isFailure(decodeTechnicalMarketFeature(forged))).toBe(true)
+  }
 })

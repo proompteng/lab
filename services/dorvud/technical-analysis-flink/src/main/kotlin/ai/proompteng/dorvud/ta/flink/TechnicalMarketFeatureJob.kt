@@ -32,10 +32,11 @@ internal fun configureTechnicalMarketFeatures(
   ta: FlinkTaConfig,
   topic: String,
   producerRevision: String,
+  schemaVersion: TechnicalFeatureSchemaVersion = TechnicalFeatureSchemaVersion.V3,
 ) {
   bars
     .keyBy(::rollingFeatureKey)
-    .process(TechnicalMarketFeatureFunction(producerRevision))
+    .process(TechnicalMarketFeatureFunction(producerRevision, schemaVersion))
     .name("technical-market-features")
     .uid("technical-market-features-v1")
     .sinkTo(technicalMarketFeatureSink(ta, topic))
@@ -45,6 +46,7 @@ internal fun configureTechnicalMarketFeatures(
 
 internal class TechnicalMarketFeatureFunction(
   private val producerRevision: String,
+  private val schemaVersion: TechnicalFeatureSchemaVersion = TechnicalFeatureSchemaVersion.V3,
 ) : KeyedProcessFunction<String, IntradayBarRecord, TechnicalMarketFeature>() {
   private lateinit var state: ValueState<TechnicalFeatureState>
   private lateinit var emitted: Counter
@@ -74,6 +76,7 @@ internal class TechnicalMarketFeatureFunction(
         ctx.timerService().currentProcessingTime(),
         producerRevision,
         inputMemo,
+        schemaVersion,
       )
     transition.rejection?.let { reason ->
       rejected.inc()

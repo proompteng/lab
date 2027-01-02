@@ -1,6 +1,8 @@
 package ai.proompteng.dorvud.ta.flink
 
 import ai.proompteng.dorvud.ta.stream.MicroBarPayload
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -12,9 +14,28 @@ import kotlin.math.floor
 
 internal const val TECHNICAL_FEATURE_DEFINITION_V2 = "dorvud.technical-indicators-1m.v2"
 internal const val TECHNICAL_FEATURE_DEFINITION = "dorvud.technical-indicators-1m.v3"
+internal const val TECHNICAL_FEATURE_DEFINITION_V4 = "dorvud.technical-indicators-1m.v4"
 internal const val TECHNICAL_FEATURE_SCHEMA = "dorvud.technical-feature.v1"
+internal const val TECHNICAL_FEATURE_SCHEMA_VERSION_ENV = "TECHNICAL_FEATURE_SCHEMA_VERSION"
+internal const val TECHNICAL_V4_MAX_ISOLATED_GAP_MINUTES = 1
+internal const val TECHNICAL_V4_MAX_ISOLATED_GAPS_PER_SESSION = 30
 private val technicalZone = ZoneId.of("America/New_York")
 private val technicalInterval = Duration.ofMinutes(1)
+internal val TECHNICAL_EMPTY_INPUTS_DIGEST: String = featureHash(JsonArray(emptyList()))
+
+internal enum class TechnicalFeatureSchemaVersion : java.io.Serializable {
+  V3,
+  V4,
+}
+
+internal fun parseTechnicalFeatureSchemaVersion(raw: String?): TechnicalFeatureSchemaVersion {
+  val normalized = raw?.trim()?.lowercase().orEmpty()
+  return when (normalized) {
+    "", "v3", TECHNICAL_FEATURE_DEFINITION -> TechnicalFeatureSchemaVersion.V3
+    "v4", TECHNICAL_FEATURE_DEFINITION_V4 -> TechnicalFeatureSchemaVersion.V4
+    else -> throw IllegalArgumentException("unsupported $TECHNICAL_FEATURE_SCHEMA_VERSION_ENV: $raw")
+  }
+}
 
 @Serializable
 enum class TechnicalReadiness { READY, WARMING, GAP, SOURCE_MISSING, ZERO_VOLUME }
@@ -43,6 +64,7 @@ data class TechnicalMarketValues(
   val realizedVolatility60ReturnsPpm: TechnicalFeatureValue,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class TechnicalMarketFeatureMaterial(
   val schemaVersion: String = TECHNICAL_FEATURE_SCHEMA,
@@ -59,6 +81,20 @@ data class TechnicalMarketFeatureMaterial(
   val windowStartMs: Long,
   val windowEndMs: Long,
   val inputs: List<MarketFeatureInput>,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val inputsDigest: String? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val inputCount: Int? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val suffixCount: Int? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val openAnchored: Boolean? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val maxGap: Int? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val vwapCarried: Boolean? = null,
+  @EncodeDefault(EncodeDefault.Mode.NEVER)
+  val barTraded: Boolean? = null,
   val values: TechnicalMarketValues,
 )
 
@@ -126,9 +162,46 @@ internal val TECHNICAL_FEATURE_DEFINITION_HASH: String =
     ),
   )
 
+internal val TECHNICAL_FEATURE_DEFINITION_HASH_V4: String =
+  featureHash(
+    JsonArray(
+      listOf(
+        TECHNICAL_FEATURE_DEFINITION_V4,
+        FEATURE_SESSION_POLICY,
+        "PT1M;IEX-clock-segments:08:00-09:30,09:30-16:00,16:00-17:00;canonical-session-recompute;no-synthetic-bars",
+        "EMA:12,26;alpha:2/(n+1);seed:first-close;ready:12,26",
+        "MACD:EMA12-EMA26;signal:9;seed:zero;ready:34",
+        "RSI:14;gain-loss-alpha:1/14;seed:zero;ready:15;flat:0",
+        "Bollinger:20;population-standard-deviation;2-sigma",
+        "weighted-close:5m,session;source-VWAP:5m,session;zero-volume:unavailable",
+        "volatility:60-log-returns;population-standard-deviation;not-annualized",
+        "recursive:reset-after-gap;session:anchored-carry-forward-max-gap-$TECHNICAL_V4_MAX_ISOLATED_GAP_MINUTES-max-missing-$TECHNICAL_V4_MAX_ISOLATED_GAPS_PER_SESSION;rolling:contiguous-tail",
+        "provenance:latest-input-plus-sha256-chain-digest",
+        "binary64-times-1000000-round-half-positive-infinity;safe-signed-integer-string",
+        "RSI:percentage-point-micros;volatility:ratio-ppm;prices:micros",
+        "bar-winner:ingestion-nanos,partition,offset;raw-content:binary64-hex-v1",
+        "cross-host-clock-skew-ms:$FEATURE_MAX_CLOCK_SKEW_MS",
+      ).map(::JsonPrimitive),
+    ),
+  )
+
 internal fun technicalFeatureDefinitionHashV2(): String = TECHNICAL_FEATURE_DEFINITION_HASH_V2
 
 internal fun technicalFeatureDefinitionHash(): String = TECHNICAL_FEATURE_DEFINITION_HASH
+
+internal fun technicalFeatureDefinitionHashV4(): String = TECHNICAL_FEATURE_DEFINITION_HASH_V4
+
+internal fun technicalInputsDigest(inputs: List<MarketFeatureInput>): String =
+  inputs.fold(TECHNICAL_EMPTY_INPUTS_DIGEST) { acc, input ->
+    featureHash(
+      JsonArray(
+        listOf(
+          JsonPrimitive(acc),
+          marketFeatureJson.encodeToJsonElement(MarketFeatureInput.serializer(), input),
+        ),
+      ),
+    )
+  }
 
 internal fun technicalMicros(value: Double): String {
   require(value.isFinite()) { "technical value must be finite" }
@@ -139,19 +212,65 @@ internal fun technicalMicros(value: Double): String {
   return rounded.toLong().toString()
 }
 
-private fun technicalValues(
+internal data class TechnicalSessionCoverage(
+  val elapsedMinutes: Long,
+  val inputCount: Int,
+  val missingMinutes: Int,
+  val contiguousSuffixStart: Int,
+  val contiguousSuffixCount: Int,
+  val openingAnchored: Boolean,
+  val maxConsecutiveGapMinutes: Int,
+) {
+  val complete: Boolean
+    get() = contiguousSuffixStart == 0 && openingAnchored
+
+  val v4SessionContinuous: Boolean
+    get() =
+      openingAnchored &&
+        maxConsecutiveGapMinutes <= TECHNICAL_V4_MAX_ISOLATED_GAP_MINUTES &&
+        missingMinutes <= TECHNICAL_V4_MAX_ISOLATED_GAPS_PER_SESSION
+}
+
+private fun technicalSessionCoverage(
   bars: List<IntradayBarRecord>,
   sessionOpenMs: Long,
-): TechnicalMarketValues {
-  val payloads = bars.map { MicroBarPayload(it.open, it.high, it.low, it.close, it.volume, it.vwap, it.tradeCount ?: 0, it.eventTime) }
-  var suffixStart = payloads.lastIndex
-  while (suffixStart > 0 && payloads[suffixStart - 1].t.plus(technicalInterval) == payloads[suffixStart].t) {
+): TechnicalSessionCoverage {
+  var suffixStart = bars.lastIndex
+  while (suffixStart > 0 && bars[suffixStart - 1].eventTime.plus(technicalInterval) == bars[suffixStart].eventTime) {
     suffixStart -= 1
   }
-  val contiguousSuffix = payloads.subList(suffixStart, payloads.size)
-  val state = contiguousSuffix.fold(IndicatorAccumulator()) { acc, bar -> advanceIndicators(acc, bar, technicalInterval, 61) }
-  val complete = suffixStart == 0 && payloads.first().t.toEpochMilli() == sessionOpenMs
+  var maxConsecutiveGap = 0
+  for (index in 1 until bars.size) {
+    val gapMinutes = ((bars[index].eventTime.toEpochMilli() - bars[index - 1].eventTime.toEpochMilli()) / 60_000L - 1L).toInt()
+    if (gapMinutes > maxConsecutiveGap) {
+      maxConsecutiveGap = gapMinutes
+    }
+  }
   val elapsedMinutes = (bars.last().eventTime.toEpochMilli() + 60_000L - sessionOpenMs) / 60_000L
+  return TechnicalSessionCoverage(
+    elapsedMinutes = elapsedMinutes,
+    inputCount = bars.size,
+    missingMinutes = (elapsedMinutes - bars.size).toInt(),
+    contiguousSuffixStart = suffixStart,
+    contiguousSuffixCount = bars.size - suffixStart,
+    openingAnchored = bars.first().eventTime.toEpochMilli() == sessionOpenMs,
+    maxConsecutiveGapMinutes = maxConsecutiveGap,
+  )
+}
+
+private fun technicalValues(
+  bars: List<IntradayBarRecord>,
+  coverage: TechnicalSessionCoverage,
+  schemaVersion: TechnicalFeatureSchemaVersion,
+): TechnicalMarketValues {
+  val payloads = bars.map { MicroBarPayload(it.open, it.high, it.low, it.close, it.volume, it.vwap, it.tradeCount ?: 0, it.eventTime) }
+  val contiguousSuffix = payloads.subList(coverage.contiguousSuffixStart, payloads.size)
+  val state = contiguousSuffix.fold(IndicatorAccumulator()) { acc, bar -> advanceIndicators(acc, bar, technicalInterval, 61) }
+  val sessionReady =
+    when (schemaVersion) {
+      TechnicalFeatureSchemaVersion.V3 -> coverage.complete
+      TechnicalFeatureSchemaVersion.V4 -> coverage.v4SessionContinuous
+    }
 
   fun value(
     status: TechnicalReadiness,
@@ -161,8 +280,8 @@ private fun technicalValues(
 
   fun windowedStatus(count: Int): TechnicalReadiness =
     when {
-      contiguousSuffix.size >= count -> TechnicalReadiness.READY
-      elapsedMinutes < count -> TechnicalReadiness.WARMING
+      coverage.contiguousSuffixCount >= count -> TechnicalReadiness.READY
+      coverage.elapsedMinutes < count -> TechnicalReadiness.WARMING
       else -> TechnicalReadiness.GAP
     }
 
@@ -172,7 +291,7 @@ private fun technicalValues(
   ): TechnicalFeatureValue {
     val status =
       if (session) {
-        if (complete) TechnicalReadiness.READY else TechnicalReadiness.GAP
+        if (sessionReady) TechnicalReadiness.READY else TechnicalReadiness.GAP
       } else {
         windowedStatus(5)
       }
@@ -209,6 +328,7 @@ internal fun advanceTechnicalFeature(
   computedAtMs: Long,
   producerRevision: String,
   inputMemo: MarketFeatureInputMemo? = null,
+  schemaVersion: TechnicalFeatureSchemaVersion = TechnicalFeatureSchemaVersion.V3,
 ): TechnicalFeatureTransition {
   validateMarketFeatureBar(bar, computedAtMs)
   val local = bar.eventTime.atZone(technicalZone)
@@ -241,7 +361,8 @@ internal fun advanceTechnicalFeature(
   }
   require(bars.size <= 390) { "technical session exceeds bounded history" }
   val open = equityFeatureSegmentStart(bars.last().eventTime)
-  val values = technicalValues(bars, open)
+  val coverage = technicalSessionCoverage(bars, open)
+  val values = technicalValues(bars, coverage, schemaVersion)
   if (inputMemo != null) {
     inputMemo.onSession(session)
     if (current !== previous) {
@@ -251,7 +372,7 @@ internal fun advanceTechnicalFeature(
       inputMemo.evict(existing, featureKey)
     }
   }
-  val inputs =
+  val allInputs =
     bars.map { value ->
       if (value === bar) {
         computeMarketFeatureInput(bar).also { inputMemo?.put(bar, featureKey, session, it) }
@@ -259,25 +380,57 @@ internal fun advanceTechnicalFeature(
         inputMemo?.getOrCompute(value, featureKey, session) ?: computeMarketFeatureInput(value)
       }
     }
+  val windowEndMs =
+    bars
+      .last()
+      .eventTime
+      .plusSeconds(60)
+      .toEpochMilli()
   val material =
-    TechnicalMarketFeatureMaterial(
-      provider = bar.provider,
-      feed = bar.feed,
-      delayClass = bar.delayClass,
-      universeId = bar.universeId,
-      universeSymbolHash = bar.universeSymbolHash,
-      symbol = bar.symbol,
-      sessionDate = session,
-      windowStartMs = open,
-      windowEndMs =
-        bars
-          .last()
-          .eventTime
-          .plusSeconds(60)
-          .toEpochMilli(),
-      inputs = inputs,
-      values = values,
-    )
+    when (schemaVersion) {
+      TechnicalFeatureSchemaVersion.V3 ->
+        TechnicalMarketFeatureMaterial(
+          provider = bar.provider,
+          feed = bar.feed,
+          delayClass = bar.delayClass,
+          universeId = bar.universeId,
+          universeSymbolHash = bar.universeSymbolHash,
+          symbol = bar.symbol,
+          sessionDate = session,
+          windowStartMs = open,
+          windowEndMs = windowEndMs,
+          inputs = allInputs,
+          values = values,
+        )
+      TechnicalFeatureSchemaVersion.V4 -> {
+        val currentMinuteTraded = bars.last().volume > 0.0
+        val sessionVwapCarriedForward =
+          values.vwapSessionPriceMicros.status == TechnicalReadiness.READY &&
+            (coverage.missingMinutes > 0 || !currentMinuteTraded)
+        TechnicalMarketFeatureMaterial(
+          definitionId = TECHNICAL_FEATURE_DEFINITION_V4,
+          definitionHash = TECHNICAL_FEATURE_DEFINITION_HASH_V4,
+          provider = bar.provider,
+          feed = bar.feed,
+          delayClass = bar.delayClass,
+          universeId = bar.universeId,
+          universeSymbolHash = bar.universeSymbolHash,
+          symbol = bar.symbol,
+          sessionDate = session,
+          windowStartMs = open,
+          windowEndMs = windowEndMs,
+          inputs = listOf(allInputs.last()),
+          inputsDigest = technicalInputsDigest(allInputs),
+          inputCount = allInputs.size,
+          suffixCount = coverage.contiguousSuffixCount,
+          openAnchored = coverage.openingAnchored,
+          maxGap = coverage.maxConsecutiveGapMinutes,
+          vwapCarried = sessionVwapCarriedForward,
+          barTraded = currentMinuteTraded,
+          values = values,
+        )
+      }
+    }
   val id = featureHash(marketFeatureJson.encodeToJsonElement(TechnicalMarketFeatureMaterial.serializer(), material))
   val state = TechnicalFeatureState(session, bars, id)
   return TechnicalFeatureTransition(
@@ -296,9 +449,10 @@ internal fun processTechnicalFeature(
   computedAtMs: Long,
   producerRevision: String,
   inputMemo: MarketFeatureInputMemo? = null,
+  schemaVersion: TechnicalFeatureSchemaVersion = TechnicalFeatureSchemaVersion.V3,
 ): TechnicalFeatureTransition =
   try {
-    advanceTechnicalFeature(previous, bar, computedAtMs, producerRevision, inputMemo)
+    advanceTechnicalFeature(previous, bar, computedAtMs, producerRevision, inputMemo, schemaVersion)
   } catch (cause: IllegalArgumentException) {
     TechnicalFeatureTransition(previous, null, cause.message ?: "invalid technical feature input")
   } catch (cause: DateTimeException) {

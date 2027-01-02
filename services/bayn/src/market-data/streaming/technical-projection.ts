@@ -1,7 +1,12 @@
 import { Result } from 'effect'
 import { isStrictNonEmptyString } from '../../schemas'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
-import { decodeTechnicalMarketFeature, type TechnicalMarketFeature } from '../features/technical-contract'
+import {
+  decodeTechnicalMarketFeature,
+  isTechnicalFeatureV4,
+  technicalFeatureInputCount,
+  type TechnicalMarketFeature,
+} from '../features/technical-contract'
 import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import type { LiveReadableProjection, ObservedFeature, StreamingProjection } from './projection'
 import {
@@ -48,6 +53,18 @@ const compareTechnicalInputRevision = (left: TechnicalInput, right: TechnicalInp
   compareBigInt(BigInt(left.sourceOffset), BigInt(right.sourceOffset))
 
 const technicalInputsDominate = (dominant: TechnicalMarketFeature, dominated: TechnicalMarketFeature): boolean => {
+  if (isTechnicalFeatureV4(dominant) || isTechnicalFeatureV4(dominated)) {
+    const leftLast = dominant.material.inputs.at(-1)
+    const rightLast = dominated.material.inputs.at(-1)
+    if (leftLast === undefined || rightLast === undefined || leftLast.eventTimeNanos !== rightLast.eventTimeNanos)
+      return false
+    const leftCount = technicalFeatureInputCount(dominant)
+    const rightCount = technicalFeatureInputCount(dominated)
+    if (leftCount < rightCount) return false
+    const latestCmp = compareTechnicalInputRevision(leftLast, rightLast)
+    if (latestCmp < 0) return false
+    return leftCount > rightCount || latestCmp > 0
+  }
   const left = dominant.material.inputs
   const right = dominated.material.inputs
   if (left.length < right.length) return false
@@ -89,7 +106,7 @@ const retainTechnicalFeatures = (
   const sorted = entries.toSorted(
     (left, right) =>
       right.value.material.windowEndMs - left.value.material.windowEndMs ||
-      right.value.material.inputs.length - left.value.material.inputs.length ||
+      technicalFeatureInputCount(right.value) - technicalFeatureInputCount(left.value) ||
       right.sequence - left.sequence,
   )
   const perWindow = new Map<string, number>()
