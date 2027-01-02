@@ -38,6 +38,7 @@ import {
 import {
   PersistedExecutionMarketDataRowsSchema,
   strategyDecisionBrokerState,
+  type PersistedCloseCorroborationSnapshot,
   type PersistedExecutionMarketDataRows,
 } from './shadow-decision-contract/types'
 import type { PersistedIntradaySnapshotRows } from './market-data/intraday/verification'
@@ -132,6 +133,7 @@ export interface ObserveShadowDecisionInput {
 export interface ExecutionDecisionInput extends ObserveShadowDecisionInput {
   readonly authorityGenerationHash: string
   readonly riskContext: NonNullable<ExecutionDecisionDocument['bindings']['riskContext']>
+  readonly closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot
   readonly entryLimitSlippageBps?: number
   readonly closeLimitSlippageBps?: number
   /** The immutable signal/session binding retained for restart-safe close construction. */
@@ -1170,6 +1172,7 @@ const assembleExecutionDecisionDocument = (
   replanGenerationHash?: string,
   entryLimitSlippageBps?: number,
   closeLimitSlippageBps?: number,
+  closeCorroborationSnapshot?: PersistedCloseCorroborationSnapshot,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionError> => {
   const { input, policyHash, strategyDecisionHash } = context
   return Result.mapError(
@@ -1202,6 +1205,7 @@ const assembleExecutionDecisionDocument = (
       ...(input.executionMarketDataRows === undefined
         ? {}
         : { executionMarketDataRows: input.executionMarketDataRows }),
+      ...(closeCorroborationSnapshot === undefined ? {} : { closeCorroborationSnapshot }),
       plannerInput: recordPlannerInput(input.plannerInput, input.compiledDecision),
       riskPolicy: input.policy,
       ...(entryLimitSlippageBps === undefined ? {} : { entryLimitSlippageBps }),
@@ -1275,6 +1279,7 @@ export const constructExecutionDecision = (
                     input.replanGenerationHash,
                     input.entryLimitSlippageBps,
                     input.closeLimitSlippageBps,
+                    input.closeCorroborationSnapshot,
                   ),
               ),
             ),

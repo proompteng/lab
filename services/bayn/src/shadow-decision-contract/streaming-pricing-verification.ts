@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
-import { guardEquityClosingQuote, type ExitPositionSide, type GuardedExitTrade } from '../execution/exit-pricing'
+import { type ExitPositionSide } from '../execution/exit-pricing'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
@@ -24,11 +24,11 @@ import {
 import { jevEntryQuoteExclusion, prior1mBarVolumeWholeShares } from '../jev/trading-signals'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from '../jev/v47-equity-policy'
 import { resolveV62ClosingPricingPlan } from '../jev/v62-risk-policy'
-import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, sameIntradaySource } from '../market-data/intraday/model'
 import { decodeIntradayBarRows, decodeIntradayTradeRows } from '../market-data/intraday/rows'
-import { compareIntradayInstants, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { normalizeBar, normalizeTrade } from '../market-data/intraday/verification'
+import { MarketSourcesSchema } from '../market-data/streaming/raw-events'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions, sameMarketHours } from '../market-hours'
 import { quantityFromNumber } from '../quantity'
@@ -42,8 +42,15 @@ import { deriveTargetPlannerHashes, parseTargetPlannerFacts, derivePlannedTarget
 import { preflightTargetPlan, assembleExecutableTargetPlan, finalizeTargetPlan } from '../target-planner/planning'
 import { utcInstantFromEpochMillis } from '../time'
 import {
+  effectiveClosingExitPricingPolicy,
+  evaluateGuardedEquityClosingQuote,
+  extractSnapshotClosingAnchors,
+  type SnapshotClosingAnchors,
+} from './closing-anchors'
+import {
   isSnapshotExecutionMarketDataBinding,
   reconstructBoundIntradaySnapshot,
+  sameStrings,
   type SnapshotExecutionMarketDataBinding,
 } from './market-data-binding'
 import { executionDecisionPlannerInput, type ExecutionDecisionValidationMaterial } from './types'
@@ -151,43 +158,72 @@ export const quoteBoundLiquidationSnapshotIssues = (
     return plan.urgency === 'PASSIVE_TIMED' ? plan : undefined
   })()
 
-  const latestFreshClosingTrade = (symbol: string, maximumTradeAgeMs: number): GuardedExitTrade | null => {
-    const observedAtNanos = intradayInstantNanos(binding.observedAt)
-    const skewNanos = millisecondsAsNanos(marketFeatureClockSkewAllowanceMs)
-    let latest: { readonly eventAtNanos: bigint; readonly trade: GuardedExitTrade } | undefined
-    for (const trade of snapshot.trades) {
-      if (trade.symbol !== symbol) continue
-      const price = priceNumberToMicros(trade.price, `trade price for ${symbol}`, 'NEAREST')
-      if (Result.isFailure(price) || price.success <= 0n) continue
-      try {
-        const eventAtNanos = intradayInstantNanos(trade.eventAt)
-        const rawIngestedNanos = intradayInstantNanos(trade.ingestedAt)
-        if (eventAtNanos > observedAtNanos) continue
-        let ingestedAt = trade.ingestedAt
-        let ingestedAtNanos = rawIngestedNanos
-        if (rawIngestedNanos < eventAtNanos && eventAtNanos - rawIngestedNanos <= skewNanos) {
-          ingestedAt = trade.eventAt
-          ingestedAtNanos = eventAtNanos
-        } else if (rawIngestedNanos > observedAtNanos && rawIngestedNanos - observedAtNanos <= skewNanos) {
-          ingestedAt = binding.observedAt
-          ingestedAtNanos = observedAtNanos
-        }
-        if (eventAtNanos > ingestedAtNanos || ingestedAtNanos > observedAtNanos) continue
-        const ageNanos = observedAtNanos - eventAtNanos
-        if (ageNanos < 0n || ageNanos > millisecondsAsNanos(maximumTradeAgeMs)) continue
-        if (latest === undefined || eventAtNanos >= latest.eventAtNanos) {
-          latest = {
-            eventAtNanos,
-            trade: { priceMicros: price.success, eventAt: trade.eventAt, ingestedAt },
-          }
-        }
-      } catch {
-        continue
-      }
+  const corroboration = document.closeCorroborationSnapshot
+  let corroborationSnapshot: StrategyMarketSnapshot | undefined
+  if (corroboration !== undefined) {
+    if (v62PassivePlan === undefined || document.plannerInput?.protectionClose === undefined) {
+      return [
+        ...timingIssues,
+        {
+          path: ['closeCorroborationSnapshot'],
+          issue: 'close corroboration snapshot is only valid for a v62 passive protection-release close',
+        },
+      ]
     }
-    return latest?.trade ?? null
+    const bindingMatches =
+      corroboration.binding.schemaVersion === binding.schemaVersion &&
+      corroboration.binding.purpose === IntradaySnapshotPurpose.EntryPricing &&
+      sameIntradaySource(binding, corroboration.binding) &&
+      corroboration.binding.sessionDate === binding.sessionDate &&
+      sameMarketHours(corroboration.binding.calendar, binding.calendar) &&
+      corroboration.binding.observedAt === binding.observedAt &&
+      corroboration.binding.rangeStartAt === binding.rangeStartAt &&
+      corroboration.binding.rangeEndAt === binding.rangeEndAt &&
+      corroboration.binding.maximumQuoteAgeMs === binding.maximumQuoteAgeMs &&
+      corroboration.binding.minimumWatermarkLagMs === binding.minimumWatermarkLagMs &&
+      sameStrings(corroboration.binding.symbols, binding.symbols) &&
+      (binding.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+        (corroboration.binding.schemaVersion === 'bayn.execution-market-data-binding.v4' &&
+          corroboration.binding.streaming.runId === binding.streaming.runId &&
+          corroboration.binding.streaming.sourceManifestHash === binding.streaming.sourceManifestHash &&
+          corroboration.binding.streaming.regeneratedFeaturesRecordedAtMs ===
+            binding.streaming.regeneratedFeaturesRecordedAtMs &&
+          corroboration.binding.streaming.regeneratedTechnicalFeaturesRecordedAtMs ===
+            binding.streaming.regeneratedTechnicalFeaturesRecordedAtMs &&
+          Schema.toEquivalence(MarketSourcesSchema)(
+            corroboration.binding.streaming.marketSources,
+            binding.streaming.marketSources,
+          ) &&
+          corroboration.binding.streaming.deliveryModel.description === binding.streaming.deliveryModel.description))
+    if (!bindingMatches) {
+      return [
+        ...timingIssues,
+        {
+          path: ['closeCorroborationSnapshot'],
+          issue: 'close corroboration snapshot must match the bound liquidation market source, session, and timing',
+        },
+      ]
+    }
+    corroborationSnapshot = reconstructBoundIntradaySnapshot(corroboration.binding, corroboration.rows)
+    if (corroborationSnapshot === undefined) {
+      return [
+        ...timingIssues,
+        {
+          path: ['closeCorroborationSnapshot'],
+          issue: 'close corroboration archive rows must reproduce the exact bound corroborating snapshot',
+        },
+      ]
+    }
   }
 
+  const verifiedQuotes: {
+    readonly symbol: string
+    readonly quote: NonNullable<(typeof snapshot.latestQuotes)[string]>
+    readonly bidMicros: bigint
+    readonly askMicros: bigint
+    readonly rawBid: bigint
+    readonly rawAsk: bigint
+  }[] = []
   for (const symbol of binding.symbols) {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) {
@@ -221,35 +257,96 @@ export const quoteBoundLiquidationSnapshotIssues = (
         },
       ]
     }
-    const rawBid = quantizeInstrumentPriceMicros(symbol, converted.success.bid, 'DOWN')
-    const rawAsk = quantizeInstrumentPriceMicros(symbol, converted.success.ask, 'UP')
-    let expectedBid = rawBid.toString()
-    let expectedAsk = rawAsk.toString()
-    if (v62PassivePlan !== undefined && instrumentMarket(symbol) === MarketKind.Equity) {
-      const held = document.plannerInput?.brokerState?.positions.find((position) => position.symbol === symbol)
-      const positionSide: ExitPositionSide = held !== undefined && BigInt(held.quantityAtoms) < 0n ? 'SHORT' : 'LONG'
-      const guarded = guardEquityClosingQuote({
-        symbol,
-        positionSide,
-        urgency: 'PASSIVE_TIMED',
-        observedAt: binding.observedAt,
-        quote: {
-          bidPriceMicros: converted.success.bid,
-          askPriceMicros: converted.success.ask,
-          eventAt: quote.eventAt,
-          ingestedAt: quote.ingestedAt,
-        },
-        bidSize: quote.bidSize,
-        askSize: quote.askSize,
-        trade: latestFreshClosingTrade(symbol, v62PassivePlan.guardedExitPolicy.maximumTradeAgeMs),
-        maximumQuoteAgeMs: binding.maximumQuoteAgeMs,
-        clockSkewAllowanceMs: marketFeatureClockSkewAllowanceMs,
-        policy: {
-          ...v62PassivePlan.guardedExitPolicy,
-          maximumQuoteAgeMs: Math.min(30_000, Math.max(100, binding.maximumQuoteAgeMs)),
-        },
-      })
-      if (Result.isFailure(guarded)) {
+    verifiedQuotes.push({
+      symbol,
+      quote,
+      bidMicros: converted.success.bid,
+      askMicros: converted.success.ask,
+      rawBid: quantizeInstrumentPriceMicros(symbol, converted.success.bid, 'DOWN'),
+      rawAsk: quantizeInstrumentPriceMicros(symbol, converted.success.ask, 'UP'),
+    })
+  }
+
+  let passiveLimitsBySymbol:
+    | ReadonlyMap<string, { readonly side: ExitPositionSide; readonly limit: bigint }>
+    | undefined
+  if (v62PassivePlan !== undefined) {
+    const effectivePolicy = effectiveClosingExitPricingPolicy(snapshot, v62PassivePlan.guardedExitPolicy)
+    const anchorOptions = {
+      maximumTradeAgeMs: effectivePolicy.maximumTradeAgeMs,
+      tightQuoteAnchorSpreadBps: effectivePolicy.tightSpreadThresholdBps,
+    }
+    const snapshotAnchors = extractSnapshotClosingAnchors(snapshot, binding.symbols, anchorOptions)
+    const positions =
+      executionDecisionPlannerInput(document)?.brokerState.positions ??
+      document.plannerInput?.brokerState?.positions ??
+      []
+    const evaluatePassivePass = (
+      supplementalAnchors?: SnapshotClosingAnchors,
+    ):
+      | {
+          readonly ok: true
+          readonly limitsBySymbol: Map<string, { readonly side: ExitPositionSide; readonly limit: bigint }>
+        }
+      | { readonly ok: false; readonly missingVerifiedAnchor: boolean } => {
+      const limitsBySymbol = new Map<string, { readonly side: ExitPositionSide; readonly limit: bigint }>()
+      for (const entry of verifiedQuotes) {
+        if (instrumentMarket(entry.symbol) !== MarketKind.Equity) continue
+        const held = positions.find((position) => position.symbol === entry.symbol)
+        const positionSide: ExitPositionSide = held !== undefined && BigInt(held.quantityAtoms) < 0n ? 'SHORT' : 'LONG'
+        const guarded = evaluateGuardedEquityClosingQuote({
+          symbol: entry.symbol,
+          positionSide,
+          urgency: 'PASSIVE_TIMED',
+          observedAt: binding.observedAt,
+          quote: {
+            bidPriceMicros: entry.bidMicros,
+            askPriceMicros: entry.askMicros,
+            eventAt: entry.quote.eventAt,
+            ingestedAt: entry.quote.ingestedAt,
+          },
+          bidSize: entry.quote.bidSize,
+          askSize: entry.quote.askSize,
+          maximumQuoteAgeMs: binding.maximumQuoteAgeMs,
+          policy: effectivePolicy,
+          snapshotAnchors,
+          ...(supplementalAnchors === undefined ? {} : { supplementalAnchors }),
+        })
+        if (Result.isFailure(guarded)) {
+          return {
+            ok: false,
+            missingVerifiedAnchor:
+              guarded.failure._tag === 'GuardedPricingFailure' &&
+              guarded.failure.cause.reason === 'MISSING_VERIFIED_ANCHOR',
+          }
+        }
+        limitsBySymbol.set(entry.symbol, {
+          side: positionSide,
+          limit: guarded.success.limitPriceMicros,
+        })
+      }
+      return { ok: true, limitsBySymbol }
+    }
+
+    const primaryPass = evaluatePassivePass()
+    if (primaryPass.ok) {
+      if (corroboration !== undefined) {
+        return [
+          ...timingIssues,
+          {
+            path: ['closeCorroborationSnapshot'],
+            issue:
+              'close corroboration snapshot is only valid when the bound liquidation snapshot lacks a verified anchor',
+          },
+        ]
+      }
+      passiveLimitsBySymbol = primaryPass.limitsBySymbol
+    } else if (primaryPass.missingVerifiedAnchor && corroborationSnapshot !== undefined) {
+      const corroborationAnchors = extractSnapshotClosingAnchors(corroborationSnapshot, binding.symbols, anchorOptions)
+      if (
+        Object.keys(corroborationAnchors.trades).length === 0 &&
+        Object.keys(corroborationAnchors.priorBarCloseMicros).length === 0
+      ) {
         return [
           ...timingIssues,
           {
@@ -258,19 +355,45 @@ export const quoteBoundLiquidationSnapshotIssues = (
           },
         ]
       }
-      const limit = guarded.success.limitPriceMicros
-      if (positionSide === 'LONG') {
-        expectedBid = limit.toString()
-        if (limit > rawAsk) expectedAsk = expectedBid
+      const corroboratedPass = evaluatePassivePass(corroborationAnchors)
+      if (!corroboratedPass.ok) {
+        return [
+          ...timingIssues,
+          {
+            path: ['plannerInput', 'referencePrices'],
+            issue: 'quote-bound liquidation passive exit price could not be verified',
+          },
+        ]
+      }
+      passiveLimitsBySymbol = corroboratedPass.limitsBySymbol
+    } else {
+      return [
+        ...timingIssues,
+        {
+          path: ['plannerInput', 'referencePrices'],
+          issue: 'quote-bound liquidation passive exit price could not be verified',
+        },
+      ]
+    }
+  }
+
+  for (const entry of verifiedQuotes) {
+    let expectedBid = entry.rawBid.toString()
+    let expectedAsk = entry.rawAsk.toString()
+    const passive = passiveLimitsBySymbol?.get(entry.symbol)
+    if (passive !== undefined) {
+      if (passive.side === 'LONG') {
+        expectedBid = passive.limit.toString()
+        if (passive.limit > entry.rawAsk) expectedAsk = expectedBid
       } else {
-        expectedAsk = limit.toString()
-        if (limit < rawBid) expectedBid = expectedAsk
+        expectedAsk = passive.limit.toString()
+        if (passive.limit < entry.rawBid) expectedBid = expectedAsk
       }
     }
     if (
-      referencePrices.bidPriceMicros[symbol] !== expectedBid ||
-      referencePrices.askPriceMicros[symbol] !== expectedAsk ||
-      referencePrices.priceMicros[symbol] !== expectedAsk
+      referencePrices.bidPriceMicros[entry.symbol] !== expectedBid ||
+      referencePrices.askPriceMicros[entry.symbol] !== expectedAsk ||
+      referencePrices.priceMicros[entry.symbol] !== expectedAsk
     ) {
       return [
         ...timingIssues,

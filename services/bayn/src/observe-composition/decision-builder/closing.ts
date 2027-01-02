@@ -43,6 +43,8 @@ import {
   reconciledPositionLiquidationBindingSchemaVersion,
   type ExecutionDecisionDocument,
 } from '../../shadow-decision-contract'
+import { effectiveClosingExitPricingPolicy } from '../../shadow-decision-contract/closing-anchors'
+import type { PersistedCloseCorroborationSnapshot } from '../../shadow-decision-contract/types'
 import {
   isIntradayAlphaTarget,
   isProtectedEntryTarget,
@@ -483,6 +485,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           bidPriceMicros: referencePrices.bidPriceMicros,
           askPriceMicros: referencePrices.askPriceMicros,
           decisionMarketDataRows: undefined,
+          closeCorroborationSnapshot: undefined,
           displayedSpreadBps: undefined,
         }
       }
@@ -559,6 +562,8 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
       const closingUrgency = closingPricing.v62Plan?.urgency
+      const effectiveClosingPolicy = effectiveClosingExitPricingPolicy(snapshot, closingPricing.guardedExitPolicy)
+      let closeCorroborationSnapshot: PersistedCloseCorroborationSnapshot | undefined
       let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
         positionSides,
         ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
@@ -594,18 +599,25 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
               Effect.orElseSucceed(() => undefined),
             )
           })
+        const anchorOptions = {
+          maximumTradeAgeMs: effectiveClosingPolicy.maximumTradeAgeMs,
+          tightQuoteAnchorSpreadBps: effectiveClosingPolicy.tightSpreadThresholdBps,
+        }
         const entryPricingSnapshot = yield* loadCorroboratingSnapshot(symbols, IntradaySnapshotPurpose.EntryPricing)
         const entryAnchors =
           entryPricingSnapshot === undefined
             ? { trades: {}, priorBarCloseMicros: {} }
-            : extractSnapshotClosingAnchors(entryPricingSnapshot, symbols)
+            : extractSnapshotClosingAnchors(entryPricingSnapshot, symbols, anchorOptions)
         let priorBarCloseMicros: Readonly<Record<string, bigint>> = entryAnchors.priorBarCloseMicros
-        const missingBarSymbols = symbols.filter(
-          (symbol) =>
-            instrumentMarket(symbol) === MarketKind.Equity &&
-            entryAnchors.trades[symbol] === undefined &&
-            priorBarCloseMicros[symbol] === undefined,
-        )
+        const missingBarSymbols =
+          closingUrgency === 'PASSIVE_TIMED'
+            ? []
+            : symbols.filter(
+                (symbol) =>
+                  instrumentMarket(symbol) === MarketKind.Equity &&
+                  entryAnchors.trades[symbol] === undefined &&
+                  priorBarCloseMicros[symbol] === undefined,
+              )
         if (missingBarSymbols.length > 0) {
           const checkpointSnapshot = yield* loadCorroboratingSnapshot(
             missingBarSymbols,
@@ -614,7 +626,8 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           if (checkpointSnapshot !== undefined) {
             priorBarCloseMicros = {
               ...priorBarCloseMicros,
-              ...extractSnapshotClosingAnchors(checkpointSnapshot, missingBarSymbols).priorBarCloseMicros,
+              ...extractSnapshotClosingAnchors(checkpointSnapshot, missingBarSymbols, anchorOptions)
+                .priorBarCloseMicros,
             }
           }
         }
@@ -626,6 +639,30 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
             trades: entryAnchors.trades,
             priorBarCloseMicros,
           })
+          if (
+            Result.isSuccess(quotePricesResult) &&
+            closingUrgency === 'PASSIVE_TIMED' &&
+            entryPricingSnapshot !== undefined
+          ) {
+            const corroborationBinding = yield* Effect.fromResult(
+              executionMarketDataBinding(entryPricingSnapshot),
+            ).pipe(
+              Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
+            )
+            if (!isSnapshotExecutionMarketDataBinding(corroborationBinding)) {
+              return yield* mutationRunnerError({
+                message: 'close corroboration snapshot requires a streaming or simulated binding',
+                failure: 'contract',
+              })
+            }
+            const corroborationRows = yield* Effect.fromResult(persistIntradayRecordRows(entryPricingSnapshot)).pipe(
+              Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
+            )
+            closeCorroborationSnapshot = {
+              binding: corroborationBinding,
+              rows: corroborationRows,
+            }
+          }
         }
       }
       const quotePrices = yield* Effect.fromResult(quotePricesResult).pipe(
@@ -655,7 +692,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const decisionMarketDataRows = yield* Effect.fromResult(persistIntradayRecordRows(snapshot)).pipe(
         Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
       )
-      return { binding, ...quotePrices, decisionMarketDataRows }
+      return { binding, ...quotePrices, decisionMarketDataRows, closeCorroborationSnapshot }
     })
     const policyHash = yield* Effect.fromResult(
       hashObserveMaterial('risk-policy-hash', 'execution close risk policy is not canonicalizable', policy),
@@ -748,6 +785,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       ...(closeExecutionMarketData.decisionMarketDataRows === undefined
         ? {}
         : { decisionMarketDataRows: closeExecutionMarketData.decisionMarketDataRows }),
+      ...(closeExecutionMarketData.closeCorroborationSnapshot === undefined
+        ? {}
+        : { closeCorroborationSnapshot: closeExecutionMarketData.closeCorroborationSnapshot }),
       executionMarketData: closeExecutionMarketData.binding,
       plannerInput,
       targetPlan,

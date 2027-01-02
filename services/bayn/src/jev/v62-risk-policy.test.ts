@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { describe, expect, test } from 'bun:test'
 import { Cause, Clock, Effect, Exit, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -72,7 +73,19 @@ import { authorizeFinalBrokerSubmit, type ExecutionProgramDependencies } from '.
 import { SubmissionDenialReason, submissionDenialReason } from '../execution/submission-denial'
 import { entryFeatureFlagsVersion } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
-import type { IntradayMarketDataService } from '../market-data/intraday/model'
+import {
+  IntradaySnapshotPurpose,
+  type IntradayMarketDataService,
+  type IntradaySnapshotQuery,
+} from '../market-data/intraday/model'
+import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
+import {
+  emptyStreamingProjection,
+  incorporateMarketRecord,
+  incorporateRecordedMarketValue,
+} from '../market-data/streaming/projection'
+import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
+import { isContinuousMarket } from '../market-hours'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import {
   constrainAllocationCapitalByBracketRisk,
@@ -80,6 +93,7 @@ import {
 } from '../observe-composition/decision-builder/bracket-risk-sizing'
 import {
   prepareClosingExecutionCycleDecision,
+  prepareProtectionClosingExecutionCycleDecision,
   resolveClosingPricingForProtocol,
 } from '../observe-composition/decision-builder/closing'
 import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
@@ -120,12 +134,15 @@ import type { ExecutionDecisionInput } from '../shadow-decision'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { isSnapshotExecutionMarketDataBinding, type ExecutionDecisionDocument } from '../shadow-decision-contract'
 import { quoteBoundLiquidationSnapshotIssues } from '../shadow-decision-contract/streaming-pricing-verification'
+import { PersistedCloseCorroborationSnapshotSchema } from '../shadow-decision-contract/types'
 import { loadActiveStrategyProtocol, makeJevStrategyRuntime } from '../strategy'
 import { longEntryBrokerReads } from '../testing/entry-broker-reads.test-support'
 import { intentStoreFixture, noProtection, withFixtureMutationStore } from '../testing/execution-stores.test-support'
 import { makeJevMarketTestSnapshot } from '../testing/jev-market-fixture'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
 import { fixtureStreamingReference, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { intradayMomentumFeatureTopic } from '../strategy/intraday-momentum/protocol'
+import { compareCodePoint } from '../compare'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { JevBatchStore } from './batch-evaluation'
 import { JevClient } from './client'
@@ -3781,6 +3798,1143 @@ describe('dormant bayn.jev.protocol.v62 feature flag, risk envelope, entry colla
     // Invalid: v61 claiming passive midpoint ($100.02) instead of raw bid ($100.00).
     const v61PassiveMat = makeVerificationMaterial(v62LongStep0, fixtureRuntime.definition.parameters)
     expect(quoteBoundLiquidationSnapshotIssues(v61PassiveMat.material, v61PassiveMat.binding).length).toBeGreaterThan(0)
+  })
+
+  test('v62 passive close construction and verification match across Webull MQTT anchors and supplemental ENTRY_PRICING retries', async () => {
+    const WEBULL_TOPIC = 'dorvud.webull.raw.v1'
+    const SESSION_ID = '55555555-5555-4555-8555-555555555555'
+    const encodeVarint = (value: number | bigint): number[] => {
+      let remaining = BigInt(value)
+      const out: number[] = []
+      while (remaining >= 0x80n) {
+        out.push(Number((remaining & 0x7fn) | 0x80n))
+        remaining >>= 7n
+      }
+      out.push(Number(remaining))
+      return out
+    }
+    const pbBytes = (fieldNumber: number, payload: Uint8Array): Buffer =>
+      Buffer.concat([
+        Buffer.from(encodeVarint((fieldNumber << 3) | 2)),
+        Buffer.from(encodeVarint(payload.byteLength)),
+        Buffer.from(payload),
+      ])
+    const pbString = (fieldNumber: number, value: string): Buffer => pbBytes(fieldNumber, Buffer.from(value, 'utf-8'))
+    const makeMqttRecord = (input: {
+      readonly offset: string
+      readonly topic: 'tick' | 'quote'
+      readonly symbol: string
+      readonly providerMessageAtMs: number
+      readonly receivedAtMs: number
+      readonly price?: string
+      readonly volume?: string
+      readonly side?: string
+      readonly bid?: readonly [string, string]
+      readonly ask?: readonly [string, string]
+    }) => {
+      const basic = Buffer.concat([
+        pbString(1, input.symbol),
+        pbString(2, `inst-${input.symbol}`),
+        pbString(3, String(input.providerMessageAtMs)),
+        pbString(4, 'RTH'),
+      ])
+      const level = (fieldNumber: number, pair: readonly [string, string]) =>
+        pbBytes(fieldNumber, Buffer.concat([pbString(1, pair[0]), pbString(2, pair[1])]))
+      const payload =
+        input.topic === 'tick'
+          ? Buffer.concat([
+              pbBytes(1, basic),
+              pbString(2, '12:30:00'),
+              pbString(3, input.price ?? '100.05'),
+              pbString(4, input.volume ?? '100'),
+              ...(input.side === undefined ? [] : [pbString(5, input.side)]),
+            ])
+          : Buffer.concat([
+              pbBytes(1, basic),
+              ...(input.ask ? [level(2, input.ask)] : []),
+              ...(input.bid ? [level(3, input.bid)] : []),
+            ])
+      return {
+        topic: WEBULL_TOPIC,
+        partition: 0,
+        offset: input.offset,
+        timestampMs: input.receivedAtMs,
+        value: JSON.stringify({
+          version: 1,
+          provider: 'webull',
+          feed: 'nasdaq_basic',
+          captureId: `8e8cfeb4-538f-42bd-b2bf-${input.offset.padStart(12, '0')}`,
+          receivedAt: new Date(input.receivedAtMs).toISOString(),
+          source: { type: 'mqtt', sessionId: SESSION_ID, topic: input.topic },
+          payloadBase64: payload.toString('base64'),
+          payloadSha256: createHash('sha256').update(payload).digest('hex'),
+        }),
+      }
+    }
+
+    const native = nativeJevFixture(
+      JevPurpose.Entry,
+      undefined,
+      'jev-native-test',
+      fixtureRuntime.definition.parameters,
+    )
+    const managed = nativeJevFixture(
+      JevPurpose.Manage,
+      undefined,
+      'jev-native-test',
+      fixtureRuntime.definition.parameters,
+    ).portfolio
+    const fixtureAccountId = native.portfolio.brokerState.account.accountId
+    const closeGenHash = 'e'.repeat(64)
+    const entryAt = native.query.observedAt
+    const symbol = 'AAPL'
+    const decodeFixtureCycle = Schema.decodeUnknownSync(AutonomousCycleSchema, strictParseOptions)
+    const runWithConstruction = <A, E>(program: Effect.Effect<A, E, DecisionConstruction>) =>
+      Effect.runPromise(
+        program.pipe(
+          Effect.provideService(DecisionConstruction, {
+            observe: constructObserveShadowDecision,
+            execution: constructExecutionDecision,
+          }),
+        ),
+      )
+
+    const buildCustomSnapshot = (
+      query: IntradaySnapshotQuery,
+      options: {
+        readonly bidPrice: number
+        readonly askPrice: number
+        readonly includeIexTradePrice?: number
+        readonly webullTickPrice?: string
+        readonly webullQuote?: { readonly bid: string; readonly ask: string }
+      },
+    ) => {
+      const raw = makeJevMarketTestSnapshot(
+        native.protocol,
+        { ...query, archiveWatermarks: [] },
+        { [symbol]: 0.02 },
+        10,
+      )
+      const observedMs = Date.parse(query.observedAt)
+      const quoteTemplate = raw.quotes.find((q) => q.symbol === symbol) ?? raw.quotes[0]!
+      const { bidPrice: _bp, askPrice: _ap, bidSize: _bs, askSize: _as, ...idTemplate } = quoteTemplate
+      const trades =
+        options.includeIexTradePrice === undefined
+          ? raw.trades.filter((t) => t.symbol !== symbol)
+          : [
+              ...raw.trades.filter((t) => t.symbol !== symbol),
+              {
+                ...idTemplate,
+                symbol,
+                price: options.includeIexTradePrice,
+                size: 100,
+                eventAt: new Date(observedMs - 1_500).toISOString(),
+                ingestedAt: new Date(observedMs - 1_450).toISOString(),
+                sourceTopic: query.sourceTopics.trades,
+                sourcePartition: 0,
+                sourceOffset: '99999',
+              },
+            ]
+      const quotes = raw.quotes.map((q) =>
+        q.symbol === symbol
+          ? { ...q, bidPrice: options.bidPrice, askPrice: options.askPrice, bidSize: 100, askSize: 100 }
+          : q,
+      )
+      const hasWebull = options.webullTickPrice !== undefined || options.webullQuote !== undefined
+      const universe = {
+        universeId: query.universeId,
+        universeSymbolHash: query.universeSymbolHash,
+        symbols: query.universe,
+        topics: {
+          ...query.sourceTopics,
+          features: intradayMomentumFeatureTopic,
+          ...(hasWebull ? { webullBars: WEBULL_TOPIC } : {}),
+        },
+      }
+      let projection = emptyStreamingProjection('fixture-epoch')
+      for (const record of [...raw.bars, ...quotes, ...trades].sort(
+        (a, b) =>
+          compareCodePoint(a.sourceTopic, b.sourceTopic) || Number(BigInt(a.sourceOffset) - BigInt(b.sourceOffset)),
+      )) {
+        projection = incorporateRecordedMarketValue(projection, record, universe, observedMs)
+      }
+      let mqttCount = 0
+      const providerMessageAtMs = observedMs - 1_500
+      const receivedAtMs = providerMessageAtMs + 40
+      const availableAtMs = receivedAtMs + 10
+      if (options.webullTickPrice !== undefined) {
+        projection = incorporateMarketRecord(
+          projection,
+          makeMqttRecord({
+            offset: String(mqttCount++),
+            topic: 'tick',
+            symbol,
+            providerMessageAtMs,
+            receivedAtMs,
+            price: options.webullTickPrice,
+            volume: '200',
+            side: 'B',
+          }),
+          universe,
+          availableAtMs,
+        )
+      }
+      if (options.webullQuote !== undefined) {
+        projection = incorporateMarketRecord(
+          projection,
+          makeMqttRecord({
+            offset: String(mqttCount++),
+            topic: 'quote',
+            symbol,
+            providerMessageAtMs,
+            receivedAtMs,
+            bid: [options.webullQuote.bid, '300'],
+            ask: [options.webullQuote.ask, '300'],
+          }),
+          universe,
+          availableAtMs,
+        )
+      }
+      const positions = Object.values(universe.topics)
+        .sort()
+        .map((topic) => ({
+          topic,
+          partition: 0,
+          offset: String(BigInt(projection.offsets.get(`${topic}:0`) ?? '-1') + 1n),
+        }))
+      const cut = {
+        projection,
+        consumerSequence: raw.bars.length + quotes.length + trades.length + mqttCount,
+        positions,
+        deliveredPositions: positions,
+        bootstrap: {
+          schemaVersion: 'bayn.kafka-bootstrap.v1' as const,
+          epoch: projection.epoch,
+          observedAtMs: observedMs - 1_000,
+          lowerTimestampMs: Math.min(Date.parse(query.rangeStartAt) - 5_000, providerMessageAtMs - 1_000),
+          timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          partitions: positions.map((position) => ({
+            topic: position.topic,
+            partition: position.partition,
+            logStartOffset: '0',
+            startOffset: '0',
+            endOffset: position.offset,
+          })),
+        },
+      }
+      if (isContinuousMarket(query.calendar)) throw new Error('expected equity calendar')
+      return Result.getOrThrow(constructStreamingSnapshot(cut, { ...query, calendar: query.calendar }))
+    }
+
+    const makeEmptyFacts = (observedAt: string): ReconciliationPassResult => {
+      const source = native.portfolio.brokerState
+      const state = {
+        ...source,
+        account: { ...source.account, observedAt },
+        positions: [],
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+      }
+      const hash = Result.getOrThrow(reconciledStateHash(state))
+      const reconciliation = {
+        ...source.reconciliation,
+        reconciledAt: observedAt,
+        expectedHash: hash,
+        observedHash: hash,
+      }
+      return {
+        report: {
+          reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        brokerState: { ...state, reconciliation },
+        riskContext: {
+          tradingDate: native.query.sessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: closeGenHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+          authorityObservedAt: observedAt,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: state.account.equityMicros,
+          peakEquityMicros: state.account.equityMicros,
+        },
+      }
+    }
+
+    const makeHeldFacts = (
+      observedAt: string,
+      quantityAtoms: string,
+      markMicros = 100_050_000n,
+    ): ReconciliationPassResult => {
+      const source = managed.brokerState
+      const qty = BigInt(quantityAtoms)
+      const marketValueMicros = ((qty * markMicros) / quantityScale).toString()
+      const state = {
+        ...source,
+        account: { ...source.account, observedAt },
+        positions: [
+          {
+            schemaVersion: 'bayn.position.v2' as const,
+            accountId: fixtureAccountId,
+            symbol,
+            quantityAtoms,
+            averageEntryPriceMicros: markMicros.toString(),
+            costBasisMicros: marketValueMicros,
+            marketPriceMicros: markMicros.toString(),
+            marketValueMicros,
+            unrealizedPnlMicros: '0',
+            observedAt,
+          },
+        ],
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+      }
+      const hash = Result.getOrThrow(reconciledStateHash(state))
+      const reconciliation = {
+        ...source.reconciliation,
+        reconciledAt: observedAt,
+        expectedHash: hash,
+        observedHash: hash,
+      }
+      return {
+        report: {
+          reconciliation,
+          metrics: {
+            brokerPollAgeMs: 0,
+            oldestUnknownMutationAgeMs: 0,
+            cashDifferenceMicros: '0',
+            positionDifferenceMicros: '0',
+            equityDifferenceMicros: '0',
+            accountingExact: true,
+            discrepancyCount: 0,
+          },
+        },
+        brokerState: { ...state, reconciliation },
+        riskContext: {
+          tradingDate: native.query.sessionDate,
+          authority: {
+            schemaVersion: 'bayn.paper-authority.v1',
+            generationHash: closeGenHash,
+            maximum: Authority.Execution,
+            effective: Authority.Execution,
+            kill: KillState.Clear,
+            version: 1,
+            updatedAt: observedAt,
+          },
+          authorityObservedAt: observedAt,
+          unknownMutationCount: 0,
+          dailyTradedNotionalMicros: '0',
+          dayStartEquityMicros: state.account.equityMicros,
+          peakEquityMicros: state.account.equityMicros,
+        },
+      }
+    }
+
+    const baseEntryMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(
+          () =>
+            streamingFixtureFromRaw(
+              makeJevMarketTestSnapshot(native.protocol, { ...query, archiveWatermarks: [] }, { [symbol]: 0.02 }, 10),
+              query,
+            ).snapshot,
+        ),
+      verifyReference: fixtureStreamingReference,
+    }
+    const baseInput = {
+      accountId: fixtureAccountId,
+      authorityGenerationHash: closeGenHash,
+      pollIntervalMs: 30_000,
+      reconciliationIntervalMs: 30_000,
+      reconciliationPassTimeoutMs: 30_000,
+      strategy: fixtureRuntime,
+      intradayMarketData: baseEntryMarket,
+    }
+    const basePrep = Result.getOrThrow(prepareObserveStartup(baseInput))
+    const basePolicy = await runWithConstruction(
+      Effect.fromResult(strategyExecutionRiskPolicy(fixtureAccountId, fixtureRuntime)),
+    )
+    const unused = Effect.die(new Error('Unexpected fixture I/O'))
+    const broker: BrokerReadShape = {
+      ...longEntryBrokerReads(native.portfolio.brokerState.account, entryAt),
+      positions: unused,
+      orders: () => unused,
+      orderById: () => unused,
+      orderByClientId: () => unused,
+      feeActivities: () => unused,
+      fillActivities: () => unused,
+      marketCalendar: () =>
+        Effect.succeed({
+          value: native.query.calendar,
+          evidence: {
+            requestId: 'fixture',
+            status: 200,
+            contentHash: 'f'.repeat(64),
+            observedAt: entryAt,
+          },
+        }),
+    }
+    const entryCycle = decodeFixtureCycle({
+      ...native.draft,
+      state: CycleState.Active,
+      bindings: {},
+      stateVersion: 1,
+      createdAt: entryAt,
+      updatedAt: entryAt,
+    })
+    const entryDocument = await runWithConstruction(
+      atTestTime(Date.parse(entryAt), () =>
+        buildMutationShadowCycleDecision({
+          authorityGenerationHash: closeGenHash,
+          cycle: entryCycle,
+          executionModel: basePrep.executionModel,
+          policy: basePolicy,
+          reconcile: Effect.succeed(makeEmptyFacts(entryAt)),
+          strategy: fixtureRuntime,
+          intradayMarketData: baseEntryMarket,
+        }),
+      ).pipe(
+        Effect.provideService(BrokerRead, broker),
+        Effect.provideService(CandidateObservationStore, {
+          record: () => Effect.void,
+          latestJevWindowEnd: () => Effect.succeed(Option.none()),
+        }),
+        Effect.provideService(JevBatchStore, {
+          read: () => unused,
+          pending: () => Effect.succeed([]),
+          begin: ({ plan }) =>
+            Clock.currentTimeMillis.pipe(
+              Effect.map((now) => ({
+                plan,
+                dispatches: [],
+                result: nativeJevBatchResult(plan, new Date(now).toISOString(), (s) => s === symbol),
+              })),
+            ),
+          complete: () => unused,
+          finish: () => unused,
+        }),
+        Effect.provideService(JevEvaluationStore, {
+          read: () => unused,
+          recordAll: () => unused,
+          abandon: () => unused,
+        }),
+        Effect.provide(entryInferenceFixtureLayer),
+        Effect.provideService(JevClient, entryProviderFixture({ evaluate: () => unused })),
+        Effect.provideService(JevPositionStore, { read: () => unused }),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    const v62RuntimeProtocol = Object.freeze({
+      ...fixtureRuntime.definition.parameters,
+      schemaVersion: DORMANT_V62_SCHEMA_VERSION,
+    })
+    const v62Provenance = Result.getOrThrow(
+      makeRuntimeProvenanceResult({
+        sourceRevision: fixtureRuntime.provenance.sourceRevision,
+        image: fixtureRuntime.provenance.image,
+        strategy: {
+          name: 'jev',
+          behaviorHash: jevBehaviorHashForProtocol(fixtureRuntime.definition.parameters),
+          parameterHash: Result.getOrThrow(canonicalHashV1Result(v62RuntimeProtocol)),
+          parameterSchemaVersion: DORMANT_V62_SCHEMA_VERSION,
+        },
+      }),
+    )
+    const v62Strategy = makeJevStrategyRuntime(
+      v62RuntimeProtocol as unknown as typeof fixtureRuntime.definition.parameters,
+      v62Provenance,
+    )
+    const v62Prep = {
+      ...basePrep,
+      strategyProtocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(v62Provenance.strategy)),
+    }
+    const { cycleId: _v61CycleId, ...baseIdentityMaterial } = entryCycle.identity
+    const v62IdentityMaterial = {
+      ...baseIdentityMaterial,
+      strategyProtocolHash: v62Prep.strategyProtocolHash,
+    }
+    const v62BoundCycle = decodeFixtureCycle({
+      ...entryCycle,
+      identity: {
+        ...v62IdentityMaterial,
+        cycleId: Result.getOrThrow(canonicalHashV1Result(v62IdentityMaterial)),
+      },
+      bindings: { snapshotId: entryDocument.bindings.snapshotId, decisionHash: entryDocument.contentHash },
+      stateVersion: 2,
+      updatedAt: entryDocument.createdAt,
+    })
+    const v61BoundCycle = decodeFixtureCycle({
+      ...entryCycle,
+      bindings: { snapshotId: entryDocument.bindings.snapshotId, decisionHash: entryDocument.contentHash },
+      stateVersion: 2,
+      updatedAt: entryDocument.createdAt,
+    })
+
+    const entryTarget = entryDocument.strategyDecision!
+    if (entryTarget.schemaVersion !== 'bayn.jev-entry-target.v7') {
+      throw new Error(`expected bayn.jev-entry-target.v7, got ${entryTarget.schemaVersion}`)
+    }
+    const entryPlan = entryTarget.exitPolicy.plans[symbol]!
+    const entryHoldMinutes = entryPlan.levels.maximumHoldingMinutes ?? entryTarget.exitPolicy.maximumHoldingMinutes
+    const entryFillAt = entryDocument.createdAt
+    const entryIntentId = entryDocument.orderedIntentIds[0]!
+    const protectionIntentId = 'a'.repeat(64)
+    const entryPrice = entryDocument.deltaRisk[0]!.limitPriceMicros
+    const minHoldDueMs = Date.parse(entryFillAt) + entryHoldMinutes * 60_000
+    const closeAtMs = minHoldDueMs + 5_000
+    const exitObservedAt = utcInstantFromEpochMillis(closeAtMs)
+
+    const buildExitPortfolio = (quantityAtoms: string, profitExitRequested: boolean, release: boolean) => {
+      const baseFacts = makeHeldFacts(exitObservedAt, quantityAtoms)
+      const short = BigInt(quantityAtoms) < 0n
+      const absQty = (short ? -BigInt(quantityAtoms) : BigInt(quantityAtoms)).toString()
+      const entryOrder = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'entry-order-1',
+        clientOrderId: 'entry-client-1',
+        intentId: entryIntentId,
+        symbol,
+        side: short ? OrderSide.Sell : OrderSide.Buy,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: absQty,
+        limitPriceMicros: entryPrice,
+        status: OrderStatus.Filled,
+        observedAt: exitObservedAt,
+      }
+      const stopLeg = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'prot-leg-1',
+        clientOrderId: 'prot-leg-1-client',
+        intentId: protectionIntentId,
+        symbol,
+        side: short ? OrderSide.Buy : OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: '0',
+        stopPriceMicros: entryPlan.levels.stopPriceMicros,
+        limitPriceMicros: entryPlan.levels.stopLimitPriceMicros,
+        status: OrderStatus.New,
+        observedAt: exitObservedAt,
+      }
+      const profitLeg = {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId: fixtureAccountId,
+        brokerOrderId: 'prot-leg-2',
+        clientOrderId: 'prot-leg-2-client',
+        intentId: protectionIntentId,
+        symbol,
+        side: short ? OrderSide.Buy : OrderSide.Sell,
+        orderType: OrderType.Limit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: absQty,
+        filledQuantityAtoms: '0',
+        limitPriceMicros: entryPlan.levels.profitLimitPriceMicros,
+        status: OrderStatus.Canceled,
+        observedAt: exitObservedAt,
+      }
+      const exitBrokerStateBase = {
+        ...baseFacts.brokerState,
+        orders: [entryOrder, profitLeg, stopLeg].sort((a, b) => (a.brokerOrderId < b.brokerOrderId ? -1 : 1)),
+        ordersObservedAt: exitObservedAt,
+      }
+      const exitBrokerHash = Result.getOrThrow(reconciledStateHash(exitBrokerStateBase))
+      const exitBrokerState = {
+        ...exitBrokerStateBase,
+        reconciliation: {
+          ...exitBrokerStateBase.reconciliation,
+          expectedHash: exitBrokerHash,
+          observedHash: exitBrokerHash,
+        },
+      }
+      return {
+        facts: {
+          ...baseFacts,
+          report: { ...baseFacts.report, reconciliation: exitBrokerState.reconciliation },
+          brokerState: exitBrokerState,
+        },
+        portfolio: {
+          purpose: JevPurpose.Manage,
+          entryDecisionHash: entryDocument.contentHash,
+          exitPolicy: entryTarget.exitPolicy,
+          brokerState: exitBrokerState,
+          protectionIntentIds: [protectionIntentId],
+          entryIntentIds: [entryIntentId],
+          entryFills: [
+            {
+              schemaVersion: 'bayn.fill.v2' as const,
+              accountId: fixtureAccountId,
+              fillId: 'fill-1',
+              brokerOrderId: 'entry-order-1',
+              clientOrderId: 'entry-client-1',
+              intentId: entryIntentId,
+              symbol,
+              side: short ? OrderSide.Sell : OrderSide.Buy,
+              quantityAtoms: absQty,
+              priceAtoms: String(BigInt(entryPrice) * 1000n),
+              feeMicros: '0',
+              occurredAt: entryFillAt,
+            },
+          ],
+          entryInventoryDebit: { quantityAtoms: '0', costBasisMicros: '0' },
+          protectionDisposals: { quantityAtoms: '0', costBasisMicros: '0' },
+          exitRequestedAt: release ? exitObservedAt : null,
+          profitExitRequested,
+        },
+      }
+    }
+
+    const captureV62Close = async (params: {
+      readonly marketData: IntradayMarketDataService
+      readonly quantityAtoms: string
+      readonly release?: boolean
+      readonly profitExitRequested?: boolean
+      readonly exitReason?: JevExitReason.MaximumHold | JevExitReason.ProtectionReleased
+    }) => {
+      const release = params.release ?? false
+      const exitReason = params.exitReason ?? (release ? JevExitReason.ProtectionReleased : JevExitReason.MaximumHold)
+      const built = buildExitPortfolio(params.quantityAtoms, params.profitExitRequested ?? false, release)
+      const exitTarget = {
+        schemaVersion: 'bayn.jev-exit-target.v5' as const,
+        strategyName: 'jev' as const,
+        cycleId: v62BoundCycle.identity.cycleId,
+        entryDecisionHash: entryDocument.contentHash,
+        sessionDate: v62BoundCycle.identity.executionSessionDate,
+        symbols: [symbol],
+        targetWeights: { [symbol]: 0 as const },
+        reason: exitReason,
+        observedAt: exitObservedAt,
+        commitDeadlineAt: utcInstantFromEpochMillis(closeAtMs + 60_000),
+        evidence: {
+          cycleId: v62BoundCycle.identity.cycleId,
+          sessionDate: v62BoundCycle.identity.executionSessionDate,
+          protocol: v62RuntimeProtocol,
+          portfolio: built.portfolio,
+          observedAt: exitObservedAt,
+          trigger: { reason: exitReason },
+        },
+      }
+      let capturedInput: ExecutionDecisionInput | undefined
+      const capturingConstruction: DecisionConstructionShape = {
+        observe: constructObserveShadowDecision,
+        execution: (input) => {
+          capturedInput = input
+          return Effect.succeed({
+            ...entryDocument,
+            closeLimitSlippageBps: input.closeLimitSlippageBps,
+            targetPlan: input.targetPlan,
+            ...(input.closeCorroborationSnapshot === undefined
+              ? {}
+              : { closeCorroborationSnapshot: input.closeCorroborationSnapshot }),
+          } as ExecutionDecisionDocument)
+        },
+      }
+      const protectionClose = {
+        proofId: '3'.repeat(64),
+        accountId: fixtureAccountId,
+        cycleId: v62BoundCycle.identity.cycleId,
+        reconciliationId: built.facts.brokerState.reconciliation.reconciliationId,
+        authorityGenerationHash: closeGenHash,
+        protectionIntentId,
+        symbol,
+        signedQuantityAtoms: params.quantityAtoms,
+        checkedAt: exitObservedAt,
+        releasedOrderIds: ['prot-leg-1', 'prot-leg-2'] as [string, string],
+      }
+      const program = release
+        ? prepareProtectionClosingExecutionCycleDecision(
+            {
+              input: { ...baseInput, strategy: v62Strategy, intradayMarketData: params.marketData },
+              preparation: v62Prep,
+              policy: basePolicy,
+              cycle: v62BoundCycle,
+              entryDocument,
+              closeExpiresAt: v62BoundCycle.window.executionCloseAt,
+              exitTarget: exitTarget as never,
+            },
+            { _tag: 'ProtectionRelease', reconciliation: built.facts, protectionClose },
+          )
+        : prepareClosingExecutionCycleDecision({
+            input: { ...baseInput, strategy: v62Strategy, intradayMarketData: params.marketData },
+            preparation: v62Prep,
+            policy: basePolicy,
+            cycle: v62BoundCycle,
+            entryDocument,
+            closeExpiresAt: v62BoundCycle.window.executionCloseAt,
+            exitTarget: exitTarget as never,
+            reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, params.quantityAtoms))),
+          })
+      await Effect.runPromise(
+        atTestTime(closeAtMs, () => program).pipe(
+          Effect.provideService(DecisionConstruction, capturingConstruction),
+          Effect.provide(entryInferenceFixtureLayer),
+          Effect.provide(TestClock.layer()),
+        ),
+      )
+      if (capturedInput === undefined) throw new Error('expected closing.ts to invoke DecisionConstruction.execution')
+      return { capturedInput, exitTarget, protectionClose }
+    }
+
+    const toVerificationMaterial = (
+      captured: Awaited<ReturnType<typeof captureV62Close>>,
+      options?: {
+        readonly protocol?: typeof v62RuntimeProtocol | typeof fixtureRuntime.definition.parameters
+        readonly closeCorroborationSnapshot?: ExecutionDecisionInput['closeCorroborationSnapshot'] | 'OMIT'
+        readonly omitProtectionClose?: boolean
+        readonly compactPlannerBrokerState?: boolean
+        readonly referencePrices?: {
+          readonly bidPriceMicros: Readonly<Record<string, string>>
+          readonly askPriceMicros: Readonly<Record<string, string>>
+          readonly priceMicros: Readonly<Record<string, string>>
+        }
+        readonly binding?: ExecutionDecisionInput['executionMarketData']
+      },
+    ) => {
+      const binding = options?.binding ?? captured.capturedInput.executionMarketData!
+      if (!isSnapshotExecutionMarketDataBinding(binding)) {
+        throw new Error('expected snapshot execution market-data binding')
+      }
+      const corroboration =
+        options?.closeCorroborationSnapshot === 'OMIT'
+          ? undefined
+          : (options?.closeCorroborationSnapshot ?? captured.capturedInput.closeCorroborationSnapshot)
+      const {
+        brokerState: _omitBrokerState,
+        protectionClose: _omitProtectionClose,
+        ...plannerWithoutBroker
+      } = captured.capturedInput.plannerInput
+      const plannerInputBase = options?.compactPlannerBrokerState
+        ? {
+            ...plannerWithoutBroker,
+            ...(options.omitProtectionClose
+              ? {}
+              : { protectionClose: captured.capturedInput.plannerInput.protectionClose }),
+          }
+        : options?.omitProtectionClose
+          ? {
+              ...plannerWithoutBroker,
+              brokerState: captured.capturedInput.plannerInput.brokerState,
+            }
+          : captured.capturedInput.plannerInput
+      const rawMaterial = {
+        createdAt: captured.capturedInput.plannerInput.observedAt,
+        executionSession: captured.capturedInput.executionSession,
+        riskPolicy: captured.capturedInput.policy,
+        strategyDecision: {
+          ...captured.exitTarget,
+          evidence: {
+            ...captured.exitTarget.evidence,
+            protocol: options?.protocol ?? v62RuntimeProtocol,
+          },
+        },
+        decisionMarketDataRows: captured.capturedInput.decisionMarketDataRows,
+        ...(corroboration === undefined ? {} : { closeCorroborationSnapshot: corroboration }),
+        plannerInput:
+          options?.referencePrices === undefined
+            ? plannerInputBase
+            : {
+                ...plannerInputBase,
+                referencePrices: {
+                  ...captured.capturedInput.plannerInput.referencePrices,
+                  ...options.referencePrices,
+                },
+              },
+      }
+      return {
+        binding: JSON.parse(JSON.stringify(binding)) as typeof binding,
+        material: JSON.parse(JSON.stringify(rawMaterial)) as Parameters<typeof quoteBoundLiquidationSnapshotIssues>[0],
+      }
+    }
+
+    // --- Path 1a: Webull MQTT tick in bound LIQUIDATION streaming manifest (LONG & SHORT) ---
+    const webullLongTickMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => buildCustomSnapshot(query, { bidPrice: 100.0, askPrice: 101.0, webullTickPrice: '100.05' })),
+      verifyReference: fixtureStreamingReference,
+    }
+    const longMqttTick = await captureV62Close({
+      marketData: webullLongTickMarket,
+      quantityAtoms: (10n * quantityScale).toString(),
+    })
+    expect(longMqttTick.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(longMqttTick.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('100050000')
+    expect(longMqttTick.capturedInput.closeCorroborationSnapshot).toBeUndefined()
+    const longMqttMat = toVerificationMaterial(longMqttTick)
+    expect(quoteBoundLiquidationSnapshotIssues(longMqttMat.material, longMqttMat.binding)).toEqual([])
+
+    const webullShortTickMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => buildCustomSnapshot(query, { bidPrice: 99.0, askPrice: 100.0, webullTickPrice: '99.95' })),
+      verifyReference: fixtureStreamingReference,
+    }
+    const shortMqttTick = await captureV62Close({
+      marketData: webullShortTickMarket,
+      quantityAtoms: (-10n * quantityScale).toString(),
+    })
+    expect(shortMqttTick.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(shortMqttTick.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('99950000')
+    expect(shortMqttTick.capturedInput.closeCorroborationSnapshot).toBeUndefined()
+    const shortMqttMat = toVerificationMaterial(shortMqttTick)
+    expect(quoteBoundLiquidationSnapshotIssues(shortMqttMat.material, shortMqttMat.binding)).toEqual([])
+
+    // Negative: tampered referencePrices (raw bid $100.00 or shifted $100.06) fail closed.
+    const tamperedRawBid = toVerificationMaterial(longMqttTick, {
+      referencePrices: {
+        bidPriceMicros: { [symbol]: '100000000' },
+        askPriceMicros: { [symbol]: '101000000' },
+        priceMicros: { [symbol]: '101000000' },
+      },
+    })
+    expect(quoteBoundLiquidationSnapshotIssues(tamperedRawBid.material, tamperedRawBid.binding).length).toBeGreaterThan(
+      0,
+    )
+    const tamperedShifted = toVerificationMaterial(longMqttTick, {
+      referencePrices: {
+        bidPriceMicros: { [symbol]: '100060000' },
+        askPriceMicros: { [symbol]: '101000000' },
+        priceMicros: { [symbol]: '101000000' },
+      },
+    })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(tamperedShifted.material, tamperedShifted.binding).length,
+    ).toBeGreaterThan(0)
+
+    // Negative: tampered Webull MQTT capture payload/hash in binding fails closed.
+    const tamperedMqttBinding = structuredClone(longMqttTick.capturedInput.executionMarketData!)
+    if (
+      isSnapshotExecutionMarketDataBinding(tamperedMqttBinding) &&
+      tamperedMqttBinding.schemaVersion === 'bayn.execution-market-data-binding.v3' &&
+      tamperedMqttBinding.streaming.webull?.mqtt !== undefined
+    ) {
+      const cap = tamperedMqttBinding.streaming.webull.mqtt.captures[0]!
+      const parsedVal = JSON.parse(cap.record.value) as Record<string, unknown>
+      parsedVal['payloadSha256'] = '0'.repeat(64)
+      ;(tamperedMqttBinding.streaming.webull.mqtt.captures[0] as { record: { value: string } }).record.value =
+        JSON.stringify(parsedVal)
+    } else {
+      throw new Error('expected webull mqtt capture in binding')
+    }
+    const tamperedMqttMat = toVerificationMaterial(longMqttTick, { binding: tamperedMqttBinding })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(tamperedMqttMat.material, tamperedMqttMat.binding).length,
+    ).toBeGreaterThan(0)
+
+    // Negative: missing Webull MQTT anchor (wide quote only, no IEX trade, no Webull MQTT) fails closed.
+    const noAnchorMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) => Effect.sync(() => buildCustomSnapshot(query, { bidPrice: 100.0, askPrice: 101.0 })),
+      verifyReference: fixtureStreamingReference,
+    }
+    const noAnchorSnap = await Effect.runPromise(
+      noAnchorMarket.loadSnapshot({
+        sessionDate: native.query.sessionDate,
+        calendar: native.query.calendar,
+        observedAt: exitObservedAt,
+        purpose: IntradaySnapshotPurpose.Liquidation,
+        rangeStartAt: utcInstantFromEpochMillis(Math.floor(closeAtMs / 60_000) * 60_000 - 60_000),
+        rangeEndAt: utcInstantFromEpochMillis(Math.floor(closeAtMs / 60_000) * 60_000),
+        universeId: native.query.universeId,
+        universeSymbolHash: native.query.universeSymbolHash,
+        universe: native.query.universe,
+        symbols: [symbol],
+        feed: native.query.feed,
+        delayClass: native.query.delayClass,
+        sourceTopics: native.query.sourceTopics,
+        maximumQuoteAgeMs: native.protocol.maximumQuoteAgeMs,
+        minimumWatermarkLagMs: 0,
+      }),
+    )
+    expect(
+      Result.isFailure(
+        adverseClosingQuotePrices(noAnchorSnap, [symbol], {
+          positionSides: { [symbol]: 'LONG' },
+          urgency: 'PASSIVE_TIMED',
+        }),
+      ),
+    ).toBe(true)
+
+    // --- Path 1b: Webull MQTT tight quote midpoint succeeds; wide Webull MQTT quote fails closed ---
+    const tightMqttQuoteMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() =>
+          buildCustomSnapshot(query, {
+            bidPrice: 100.0,
+            askPrice: 101.0,
+            webullQuote: { bid: '100.04', ask: '100.06' },
+          }),
+        ),
+      verifyReference: fixtureStreamingReference,
+    }
+    const tightMqttQuote = await captureV62Close({
+      marketData: tightMqttQuoteMarket,
+      quantityAtoms: (10n * quantityScale).toString(),
+    })
+    expect(tightMqttQuote.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(tightMqttQuote.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('100050000')
+    expect(tightMqttQuote.capturedInput.closeCorroborationSnapshot).toBeUndefined()
+    const tightMqttQuoteMat = toVerificationMaterial(tightMqttQuote)
+    expect(quoteBoundLiquidationSnapshotIssues(tightMqttQuoteMat.material, tightMqttQuoteMat.binding)).toEqual([])
+
+    const wideMqttQuoteSnap = buildCustomSnapshot(
+      {
+        sessionDate: native.query.sessionDate,
+        calendar: native.query.calendar,
+        observedAt: exitObservedAt,
+        purpose: IntradaySnapshotPurpose.Liquidation,
+        rangeStartAt: utcInstantFromEpochMillis(Math.floor(closeAtMs / 60_000) * 60_000 - 60_000),
+        rangeEndAt: utcInstantFromEpochMillis(Math.floor(closeAtMs / 60_000) * 60_000),
+        universeId: native.query.universeId,
+        universeSymbolHash: native.query.universeSymbolHash,
+        universe: native.query.universe,
+        symbols: [symbol],
+        feed: native.query.feed,
+        delayClass: native.query.delayClass,
+        sourceTopics: native.query.sourceTopics,
+        maximumQuoteAgeMs: native.protocol.maximumQuoteAgeMs,
+        minimumWatermarkLagMs: 0,
+      },
+      {
+        bidPrice: 100.0,
+        askPrice: 101.0,
+        webullQuote: { bid: '100.00', ask: '100.25' },
+      },
+    )
+    const wideMqttQuoteRes = adverseClosingQuotePrices(wideMqttQuoteSnap, [symbol], {
+      positionSides: { [symbol]: 'LONG' },
+      urgency: 'PASSIVE_TIMED',
+      policy: resolveV62ClosingPricingPlan({
+        exitReason: JevExitReason.MaximumHold,
+        isEodFlatten: false,
+        elapsedCloseMs: 0,
+        policyMaxAdverseSlippageBps: 10,
+      }).guardedExitPolicy,
+    })
+    expect(Result.isFailure(wideMqttQuoteRes)).toBe(true)
+    if (Result.isFailure(wideMqttQuoteRes)) {
+      expect(wideMqttQuoteRes.failure.message).toContain('MISSING_VERIFIED_ANCHOR')
+    }
+
+    // --- v61 control: same wide quote + Webull MQTT tick returns raw bid $100.00 and zero corroboration snapshot ---
+    const v61Built = buildExitPortfolio((10n * quantityScale).toString(), false, false)
+    const v61ExitTarget = Result.getOrThrow(
+      decideJevExit({
+        cycleId: v61BoundCycle.identity.cycleId,
+        sessionDate: v61BoundCycle.identity.executionSessionDate,
+        protocol: fixtureRuntime.definition.parameters,
+        portfolio: Result.getOrThrow(decodeJevPortfolio(v61Built.portfolio)),
+        observedAt: exitObservedAt,
+        trigger: { reason: JevExitReason.MaximumHold },
+      }),
+    )
+    const v61Close = await runWithConstruction(
+      atTestTime(closeAtMs, () =>
+        prepareClosingExecutionCycleDecision({
+          input: { ...baseInput, intradayMarketData: webullLongTickMarket },
+          preparation: basePrep,
+          policy: basePolicy,
+          cycle: v61BoundCycle,
+          entryDocument,
+          closeExpiresAt: v61BoundCycle.window.executionCloseAt,
+          exitTarget: v61ExitTarget,
+          reconcile: currentUtcInstant.pipe(Effect.map((now) => makeHeldFacts(now, (10n * quantityScale).toString()))),
+        }),
+      ).pipe(Effect.provide(entryInferenceFixtureLayer), Effect.provide(TestClock.layer())),
+    )
+    expect(v61Close.document.targetPlan.targets[0]?.referencePriceMicros).toBe('100000000')
+    expect(v61Close.document.closeCorroborationSnapshot).toBeUndefined()
+    const v61Binding = v61Close.document.bindings.executionMarketData!
+    if (!isSnapshotExecutionMarketDataBinding(v61Binding)) throw new Error('expected snapshot binding')
+    expect(quoteBoundLiquidationSnapshotIssues(JSON.parse(JSON.stringify(v61Close.document)), v61Binding)).toEqual([])
+
+    // --- Path 2a: Supplemental ENTRY_PRICING snapshot retry (fresh IEX trade at $200.00) ---
+    const loadedPurposesIex: string[] = []
+    const supplementalIexMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          loadedPurposesIex.push(query.purpose ?? 'signal')
+          if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
+            return buildCustomSnapshot(query, {
+              bidPrice: 199.9,
+              askPrice: 204.5,
+              includeIexTradePrice: 200.0,
+            })
+          }
+          return buildCustomSnapshot(query, { bidPrice: 199.9, askPrice: 204.5 })
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const suppIex = await captureV62Close({
+      marketData: supplementalIexMarket,
+      quantityAtoms: (10n * quantityScale).toString(),
+      release: true,
+      profitExitRequested: true,
+    })
+    expect(loadedPurposesIex).toEqual(['LIQUIDATION', 'ENTRY_PRICING'])
+    expect(suppIex.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(suppIex.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('200000000')
+    expect(suppIex.capturedInput.closeCorroborationSnapshot).toBeDefined()
+    expect(
+      Result.isSuccess(
+        Schema.decodeUnknownResult(
+          PersistedCloseCorroborationSnapshotSchema,
+          strictParseOptions,
+        )(JSON.parse(JSON.stringify(suppIex.capturedInput.closeCorroborationSnapshot))),
+      ),
+    ).toBe(true)
+    const suppIexMat = toVerificationMaterial(suppIex)
+    expect(quoteBoundLiquidationSnapshotIssues(suppIexMat.material, suppIexMat.binding)).toEqual([])
+
+    // --- Path 2b: Supplemental ENTRY_PRICING snapshot retry (zero IEX trades, Webull MQTT tick at $200.00) ---
+    const loadedPurposesMqtt: string[] = []
+    const supplementalMqttMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          loadedPurposesMqtt.push(query.purpose ?? 'signal')
+          if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
+            return buildCustomSnapshot(query, {
+              bidPrice: 199.9,
+              askPrice: 204.5,
+              webullTickPrice: '200.00',
+            })
+          }
+          return buildCustomSnapshot(query, { bidPrice: 199.9, askPrice: 204.5 })
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const suppMqtt = await captureV62Close({
+      marketData: supplementalMqttMarket,
+      quantityAtoms: (10n * quantityScale).toString(),
+      release: true,
+      profitExitRequested: true,
+    })
+    expect(loadedPurposesMqtt).toEqual(['LIQUIDATION', 'ENTRY_PRICING'])
+    expect(suppMqtt.capturedInput.closeLimitSlippageBps).toBe(0)
+    expect(suppMqtt.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('200000000')
+    expect(suppMqtt.capturedInput.closeCorroborationSnapshot).toBeDefined()
+    const suppMqttMat = toVerificationMaterial(suppMqtt)
+    expect(quoteBoundLiquidationSnapshotIssues(suppMqttMat.material, suppMqttMat.binding)).toEqual([])
+
+    // --- Path 2c: SHORT protection-release close with compacted plannerInput (brokerState omitted) ---
+    const suppShortMarket: IntradayMarketDataService = {
+      check: Effect.void,
+      loadSnapshot: (query) =>
+        Effect.sync(() => {
+          if (query.purpose === IntradaySnapshotPurpose.EntryPricing) {
+            return buildCustomSnapshot(query, {
+              bidPrice: 195.5,
+              askPrice: 200.1,
+              webullTickPrice: '200.00',
+            })
+          }
+          return buildCustomSnapshot(query, { bidPrice: 195.5, askPrice: 200.1 })
+        }),
+      verifyReference: fixtureStreamingReference,
+    }
+    const suppShort = await captureV62Close({
+      marketData: suppShortMarket,
+      quantityAtoms: (-10n * quantityScale).toString(),
+      release: true,
+      profitExitRequested: true,
+    })
+    expect(suppShort.capturedInput.targetPlan.targets[0]?.referencePriceMicros).toBe('200000000')
+    const suppShortCompactedMat = toVerificationMaterial(suppShort, { compactPlannerBrokerState: true })
+    expect(quoteBoundLiquidationSnapshotIssues(suppShortCompactedMat.material, suppShortCompactedMat.binding)).toEqual(
+      [],
+    )
+
+    // --- Fail-closed negative cases for Path 2 ---
+    // 1. Omitted closeCorroborationSnapshot
+    const omittedCorr = toVerificationMaterial(suppIex, { closeCorroborationSnapshot: 'OMIT' })
+    expect(quoteBoundLiquidationSnapshotIssues(omittedCorr.material, omittedCorr.binding).length).toBeGreaterThan(0)
+
+    // 2. Tampered trade price in closeCorroborationSnapshot.rows
+    const tamperedRowsCorr = structuredClone(suppIex.capturedInput.closeCorroborationSnapshot!)
+    const tradeRow = tamperedRowsCorr.rows.trades.find(
+      (r) => typeof r === 'object' && r !== null && (r as { symbol?: string }).symbol === symbol,
+    ) as { price: number } | undefined
+    if (tradeRow === undefined) throw new Error('expected trade row in corroboration snapshot')
+    tradeRow.price = 200.05
+    const tamperedRowsMat = toVerificationMaterial(suppIex, { closeCorroborationSnapshot: tamperedRowsCorr })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(tamperedRowsMat.material, tamperedRowsMat.binding).length,
+    ).toBeGreaterThan(0)
+
+    // 3. Tampered closeCorroborationSnapshot.binding (observedAt / purpose / symbols)
+    const tamperedBindingCorr = structuredClone(suppIex.capturedInput.closeCorroborationSnapshot!)
+    const tamperedBindingMat = toVerificationMaterial(suppIex, {
+      closeCorroborationSnapshot: {
+        ...tamperedBindingCorr,
+        binding: {
+          ...tamperedBindingCorr.binding,
+          purpose: IntradaySnapshotPurpose.Liquidation,
+        },
+      },
+    })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(tamperedBindingMat.material, tamperedBindingMat.binding).length,
+    ).toBeGreaterThan(0)
+
+    // 4. Tampered referencePrices
+    const tamperedSuppPrices = toVerificationMaterial(suppIex, {
+      referencePrices: {
+        bidPriceMicros: { [symbol]: '199900000' },
+        askPriceMicros: { [symbol]: '204500000' },
+        priceMicros: { [symbol]: '204500000' },
+      },
+    })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(tamperedSuppPrices.material, tamperedSuppPrices.binding).length,
+    ).toBeGreaterThan(0)
+
+    // 5. closeCorroborationSnapshot attached when protectionClose is omitted
+    const noProtectionCloseMat = toVerificationMaterial(suppIex, { omitProtectionClose: true })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(noProtectionCloseMat.material, noProtectionCloseMat.binding).length,
+    ).toBeGreaterThan(0)
+
+    // 6. closeCorroborationSnapshot attached when primary liquidation snapshot already has a Webull anchor
+    const primaryHasAnchorMat = toVerificationMaterial(longMqttTick, {
+      closeCorroborationSnapshot: suppIex.capturedInput.closeCorroborationSnapshot,
+    })
+    expect(
+      quoteBoundLiquidationSnapshotIssues(primaryHasAnchorMat.material, primaryHasAnchorMat.binding).length,
+    ).toBeGreaterThan(0)
+
+    // 7. closeCorroborationSnapshot attached on a v61 close
+    const v61WithCorrMat = toVerificationMaterial(suppIex, {
+      protocol: fixtureRuntime.definition.parameters,
+    })
+    expect(quoteBoundLiquidationSnapshotIssues(v61WithCorrMat.material, v61WithCorrMat.binding).length).toBeGreaterThan(
+      0,
+    )
   })
 
   test('xenonPaperEntryLimits preserves v61 limits identically and binds v62 3x policy when v62 protocol is passed', () => {
