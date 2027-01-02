@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { copyFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -725,7 +725,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       retainedResponses,
     }
 
-    return { registration, registrationHash, replayInput, artifacts }
+    return { registration, registrationHash, replayInput, artifacts, s1w1Owned: s1w1.owned }
   }
 
   let cachedReplayFixture: ReturnType<typeof createReplayFixture> | undefined
@@ -737,11 +737,17 @@ describe('policy comparison runnable replay and public CLI', () => {
     }
   }
 
+  beforeAll(async () => {
+    buildReplayFixture()
+    await getCliPath()
+  })
+
   const singleWindowInput = (
     base: ReturnType<typeof buildReplayFixture>,
     options?: {
       readonly extraCheckpoints?: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]
       readonly exitAt?: string
+      readonly exitPricesMicros?: Record<string, string>
       readonly controlOnly?: boolean
       readonly patchControl?: (
         entry: PolicyComparisonReplayInput['retainedResponses'][number],
@@ -749,15 +755,19 @@ describe('policy comparison runnable replay and public CLI', () => {
     },
   ): PolicyComparisonReplayInput => {
     const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
+    const nextCp0 = {
+      ...cp0,
+      ...(options?.exitAt === undefined ? {} : { exitAt: options.exitAt }),
+      ...(options?.exitPricesMicros === undefined
+        ? {}
+        : { exitPricesMicros: { ...cp0.exitPricesMicros, ...options.exitPricesMicros } }),
+    }
     return {
       ...base.replayInput,
       sessions: [
         {
           ...base.replayInput.sessions[0]!,
-          checkpoints: [
-            options?.exitAt === undefined ? cp0 : { ...cp0, exitAt: options.exitAt },
-            ...(options?.extraCheckpoints ?? []),
-          ],
+          checkpoints: [nextCp0, ...(options?.extraCheckpoints ?? [])],
         },
         {
           ...base.replayInput.sessions[1]!,
@@ -777,9 +787,238 @@ describe('policy comparison runnable replay and public CLI', () => {
     }
   }
 
-  test('executes isolated replay through compiled --system-compare-policies CLI with deterministic reportHash', async () => {
+  const session1OnlyInput = (
+    base: ReturnType<typeof buildReplayFixture>,
+    options?: {
+      readonly controlOnly?: boolean
+      readonly mapCheckpoint?: (
+        checkpoint: PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number],
+        index: number,
+      ) => PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number]
+      readonly extraCheckpoints?: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]
+    },
+  ): PolicyComparisonReplayInput => {
+    const session0 = base.replayInput.sessions[0]!
+    const checkpoints = session0.checkpoints.map((cp, idx) =>
+      options?.mapCheckpoint === undefined ? cp : options.mapCheckpoint(cp, idx),
+    )
+    return {
+      ...base.replayInput,
+      sessions: [
+        {
+          ...session0,
+          checkpoints: [...checkpoints, ...(options?.extraCheckpoints ?? [])],
+        },
+        {
+          ...base.replayInput.sessions[1]!,
+          checkpoints: [],
+        },
+      ],
+      retainedResponses: base.replayInput.retainedResponses.filter(
+        (entry) => entry.sessionDate === '2026-12-29' && (options?.controlOnly !== true || entry.armId === 'CONTROL'),
+      ),
+    }
+  }
+
+  const computeBaselineFullReport = () => {
     const f = buildReplayFixture()
-    const direct = Result.getOrThrow(runPolicyComparisonReplay(f.replayInput, f.registrationHash, f.artifacts))
+    return Result.getOrThrow(runPolicyComparisonReplay(f.replayInput, f.registrationHash, f.artifacts))
+  }
+  let cachedBaselineFullReport: ReturnType<typeof computeBaselineFullReport> | undefined
+  const getBaselineFullReport = () => (cachedBaselineFullReport ??= computeBaselineFullReport())
+
+  const computeCp1ControlPlan = () => {
+    const base = buildReplayFixture()
+    const opts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(
+        base.s1w1Owned.verified,
+        undefined,
+        { featureFlags: OBSERVED_FLAGS },
+        'verified',
+      ),
+    )
+    return Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(base.s1w1Owned.verified, { ...opts, featureFlags: OBSERVED_FLAGS }),
+    )
+  }
+  let cachedCp1ControlPlan: ReturnType<typeof computeCp1ControlPlan> | undefined
+  const getCp1ControlPlan = () => (cachedCp1ControlPlan ??= computeCp1ControlPlan())
+
+  const createShortRollingFixture = () => {
+    const base = buildReplayFixture()
+    const protocol = candidateJevProtocolV60Document
+    const sessionDate = '2026-12-29' as const
+    const shortObs = makeRollingObservation({
+      sessionDate,
+      minute: 180,
+      protocol,
+      retFor: (symbol) => {
+        if (symbol === 'NVDA') return -90
+        if (symbol === 'AMD') return -65
+        if (symbol === 'MSFT') return -80
+        if (symbol === 'QQQ') return -45
+        return -40
+      },
+    })
+    const shortOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(
+        shortObs.owned.verified,
+        undefined,
+        { featureFlags: OBSERVED_FLAGS },
+        'verified',
+      ),
+    )
+    const shortPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
+    const servingDigest = sha256('short-serving')
+    const shortCtrl = buildArmReg(
+      'CONTROL',
+      JevResearchPolicy.Incumbent,
+      'paper-short-ctrl-01',
+      protocol,
+      servingDigest,
+    )
+    const shortTreat = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-short-treat-01', protocol)
+    const shortReg: PolicyComparisonRegistration = {
+      ...base.replayInput.registration,
+      calendar: makeCalendarForDates([sessionDate]),
+      arms: { control: shortCtrl, treatment: shortTreat },
+      comparisonRule: {
+        ...base.replayInput.registration.comparisonRule,
+        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
+      },
+    }
+    const shortRegHash = hash(shortReg)
+    const shortPayload = Schema.decodeUnknownSync(JevObservationSchema)(
+      JSON.parse(JSON.stringify(shortObs.observation.payload)),
+    )
+    const buildShortInput = (options: {
+      readonly exitPriceMicros: string
+      readonly exitAt?: string
+      readonly opportunityKey?: string
+      readonly slippageBps?: number
+      readonly extraCheckpoints?: readonly PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][]
+      readonly patchShortEntry?: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>
+    }): PolicyComparisonReplayInput => {
+      const opportunityKey = options.opportunityKey ?? 'short-opp-180'
+      return {
+        schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
+        registration: shortReg,
+        asOf: '2026-12-29T23:00:00.000Z',
+        openingCashMicros: EQUITY_MICROS,
+        ...(options.slippageBps === undefined ? {} : { slippageBps: options.slippageBps }),
+        incumbentServingDigestAfter: servingDigest,
+        sessions: [
+          {
+            sessionDate,
+            checkpoints: [
+              {
+                opportunityKey,
+                observation: shortPayload,
+                exitPricesMicros: Object.fromEntries(
+                  protocol.candidateSymbols.map((sym) => [sym, options.exitPriceMicros]),
+                ),
+                exitAt: options.exitAt ?? '2026-12-29T17:55:00.000Z',
+              },
+              ...(options.extraCheckpoints ?? []),
+            ],
+            operatingCosts: {
+              control: makeOperatingCosts(
+                shortCtrl.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
+              ),
+              treatment: makeOperatingCosts(
+                shortTreat.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
+              ),
+            },
+          },
+        ],
+        retainedResponses: shortPlan.featureContexts.map((ctx) => ({
+          armId: 'CONTROL' as const,
+          sessionDate,
+          opportunityKey,
+          symbol: ctx.order.symbol,
+          side: ctx.order.side,
+          protocolHash: shortCtrl.policyMaterialHashes.protocolHash,
+          response: ctx.order.symbol === shortCtx.order.symbol ? makeAdmittedResponse() : makeVetoResponse(),
+          startedAt: shortObs.observedAt,
+          completedAt: shortObs.observedAt,
+          ...(ctx.order.symbol === shortCtx.order.symbol ? options.patchShortEntry : {}),
+        })),
+      }
+    }
+    return {
+      shortObs,
+      shortPayload,
+      shortPlan,
+      shortCtx,
+      shortCtrl,
+      shortTreat,
+      shortReg,
+      shortRegHash,
+      buildShortInput,
+    }
+  }
+  let cachedShortRollingFixture: ReturnType<typeof createShortRollingFixture> | undefined
+  const getShortRollingFixture = () => (cachedShortRollingFixture ??= createShortRollingFixture())
+
+  const withCompiledCompareCli = async (
+    payload: PolicyComparisonReplayInput,
+    artifacts: Map<string, Uint8Array>,
+    prefix: string,
+    run: (ctx: {
+      readonly cli: string
+      readonly packetPath: string
+      readonly packetSha: string
+      readonly runCli: (registrationHash: string) => ReturnType<typeof computeBaselineFullReport>
+    }) => void,
+  ) => {
+    const dir = await mkdtemp(join(tmpdir(), prefix))
+    try {
+      const artifactEntries: { sha256: string; path: string }[] = []
+      for (const [digest, bytes] of artifacts.entries()) {
+        const name = `${digest}.txt`
+        await writeFile(join(dir, name), bytes)
+        artifactEntries.push({ sha256: digest, path: name })
+      }
+      const packetPath = join(dir, 'packet.json')
+      const packetText = JSON.stringify({ payload, artifacts: artifactEntries })
+      await writeFile(packetPath, packetText)
+      const packetSha = sha256(packetText)
+      await symlink(join(import.meta.dir, '../../node_modules'), join(dir, 'node_modules'), 'dir')
+      const cli = join(dir, 'assessment.mjs')
+      await copyFile(await getCliPath(), cli)
+      const runCli = (registrationHash: string) =>
+        JSON.parse(
+          execFileSync(
+            'node',
+            [
+              cli,
+              '--system-compare-policies',
+              packetPath,
+              '--registration-sha256',
+              registrationHash,
+              '--packet-sha256',
+              packetSha,
+            ],
+            { encoding: 'utf8' },
+          ),
+        ) as ReturnType<typeof computeBaselineFullReport>
+      run({ cli, packetPath, packetSha, runCli })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  test('executes isolated multi-session replay directly with expected funnel, zero-trade, and divergence', () => {
+    const direct = getBaselineFullReport()
     expect(direct.scope).toBe('RESEARCH_ONLY')
     expect(direct.arms.treatment.sessions[0]?.selectionFunnel.alternativeExistsCount).toBe(1)
     expect(direct.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
@@ -795,25 +1034,24 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(direct.studySplit.firstDivergenceAt).not.toBeNull()
     expect(direct.studySplit.sharedAccountSimulation).toBe(false)
     expect(direct.arms.control.totalNetProfitMicros).not.toBe(direct.arms.treatment.totalNetProfitMicros)
+  })
 
-    const dir = await mkdtemp(join(tmpdir(), 'bayn-policy-replay-packet-'))
-    try {
-      const artifactEntries: { sha256: string; path: string }[] = []
-      for (const [digest, bytes] of f.artifacts.entries()) {
-        const name = `${digest}.txt`
-        await writeFile(join(dir, name), bytes)
-        artifactEntries.push({ sha256: digest, path: name })
-      }
-      const packetPath = join(dir, 'packet.json')
-      const packetText = JSON.stringify({ payload: f.replayInput, artifacts: artifactEntries })
-      await writeFile(packetPath, packetText)
-      const packetSha = sha256(packetText)
-      await symlink(join(import.meta.dir, '../../node_modules'), join(dir, 'node_modules'), 'dir')
-      const cli = join(dir, 'assessment.mjs')
-      await copyFile(await getCliPath(), cli)
+  test('executes isolated multi-session replay through compiled --system-compare-policies CLI and rejects tampered hash', async () => {
+    const f = buildReplayFixture()
+    const direct = getBaselineFullReport()
+    await withCompiledCompareCli(
+      f.replayInput,
+      f.artifacts,
+      'bayn-policy-replay-packet-',
+      ({ cli, packetPath, packetSha, runCli }) => {
+        const first = runCli(f.registrationHash)
+        expect(first.reportHash).toBe(direct.reportHash)
+        expect(first.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
+        expect(first.arms.treatment.sessions[0]?.selectionFunnel.unchangedWindowCount).toBe(1)
+        expect(first.arms.treatment.sessions[1]?.zeroTradeSession).toBe(true)
 
-      const runCli = () =>
-        JSON.parse(
+        // Tampered registration hash fails closed with non-zero exit code.
+        expect(() =>
           execFileSync(
             'node',
             [
@@ -821,65 +1059,51 @@ describe('policy comparison runnable replay and public CLI', () => {
               '--system-compare-policies',
               packetPath,
               '--registration-sha256',
-              f.registrationHash,
+              sha256('tampered-registration'),
               '--packet-sha256',
               packetSha,
             ],
-            { encoding: 'utf8' },
+            { encoding: 'utf8', stdio: 'pipe' },
           ),
-        ) as typeof direct
+        ).toThrow()
+      },
+    )
+  })
 
-      const first = runCli()
-      const second = runCli()
+  test('produces deterministic reportHash across repeated compiled --system-compare-policies CLI invocations', async () => {
+    const f = buildReplayFixture()
+    const single = singleWindowInput(f)
+    await withCompiledCompareCli(single, f.artifacts, 'bayn-policy-replay-det-', ({ runCli }) => {
+      const first = runCli(f.registrationHash)
+      const second = runCli(f.registrationHash)
       expect(first.reportHash).toBe(second.reportHash)
       expect(first.arms.treatment.sessions[0]?.selectionFunnel.displacedCount).toBe(1)
-      expect(first.arms.treatment.sessions[0]?.selectionFunnel.unchangedWindowCount).toBe(1)
-      expect(first.arms.treatment.sessions[1]?.zeroTradeSession).toBe(true)
-
-      // Tampered registration hash fails closed with non-zero exit code.
-      expect(() =>
-        execFileSync(
-          'node',
-          [
-            cli,
-            '--system-compare-policies',
-            packetPath,
-            '--registration-sha256',
-            sha256('tampered-registration'),
-            '--packet-sha256',
-            packetSha,
-          ],
-          { encoding: 'utf8', stdio: 'pipe' },
-        ),
-      ).toThrow()
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  }, 30_000)
+    })
+  })
 
   test('missing retained response stays INCONCLUSIVE and wrong-arm retained response fails closed', () => {
     const f = buildReplayFixture()
+    const baseInput = singleWindowInput(f)
     const missing = {
-      ...f.replayInput,
-      retainedResponses: f.replayInput.retainedResponses.slice(1),
+      ...baseInput,
+      retainedResponses: baseInput.retainedResponses.slice(1),
     }
     const missingReport = Result.getOrThrow(runPolicyComparisonReplay(missing, f.registrationHash, f.artifacts))
     expect(missingReport.verdict).toBe('INCONCLUSIVE')
     expect(missingReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(true)
 
     const wrongArm = {
-      ...f.replayInput,
-      retainedResponses: f.replayInput.retainedResponses.map((entry, idx) =>
+      ...baseInput,
+      retainedResponses: baseInput.retainedResponses.map((entry, idx) =>
         idx === 0 ? { ...entry, protocolHash: sha256('wrong-arm-protocol') } : entry,
       ),
     }
     expect(Result.isFailure(runPolicyComparisonReplay(wrongArm, f.registrationHash, f.artifacts))).toBe(true)
-  }, 30_000)
+  })
 
-  test('chronological overlapping checkpoints, unsorted invariance, isolated holdings, delayed fees, input rejections, and performance', () => {
+  test('unsorted checkpoint order produces identical reportHash', () => {
     const base = buildReplayFixture()
-
-    // 1. Unsorted checkpoint order produces an identical reportHash.
+    const orderedReport = getBaselineFullReport()
     const reversedCheckpoints = {
       ...base.replayInput,
       sessions: base.replayInput.sessions.map((session) => ({
@@ -887,15 +1111,15 @@ describe('policy comparison runnable replay and public CLI', () => {
         checkpoints: [...session.checkpoints].toReversed(),
       })),
     }
-    const orderedReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
-    )
     const reversedReport = Result.getOrThrow(
       runPolicyComparisonReplay(reversedCheckpoints, base.registrationHash, base.artifacts),
     )
     expect(reversedReport.reportHash).toBe(orderedReport.reportHash)
+  })
 
-    // 2. Overlapping checkpoints keep cp1 open while cp2 plans/executes; no future exit profit reused.
+  test('overlapping checkpoints keep cp1 open while cp2 plans and executes without reusing future exit profit', () => {
+    const base = buildReplayFixture()
+    const orderedReport = getBaselineFullReport()
     const overlapping = {
       ...base.replayInput,
       sessions: base.replayInput.sessions.map((session, sIdx) =>
@@ -920,10 +1144,15 @@ describe('policy comparison runnable replay and public CLI', () => {
       overlapReport.arms.control.exclusionBreakdown.byDisposition[ExclusionDisposition.AlreadyOccupied].checkCount,
     ).toBeGreaterThan(0)
     expect(overlapReport.reportHash).not.toBe(orderedReport.reportHash)
+  })
 
-    // 3. Within-basket capital constraint prevents slot 1 from reusing slot 0's invested capital.
+  test('within-basket capital constraint prevents slot 1 from reusing slot 0 invested capital', () => {
+    const base = buildReplayFixture()
+    const single = singleWindowInput(base)
+    const baseline = Result.getOrThrow(runPolicyComparisonReplay(single, base.registrationHash, base.artifacts))
+    expect(baseline.arms.treatment.sessions[0]!.executionCount).toBeGreaterThan(0)
     const tightCapital = {
-      ...base.replayInput,
+      ...single,
       openingCashMicros: '1500000000', // $1,500 allows only a fraction of a full multi-leg basket
     }
     const tightReport = Result.getOrThrow(
@@ -932,11 +1161,18 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(tightReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(tightReport.arms.treatment.sessions[0]?.complete).toBe(true)
     expect(tightReport.arms.treatment.sessions[0]?.executionCount).toBeLessThanOrEqual(
-      orderedReport.arms.treatment.sessions[0]!.executionCount,
+      baseline.arms.treatment.sessions[0]!.executionCount,
     )
+  })
 
-    // 4. Source-account holdings, orders, and xenonFilledSymbols are stripped and never suppress isolated arms.
-    const contaminatedObs = structuredClone(base.replayInput.sessions[0]!.checkpoints[0]!.observation)
+  test('source-account holdings, orders, and xenonFilledSymbols are stripped and never suppress isolated arms', () => {
+    const base = buildReplayFixture()
+    const single = singleWindowInput(base)
+    const baseline = Result.getOrThrow(runPolicyComparisonReplay(single, base.registrationHash, base.artifacts))
+    expect(baseline.arms.control.sessions[0]!.executionCount).toBeGreaterThan(0)
+    expect(baseline.arms.treatment.sessions[0]!.executionCount).toBeGreaterThan(0)
+
+    const contaminatedObs = structuredClone(single.sessions[0]!.checkpoints[0]!.observation)
     const srcAcctId = contaminatedObs.portfolio.brokerState.account.accountId
     const srcObservedAt = contaminatedObs.observedAt
     const phantomBrokerBase = {
@@ -960,8 +1196,8 @@ describe('policy comparison runnable replay and public CLI', () => {
     const { reconciliation: phantomRec, ...phantomWithoutRec } = phantomBrokerBase
     const phantomHash = Result.getOrThrow(reconciledStateHash(phantomWithoutRec))
     const contaminatedInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
+      ...single,
+      sessions: single.sessions.map((session, sIdx) =>
         sIdx === 0
           ? {
               ...session,
@@ -995,16 +1231,20 @@ describe('policy comparison runnable replay and public CLI', () => {
     const contaminatedReport = Result.getOrThrow(
       runPolicyComparisonReplay(contaminatedInput, base.registrationHash, base.artifacts),
     )
-    expect(contaminatedReport.arms.control.totalNetProfitMicros).toBe(orderedReport.arms.control.totalNetProfitMicros)
-    expect(contaminatedReport.arms.treatment.totalNetProfitMicros).toBe(
-      orderedReport.arms.treatment.totalNetProfitMicros,
-    )
+    expect(contaminatedReport.arms.control.totalNetProfitMicros).toBe(baseline.arms.control.totalNetProfitMicros)
+    expect(contaminatedReport.arms.treatment.totalNetProfitMicros).toBe(baseline.arms.treatment.totalNetProfitMicros)
+  })
 
-    // 5. Delayed fees reduce replay equity marks, cash carried across sessions, and netEconomicPnlMicros exactly once.
+  test('delayed fees reduce replay equity marks, cash carried across sessions, and netEconomicPnl and breach risk limits', () => {
+    const base = buildReplayFixture()
+    const single = singleWindowInput(base)
+    const baseline = Result.getOrThrow(runPolicyComparisonReplay(single, base.registrationHash, base.artifacts))
+    expect(baseline.arms.treatment.sessions[0]!.executionCount).toBeGreaterThan(0)
+
     const feeMicros = 250_000n
     const withDelayedFee: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
+      ...single,
+      sessions: single.sessions.map((session, sIdx) =>
         sIdx === 0
           ? {
               ...session,
@@ -1030,17 +1270,17 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
     expect(feeReport.arms.treatment.sessions[0]?.delayedFeeMicros).toBe(feeMicros.toString())
     expect(BigInt(feeReport.arms.treatment.sessions[0]!.netEconomicPnlMicros!)).toBe(
-      BigInt(orderedReport.arms.treatment.sessions[0]!.netEconomicPnlMicros!) - feeMicros,
+      BigInt(baseline.arms.treatment.sessions[0]!.netEconomicPnlMicros!) - feeMicros,
     )
     expect(BigInt(feeReport.arms.treatment.totalNetProfitMicros!)).toBe(
-      BigInt(orderedReport.arms.treatment.totalNetProfitMicros!) - feeMicros,
+      BigInt(baseline.arms.treatment.totalNetProfitMicros!) - feeMicros,
     )
 
     // Huge fee-induced loss breaches risk limits on replay equity marks.
     const hugeFeeMicros = BigInt(base.registration.arms.treatment.riskPolicy.maxDrawdownMicros) + 1_000_000n
     const withHugeFee: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
+      ...single,
+      sessions: single.sessions.map((session, sIdx) =>
         sIdx === 0
           ? {
               ...session,
@@ -1070,19 +1310,22 @@ describe('policy comparison runnable replay and public CLI', () => {
     if (hugeFeeReport.checks !== null) {
       expect(hugeFeeReport.checks.withinRiskLimits).toBe(false)
     }
+  })
 
-    // 6. Malformed/incomplete retained response inputs fail closed: wrong model, out-of-window startedAt, tampered receiptHash.
+  test('malformed or incomplete retained response inputs fail closed', () => {
+    const base = buildReplayFixture()
+    const single = singleWindowInput(base)
     const wrongModel = {
-      ...base.replayInput,
-      retainedResponses: base.replayInput.retainedResponses.map((entry, idx) =>
+      ...single,
+      retainedResponses: single.retainedResponses.map((entry, idx) =>
         idx === 0 ? { ...entry, response: { ...entry.response, model: 'unregistered-model' } } : entry,
       ),
     }
     expect(Result.isFailure(runPolicyComparisonReplay(wrongModel, base.registrationHash, base.artifacts))).toBe(true)
 
     const lateStartedAt = {
-      ...base.replayInput,
-      retainedResponses: base.replayInput.retainedResponses.map((entry, idx) =>
+      ...single,
+      retainedResponses: single.retainedResponses.map((entry, idx) =>
         idx === 0 ? { ...entry, startedAt: '2026-12-29T20:00:00.000Z' } : entry,
       ),
     }
@@ -1090,16 +1333,19 @@ describe('policy comparison runnable replay and public CLI', () => {
 
     const missingReceiptHash = sha256('missing-external-receipt')
     const missingExtReceipt = {
-      ...base.replayInput,
-      retainedResponses: base.replayInput.retainedResponses.map((entry, idx) =>
+      ...single,
+      retainedResponses: single.retainedResponses.map((entry, idx) =>
         idx === 0 ? { ...entry, receiptHash: missingReceiptHash } : entry,
       ),
     }
     expect(Result.isFailure(runPolicyComparisonReplay(missingExtReceipt, base.registrationHash, base.artifacts))).toBe(
       true,
     )
+  })
 
-    // 7. Bounded wall-clock latency for a multi-session isolated replay + assessment.
+  test('bounded wall-clock latency for multi-session isolated replay and assessment', () => {
+    const base = buildReplayFixture()
+    const orderedReport = getBaselineFullReport()
     const t0 = performance.now()
     const perfReport = Result.getOrThrow(
       runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
@@ -1107,13 +1353,9 @@ describe('policy comparison runnable replay and public CLI', () => {
     const elapsedMs = performance.now() - t0
     expect(perfReport.reportHash).toBe(orderedReport.reportHash)
     expect(elapsedMs).toBeLessThan(15_000)
-  }, 60_000)
+  })
 
-  test('no-entry checkpoint drawdowns, intrawindow quotes, and missing prices without fabrication', () => {
-    const base = buildReplayFixture()
-    const decodeObs = (obs: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(obs.observation.payload)))
-
+  const makeDropRegistration = (base: ReturnType<typeof buildReplayFixture>) => {
     // Widen synthetic statistical support bounds so realized protective-stop losses at $10 stay inside
     // support and evaluate to KEEP_INCUMBENT on risk-limit breach rather than STATISTICAL_SUPPORT_VIOLATED.
     const dropReg: PolicyComparisonRegistration = {
@@ -1130,8 +1372,14 @@ describe('policy comparison runnable replay and public CLI', () => {
         },
       },
     }
-    const dropRegHash = hash(dropReg)
-    // 1. No-entry checkpoint observes severe unrealized drawdown while cp1 stays open, then stops out at $10.
+    return { dropReg, dropRegHash: hash(dropReg) }
+  }
+
+  test('no-entry checkpoint observes severe unrealized drawdown while cp1 stays open and evaluates KEEP_INCUMBENT', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (obs: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(obs.observation.payload)))
+    const { dropReg, dropRegHash } = makeDropRegistration(base)
     const s1w2Drop = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 210,
@@ -1141,22 +1389,16 @@ describe('policy comparison runnable replay and public CLI', () => {
         quotes.map((q) => ({ ...q, bidPrice: 10.0, askPrice: 10.02, bidSize: 5_000, askSize: 5_000 })),
     })
     const noEntryDropInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
+      ...singleWindowInput(base, {
+        exitAt: '2026-12-29T18:30:00.000Z',
+        extraCheckpoints: [
+          {
+            ...base.replayInput.sessions[0]!.checkpoints[1]!,
+            observation: decodeObs(s1w2Drop),
+          },
+        ],
+      }),
       registration: dropReg,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                { ...session.checkpoints[0]!, exitAt: '2026-12-29T18:30:00.000Z' },
-                { ...session.checkpoints[1]!, observation: decodeObs(s1w2Drop) },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
     }
     const noEntryDropReport = Result.getOrThrow(
       runPolicyComparisonReplay(noEntryDropInput, dropRegHash, base.artifacts),
@@ -1172,8 +1414,13 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(noEntryDropReport.checks).not.toBeNull()
     expect(noEntryDropReport.checks!.withinRiskLimits).toBe(false)
     expect(noEntryDropReport.verdict).toBe('KEEP_INCUMBENT')
+  })
 
-    // 2. Intermediate no-entry checkpoint between cp1 and cp2 sees severe quote drop, then cp2 recovers before exit.
+  test('intermediate no-entry checkpoint quote drop triggers KEEP_INCUMBENT even after recovery', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (obs: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(obs.observation.payload)))
+    const { dropReg, dropRegHash } = makeDropRegistration(base)
     const s1wMidDrop = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 195,
@@ -1191,152 +1438,202 @@ describe('policy comparison runnable replay and public CLI', () => {
         quotes.map((q) => ({ ...q, bidPrice: 101.0, askPrice: 101.02, bidSize: 5_000, askSize: 5_000 })),
     })
     const intraDropInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
+      ...singleWindowInput(base, {
+        exitAt: '2026-12-29T18:30:00.000Z',
+        extraCheckpoints: [
+          {
+            opportunityKey: 'opp-195-drop',
+            observation: decodeObs(s1wMidDrop),
+            exitPricesMicros: {},
+            exitAt: '2026-12-29T18:30:00.000Z',
+          },
+          {
+            ...base.replayInput.sessions[0]!.checkpoints[1]!,
+            observation: decodeObs(s1w2Recovered),
+          },
+        ],
+      }),
       registration: dropReg,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                { ...session.checkpoints[0]!, exitAt: '2026-12-29T18:30:00.000Z' },
-                {
-                  opportunityKey: 'opp-195-drop',
-                  observation: decodeObs(s1wMidDrop),
-                  exitPricesMicros: {},
-                  exitAt: '2026-12-29T18:30:00.000Z',
-                },
-                { ...session.checkpoints[1]!, observation: decodeObs(s1w2Recovered) },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
     }
     const intraDropReport = Result.getOrThrow(runPolicyComparisonReplay(intraDropInput, dropRegHash, base.artifacts))
     expect(BigInt(intraDropReport.arms.treatment.maxDrawdownMicros!)).toBeGreaterThan(
       BigInt(base.registration.arms.treatment.riskPolicy.maxDrawdownMicros),
     )
     expect(intraDropReport.verdict).toBe('KEEP_INCUMBENT')
+  })
 
-    // 3. Withdrawn bid at no-entry cp2 yields INCONCLUSIVE + MISSING_MARK without fabricating $0.
-    const s1w2Withdrawn = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 210,
-      protocol: candidateJevProtocolV60Document,
-      retFor: () => 0,
-      quoteOverride: (quotes) =>
+  test.each([
+    {
+      label: 'withdrawn bid',
+      arm: 'treatment' as const,
+      quoteOverride: (quotes: ReturnType<typeof makeIntradayMomentumTestSnapshot>['quotes']) =>
         quotes.map((q) =>
           q.symbol === 'NVDA' ? { ...q, bidPrice: 0, bidSize: 0, askPrice: 101.0, askSize: 5_000 } : q,
         ),
-    })
-    const withdrawnInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                { ...session.checkpoints[0]!, exitAt: '2026-12-29T18:30:00.000Z' },
-                { ...session.checkpoints[1]!, observation: decodeObs(s1w2Withdrawn) },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
-    }
-    const withdrawnReport = Result.getOrThrow(
-      runPolicyComparisonReplay(withdrawnInput, base.registrationHash, base.artifacts),
-    )
-    expect(withdrawnReport.verdict).toBe('INCONCLUSIVE')
-    expect(withdrawnReport.incompleteReasons.some((r) => r.code === 'MISSING_MARK')).toBe(true)
-    expect(withdrawnReport.arms.treatment.maxDrawdownMicros).toBeNull()
+    },
+    {
+      label: 'missing quote',
+      arm: 'control' as const,
+      quoteOverride: (quotes: ReturnType<typeof makeIntradayMomentumTestSnapshot>['quotes']) =>
+        quotes.filter((q) => q.symbol !== 'NVDA'),
+    },
+  ])(
+    'no-entry cp2 with $label yields INCONCLUSIVE and MISSING_MARK without fabricating a price',
+    ({ arm, quoteOverride }) => {
+      const base = buildReplayFixture()
+      const decodeObs = (obs: ReturnType<typeof makeRollingObservation>) =>
+        Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(obs.observation.payload)))
+      const cp2Obs = makeRollingObservation({
+        sessionDate: '2026-12-29',
+        minute: 210,
+        protocol: candidateJevProtocolV60Document,
+        retFor: () => 0,
+        quoteOverride,
+      })
+      const input = singleWindowInput(base, {
+        exitAt: '2026-12-29T18:30:00.000Z',
+        extraCheckpoints: [
+          {
+            ...base.replayInput.sessions[0]!.checkpoints[1]!,
+            observation: decodeObs(cp2Obs),
+          },
+        ],
+      })
+      const report = Result.getOrThrow(runPolicyComparisonReplay(input, base.registrationHash, base.artifacts))
+      expect(report.verdict).toBe('INCONCLUSIVE')
+      expect(report.incompleteReasons.some((r) => r.code === 'MISSING_MARK')).toBe(true)
+      expect(report.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(false)
+      expect(report.arms[arm].sessions[0]!.executionCount).toBeGreaterThan(0)
+      expect(report.arms[arm].maxDrawdownMicros).toBeNull()
+    },
+  )
 
-    // 4. Missing quote for an open trade at cp2 yields INCONCLUSIVE + MISSING_MARK without fabricating a price.
-    const s1w2MissingQuote = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 210,
-      protocol: candidateJevProtocolV60Document,
-      retFor: () => 0,
-      quoteOverride: (quotes) => quotes.filter((q) => q.symbol !== 'NVDA'),
+  test('missing exitPricesMicros[symbol] occupies capital across cp2 and stays INCONCLUSIVE', () => {
+    const base = buildReplayFixture()
+    const missingExitInput = session1OnlyInput(base, {
+      mapCheckpoint: (cp, cIdx) => {
+        if (cIdx !== 0) return cp
+        const { NVDA: _omitted, ...remainingExits } = cp.exitPricesMicros
+        return { ...cp, exitAt: '2026-12-29T18:30:00.000Z', exitPricesMicros: remainingExits }
+      },
     })
-    const missingQuoteInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                { ...session.checkpoints[0]!, exitAt: '2026-12-29T18:30:00.000Z' },
-                { ...session.checkpoints[1]!, observation: decodeObs(s1w2MissingQuote) },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
-    }
-    const missingQuoteReport = Result.getOrThrow(
-      runPolicyComparisonReplay(missingQuoteInput, base.registrationHash, base.artifacts),
-    )
-    expect(missingQuoteReport.verdict).toBe('INCONCLUSIVE')
-    expect(missingQuoteReport.incompleteReasons.some((r) => r.code === 'MISSING_MARK')).toBe(true)
-    expect(missingQuoteReport.arms.control.maxDrawdownMicros).toBeNull()
-
-    // 5. Missing exitPricesMicros[symbol] still enters and occupies capital across cp2, then stays INCONCLUSIVE.
-    const missingExitInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: session.checkpoints.map((cp, cIdx) => {
-                if (cIdx !== 0) return cp
-                const { NVDA: _omitted, ...remainingExits } = cp.exitPricesMicros
-                return { ...cp, exitAt: '2026-12-29T18:30:00.000Z', exitPricesMicros: remainingExits }
-              }),
-            }
-          : session,
-      ),
-    }
     const missingExitReport = Result.getOrThrow(
       runPolicyComparisonReplay(missingExitInput, base.registrationHash, base.artifacts),
     )
     expect(missingExitReport.verdict).toBe('INCONCLUSIVE')
     expect(missingExitReport.incompleteReasons.some((r) => r.code === 'ABSENT_PRICE')).toBe(true)
     expect(missingExitReport.incompleteReasons.some((r) => r.code === 'MISSING_MARK')).toBe(true)
+    expect(missingExitReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(false)
     expect(
       missingExitReport.arms.control.exclusionBreakdown.byDisposition[ExclusionDisposition.AlreadyOccupied].checkCount,
     ).toBeGreaterThan(0)
     expect(missingExitReport.arms.control.maxDrawdownMicros).toBeNull()
-  }, 60_000)
+  })
 
-  test('response availability, execution timestamps, executable new prices, intervening checkpoints, and same-clock ordering', async () => {
+  const createCp1bFixture = () => {
+    const base = buildReplayFixture()
+    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
+    const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes
+    const obsAskMicrosBySymbol = (symbol: string): bigint => {
+      let best: { readonly event_at: string; readonly ask_price: string } | undefined
+      for (const q of cp1ObsQuotes as readonly {
+        readonly symbol: string
+        readonly event_at: string
+        readonly ask_price: string
+      }[]) {
+        if (q.symbol !== symbol) continue
+        if (best === undefined || q.event_at >= best.event_at) best = q
+      }
+      if (best === undefined) throw new Error(`Missing observation quote for ${symbol}`)
+      return BigInt(Math.round(Number(best.ask_price) * 1_000_000))
+    }
+    const cp1bObs = makeRollingObservation({
+      sessionDate: '2026-12-29',
+      minute: 180,
+      observedAtOffsetMs: 4_000,
+      protocol: candidateJevProtocolV60Document,
+      retFor: (symbol) => {
+        if (symbol === 'NVDA') return 90
+        if (symbol === 'MSFT') return 60
+        if (symbol === 'QQQ') return 45
+        return 0
+      },
+      quoteOverride: (quotes) =>
+        quotes.map((q) => ({
+          ...q,
+          eventAt: '2026-12-29T17:31:03.000Z',
+          ingestedAt: '2026-12-29T17:31:03.000Z',
+          sourceOffset: String(900_000 + Number(q.sourceOffset || 0)),
+        })),
+    })
+    const cp1bCutoff = cp1bObs.observedAt // 2026-12-29T17:31:04.000Z
+    const cp1bOpts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(cp1bObs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
+    )
+    const cp1bControlPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(cp1bObs.owned.verified, { ...cp1bOpts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const cp1bTreatPlan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(cp1bObs.owned.verified, {
+        ...cp1bOpts,
+        featureFlags: OBSERVED_FLAGS,
+        rollingSlotAlternative: {
+          servingAccountId: base.registration.arms.control.accountId,
+          researchAccountId: base.registration.arms.treatment.accountId,
+          questionPolicyHash: candidateJevProtocolV60Document.entryQuestionPolicyHash,
+          maxPaidRequestsPerOpportunity: base.registration.comparisonRule.maxPaidRequestsPerOpportunity,
+        },
+      }),
+    )
+    const cp1bRetained: PolicyComparisonReplayInput['retainedResponses'] = [
+      ...cp1bControlPlan.featureContexts.map((ctx) => ({
+        armId: 'CONTROL' as const,
+        sessionDate: '2026-12-29' as const,
+        opportunityKey: 'opp-180-b',
+        symbol: ctx.order.symbol,
+        side: ctx.order.side,
+        protocolHash: base.registration.arms.control.policyMaterialHashes.protocolHash,
+        response: makeAdmittedResponse(),
+        startedAt: cp1bCutoff,
+        completedAt: cp1bCutoff,
+      })),
+      ...cp1bTreatPlan.featureContexts.map((ctx) => ({
+        armId: 'TREATMENT' as const,
+        sessionDate: '2026-12-29' as const,
+        opportunityKey: 'opp-180-b',
+        symbol: ctx.order.symbol,
+        side: ctx.order.side,
+        protocolHash: base.registration.arms.treatment.policyMaterialHashes.protocolHash,
+        response: makeAdmittedResponse(),
+        startedAt: cp1bCutoff,
+        completedAt: cp1bCutoff,
+      })),
+    ]
+    const cp1bDecoded = Schema.decodeUnknownSync(JevObservationSchema)(
+      JSON.parse(JSON.stringify(cp1bObs.observation.payload)),
+    )
+    const cp1bCheckpoint = {
+      opportunityKey: 'opp-180-b',
+      observation: cp1bDecoded,
+      exitPricesMicros: base.replayInput.sessions[0]!.checkpoints[0]!.exitPricesMicros,
+      exitAt: '2026-12-29T17:31:20.000Z',
+    }
+    return { cp1Cutoff, obsAskMicrosBySymbol, cp1bCutoff, cp1bRetained, cp1bCheckpoint }
+  }
+  let cachedCp1bFixture: ReturnType<typeof createCp1bFixture> | undefined
+  const getCp1bFixture = () => (cachedCp1bFixture ??= createCp1bFixture())
+
+  test('response availability, execution timestamps, and invalid causal prices fail closed', () => {
     const base = buildReplayFixture()
     const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
     const patchCp1Control = (
       patch: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>,
       cp1ExitAt = '2026-12-29T18:55:00.000Z',
-    ): PolicyComparisonReplayInput => ({
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: session.checkpoints.map((cp, cIdx) => (cIdx === 0 ? { ...cp, exitAt: cp1ExitAt } : cp)),
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.map((entry) =>
-        entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-          ? { ...entry, ...patch }
-          : entry,
-      ),
-    })
+    ): PolicyComparisonReplayInput =>
+      singleWindowInput(base, {
+        exitAt: cp1ExitAt,
+        patchControl: (entry) => ({ ...entry, ...patch }),
+      })
 
     // 1. Delayed startedAt, completedAt, or executedAt without causal new price fails closed.
     const delayedStart = patchCp1Control({ startedAt: '2026-12-29T17:31:05.000Z' })
@@ -1429,122 +1726,29 @@ describe('policy comparison runnable replay and public CLI', () => {
       executionPriceObservedAt: '2026-12-29T17:34:58.000Z',
     })
     expect(Result.isFailure(runPolicyComparisonReplay(halfTsOnly, base.registrationHash, base.artifacts))).toBe(true)
+  })
 
-    // 3. Delayed cp1 entry (within 10s inferenceValidityMs) AFTER intervening cp1b (17:31:04Z):
-    //    cp1b does NOT see cp1 as occupied. When cp1b still holds overlapping symbols at cp1's delayed executedAt
-    //    (17:31:08Z), cp1 skips duplicates cleanly.
-    const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes
-    const obsAskMicrosBySymbol = (symbol: string): bigint => {
-      let best: { readonly event_at: string; readonly ask_price: string } | undefined
-      for (const q of cp1ObsQuotes as readonly {
-        readonly symbol: string
-        readonly event_at: string
-        readonly ask_price: string
-      }[]) {
-        if (q.symbol !== symbol) continue
-        if (best === undefined || q.event_at >= best.event_at) best = q
-      }
-      if (best === undefined) throw new Error(`Missing observation quote for ${symbol}`)
-      return BigInt(Math.round(Number(best.ask_price) * 1_000_000))
-    }
-    const cp1bObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 180,
-      observedAtOffsetMs: 4_000,
-      protocol: candidateJevProtocolV60Document,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return 90
-        if (symbol === 'MSFT') return 60
-        if (symbol === 'QQQ') return 45
-        return 0
-      },
-      quoteOverride: (quotes) =>
-        quotes.map((q) => ({
-          ...q,
-          eventAt: '2026-12-29T17:31:03.000Z',
-          ingestedAt: '2026-12-29T17:31:03.000Z',
-          sourceOffset: String(900_000 + Number(q.sourceOffset || 0)),
-        })),
-    })
-    const cp1bCutoff = cp1bObs.observedAt // 2026-12-29T17:31:04.000Z
-    const cp1bOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(cp1bObs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
-    )
-    const cp1bControlPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(cp1bObs.owned.verified, { ...cp1bOpts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const cp1bTreatPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(cp1bObs.owned.verified, {
-        ...cp1bOpts,
-        featureFlags: OBSERVED_FLAGS,
-        rollingSlotAlternative: {
-          servingAccountId: base.registration.arms.control.accountId,
-          researchAccountId: base.registration.arms.treatment.accountId,
-          questionPolicyHash: candidateJevProtocolV60Document.entryQuestionPolicyHash,
-          maxPaidRequestsPerOpportunity: base.registration.comparisonRule.maxPaidRequestsPerOpportunity,
-        },
+  test('delayed cp1 entry interacts with intervening cp1b and respects same-clock exit-before-entry ordering', () => {
+    const base = buildReplayFixture()
+    const { cp1Cutoff, obsAskMicrosBySymbol, cp1bRetained, cp1bCheckpoint } = getCp1bFixture()
+    const cp1bControlRetained = cp1bRetained.filter((entry) => entry.armId === 'CONTROL')
+
+    const delayedBase = singleWindowInput(base, {
+      controlOnly: true,
+      exitAt: '2026-12-29T17:55:00.000Z',
+      extraCheckpoints: [cp1bCheckpoint],
+      patchControl: (entry) => ({
+        ...entry,
+        startedAt: cp1Cutoff,
+        completedAt: '2026-12-29T17:31:08.000Z',
+        executedAt: '2026-12-29T17:31:08.000Z',
+        executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
+        executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
       }),
-    )
-    const cp1bRetained: PolicyComparisonReplayInput['retainedResponses'] = [
-      ...cp1bControlPlan.featureContexts.map((ctx) => ({
-        armId: 'CONTROL' as const,
-        sessionDate: '2026-12-29' as const,
-        opportunityKey: 'opp-180-b',
-        symbol: ctx.order.symbol,
-        side: ctx.order.side,
-        protocolHash: base.registration.arms.control.policyMaterialHashes.protocolHash,
-        response: makeAdmittedResponse(),
-        startedAt: cp1bCutoff,
-        completedAt: cp1bCutoff,
-      })),
-      ...cp1bTreatPlan.featureContexts.map((ctx) => ({
-        armId: 'TREATMENT' as const,
-        sessionDate: '2026-12-29' as const,
-        opportunityKey: 'opp-180-b',
-        symbol: ctx.order.symbol,
-        side: ctx.order.side,
-        protocolHash: base.registration.arms.treatment.policyMaterialHashes.protocolHash,
-        response: makeAdmittedResponse(),
-        startedAt: cp1bCutoff,
-        completedAt: cp1bCutoff,
-      })),
-    ]
-    const cp1bDecoded = Schema.decodeUnknownSync(JevObservationSchema)(
-      JSON.parse(JSON.stringify(cp1bObs.observation.payload)),
-    )
-    const cp1bCheckpoint = {
-      opportunityKey: 'opp-180-b',
-      observation: cp1bDecoded,
-      exitPricesMicros: base.replayInput.sessions[0]!.checkpoints[0]!.exitPricesMicros,
-      exitAt: '2026-12-29T17:31:20.000Z',
-    }
+    })
     const delayedAfterCp1bBase: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [{ ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' }, cp1bCheckpoint],
-            }
-          : session,
-      ),
-      retainedResponses: [
-        ...base.replayInput.retainedResponses
-          .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-          .map((entry) =>
-            entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-              ? {
-                  ...entry,
-                  startedAt: cp1Cutoff,
-                  completedAt: '2026-12-29T17:31:08.000Z',
-                  executedAt: '2026-12-29T17:31:08.000Z',
-                  executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
-                  executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
-                }
-              : entry,
-          ),
-        ...cp1bRetained,
-      ],
+      ...delayedBase,
+      retainedResponses: [...delayedBase.retainedResponses, ...cp1bControlRetained],
     }
     const conflictReport = Result.getOrThrow(
       runPolicyComparisonReplay(delayedAfterCp1bBase, base.registrationHash, base.artifacts),
@@ -1554,8 +1758,8 @@ describe('policy comparison runnable replay and public CLI', () => {
       conflictReport.arms.control.exclusionBreakdown.byDisposition[ExclusionDisposition.AlreadyOccupied].checkCount,
     ).toBe(0)
 
-    // 4. Same-clock tie: cp1b exits at exact 17:31:08Z when cp1's delayed entry executes at 17:31:08Z.
-    //    cp1b's exit frees symbols and cash FIRST, so cp1's delayed entry executes cleanly at 17:31:08Z.
+    // Same-clock tie: cp1b exits at exact 17:31:08Z when cp1's delayed entry executes at 17:31:08Z.
+    // cp1b's exit frees symbols and cash FIRST, so cp1's delayed entry executes cleanly at 17:31:08Z.
     const sameClockExitThenEntry: PolicyComparisonReplayInput = {
       ...delayedAfterCp1bBase,
       sessions: delayedAfterCp1bBase.sessions.map((session, sIdx) =>
@@ -1590,32 +1794,22 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(sameClockRepricedReport.arms.control.totalNetProfitMicros).not.toBe(
       sameClockReport.arms.control.totalNetProfitMicros,
     )
+  })
 
-    // 5. Delayed cp1 entry completing at cp1b.observedAt (3s < 10s validity) with NO explicit executionPriceMicros
-    //    resolves cp1b's fresh causal quote (> cp1.observedAt), executes BEFORE cp1b plans so cp1b sees
-    //    AlreadyOccupied > 0, and is deterministic both directly and via the compiled --system-compare-policies CLI.
+  test('delayed cp1 entry completing at cp1b.observedAt resolves fresh causal quote deterministically through CLI', async () => {
+    const base = buildReplayFixture()
+    const { cp1Cutoff, cp1bCutoff, cp1bRetained, cp1bCheckpoint } = getCp1bFixture()
+    const cp1bControlRetained = cp1bRetained.filter((entry) => entry.armId === 'CONTROL')
+
+    const delayedBase = singleWindowInput(base, {
+      controlOnly: true,
+      exitAt: '2026-12-29T17:31:20.000Z',
+      extraCheckpoints: [cp1bCheckpoint],
+      patchControl: (entry) => ({ ...entry, startedAt: cp1Cutoff, completedAt: cp1bCutoff }),
+    })
     const delayedAtCp2: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                { ...session.checkpoints[0]!, exitAt: '2026-12-29T17:31:20.000Z' },
-                cp1bCheckpoint,
-                session.checkpoints[1]!,
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: [
-        ...base.replayInput.retainedResponses.map((entry) =>
-          entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-            ? { ...entry, startedAt: cp1Cutoff, completedAt: cp1bCutoff }
-            : entry,
-        ),
-        ...cp1bRetained,
-      ],
+      ...delayedBase,
+      retainedResponses: [...delayedBase.retainedResponses, ...cp1bControlRetained],
     }
     const atCp2Report = Result.getOrThrow(
       runPolicyComparisonReplay(delayedAtCp2, base.registrationHash, base.artifacts),
@@ -1625,41 +1819,11 @@ describe('policy comparison runnable replay and public CLI', () => {
       atCp2Report.arms.control.exclusionBreakdown.byDisposition[ExclusionDisposition.AlreadyOccupied].checkCount,
     ).toBeGreaterThan(0)
 
-    const dir = await mkdtemp(join(tmpdir(), 'bayn-policy-replay-causal-cli-'))
-    try {
-      const artifactEntries: { sha256: string; path: string }[] = []
-      for (const [digest, bytes] of base.artifacts.entries()) {
-        const name = `${digest}.txt`
-        await writeFile(join(dir, name), bytes)
-        artifactEntries.push({ sha256: digest, path: name })
-      }
-      const packetPath = join(dir, 'packet.json')
-      const packetText = JSON.stringify({ payload: delayedAtCp2, artifacts: artifactEntries })
-      await writeFile(packetPath, packetText)
-      const packetSha = sha256(packetText)
-      await symlink(join(import.meta.dir, '../../node_modules'), join(dir, 'node_modules'), 'dir')
-      const cli = join(dir, 'assessment.mjs')
-      await copyFile(await getCliPath(), cli)
-      const cliReport = JSON.parse(
-        execFileSync(
-          'node',
-          [
-            cli,
-            '--system-compare-policies',
-            packetPath,
-            '--registration-sha256',
-            base.registrationHash,
-            '--packet-sha256',
-            packetSha,
-          ],
-          { encoding: 'utf8' },
-        ),
-      ) as typeof atCp2Report
+    await withCompiledCompareCli(delayedAtCp2, base.artifacts, 'bayn-policy-replay-causal-cli-', ({ runCli }) => {
+      const cliReport = runCli(base.registrationHash)
       expect(cliReport.reportHash).toBe(atCp2Report.reportHash)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  }, 60_000)
+    })
+  })
 
   test('executes end-to-end v61 isolated replay with setupBinding verification and rolling slot selection', () => {
     const dates = ['2026-12-29'] as const
@@ -1991,211 +2155,81 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
   })
 
-  test('review fix (PRRT_kwDOLkRLus7LRfgV): deferred fill stop, minimum distance, and drift checks', () => {
+  test.each([
+    {
+      label: 'crossed stop',
+      executionPriceMicros: (stopPriceMicros: bigint) => (stopPriceMicros - 10_000n).toString(),
+    },
+    {
+      label: 'min stop distance',
+      executionPriceMicros: (stopPriceMicros: bigint) => (stopPriceMicros + 50_000n).toString(), // ~5bp < 15bp min stop distance
+    },
+    {
+      label: 'drift exceeded',
+      executionPriceMicros: () => '101500000', // >10bp above ~100.91 obs ask
+    },
+  ])('review fix (PRRT_kwDOLkRLus7LRfgV): deferred LONG fill rejects $label', ({ executionPriceMicros }) => {
     const base = buildReplayFixture()
-    const cp1 = base.replayInput.sessions[0]!.checkpoints[0]!
-    const cp1Cutoff = cp1.observation.observedAt // 2026-12-29T17:31:01.000Z
-    const cp1Obs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return 90
-        if (symbol === 'AMD') return 65
-        if (symbol === 'MSFT') return 80
-        if (symbol === 'QQQ') return 45
-        return 40
-      },
-    })
-    const cp1Opts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(cp1Obs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
-    )
-    const cp1Plan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(cp1Obs.owned.verified, { ...cp1Opts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const nvdaCtx = cp1Plan.featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
+    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
+    const nvdaCtx = getCp1ControlPlan().featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
     expect(nvdaCtx.order.side).toBe('LONG')
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-    const baseReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
-    )
+    const baseInput = singleWindowInput(base, { controlOnly: true })
+    const baseReport = Result.getOrThrow(runPolicyComparisonReplay(baseInput, base.registrationHash, base.artifacts))
+    expect(baseReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(baseReport.arms.control.sessions[0]!.executionCount).toBeGreaterThanOrEqual(2)
 
-    // Finding 3 (PRRT_kwDOLkRLus7LRfgV): deferred fill rechecks crossed stop, min stop distance, and drift (LONG + SHORT).
-    const patchCp1Control = (
-      symbol: string,
-      patch: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>,
-    ): PolicyComparisonReplayInput => ({
-      ...base.replayInput,
-      retainedResponses: base.replayInput.retainedResponses.map((entry) =>
-        entry.armId === 'CONTROL' &&
-        entry.sessionDate === '2026-12-29' &&
-        entry.opportunityKey === 'opp-180' &&
-        entry.symbol === symbol
-          ? { ...entry, ...patch }
-          : entry,
-      ),
-    })
-    const crossedStopLong = patchCp1Control('NVDA', {
-      startedAt: cp1Cutoff,
-      completedAt: '2026-12-29T17:31:05.000Z',
-      executedAt: '2026-12-29T17:31:05.000Z',
-      executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros - 10_000n).toString(),
-      executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
-    })
-    const crossedStopLongReport = Result.getOrThrow(
-      runPolicyComparisonReplay(crossedStopLong, base.registrationHash, base.artifacts),
-    )
-    expect(crossedStopLongReport.arms.control.sessions[0]?.complete).toBe(true)
-    expect(crossedStopLongReport.arms.control.sessions[0]?.executionCount).toBe(
-      baseReport.arms.control.sessions[0]!.executionCount - 2,
-    )
-
-    const tooCloseStopLong = patchCp1Control('NVDA', {
-      startedAt: cp1Cutoff,
-      completedAt: '2026-12-29T17:31:05.000Z',
-      executedAt: '2026-12-29T17:31:05.000Z',
-      executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros + 50_000n).toString(), // ~5bp < 15bp min stop distance
-      executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
-    })
-    const tooCloseStopLongReport = Result.getOrThrow(
-      runPolicyComparisonReplay(tooCloseStopLong, base.registrationHash, base.artifacts),
-    )
-    expect(tooCloseStopLongReport.arms.control.sessions[0]?.complete).toBe(true)
-    expect(tooCloseStopLongReport.arms.control.sessions[0]?.executionCount).toBe(
-      baseReport.arms.control.sessions[0]!.executionCount - 2,
-    )
-
-    const driftExceededLong = patchCp1Control('NVDA', {
-      startedAt: cp1Cutoff,
-      completedAt: '2026-12-29T17:31:05.000Z',
-      executedAt: '2026-12-29T17:31:05.000Z',
-      executionPriceMicros: '101500000', // >10bp above ~100.91 obs ask
-      executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
-    })
-    const driftExceededLongReport = Result.getOrThrow(
-      runPolicyComparisonReplay(driftExceededLong, base.registrationHash, base.artifacts),
-    )
-    expect(driftExceededLongReport.arms.control.sessions[0]?.complete).toBe(true)
-    expect(driftExceededLongReport.arms.control.sessions[0]?.executionCount).toBe(
-      baseReport.arms.control.sessions[0]!.executionCount - 2,
-    )
-
-    // Deferred SHORT crossing protective stop above entry -> rejected as NO_TRADE.
-    const shortObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return -90
-        if (symbol === 'AMD') return -65
-        if (symbol === 'MSFT') return -80
-        if (symbol === 'QQQ') return -45
-        return -40
-      },
-    })
-    const shortOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(
-        shortObs.owned.verified,
-        undefined,
-        { featureFlags: OBSERVED_FLAGS },
-        'verified',
-      ),
-    )
-    const shortPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
-    const shortSingleControl = buildArmReg(
-      'CONTROL',
-      JevResearchPolicy.Incumbent,
-      'paper-short-ctrl-01',
-      candidateJevProtocolV60Document,
-      sha256('short-serving'),
-    )
-    const shortSingleTreatment = buildArmReg(
-      'TREATMENT',
-      JevResearchPolicy.Candidate,
-      'paper-short-treat-01',
-      candidateJevProtocolV60Document,
-    )
-    const shortReg: PolicyComparisonRegistration = {
-      ...base.replayInput.registration,
-      calendar: makeCalendarForDates(['2026-12-29']),
-      arms: { control: shortSingleControl, treatment: shortSingleTreatment },
-      comparisonRule: {
-        ...base.replayInput.registration.comparisonRule,
-        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
-      },
-    }
-    const shortRegHash = hash(shortReg)
-    const shortAdmit = makeAdmittedResponse()
-    const shortReplayInput: PolicyComparisonReplayInput = {
-      schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
-      registration: shortReg,
-      asOf: '2026-12-29T23:00:00.000Z',
-      openingCashMicros: EQUITY_MICROS,
-      incumbentServingDigestAfter: sha256('short-serving'),
-      sessions: [
-        {
-          sessionDate: '2026-12-29',
-          checkpoints: [
-            {
-              opportunityKey: 'short-opp-180',
-              observation: decodeObs(shortObs),
-              exitPricesMicros: Object.fromEntries(
-                candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, '99000000']),
-              ),
-              exitAt: '2026-12-29T19:00:00.000Z',
-            },
-          ],
-          operatingCosts: {
-            control: makeOperatingCosts(
-              shortSingleControl.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
-            ),
-            treatment: makeOperatingCosts(
-              shortSingleTreatment.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
-            ),
-          },
-        },
-      ],
-      retainedResponses: shortPlan.featureContexts.map((ctx) =>
-        ctx.order.symbol === shortCtx.order.symbol
+    const patchedInput = singleWindowInput(base, {
+      controlOnly: true,
+      patchControl: (entry) =>
+        entry.symbol === 'NVDA'
           ? {
-              armId: 'CONTROL' as const,
-              sessionDate: '2026-12-29' as const,
-              opportunityKey: 'short-opp-180',
-              symbol: shortCtx.order.symbol,
-              side: 'SHORT' as const,
-              protocolHash: shortSingleControl.policyMaterialHashes.protocolHash,
-              response: shortAdmit,
-              startedAt: shortObs.observedAt,
+              ...entry,
+              startedAt: cp1Cutoff,
               completedAt: '2026-12-29T17:31:05.000Z',
               executedAt: '2026-12-29T17:31:05.000Z',
-              executionPriceMicros: (shortCtx.order.bracketMicros.stopPriceMicros + 10_000n).toString(),
+              executionPriceMicros: executionPriceMicros(nvdaCtx.order.bracketMicros.stopPriceMicros),
               executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
             }
-          : {
-              armId: 'CONTROL' as const,
-              sessionDate: '2026-12-29' as const,
-              opportunityKey: 'short-opp-180',
-              symbol: ctx.order.symbol,
-              side: ctx.order.side,
-              protocolHash: shortSingleControl.policyMaterialHashes.protocolHash,
-              response: makeVetoResponse(),
-              startedAt: shortObs.observedAt,
-              completedAt: shortObs.observedAt,
-            },
+          : entry,
+    })
+    const patchedReport = Result.getOrThrow(
+      runPolicyComparisonReplay(patchedInput, base.registrationHash, base.artifacts),
+    )
+    expect(patchedReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(patchedReport.arms.control.sessions[0]?.executionCount).toBe(
+      baseReport.arms.control.sessions[0]!.executionCount - 2,
+    )
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LRfgV): deferred SHORT fill crossing protective stop is rejected as NO_TRADE', () => {
+    const base = buildReplayFixture()
+    const shortFixture = getShortRollingFixture()
+    const baseShortReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        shortFixture.buildShortInput({ exitPriceMicros: '99000000', exitAt: '2026-12-29T19:00:00.000Z' }),
+        shortFixture.shortRegHash,
+        base.artifacts,
       ),
-    }
+    )
+    expect(baseShortReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(baseShortReport.arms.control.sessions[0]?.executionCount).toBe(2)
+
     const shortCrossedReport = Result.getOrThrow(
-      runPolicyComparisonReplay(shortReplayInput, shortRegHash, base.artifacts),
+      runPolicyComparisonReplay(
+        shortFixture.buildShortInput({
+          exitPriceMicros: '99000000',
+          exitAt: '2026-12-29T19:00:00.000Z',
+          patchShortEntry: {
+            startedAt: shortFixture.shortObs.observedAt,
+            completedAt: '2026-12-29T17:31:05.000Z',
+            executedAt: '2026-12-29T17:31:05.000Z',
+            executionPriceMicros: (shortFixture.shortCtx.order.bracketMicros.stopPriceMicros + 10_000n).toString(),
+            executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
+          },
+        }),
+        shortFixture.shortRegHash,
+        base.artifacts,
+      ),
     )
     expect(shortCrossedReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(shortCrossedReport.arms.control.sessions[0]?.executionCount).toBe(0)
@@ -2547,38 +2581,21 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(pairedReport.arms.control.sessions[0]?.executionCount).toBe(4)
   })
 
-  test('review fix (PRRT_kwDOLkRLus7LRsPz): protective-stop crossings close LONG/SHORT before later recovery and mark stale crossings incomplete', () => {
+  test('review fix (PRRT_kwDOLkRLus7LRsPz): protective-stop crossing closes LONG before later recovery', () => {
     const base = buildReplayFixture()
     const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
       Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-
-    // Case A: LONG entry with profitable supplied exit ($103), intermediate stop-crossing quote ($99), then recovery ($103).
-    const baseCp1Only: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                {
-                  ...session.checkpoints[0]!,
-                  exitAt: '2026-12-29T17:55:00.000Z',
-                  exitPricesMicros: {
-                    ...session.checkpoints[0]!.exitPricesMicros,
-                    NVDA: '103000000',
-                  },
-                },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
-    }
+    const baseCp1Only = singleWindowInput(base, {
+      controlOnly: true,
+      exitAt: '2026-12-29T17:55:00.000Z',
+      exitPricesMicros: { NVDA: '103000000' },
+    })
     const noStopReport = Result.getOrThrow(
       runPolicyComparisonReplay(baseCp1Only, base.registrationHash, base.artifacts),
     )
+    expect(noStopReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(noStopReport.arms.control.sessions[0]!.executionCount).toBeGreaterThanOrEqual(2)
+
     const cpMidStop = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 189,
@@ -2623,31 +2640,25 @@ describe('policy comparison runnable replay and public CLI', () => {
             : q,
         ),
     })
-    const longStopOutInput: PolicyComparisonReplayInput = {
-      ...baseCp1Only,
-      sessions: baseCp1Only.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                ...session.checkpoints,
-                {
-                  opportunityKey: 'opp-189-stop',
-                  observation: decodeObs(cpMidStop),
-                  exitPricesMicros: {},
-                  exitAt: '2026-12-29T17:55:00.000Z',
-                },
-                {
-                  opportunityKey: 'opp-195-recover',
-                  observation: decodeObs(cpMidRecover),
-                  exitPricesMicros: {},
-                  exitAt: '2026-12-29T17:55:00.000Z',
-                },
-              ],
-            }
-          : session,
-      ),
-    }
+    const longStopOutInput = singleWindowInput(base, {
+      controlOnly: true,
+      exitAt: '2026-12-29T17:55:00.000Z',
+      exitPricesMicros: { NVDA: '103000000' },
+      extraCheckpoints: [
+        {
+          opportunityKey: 'opp-189-stop',
+          observation: decodeObs(cpMidStop),
+          exitPricesMicros: {},
+          exitAt: '2026-12-29T17:55:00.000Z',
+        },
+        {
+          opportunityKey: 'opp-195-recover',
+          observation: decodeObs(cpMidRecover),
+          exitPricesMicros: {},
+          exitAt: '2026-12-29T17:55:00.000Z',
+        },
+      ],
+    })
     const longStopOutReport = Result.getOrThrow(
       runPolicyComparisonReplay(longStopOutInput, base.registrationHash, base.artifacts),
     )
@@ -2658,103 +2669,21 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(BigInt(longStopOutReport.arms.control.totalNetProfitMicros!)).toBeLessThan(
       BigInt(noStopReport.arms.control.totalNetProfitMicros!),
     )
+  })
 
-    // Case B: SHORT entry with profitable supplied exit ($97), intermediate stop-crossing ask ($102), then recovery ($97).
-    const shortObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return -90
-        if (symbol === 'AMD') return -65
-        if (symbol === 'MSFT') return -80
-        if (symbol === 'QQQ') return -45
-        return -40
-      },
-    })
-    const shortOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(
-        shortObs.owned.verified,
-        undefined,
-        { featureFlags: OBSERVED_FLAGS },
-        'verified',
+  test('review fix (PRRT_kwDOLkRLus7LRsPz): protective-stop crossing closes SHORT before later recovery', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const shortFixture = getShortRollingFixture()
+    const shortNoStopReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        shortFixture.buildShortInput({ exitPriceMicros: '97000000', opportunityKey: 'short-stop-180' }),
+        shortFixture.shortRegHash,
+        base.artifacts,
       ),
     )
-    const shortPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
-    const shortCtrl = buildArmReg(
-      'CONTROL',
-      JevResearchPolicy.Incumbent,
-      'paper-stop-short-ctrl',
-      candidateJevProtocolV60Document,
-      sha256('stop-short-srv'),
-    )
-    const shortTreat = buildArmReg(
-      'TREATMENT',
-      JevResearchPolicy.Candidate,
-      'paper-stop-short-treat',
-      candidateJevProtocolV60Document,
-    )
-    const shortReg: PolicyComparisonRegistration = {
-      ...base.replayInput.registration,
-      calendar: makeCalendarForDates(['2026-12-29']),
-      arms: { control: shortCtrl, treatment: shortTreat },
-      comparisonRule: {
-        ...base.replayInput.registration.comparisonRule,
-        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
-      },
-    }
-    const shortRegHash = hash(shortReg)
-    const shortBaseInput: PolicyComparisonReplayInput = {
-      schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
-      registration: shortReg,
-      asOf: '2026-12-29T23:00:00.000Z',
-      openingCashMicros: EQUITY_MICROS,
-      incumbentServingDigestAfter: sha256('stop-short-srv'),
-      sessions: [
-        {
-          sessionDate: '2026-12-29',
-          checkpoints: [
-            {
-              opportunityKey: 'short-stop-180',
-              observation: decodeObs(shortObs),
-              exitPricesMicros: Object.fromEntries(
-                candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, '97000000']),
-              ),
-              exitAt: '2026-12-29T17:55:00.000Z',
-            },
-          ],
-          operatingCosts: {
-            control: makeOperatingCosts(
-              shortCtrl.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
-            ),
-            treatment: makeOperatingCosts(
-              shortTreat.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
-            ),
-          },
-        },
-      ],
-      retainedResponses: shortPlan.featureContexts.map((ctx) => ({
-        armId: 'CONTROL' as const,
-        sessionDate: '2026-12-29' as const,
-        opportunityKey: 'short-stop-180',
-        symbol: ctx.order.symbol,
-        side: ctx.order.side,
-        protocolHash: shortCtrl.policyMaterialHashes.protocolHash,
-        response: ctx.order.symbol === shortCtx.order.symbol ? makeAdmittedResponse() : makeVetoResponse(),
-        startedAt: shortObs.observedAt,
-        completedAt: shortObs.observedAt,
-      })),
-    }
-    const shortNoStopReport = Result.getOrThrow(runPolicyComparisonReplay(shortBaseInput, shortRegHash, base.artifacts))
+    expect(shortNoStopReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(shortNoStopReport.arms.control.sessions[0]?.executionCount).toBe(2)
 
     const shortMidStop = makeRollingObservation({
@@ -2765,7 +2694,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       retFor: () => 0,
       quoteOverride: (quotes) =>
         quotes.map((q) =>
-          q.symbol === shortCtx.order.symbol
+          q.symbol === shortFixture.shortCtx.order.symbol
             ? {
                 ...q,
                 eventAt: '2026-12-29T17:40:00.000Z',
@@ -2787,7 +2716,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       retFor: () => 0,
       quoteOverride: (quotes) =>
         quotes.map((q) =>
-          q.symbol === shortCtx.order.symbol
+          q.symbol === shortFixture.shortCtx.order.symbol
             ? {
                 ...q,
                 eventAt: '2026-12-29T17:46:00.000Z',
@@ -2803,28 +2732,25 @@ describe('policy comparison runnable replay and public CLI', () => {
     })
     const shortStopOutReport = Result.getOrThrow(
       runPolicyComparisonReplay(
-        {
-          ...shortBaseInput,
-          sessions: shortBaseInput.sessions.map((session) => ({
-            ...session,
-            checkpoints: [
-              ...session.checkpoints,
-              {
-                opportunityKey: 'short-189-stop',
-                observation: decodeObs(shortMidStop),
-                exitPricesMicros: {},
-                exitAt: '2026-12-29T17:55:00.000Z',
-              },
-              {
-                opportunityKey: 'short-195-recover',
-                observation: decodeObs(shortMidRecover),
-                exitPricesMicros: {},
-                exitAt: '2026-12-29T17:55:00.000Z',
-              },
-            ],
-          })),
-        },
-        shortRegHash,
+        shortFixture.buildShortInput({
+          exitPriceMicros: '97000000',
+          opportunityKey: 'short-stop-180',
+          extraCheckpoints: [
+            {
+              opportunityKey: 'short-189-stop',
+              observation: decodeObs(shortMidStop),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+            {
+              opportunityKey: 'short-195-recover',
+              observation: decodeObs(shortMidRecover),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+        }),
+        shortFixture.shortRegHash,
         base.artifacts,
       ),
     )
@@ -2833,9 +2759,12 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(BigInt(shortStopOutReport.arms.control.totalNetProfitMicros!)).toBeLessThan(
       BigInt(shortNoStopReport.arms.control.totalNetProfitMicros!),
     )
+  })
 
-    // Case C: stale/late-ingested stop-crossing quote (eventAt 30s before ingestedAt > maximumQuoteAgeMs)
-    // marks the comparison incomplete instead of fabricating a fill or allowing recovery.
+  test('review fix (PRRT_kwDOLkRLus7LRsPz): stale protective-stop crossing marks comparison incomplete', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const cpStaleStop = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 189,
@@ -2860,31 +2789,31 @@ describe('policy comparison runnable replay and public CLI', () => {
     })
     const staleStopReport = Result.getOrThrow(
       runPolicyComparisonReplay(
-        {
-          ...baseCp1Only,
-          sessions: baseCp1Only.sessions.map((session, sIdx) =>
-            sIdx === 0
-              ? {
-                  ...session,
-                  checkpoints: [
-                    ...session.checkpoints,
-                    {
-                      opportunityKey: 'opp-189-stale-stop',
-                      observation: decodeObs(cpStaleStop),
-                      exitPricesMicros: {},
-                      exitAt: '2026-12-29T17:55:00.000Z',
-                    },
-                  ],
-                }
-              : session,
-          ),
-        },
+        singleWindowInput(base, {
+          exitAt: '2026-12-29T17:55:00.000Z',
+          exitPricesMicros: { NVDA: '103000000' },
+          extraCheckpoints: [
+            {
+              opportunityKey: 'opp-189-stale-stop',
+              observation: decodeObs(cpStaleStop),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+        }),
         base.registrationHash,
         base.artifacts,
       ),
     )
     expect(staleStopReport.verdict).toBe('INCONCLUSIVE')
     expect(staleStopReport.arms.control.sessions[0]?.complete).toBe(false)
+    expect(staleStopReport.arms.control.sessions[0]!.executionCount).toBeGreaterThan(0)
+    expect(staleStopReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(false)
+    expect(
+      staleStopReport.arms.control.sessions[0]!.incompleteReasons.some(
+        (r) => r.code === 'ABSENT_PRICE' || r.code === 'MISSING_MARK',
+      ),
+    ).toBe(true)
     expect(staleStopReport.incompleteReasons.some((r) => r.code === 'ABSENT_PRICE' || r.code === 'MISSING_MARK')).toBe(
       true,
     )
@@ -3121,38 +3050,21 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(resetReport.arms.control.sessions[1]?.executionCount).toBeGreaterThan(0)
   })
 
-  test('review fix (PRRT_kwDOLkRLus7LSIyF): executes native profit-target exits chronologically for LONG/SHORT and marks stale crossings incomplete', () => {
+  test('review fix (PRRT_kwDOLkRLus7LSIyF): executes native profit-target exit chronologically for LONG before reversal', () => {
     const base = buildReplayFixture()
     const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
       Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-
-    // Case A: LONG entry with muted supplied exit ($100.40), fresh intermediate target-crossing bid ($120.00 > +15% safety TP), then reversal ($100.40).
-    const baseCp1Only: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                {
-                  ...session.checkpoints[0]!,
-                  exitAt: '2026-12-29T17:55:00.000Z',
-                  exitPricesMicros: {
-                    ...session.checkpoints[0]!.exitPricesMicros,
-                    NVDA: '100400000',
-                  },
-                },
-              ],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses.filter(
-        (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-      ),
-    }
+    const baseCp1Only = singleWindowInput(base, {
+      controlOnly: true,
+      exitAt: '2026-12-29T17:55:00.000Z',
+      exitPricesMicros: { NVDA: '100400000' },
+    })
     const noTargetReport = Result.getOrThrow(
       runPolicyComparisonReplay(baseCp1Only, base.registrationHash, base.artifacts),
     )
+    expect(noTargetReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(noTargetReport.arms.control.sessions[0]!.executionCount).toBeGreaterThanOrEqual(2)
+
     const cpMidTarget = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 189,
@@ -3199,31 +3111,25 @@ describe('policy comparison runnable replay and public CLI', () => {
     })
     const longTargetReport = Result.getOrThrow(
       runPolicyComparisonReplay(
-        {
-          ...baseCp1Only,
-          sessions: baseCp1Only.sessions.map((session, sIdx) =>
-            sIdx === 0
-              ? {
-                  ...session,
-                  checkpoints: [
-                    ...session.checkpoints,
-                    {
-                      opportunityKey: 'opp-189-target',
-                      observation: decodeObs(cpMidTarget),
-                      exitPricesMicros: {},
-                      exitAt: '2026-12-29T17:55:00.000Z',
-                    },
-                    {
-                      opportunityKey: 'opp-195-reverse',
-                      observation: decodeObs(cpMidReverse),
-                      exitPricesMicros: {},
-                      exitAt: '2026-12-29T17:55:00.000Z',
-                    },
-                  ],
-                }
-              : session,
-          ),
-        },
+        singleWindowInput(base, {
+          controlOnly: true,
+          exitAt: '2026-12-29T17:55:00.000Z',
+          exitPricesMicros: { NVDA: '100400000' },
+          extraCheckpoints: [
+            {
+              opportunityKey: 'opp-189-target',
+              observation: decodeObs(cpMidTarget),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+            {
+              opportunityKey: 'opp-195-reverse',
+              observation: decodeObs(cpMidReverse),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+        }),
         base.registrationHash,
         base.artifacts,
       ),
@@ -3235,105 +3141,21 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(BigInt(longTargetReport.arms.control.totalNetProfitMicros!)).toBeGreaterThan(
       BigInt(noTargetReport.arms.control.totalNetProfitMicros!),
     )
+  })
 
-    // Case B: SHORT entry with muted supplied exit ($99.50), fresh intermediate target-crossing ask ($80.00 < -15% safety TP), then bounce ($99.50).
-    const shortObs = makeRollingObservation({
-      sessionDate: '2026-12-29',
-      minute: 180,
-      protocol: candidateJevProtocolV60Document,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return -90
-        if (symbol === 'AMD') return -65
-        if (symbol === 'MSFT') return -80
-        if (symbol === 'QQQ') return -45
-        return -40
-      },
-    })
-    const shortOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(
-        shortObs.owned.verified,
-        undefined,
-        { featureFlags: OBSERVED_FLAGS },
-        'verified',
+  test('review fix (PRRT_kwDOLkRLus7LSIyF): executes native profit-target exit chronologically for SHORT before bounce', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const shortFixture = getShortRollingFixture()
+    const shortNoTargetReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        shortFixture.buildShortInput({ exitPriceMicros: '99500000', opportunityKey: 'short-tp-180' }),
+        shortFixture.shortRegHash,
+        base.artifacts,
       ),
     )
-    const shortPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
-    const shortCtrl = buildArmReg(
-      'CONTROL',
-      JevResearchPolicy.Incumbent,
-      'paper-tp-short-ctrl',
-      candidateJevProtocolV60Document,
-      sha256('tp-short-srv'),
-    )
-    const shortTreat = buildArmReg(
-      'TREATMENT',
-      JevResearchPolicy.Candidate,
-      'paper-tp-short-treat',
-      candidateJevProtocolV60Document,
-    )
-    const shortReg: PolicyComparisonRegistration = {
-      ...base.replayInput.registration,
-      calendar: makeCalendarForDates(['2026-12-29']),
-      arms: { control: shortCtrl, treatment: shortTreat },
-      comparisonRule: {
-        ...base.replayInput.registration.comparisonRule,
-        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
-      },
-    }
-    const shortRegHash = hash(shortReg)
-    const shortBaseInput: PolicyComparisonReplayInput = {
-      schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
-      registration: shortReg,
-      asOf: '2026-12-29T23:00:00.000Z',
-      openingCashMicros: EQUITY_MICROS,
-      incumbentServingDigestAfter: sha256('tp-short-srv'),
-      sessions: [
-        {
-          sessionDate: '2026-12-29',
-          checkpoints: [
-            {
-              opportunityKey: 'short-tp-180',
-              observation: decodeObs(shortObs),
-              exitPricesMicros: Object.fromEntries(
-                candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, '99500000']),
-              ),
-              exitAt: '2026-12-29T17:55:00.000Z',
-            },
-          ],
-          operatingCosts: {
-            control: makeOperatingCosts(
-              shortCtrl.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
-            ),
-            treatment: makeOperatingCosts(
-              shortTreat.accountBindingHash,
-              '2026-12-29',
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
-            ),
-          },
-        },
-      ],
-      retainedResponses: shortPlan.featureContexts.map((ctx) => ({
-        armId: 'CONTROL' as const,
-        sessionDate: '2026-12-29' as const,
-        opportunityKey: 'short-tp-180',
-        symbol: ctx.order.symbol,
-        side: ctx.order.side,
-        protocolHash: shortCtrl.policyMaterialHashes.protocolHash,
-        response: ctx.order.symbol === shortCtx.order.symbol ? makeAdmittedResponse() : makeVetoResponse(),
-        startedAt: shortObs.observedAt,
-        completedAt: shortObs.observedAt,
-      })),
-    }
-    const shortNoTargetReport = Result.getOrThrow(
-      runPolicyComparisonReplay(shortBaseInput, shortRegHash, base.artifacts),
-    )
+    expect(shortNoTargetReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(shortNoTargetReport.arms.control.sessions[0]?.executionCount).toBe(2)
 
     const shortMidTarget = makeRollingObservation({
@@ -3344,7 +3166,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       retFor: () => 0,
       quoteOverride: (quotes) =>
         quotes.map((q) =>
-          q.symbol === shortCtx.order.symbol
+          q.symbol === shortFixture.shortCtx.order.symbol
             ? {
                 ...q,
                 eventAt: '2026-12-29T17:40:00.000Z',
@@ -3366,7 +3188,7 @@ describe('policy comparison runnable replay and public CLI', () => {
       retFor: () => 0,
       quoteOverride: (quotes) =>
         quotes.map((q) =>
-          q.symbol === shortCtx.order.symbol
+          q.symbol === shortFixture.shortCtx.order.symbol
             ? {
                 ...q,
                 eventAt: '2026-12-29T17:46:00.000Z',
@@ -3382,28 +3204,25 @@ describe('policy comparison runnable replay and public CLI', () => {
     })
     const shortTargetReport = Result.getOrThrow(
       runPolicyComparisonReplay(
-        {
-          ...shortBaseInput,
-          sessions: shortBaseInput.sessions.map((session) => ({
-            ...session,
-            checkpoints: [
-              ...session.checkpoints,
-              {
-                opportunityKey: 'short-189-target',
-                observation: decodeObs(shortMidTarget),
-                exitPricesMicros: {},
-                exitAt: '2026-12-29T17:55:00.000Z',
-              },
-              {
-                opportunityKey: 'short-195-bounce',
-                observation: decodeObs(shortMidBounce),
-                exitPricesMicros: {},
-                exitAt: '2026-12-29T17:55:00.000Z',
-              },
-            ],
-          })),
-        },
-        shortRegHash,
+        shortFixture.buildShortInput({
+          exitPriceMicros: '99500000',
+          opportunityKey: 'short-tp-180',
+          extraCheckpoints: [
+            {
+              opportunityKey: 'short-189-target',
+              observation: decodeObs(shortMidTarget),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+            {
+              opportunityKey: 'short-195-bounce',
+              observation: decodeObs(shortMidBounce),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+        }),
+        shortFixture.shortRegHash,
         base.artifacts,
       ),
     )
@@ -3412,8 +3231,12 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(BigInt(shortTargetReport.arms.control.totalNetProfitMicros!)).toBeGreaterThan(
       BigInt(shortNoTargetReport.arms.control.totalNetProfitMicros!),
     )
+  })
 
-    // Case C: stale/late-ingested target-crossing quote marks comparison incomplete instead of fabricating a fill.
+  test('review fix (PRRT_kwDOLkRLus7LSIyF): stale profit-target crossing marks comparison incomplete', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const cpStaleTarget = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 189,
@@ -3438,79 +3261,70 @@ describe('policy comparison runnable replay and public CLI', () => {
     })
     const staleTargetReport = Result.getOrThrow(
       runPolicyComparisonReplay(
-        {
-          ...baseCp1Only,
-          sessions: baseCp1Only.sessions.map((session, sIdx) =>
-            sIdx === 0
-              ? {
-                  ...session,
-                  checkpoints: [
-                    ...session.checkpoints,
-                    {
-                      opportunityKey: 'opp-189-stale-target',
-                      observation: decodeObs(cpStaleTarget),
-                      exitPricesMicros: {},
-                      exitAt: '2026-12-29T17:55:00.000Z',
-                    },
-                  ],
-                }
-              : session,
-          ),
-        },
+        singleWindowInput(base, {
+          exitAt: '2026-12-29T17:55:00.000Z',
+          exitPricesMicros: { NVDA: '100400000' },
+          extraCheckpoints: [
+            {
+              opportunityKey: 'opp-189-stale-target',
+              observation: decodeObs(cpStaleTarget),
+              exitPricesMicros: {},
+              exitAt: '2026-12-29T17:55:00.000Z',
+            },
+          ],
+        }),
         base.registrationHash,
         base.artifacts,
       ),
     )
     expect(staleTargetReport.verdict).toBe('INCONCLUSIVE')
     expect(staleTargetReport.arms.control.sessions[0]?.complete).toBe(false)
+    expect(staleTargetReport.arms.control.sessions[0]!.executionCount).toBeGreaterThan(0)
+    expect(staleTargetReport.incompleteReasons.some((r) => r.code === 'MISSING_RECEIPT')).toBe(false)
+    expect(
+      staleTargetReport.arms.control.sessions[0]!.incompleteReasons.some(
+        (r) => r.code === 'ABSENT_PRICE' || r.code === 'MISSING_MARK',
+      ),
+    ).toBe(true)
     expect(
       staleTargetReport.incompleteReasons.some((r) => r.code === 'ABSENT_PRICE' || r.code === 'MISSING_MARK'),
     ).toBe(true)
   })
 
-  test('review fix (PRRT_kwDOLkRLus7LST8Y): reconstructs arm-local session reentry history and post-stop cooldowns', () => {
+  test('review fix (PRRT_kwDOLkRLus7LST8Y): baseline reentry executes 12 fills and losing NVDA close blocks NVDA reentry at cp2', () => {
     const base = buildReplayFixture()
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-    const controlArm = base.registration.arms.control
-    const treatmentArm = base.registration.arms.treatment
-
-    // Baseline check: two profitable LONG checkpoints (opp-180, opp-210) => 3 symbols * 2 fills * 2 checkpoints = 12.
+    const baselineInput = session1OnlyInput(base, { controlOnly: true })
     const baselineReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(baselineInput, base.registrationHash, base.artifacts),
     )
     expect(baselineReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(baselineReport.arms.control.sessions[0]?.executionCount).toBe(12)
 
-    // Case 1: Losing close on NVDA at cp1 blocks NVDA reentry at cp2, while profitable MSFT/QQQ still reenter.
-    const losingNvdaInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
+    const losingNvdaInput = session1OnlyInput(base, {
+      controlOnly: true,
+      mapCheckpoint: (cp, cIdx) =>
+        cIdx === 0
           ? {
-              ...session,
-              checkpoints: session.checkpoints.map((cp, cIdx) =>
-                cIdx === 0
-                  ? {
-                      ...cp,
-                      exitPricesMicros: {
-                        ...cp.exitPricesMicros,
-                        NVDA: '100400000',
-                      },
-                    }
-                  : cp,
-              ),
+              ...cp,
+              exitPricesMicros: {
+                ...cp.exitPricesMicros,
+                NVDA: '100400000',
+              },
             }
-          : session,
-      ),
-    }
+          : cp,
+    })
     const losingNvdaReport = Result.getOrThrow(
       runPolicyComparisonReplay(losingNvdaInput, base.registrationHash, base.artifacts),
     )
     expect(losingNvdaReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(losingNvdaReport.arms.control.sessions[0]?.executionCount).toBe(10)
+  })
 
-    // Case 2: Two completed profitable round trips cap the 3rd reentry attempt on the same symbols.
+  test('review fix (PRRT_kwDOLkRLus7LST8Y): two completed profitable round trips cap third reentry attempt', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const controlArm = base.registration.arms.control
     const s1m195 = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 195,
@@ -3528,24 +3342,13 @@ describe('policy comparison runnable replay and public CLI', () => {
     const s1m195CtrlPlan = Result.getOrThrow(
       evaluateXenonPlanWithFullBasket(s1m195.owned.verified, { ...s1m195Opts, featureFlags: OBSERVED_FLAGS }),
     )
-    const s1m195TreatPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(s1m195.owned.verified, {
-        ...s1m195Opts,
-        featureFlags: OBSERVED_FLAGS,
-        rollingSlotAlternative: {
-          servingAccountId: controlArm.accountId,
-          researchAccountId: treatmentArm.accountId,
-          questionPolicyHash: candidateJevProtocolV60Document.entryQuestionPolicyHash,
-          maxPaidRequestsPerOpportunity: base.registration.comparisonRule.maxPaidRequestsPerOpportunity,
-        },
-      }),
-    )
     const profitableExits = Object.fromEntries(
       candidateJevProtocolV60Document.candidateSymbols.map((sym) => [sym, sym === 'AMD' ? '103000000' : '101500000']),
     )
+    const s1 = session1OnlyInput(base, { controlOnly: true })
     const threeRoundTripsInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
+      ...s1,
+      sessions: s1.sessions.map((session, sIdx) =>
         sIdx === 0
           ? {
               ...session,
@@ -3563,7 +3366,7 @@ describe('policy comparison runnable replay and public CLI', () => {
           : session,
       ),
       retainedResponses: [
-        ...base.replayInput.retainedResponses,
+        ...s1.retainedResponses,
         ...s1m195CtrlPlan.featureContexts.map((ctx) => ({
           armId: 'CONTROL' as const,
           sessionDate: '2026-12-29' as const,
@@ -3575,17 +3378,6 @@ describe('policy comparison runnable replay and public CLI', () => {
           startedAt: s1m195.observedAt,
           completedAt: s1m195.observedAt,
         })),
-        ...s1m195TreatPlan.featureContexts.map((ctx) => ({
-          armId: 'TREATMENT' as const,
-          sessionDate: '2026-12-29' as const,
-          opportunityKey: 'opp-195',
-          symbol: ctx.order.symbol,
-          side: ctx.order.side,
-          protocolHash: treatmentArm.policyMaterialHashes.protocolHash,
-          response: makeAdmittedResponse(),
-          startedAt: s1m195.observedAt,
-          completedAt: s1m195.observedAt,
-        })),
       ],
     }
     const threeRoundTripsReport = Result.getOrThrow(
@@ -3593,42 +3385,14 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
     expect(threeRoundTripsReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(threeRoundTripsReport.arms.control.sessions[0]?.executionCount).toBe(12)
+  })
 
-    // Case 3: Opposite-side close blocks reversal reentry (cp1 LONG -> cp2 SHORT on overlapping symbol).
-    const cp1ObsCtrl = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(
-        makeRollingObservation({
-          sessionDate: '2026-12-29',
-          minute: 180,
-          protocol: candidateJevProtocolV60Document,
-          retFor: (symbol) => {
-            if (symbol === 'NVDA') return 90
-            if (symbol === 'MSFT') return 60
-            if (symbol === 'QQQ') return 45
-            return 0
-          },
-        }).owned.verified,
-        undefined,
-        { featureFlags: OBSERVED_FLAGS },
-        'verified',
-      ),
-    )
-    const cp1CtrlPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(
-        makeRollingObservation({
-          sessionDate: '2026-12-29',
-          minute: 180,
-          protocol: candidateJevProtocolV60Document,
-          retFor: (symbol) => {
-            if (symbol === 'NVDA') return 90
-            if (symbol === 'MSFT') return 60
-            if (symbol === 'QQQ') return 45
-            return 0
-          },
-        }).owned.verified,
-        { ...cp1ObsCtrl, featureFlags: OBSERVED_FLAGS },
-      ),
-    )
+  test('review fix (PRRT_kwDOLkRLus7LST8Y): opposite-side close blocks LONG to SHORT reversal reentry', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const controlArm = base.registration.arms.control
+    const cp1CtrlPlan = getCp1ControlPlan()
     const cp1LongSymbols = new Set(cp1CtrlPlan.featureContexts.map((ctx) => ctx.order.symbol))
     const revShortObs = makeRollingObservation({
       sessionDate: '2026-12-29',
@@ -3684,9 +3448,10 @@ describe('policy comparison runnable replay and public CLI', () => {
         (ctx) => ctx.order.side === 'SHORT' && cp1LongSymbols.has(ctx.order.symbol),
       ),
     ).toBe(false)
+    const s1 = session1OnlyInput(base, { controlOnly: true })
     const reversalInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
+      ...s1,
+      sessions: s1.sessions.map((session, sIdx) =>
         sIdx === 0
           ? {
               ...session,
@@ -3705,9 +3470,7 @@ describe('policy comparison runnable replay and public CLI', () => {
           : session,
       ),
       retainedResponses: [
-        ...base.replayInput.retainedResponses.filter(
-          (entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'),
-        ),
+        ...s1.retainedResponses.filter((entry) => entry.opportunityKey !== 'opp-210'),
         ...revShortWithHistoryPlan.featureContexts.map((ctx) => ({
           armId: 'CONTROL' as const,
           sessionDate: '2026-12-29' as const,
@@ -3729,41 +3492,34 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(reversalReport.arms.control.sessions[0]?.executionCount).toBe(
       cp1ExecCount + revShortWithHistoryPlan.featureContexts.length * 2,
     )
+  })
 
-    // Case 4a: Source-account sessionStoppedSides is stripped and does not block isolated arm entries.
-    const sourceStoppedInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
+  test('review fix (PRRT_kwDOLkRLus7LST8Y): strips source sessionStoppedSides and enforces simulated post-stop cooldown', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const sourceStoppedInput = session1OnlyInput(base, {
+      controlOnly: true,
+      mapCheckpoint: (cp, cIdx) =>
+        cIdx === 0
           ? {
-              ...session,
-              checkpoints: session.checkpoints.map((cp, cIdx) =>
-                cIdx === 0
-                  ? {
-                      ...cp,
-                      observation: Schema.decodeUnknownSync(JevObservationSchema)({
-                        ...cp.observation,
-                        portfolio: {
-                          ...cp.observation.portfolio,
-                          sessionStoppedSides: [
-                            { symbol: 'NVDA', side: 'LONG', stoppedAt: '2026-12-29T17:00:00.000Z' },
-                          ],
-                        },
-                      }),
-                    }
-                  : cp,
-              ),
+              ...cp,
+              observation: Schema.decodeUnknownSync(JevObservationSchema)({
+                ...cp.observation,
+                portfolio: {
+                  ...cp.observation.portfolio,
+                  sessionStoppedSides: [{ symbol: 'NVDA', side: 'LONG', stoppedAt: '2026-12-29T17:00:00.000Z' }],
+                },
+              }),
             }
-          : session,
-      ),
-    }
+          : cp,
+    })
     const sourceStoppedReport = Result.getOrThrow(
       runPolicyComparisonReplay(sourceStoppedInput, base.registrationHash, base.artifacts),
     )
     expect(sourceStoppedReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(sourceStoppedReport.arms.control.sessions[0]?.executionCount).toBe(12)
 
-    // Case 4b: Simulated protective-stop exit on NVDA populates sessionStoppedSides and blocks reentry at cp2.
     const cpStopNvda = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 189,
@@ -3786,44 +3542,35 @@ describe('policy comparison runnable replay and public CLI', () => {
             : q,
         ),
     })
-    const stoppedReentryInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [
-                ...session.checkpoints,
-                {
-                  opportunityKey: 'opp-189-stop',
-                  observation: decodeObs(cpStopNvda),
-                  exitPricesMicros: {},
-                  exitAt: '2026-12-29T17:55:00.000Z',
-                },
-              ],
-            }
-          : session,
-      ),
-    }
+    const stoppedReentryInput = session1OnlyInput(base, {
+      controlOnly: true,
+      extraCheckpoints: [
+        {
+          opportunityKey: 'opp-189-stop',
+          observation: decodeObs(cpStopNvda),
+          exitPricesMicros: {},
+          exitAt: '2026-12-29T17:55:00.000Z',
+        },
+      ],
+    })
     const stoppedReentryReport = Result.getOrThrow(
       runPolicyComparisonReplay(stoppedReentryInput, base.registrationHash, base.artifacts),
     )
     expect(stoppedReentryReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(stoppedReentryReport.arms.control.sessions[0]?.executionCount).toBe(10)
-  }, 60_000)
+  })
 
-  test('review fix (PRRT_kwDOLkRLus7LST8c): derives session drawdown halt memory from isolated arm instead of source account', () => {
+  test('review fix (PRRT_kwDOLkRLus7LST8c): ignores source-account priorDenial and maxDrawdownBpsFloor', () => {
     const base = buildReplayFixture()
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const baselineInput = singleWindowInput(base, { controlOnly: true })
     const baselineReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
+      runPolicyComparisonReplay(baselineInput, base.registrationHash, base.artifacts),
     )
+    expect(baselineReport.arms.control.sessions[0]!.executionCount).toBeGreaterThanOrEqual(2)
 
-    // Case 1: Source-account priorDenial=true and maxDrawdownBpsFloor=400 are ignored by isolated replay arms.
     const contaminatedDdInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session) => ({
+      ...baselineInput,
+      sessions: baselineInput.sessions.map((session) => ({
         ...session,
         checkpoints: session.checkpoints.map((cp) =>
           cp.observation.portfolio.purpose !== JevPurpose.Entry ||
@@ -3859,8 +3606,12 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(contaminatedDdReport.arms.control.totalNetProfitMicros).toBe(
       baselineReport.arms.control.totalNetProfitMicros,
     )
+  })
 
-    // Case 2: Isolated arm incurring >= 400bp drawdown in Session 1 halts remaining Session 1 entries, then resets in Session 2.
+  test('review fix (PRRT_kwDOLkRLus7LST8c): isolated arm drawdown halt blocks remaining Session 1 entries and resets in Session 2', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const s2SignalObs = makeRollingObservation({
       sessionDate: '2026-12-30',
       minute: 180,
@@ -3963,12 +3714,10 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(s1HaltedReport.arms.treatment.sessions[0]?.executionCount).toBe(12)
     expect(s1HaltedReport.arms.control.sessions[1]?.complete).toBe(true)
     expect(s1HaltedReport.arms.control.sessions[1]?.executionCount).toBeGreaterThan(0)
-  }, 60_000)
+  })
 
-  test('review fix (PRRT_kwDOLkRLus7LSYiS): rechecks execution-time arm risk and resizes or halts deferred entries at fill time', () => {
+  test('review fix (PRRT_kwDOLkRLus7LSYiS): intervening delayed fees halt or resize deferred entries at fill time', () => {
     const base = buildReplayFixture()
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
     const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
     const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes
     const obsAskMicrosBySymbol = (symbol: string): bigint => {
@@ -3985,31 +3734,17 @@ describe('policy comparison runnable replay and public CLI', () => {
       return BigInt(Math.round(Number(best.ask_price) * 1_000_000))
     }
 
-    const deferredBaseInput: PolicyComparisonReplayInput = {
-      ...base.replayInput,
-      sessions: base.replayInput.sessions.map((session, sIdx) =>
-        sIdx === 0
-          ? {
-              ...session,
-              checkpoints: [{ ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' }],
-            }
-          : session,
-      ),
-      retainedResponses: base.replayInput.retainedResponses
-        .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-        .map((entry) =>
-          entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-            ? {
-                ...entry,
-                startedAt: cp1Cutoff,
-                completedAt: '2026-12-29T17:31:08.000Z',
-                executedAt: '2026-12-29T17:31:08.000Z',
-                executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
-                executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
-              }
-            : entry,
-        ),
-    }
+    const deferredBaseInput = singleWindowInput(base, {
+      exitAt: '2026-12-29T17:55:00.000Z',
+      patchControl: (entry) => ({
+        ...entry,
+        startedAt: cp1Cutoff,
+        completedAt: '2026-12-29T17:31:08.000Z',
+        executedAt: '2026-12-29T17:31:08.000Z',
+        executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
+        executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
+      }),
+    })
 
     // Baseline: deferred CONTROL entries execute all 3 legs at 17:31:08Z with no intervening shock.
     const baselineReport = Result.getOrThrow(
@@ -4082,8 +3817,28 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(partialFeeReport.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
     const partialTurnover = BigInt(partialFeeReport.arms.control.sessions[0]!.turnoverNotionalMicros!)
     expect(partialTurnover).toBeLessThan(baselineTurnover)
+  })
 
-    // Case 3: Intervening stop-out loss on MSFT+QQQ at 17:31:06Z consumes risk headroom and halts NVDA's deferred fill at 17:31:08Z.
+  test('review fix (PRRT_kwDOLkRLus7LSYiS): intervening stop-out loss consumes risk headroom and halts deferred NVDA fill', () => {
+    const base = buildReplayFixture()
+    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
+    const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes
+    const obsAskMicrosBySymbol = (symbol: string): bigint => {
+      let best: { readonly event_at: string; readonly ask_price: string } | undefined
+      for (const q of cp1ObsQuotes as readonly {
+        readonly symbol: string
+        readonly event_at: string
+        readonly ask_price: string
+      }[]) {
+        if (q.symbol !== symbol) continue
+        if (best === undefined || q.event_at >= best.event_at) best = q
+      }
+      if (best === undefined) throw new Error(`Missing observation quote for ${symbol}`)
+      return BigInt(Math.round(Number(best.ask_price) * 1_000_000))
+    }
+
     const cp1bObs = makeRollingObservation({
       sessionDate: '2026-12-29',
       minute: 180,
@@ -4139,46 +3894,37 @@ describe('policy comparison runnable replay and public CLI', () => {
       })
     const buildStopLossCase = (msftQqqBid: number, sourceOffsetBase: number): PolicyComparisonReplayInput => {
       const cp1cObs = makeCp1cObs(msftQqqBid, sourceOffsetBase)
+      const single = singleWindowInput(base, {
+        controlOnly: true,
+        exitAt: '2026-12-29T17:55:00.000Z',
+        extraCheckpoints: [
+          {
+            opportunityKey: 'opp-180-b',
+            observation: decodeObs(cp1bObs),
+            exitPricesMicros: base.replayInput.sessions[0]!.checkpoints[0]!.exitPricesMicros,
+            exitAt: '2026-12-29T17:55:00.000Z',
+          },
+          {
+            opportunityKey: 'opp-180-c',
+            observation: decodeObs(cp1cObs),
+            exitPricesMicros: {},
+            exitAt: '2026-12-29T17:55:00.000Z',
+          },
+        ],
+        patchControl: (entry) => ({
+          ...entry,
+          response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
+          startedAt: cp1Cutoff,
+          completedAt: '2026-12-29T17:31:08.000Z',
+          executedAt: '2026-12-29T17:31:08.000Z',
+          executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
+          executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
+        }),
+      })
       return {
-        ...base.replayInput,
-        sessions: base.replayInput.sessions.map((session, sIdx) =>
-          sIdx === 0
-            ? {
-                ...session,
-                checkpoints: [
-                  { ...session.checkpoints[0]!, exitAt: '2026-12-29T17:55:00.000Z' },
-                  {
-                    opportunityKey: 'opp-180-b',
-                    observation: decodeObs(cp1bObs),
-                    exitPricesMicros: session.checkpoints[0]!.exitPricesMicros,
-                    exitAt: '2026-12-29T17:55:00.000Z',
-                  },
-                  {
-                    opportunityKey: 'opp-180-c',
-                    observation: decodeObs(cp1cObs),
-                    exitPricesMicros: {},
-                    exitAt: '2026-12-29T17:55:00.000Z',
-                  },
-                ],
-              }
-            : session,
-        ),
+        ...single,
         retainedResponses: [
-          ...base.replayInput.retainedResponses
-            .filter((entry) => !(entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-210'))
-            .map((entry) =>
-              entry.armId === 'CONTROL' && entry.sessionDate === '2026-12-29' && entry.opportunityKey === 'opp-180'
-                ? {
-                    ...entry,
-                    response: entry.symbol === 'NVDA' ? makeAdmittedResponse() : makeVetoResponse(),
-                    startedAt: cp1Cutoff,
-                    completedAt: '2026-12-29T17:31:08.000Z',
-                    executedAt: '2026-12-29T17:31:08.000Z',
-                    executionPriceMicros: (obsAskMicrosBySymbol(entry.symbol) + 50_000n).toString(),
-                    executionPriceObservedAt: '2026-12-29T17:31:07.000Z',
-                  }
-                : entry,
-            ),
+          ...single.retainedResponses,
           ...cp1bCtrlPlan.featureContexts.map((ctx) => ({
             armId: 'CONTROL' as const,
             sessionDate: '2026-12-29' as const,
@@ -4205,7 +3951,7 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
     expect(stoppedOtherPositionsReport.arms.control.sessions[0]?.complete).toBe(true)
     expect(stoppedOtherPositionsReport.arms.control.sessions[0]?.executionCount).toBe(4)
-  }, 60_000)
+  })
 
   test('review fix (PRRT_kwDOLkRLus7LSkAZ): applyExactQuoteSnapshotAt compares same-timestamp quote offsets numerically', () => {
     const base = buildReplayFixture()
@@ -6121,12 +5867,9 @@ describe('policy comparison runnable replay and public CLI', () => {
     expect(p2Report.arms.control.sessions[0]?.executionCount).toBe(2)
   })
 
-  test('review fix (PRRT_kwDOLkRLus7LTRvN): enforces execution-time risk, halt, sizing, and bracket bounds on immediate LONG/SHORT fills under nonzero slippage', () => {
-    const base = buildReplayFixture()
+  describe('review fix (PRRT_kwDOLkRLus7LTRvN): execution-time risk, halt, sizing, and bracket bounds under nonzero slippage', () => {
     const protocol = candidateJevProtocolV60Document
-    const sessionDate = '2026-12-29' as const
-    const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
-    const cp0Cutoff = cp0.observation.observedAt
+    const perOrderRiskBudgetMicros = (BigInt(EQUITY_MICROS) * 70n) / 10_000n // 70bp on $100k = $700
     const applySlip = (priceMicros: bigint, side: 'LONG' | 'SHORT', bps: number): bigint => {
       if (bps === 0) return priceMicros
       const factor = side === 'LONG' ? 10_000n + BigInt(bps) : 10_000n - BigInt(bps)
@@ -6147,36 +5890,14 @@ describe('policy comparison runnable replay and public CLI', () => {
       if (best === undefined) throw new Error(`Missing quote for ${symbol}`)
       return BigInt(Math.round(Number(side === 'LONG' ? best.ask_price : best.bid_price) * 1_000_000))
     }
-
-    const cp0Obs = makeRollingObservation({
-      sessionDate,
-      minute: 180,
-      protocol,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return 90
-        if (symbol === 'AMD') return 65
-        if (symbol === 'MSFT') return 80
-        if (symbol === 'QQQ') return 45
-        return 40
+    const singleLongInput = (
+      base: ReturnType<typeof buildReplayFixture>,
+      options?: {
+        readonly slippageBps?: number
+        readonly delayedFeeMicros?: string
+        readonly patchNvda?: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>
       },
-    })
-    const cp0Opts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(cp0Obs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
-    )
-    const cp0Plan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(cp0Obs.owned.verified, { ...cp0Opts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const nvdaCtx = cp0Plan.featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
-    expect(nvdaCtx.order.side).toBe('LONG')
-    const nvdaRefEntry = quoteMicrosFor(cp0.observation, 'NVDA', 'LONG')
-    const nvdaRefExit = BigInt(cp0.exitPricesMicros['NVDA']!)
-    const perOrderRiskBudgetMicros = (BigInt(EQUITY_MICROS) * 70n) / 10_000n // 70bp on $100k = $700
-
-    const singleLongInput = (options?: {
-      readonly slippageBps?: number
-      readonly delayedFeeMicros?: string
-      readonly patchNvda?: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>
-    }): PolicyComparisonReplayInput => {
+    ): PolicyComparisonReplayInput => {
       const delayedFeeMicros = options?.delayedFeeMicros
       const baseSingle = singleWindowInput(base, {
         controlOnly: true,
@@ -6215,350 +5936,322 @@ describe('policy comparison runnable replay and public CLI', () => {
       }
     }
 
-    // 1. Immediate LONG nonzero slippage resizes shares by stop-loss risk budget, not just ~1% notional.
-    const longZero = Result.getOrThrow(
-      runPolicyComparisonReplay(singleLongInput({ slippageBps: 0 }), base.registrationHash, base.artifacts),
-    )
-    const longSlip100 = Result.getOrThrow(
-      runPolicyComparisonReplay(singleLongInput({ slippageBps: 100 }), base.registrationHash, base.artifacts),
-    )
-    expect(longZero.arms.control.sessions[0]?.complete).toBe(true)
-    expect(longSlip100.arms.control.sessions[0]?.complete).toBe(true)
-    expect(longZero.arms.control.sessions[0]?.executionCount).toBe(2)
-    expect(longSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
-    const longZeroTurnover = BigInt(longZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    const longSlip100Turnover = BigInt(longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    const longZeroUnit = nvdaRefEntry + nvdaRefExit
-    const longSlip100Entry = applySlip(nvdaRefEntry, 'LONG', 100)
-    const longSlip100Exit = applySlip(nvdaRefExit, 'SHORT', 100)
-    const longSlip100Unit = longSlip100Entry + longSlip100Exit
-    expect(longZeroTurnover % longZeroUnit).toBe(0n)
-    expect(longSlip100Turnover % longSlip100Unit).toBe(0n)
-    const longZeroShares = longZeroTurnover / longZeroUnit
-    const longSlip100Shares = longSlip100Turnover / longSlip100Unit
-    const notionalOnlyShares = (longZeroShares * nvdaRefEntry) / longSlip100Entry
-    expect(longSlip100Shares).toBeGreaterThan(0n)
-    expect(longSlip100Shares).toBeLessThan(notionalOnlyShares)
-    const longSlip100Econ = Result.getOrThrow(
-      conservativeXenonEntryEconomics({
-        protocol,
-        symbol: 'NVDA',
-        side: 'LONG',
-        feeAt: cp0Cutoff,
-        entryPriceMicros: longSlip100Entry,
-        exposurePriceMicros: longSlip100Entry,
-        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
-        shares: longSlip100Shares,
-      }),
-    )
-    expect(longSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+    test('immediate and deferred LONG nonzero slippage resizes shares by stop-loss risk budget', () => {
+      const base = buildReplayFixture()
+      const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
+      const cp0Cutoff = cp0.observation.observedAt
+      const nvdaCtx = getCp1ControlPlan().featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
+      expect(nvdaCtx.order.side).toBe('LONG')
+      const nvdaRefEntry = quoteMicrosFor(cp0.observation, 'NVDA', 'LONG')
+      const nvdaRefExit = BigInt(cp0.exitPricesMicros['NVDA']!)
 
-    // 2. Immediate SHORT nonzero slippage resizes shares against slipped short fill and higher bid exposure price.
-    const shortObs = makeRollingObservation({
-      sessionDate,
-      minute: 180,
-      protocol,
-      retFor: (symbol) => {
-        if (symbol === 'NVDA') return -90
-        if (symbol === 'AMD') return -65
-        if (symbol === 'MSFT') return -80
-        if (symbol === 'QQQ') return -45
-        return -40
-      },
-    })
-    const shortOpts = Result.getOrThrow(
-      resolveXenonV59LiveSignalOptions(
-        shortObs.owned.verified,
-        undefined,
-        { featureFlags: OBSERVED_FLAGS },
-        'verified',
-      ),
-    )
-    const shortPlan = Result.getOrThrow(
-      evaluateXenonPlanWithFullBasket(shortObs.owned.verified, { ...shortOpts, featureFlags: OBSERVED_FLAGS }),
-    )
-    const shortCtx = shortPlan.featureContexts.find((ctx) => ctx.order.side === 'SHORT')!
-    const shortCtrl = buildArmReg(
-      'CONTROL',
-      JevResearchPolicy.Incumbent,
-      'paper-imm-short-ctrl-01',
-      protocol,
-      sha256('imm-short-srv'),
-    )
-    const shortTreat = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-imm-short-treat-01', protocol)
-    const shortReg: PolicyComparisonRegistration = {
-      ...base.replayInput.registration,
-      calendar: makeCalendarForDates([sessionDate]),
-      arms: { control: shortCtrl, treatment: shortTreat },
-      comparisonRule: {
-        ...base.replayInput.registration.comparisonRule,
-        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
-      },
-    }
-    const shortRegHash = hash(shortReg)
-    const decodeObs = (o: ReturnType<typeof makeRollingObservation>) =>
-      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
-    const shortPayload = decodeObs(shortObs)
-    const shortRefEntry = quoteMicrosFor(shortPayload, shortCtx.order.symbol, 'SHORT')
-    const shortRefExit = 99_000_000n
-    const shortReplayInput = (slippageBps: number): PolicyComparisonReplayInput => ({
-      schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
-      registration: shortReg,
-      asOf: '2026-12-29T23:00:00.000Z',
-      openingCashMicros: EQUITY_MICROS,
-      slippageBps,
-      incumbentServingDigestAfter: sha256('imm-short-srv'),
-      sessions: [
-        {
-          sessionDate,
-          checkpoints: [
-            {
-              opportunityKey: 'imm-short-opp-180',
-              observation: shortPayload,
-              exitPricesMicros: Object.fromEntries(protocol.candidateSymbols.map((sym) => [sym, '99000000'])),
-              exitAt: '2026-12-29T17:55:00.000Z',
+      const longZero = Result.getOrThrow(
+        runPolicyComparisonReplay(singleLongInput(base, { slippageBps: 0 }), base.registrationHash, base.artifacts),
+      )
+      const longSlip100 = Result.getOrThrow(
+        runPolicyComparisonReplay(singleLongInput(base, { slippageBps: 100 }), base.registrationHash, base.artifacts),
+      )
+      expect(longZero.arms.control.sessions[0]?.complete).toBe(true)
+      expect(longSlip100.arms.control.sessions[0]?.complete).toBe(true)
+      expect(longZero.arms.control.sessions[0]?.executionCount).toBe(2)
+      expect(longSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+      const longZeroTurnover = BigInt(longZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      const longSlip100Turnover = BigInt(longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      const longZeroUnit = nvdaRefEntry + nvdaRefExit
+      const longSlip100Entry = applySlip(nvdaRefEntry, 'LONG', 100)
+      const longSlip100Exit = applySlip(nvdaRefExit, 'SHORT', 100)
+      const longSlip100Unit = longSlip100Entry + longSlip100Exit
+      expect(longZeroTurnover % longZeroUnit).toBe(0n)
+      expect(longSlip100Turnover % longSlip100Unit).toBe(0n)
+      const longZeroShares = longZeroTurnover / longZeroUnit
+      const longSlip100Shares = longSlip100Turnover / longSlip100Unit
+      const notionalOnlyShares = (longZeroShares * nvdaRefEntry) / longSlip100Entry
+      expect(longSlip100Shares).toBeGreaterThan(0n)
+      expect(longSlip100Shares).toBeLessThan(notionalOnlyShares)
+      const longSlip100Econ = Result.getOrThrow(
+        conservativeXenonEntryEconomics({
+          protocol,
+          symbol: 'NVDA',
+          side: 'LONG',
+          feeAt: cp0Cutoff,
+          entryPriceMicros: longSlip100Entry,
+          exposurePriceMicros: longSlip100Entry,
+          stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+          shares: longSlip100Shares,
+        }),
+      )
+      expect(longSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+
+      // Deferred LONG fill with nonzero slippage matches immediate LONG sizing at the same ref price.
+      const deferredSlip100 = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          singleLongInput(base, {
+            slippageBps: 100,
+            patchNvda: {
+              startedAt: cp0Cutoff,
+              completedAt: '2026-12-29T17:31:05.000Z',
+              executedAt: '2026-12-29T17:31:05.000Z',
+              executionPriceMicros: nvdaRefEntry.toString(),
+              executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
             },
-          ],
-          operatingCosts: {
-            control: makeOperatingCosts(
-              shortCtrl.accountBindingHash,
-              sessionDate,
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
-            ),
-            treatment: makeOperatingCosts(
-              shortTreat.accountBindingHash,
-              sessionDate,
-              '2026-12-29T23:00:00.000Z',
-              base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
-            ),
-          },
-        },
-      ],
-      retainedResponses: shortPlan.featureContexts.map((ctx) => ({
-        armId: 'CONTROL' as const,
-        sessionDate,
-        opportunityKey: 'imm-short-opp-180',
-        symbol: ctx.order.symbol,
-        side: ctx.order.side,
-        protocolHash: shortCtrl.policyMaterialHashes.protocolHash,
-        response: ctx.order.symbol === shortCtx.order.symbol ? makeAdmittedResponse() : makeVetoResponse(),
-        startedAt: shortObs.observedAt,
-        completedAt: shortObs.observedAt,
-      })),
+          }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      )
+      expect(deferredSlip100.arms.control.sessions[0]?.complete).toBe(true)
+      expect(deferredSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+      expect(deferredSlip100.arms.control.sessions[0]?.turnoverNotionalMicros).toBe(
+        longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros,
+      )
     })
 
-    const shortZero = Result.getOrThrow(runPolicyComparisonReplay(shortReplayInput(0), shortRegHash, base.artifacts))
-    const shortSlip100 = Result.getOrThrow(
-      runPolicyComparisonReplay(shortReplayInput(100), shortRegHash, base.artifacts),
-    )
-    expect(shortZero.arms.control.sessions[0]?.complete).toBe(true)
-    expect(shortSlip100.arms.control.sessions[0]?.complete).toBe(true)
-    expect(shortZero.arms.control.sessions[0]?.executionCount).toBe(2)
-    expect(shortSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
-    const shortZeroTurnover = BigInt(shortZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    const shortSlip100Turnover = BigInt(shortSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    const shortZeroUnit = shortRefEntry + shortRefExit
-    const shortSlip100Entry = applySlip(shortRefEntry, 'SHORT', 100)
-    const shortSlip100Exit = applySlip(shortRefExit, 'LONG', 100)
-    const shortSlip100Unit = shortSlip100Entry + shortSlip100Exit
-    expect(shortZeroTurnover % shortZeroUnit).toBe(0n)
-    expect(shortSlip100Turnover % shortSlip100Unit).toBe(0n)
-    const shortZeroShares = shortZeroTurnover / shortZeroUnit
-    const shortSlip100Shares = shortSlip100Turnover / shortSlip100Unit
-    expect(shortSlip100Shares).toBeGreaterThan(0n)
-    expect(shortSlip100Shares).toBeLessThan(shortZeroShares)
-    const shortSlip100Econ = Result.getOrThrow(
-      conservativeXenonEntryEconomics({
-        protocol,
-        symbol: shortCtx.order.symbol,
-        side: 'SHORT',
-        feeAt: shortObs.observedAt,
-        entryPriceMicros: shortSlip100Entry,
-        exposurePriceMicros: shortRefEntry,
-        stopLimitPriceMicros: shortCtx.order.bracketMicros.stopLimitPriceMicros,
-        shares: shortSlip100Shares,
-      }),
-    )
-    expect(shortSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+    test('immediate SHORT nonzero slippage resizes shares against slipped fill and higher bid exposure', () => {
+      const base = buildReplayFixture()
+      const shortFixture = getShortRollingFixture()
+      const shortRefEntry = quoteMicrosFor(shortFixture.shortPayload, shortFixture.shortCtx.order.symbol, 'SHORT')
+      const shortRefExit = 99_000_000n
 
-    // 3. Immediate multi-leg basket with partial session headroom ($3,500 delayed fee) and nonzero slippage.
-    const basketSingle = singleWindowInput(base, { controlOnly: true })
-    const withPartialFee = (slippageBps: number): PolicyComparisonReplayInput => ({
-      ...basketSingle,
-      slippageBps,
-      sessions: basketSingle.sessions.map((session, sIdx) =>
-        sIdx !== 0
-          ? session
-          : {
-              ...session,
-              delayedFees: {
-                control: [
-                  {
-                    feeEventId: `fee-imm-basket-${slippageBps}`,
-                    armId: 'CONTROL',
-                    accountId: base.registration.arms.control.accountId,
-                    amountMicros: '3500000000',
-                    verified: true,
-                    incurredAt: '2026-12-29T17:30:00.000Z',
-                  },
-                ],
-                treatment: [],
+      const shortZero = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          shortFixture.buildShortInput({
+            exitPriceMicros: '99000000',
+            opportunityKey: 'imm-short-opp-180',
+            slippageBps: 0,
+          }),
+          shortFixture.shortRegHash,
+          base.artifacts,
+        ),
+      )
+      const shortSlip100 = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          shortFixture.buildShortInput({
+            exitPriceMicros: '99000000',
+            opportunityKey: 'imm-short-opp-180',
+            slippageBps: 100,
+          }),
+          shortFixture.shortRegHash,
+          base.artifacts,
+        ),
+      )
+      expect(shortZero.arms.control.sessions[0]?.complete).toBe(true)
+      expect(shortSlip100.arms.control.sessions[0]?.complete).toBe(true)
+      expect(shortZero.arms.control.sessions[0]?.executionCount).toBe(2)
+      expect(shortSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
+      const shortZeroTurnover = BigInt(shortZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      const shortSlip100Turnover = BigInt(shortSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      const shortZeroUnit = shortRefEntry + shortRefExit
+      const shortSlip100Entry = applySlip(shortRefEntry, 'SHORT', 100)
+      const shortSlip100Exit = applySlip(shortRefExit, 'LONG', 100)
+      const shortSlip100Unit = shortSlip100Entry + shortSlip100Exit
+      expect(shortZeroTurnover % shortZeroUnit).toBe(0n)
+      expect(shortSlip100Turnover % shortSlip100Unit).toBe(0n)
+      const shortZeroShares = shortZeroTurnover / shortZeroUnit
+      const shortSlip100Shares = shortSlip100Turnover / shortSlip100Unit
+      expect(shortSlip100Shares).toBeGreaterThan(0n)
+      expect(shortSlip100Shares).toBeLessThan(shortZeroShares)
+      const shortSlip100Econ = Result.getOrThrow(
+        conservativeXenonEntryEconomics({
+          protocol,
+          symbol: shortFixture.shortCtx.order.symbol,
+          side: 'SHORT',
+          feeAt: shortFixture.shortObs.observedAt,
+          entryPriceMicros: shortSlip100Entry,
+          exposurePriceMicros: shortRefEntry,
+          stopLimitPriceMicros: shortFixture.shortCtx.order.bracketMicros.stopLimitPriceMicros,
+          shares: shortSlip100Shares,
+        }),
+      )
+      expect(shortSlip100Econ.conservativeStopLossMicros).toBeLessThanOrEqual(perOrderRiskBudgetMicros)
+    })
+
+    test('immediate multi-leg basket partial headroom, tight boundary, and hard halt enforce risk bounds', () => {
+      const base = buildReplayFixture()
+      const cp0 = base.replayInput.sessions[0]!.checkpoints[0]!
+      const cp0Cutoff = cp0.observation.observedAt
+      const nvdaCtx = getCp1ControlPlan().featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
+      const nvdaRefEntry = quoteMicrosFor(cp0.observation, 'NVDA', 'LONG')
+
+      const basketSingle = singleWindowInput(base, { controlOnly: true })
+      const withPartialFee = (slippageBps: number): PolicyComparisonReplayInput => ({
+        ...basketSingle,
+        slippageBps,
+        sessions: basketSingle.sessions.map((session, sIdx) =>
+          sIdx !== 0
+            ? session
+            : {
+                ...session,
+                delayedFees: {
+                  control: [
+                    {
+                      feeEventId: `fee-imm-basket-${slippageBps}`,
+                      armId: 'CONTROL',
+                      accountId: base.registration.arms.control.accountId,
+                      amountMicros: '3500000000',
+                      verified: true,
+                      incurredAt: '2026-12-29T17:30:00.000Z',
+                    },
+                  ],
+                  treatment: [],
+                },
               },
-            },
-      ),
+        ),
+      })
+      const basketZero = Result.getOrThrow(
+        runPolicyComparisonReplay(withPartialFee(0), base.registrationHash, base.artifacts),
+      )
+      const basketSlip100 = Result.getOrThrow(
+        runPolicyComparisonReplay(withPartialFee(100), base.registrationHash, base.artifacts),
+      )
+      expect(basketZero.arms.control.sessions[0]?.complete).toBe(true)
+      expect(basketSlip100.arms.control.sessions[0]?.complete).toBe(true)
+      expect(basketZero.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
+      expect(basketSlip100.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
+      const basketZeroTurnover = BigInt(basketZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      const basketSlip100Turnover = BigInt(basketSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
+      // Notional-only resizing at +100bp would barely reduce turnover (~0%); stop-risk resizing shrinks it substantially.
+      expect(basketSlip100Turnover).toBeLessThan((basketZeroTurnover * 90n) / 100n)
+
+      const oneShareZero = Result.getOrThrow(
+        conservativeXenonEntryEconomics({
+          protocol,
+          symbol: 'NVDA',
+          side: 'LONG',
+          feeAt: cp0Cutoff,
+          entryPriceMicros: nvdaRefEntry,
+          exposurePriceMicros: nvdaRefEntry,
+          stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+          shares: 1n,
+        }),
+      )
+      const nvdaSlip150Entry = applySlip(nvdaRefEntry, 'LONG', 150)
+      const oneShareSlip150 = Result.getOrThrow(
+        conservativeXenonEntryEconomics({
+          protocol,
+          symbol: 'NVDA',
+          side: 'LONG',
+          feeAt: cp0Cutoff,
+          entryPriceMicros: nvdaSlip150Entry,
+          exposurePriceMicros: nvdaSlip150Entry,
+          stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
+          shares: 1n,
+        }),
+      )
+      const boundaryHeadroom = oneShareZero.conservativeStopLossMicros + 100_000n
+      expect(oneShareSlip150.conservativeStopLossMicros).toBeGreaterThan(boundaryHeadroom)
+      const boundaryFee = (4_000_000_000n - boundaryHeadroom).toString()
+      const boundaryZero = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          singleLongInput(base, { slippageBps: 0, delayedFeeMicros: boundaryFee }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      )
+      const boundarySlip150 = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          singleLongInput(base, { slippageBps: 150, delayedFeeMicros: boundaryFee }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      )
+      const hardHalted = Result.getOrThrow(
+        runPolicyComparisonReplay(
+          singleLongInput(base, { slippageBps: 0, delayedFeeMicros: '4000000000' }),
+          base.registrationHash,
+          base.artifacts,
+        ),
+      )
+      expect(boundaryZero.arms.control.sessions[0]?.complete).toBe(true)
+      expect(boundaryZero.arms.control.sessions[0]?.executionCount).toBe(2)
+      expect(boundarySlip150.arms.control.sessions[0]?.complete).toBe(true)
+      expect(boundarySlip150.arms.control.sessions[0]?.executionCount).toBe(0)
+      expect(hardHalted.arms.control.sessions[0]?.complete).toBe(true)
+      expect(hardHalted.arms.control.sessions[0]?.executionCount).toBe(0)
     })
-    const basketZero = Result.getOrThrow(
-      runPolicyComparisonReplay(withPartialFee(0), base.registrationHash, base.artifacts),
-    )
-    const basketSlip100 = Result.getOrThrow(
-      runPolicyComparisonReplay(withPartialFee(100), base.registrationHash, base.artifacts),
-    )
-    expect(basketZero.arms.control.sessions[0]?.complete).toBe(true)
-    expect(basketSlip100.arms.control.sessions[0]?.complete).toBe(true)
-    expect(basketZero.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
-    expect(basketSlip100.arms.control.sessions[0]?.executionCount).toBeGreaterThan(0)
-    const basketZeroTurnover = BigInt(basketZero.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    const basketSlip100Turnover = BigInt(basketSlip100.arms.control.sessions[0]!.turnoverNotionalMicros!)
-    // Notional-only resizing at +100bp would barely reduce turnover (~0%); stop-risk resizing shrinks it substantially.
-    expect(basketSlip100Turnover).toBeLessThan((basketZeroTurnover * 90n) / 100n)
 
-    // 4. Immediate tight-headroom boundary (1 share fits at 0bp, 0 shares fit at 150bp) and hard halt (400bp fee).
-    const oneShareZero = Result.getOrThrow(
-      conservativeXenonEntryEconomics({
-        protocol,
-        symbol: 'NVDA',
-        side: 'LONG',
-        feeAt: cp0Cutoff,
-        entryPriceMicros: nvdaRefEntry,
-        exposurePriceMicros: nvdaRefEntry,
-        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
-        shares: 1n,
-      }),
-    )
-    const nvdaSlip150Entry = applySlip(nvdaRefEntry, 'LONG', 150)
-    const oneShareSlip150 = Result.getOrThrow(
-      conservativeXenonEntryEconomics({
-        protocol,
-        symbol: 'NVDA',
-        side: 'LONG',
-        feeAt: cp0Cutoff,
-        entryPriceMicros: nvdaSlip150Entry,
-        exposurePriceMicros: nvdaSlip150Entry,
-        stopLimitPriceMicros: nvdaCtx.order.bracketMicros.stopLimitPriceMicros,
-        shares: 1n,
-      }),
-    )
-    const boundaryHeadroom = oneShareZero.conservativeStopLossMicros + 100_000n
-    expect(oneShareSlip150.conservativeStopLossMicros).toBeGreaterThan(boundaryHeadroom)
-    const boundaryFee = (4_000_000_000n - boundaryHeadroom).toString()
-    const boundaryZero = Result.getOrThrow(
-      runPolicyComparisonReplay(
-        singleLongInput({ slippageBps: 0, delayedFeeMicros: boundaryFee }),
-        base.registrationHash,
-        base.artifacts,
-      ),
-    )
-    const boundarySlip150 = Result.getOrThrow(
-      runPolicyComparisonReplay(
-        singleLongInput({ slippageBps: 150, delayedFeeMicros: boundaryFee }),
-        base.registrationHash,
-        base.artifacts,
-      ),
-    )
-    const hardHalted = Result.getOrThrow(
-      runPolicyComparisonReplay(
-        singleLongInput({ slippageBps: 0, delayedFeeMicros: '4000000000' }),
-        base.registrationHash,
-        base.artifacts,
-      ),
-    )
-    expect(boundaryZero.arms.control.sessions[0]?.complete).toBe(true)
-    expect(boundaryZero.arms.control.sessions[0]?.executionCount).toBe(2)
-    expect(boundarySlip150.arms.control.sessions[0]?.complete).toBe(true)
-    expect(boundarySlip150.arms.control.sessions[0]?.executionCount).toBe(0)
-    expect(hardHalted.arms.control.sessions[0]?.complete).toBe(true)
-    expect(hardHalted.arms.control.sessions[0]?.executionCount).toBe(0)
-
-    // 5. Immediate LONG/SHORT bracket boundaries reject crossed target, crossed stop, min stop distance, and drift cleanly.
-    for (const [label, bad] of [
-      [
-        'long-slip-1520',
-        runPolicyComparisonReplay(singleLongInput({ slippageBps: 1520 }), base.registrationHash, base.artifacts),
-      ],
-      ['short-slip-1520', runPolicyComparisonReplay(shortReplayInput(1520), shortRegHash, base.artifacts)],
-      ['short-slip-10000', runPolicyComparisonReplay(shortReplayInput(10_000), shortRegHash, base.artifacts)],
-      [
-        'long-crossed-stop',
-        runPolicyComparisonReplay(
-          singleLongInput({
-            patchNvda: {
-              executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros - 10_000n).toString(),
-              executionPriceObservedAt: cp0Cutoff,
-            },
-          }),
-          base.registrationHash,
-          base.artifacts,
-        ),
-      ],
-      [
-        'long-min-stop-distance',
-        runPolicyComparisonReplay(
-          singleLongInput({
-            patchNvda: {
-              executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros + 50_000n).toString(),
-              executionPriceObservedAt: cp0Cutoff,
-            },
-          }),
-          base.registrationHash,
-          base.artifacts,
-        ),
-      ],
-      [
-        'long-drift-exceeded',
-        runPolicyComparisonReplay(
-          singleLongInput({
-            patchNvda: {
-              executionPriceMicros: '101500000',
-              executionPriceObservedAt: cp0Cutoff,
-            },
-          }),
-          base.registrationHash,
-          base.artifacts,
-        ),
-      ],
-    ] as const) {
-      const report = Result.getOrThrow(bad)
+    test.each([
+      'long-slip-1520',
+      'short-slip-1520',
+      'short-slip-10000',
+      'long-crossed-stop',
+      'long-min-stop-distance',
+      'long-drift-exceeded',
+    ] as const)('immediate bracket boundary rejects %s cleanly', (label) => {
+      const base = buildReplayFixture()
+      const cp0Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt
+      const nvdaCtx = getCp1ControlPlan().featureContexts.find((ctx) => ctx.order.symbol === 'NVDA')!
+      const shortFixture = getShortRollingFixture()
+      const runCase = () => {
+        switch (label) {
+          case 'long-slip-1520':
+            return runPolicyComparisonReplay(
+              singleLongInput(base, { slippageBps: 1520 }),
+              base.registrationHash,
+              base.artifacts,
+            )
+          case 'short-slip-1520':
+            return runPolicyComparisonReplay(
+              shortFixture.buildShortInput({
+                exitPriceMicros: '99000000',
+                opportunityKey: 'imm-short-opp-180',
+                slippageBps: 1520,
+              }),
+              shortFixture.shortRegHash,
+              base.artifacts,
+            )
+          case 'short-slip-10000':
+            return runPolicyComparisonReplay(
+              shortFixture.buildShortInput({
+                exitPriceMicros: '99000000',
+                opportunityKey: 'imm-short-opp-180',
+                slippageBps: 10_000,
+              }),
+              shortFixture.shortRegHash,
+              base.artifacts,
+            )
+          case 'long-crossed-stop':
+            return runPolicyComparisonReplay(
+              singleLongInput(base, {
+                patchNvda: {
+                  executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros - 10_000n).toString(),
+                  executionPriceObservedAt: cp0Cutoff,
+                },
+              }),
+              base.registrationHash,
+              base.artifacts,
+            )
+          case 'long-min-stop-distance':
+            return runPolicyComparisonReplay(
+              singleLongInput(base, {
+                patchNvda: {
+                  executionPriceMicros: (nvdaCtx.order.bracketMicros.stopPriceMicros + 50_000n).toString(),
+                  executionPriceObservedAt: cp0Cutoff,
+                },
+              }),
+              base.registrationHash,
+              base.artifacts,
+            )
+          case 'long-drift-exceeded':
+            return runPolicyComparisonReplay(
+              singleLongInput(base, {
+                patchNvda: {
+                  executionPriceMicros: '101500000',
+                  executionPriceObservedAt: cp0Cutoff,
+                },
+              }),
+              base.registrationHash,
+              base.artifacts,
+            )
+        }
+      }
+      const report = Result.getOrThrow(runCase())
       expect({ label, complete: report.arms.control.sessions[0]?.complete }).toEqual({ label, complete: true })
       expect({ label, executionCount: report.arms.control.sessions[0]?.executionCount }).toEqual({
         label,
         executionCount: 0,
       })
-    }
-
-    // 6. Deferred LONG fill with nonzero slippage matches immediate LONG sizing at the same ref price.
-    const deferredSlip100 = Result.getOrThrow(
-      runPolicyComparisonReplay(
-        singleLongInput({
-          slippageBps: 100,
-          patchNvda: {
-            startedAt: cp0Cutoff,
-            completedAt: '2026-12-29T17:31:05.000Z',
-            executedAt: '2026-12-29T17:31:05.000Z',
-            executionPriceMicros: nvdaRefEntry.toString(),
-            executionPriceObservedAt: '2026-12-29T17:31:04.000Z',
-          },
-        }),
-        base.registrationHash,
-        base.artifacts,
-      ),
-    )
-    expect(deferredSlip100.arms.control.sessions[0]?.complete).toBe(true)
-    expect(deferredSlip100.arms.control.sessions[0]?.executionCount).toBe(2)
-    expect(deferredSlip100.arms.control.sessions[0]?.turnoverNotionalMicros).toBe(
-      longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros,
-    )
-  }, 60_000)
+    })
+  })
 
   test('review fix (PRRT_kwDOLkRLus7LTd2x): applies prior-session opening-boundary delayed fees before baseline while keeping same-clock current-session fees separate across sessions', () => {
     const base = buildReplayFixture()
