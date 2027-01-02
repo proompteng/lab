@@ -808,7 +808,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(entryWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
         expect(entryWireAssets?.[entryWireState['chart'] as string]?.['format']).toBe('png')
         expect(entryWireState['vwap']).toBeDefined()
-        expect(entryWireState['order_flow']).toBeDefined()
+        expect(entryWireState['order_flow']).toEqual(
+          expect.objectContaining({
+            availability: 'UNAVAILABLE',
+            trade_side_imbalance: 'UNAVAILABLE',
+            quote_depth_availability: 'available',
+            candle_close_location_proxy: expect.any(String),
+          }),
+        )
+        expect('bar_imbalance' in (entryWireState['order_flow'] as Record<string, unknown>)).toBe(false)
         expect(entryWireState['rvol']).toBeDefined()
         expect(entryWireState['opening_range']).toBeDefined()
 
@@ -1020,7 +1028,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(manageWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
         expect(manageWireAssets?.[manageWireState['chart'] as string]?.['format']).toBe('png')
         expect(manageWireState['vwap']).toBeDefined()
-        expect(manageWireState['order_flow']).toBeDefined()
+        expect(manageWireState['order_flow']).toEqual(
+          expect.objectContaining({
+            availability: 'UNAVAILABLE',
+            trade_side_imbalance: 'UNAVAILABLE',
+            quote_depth_availability: 'available',
+            candle_close_location_proxy: expect.any(String),
+          }),
+        )
+        expect('bar_imbalance' in (manageWireState['order_flow'] as Record<string, unknown>)).toBe(false)
         expect(manageWireState['rvol']).toBeDefined()
         expect(manageWireState['opening_range']).toBeDefined()
         expect(holdStore.recorded[0]?.action).toBe('HOLD')
@@ -1138,7 +1154,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
             expect('legend' in noStopWireState).toBe(false)
             expect(noStopWire['assets']).toBeUndefined()
             expect(noStopWireState['vwap']).toBeDefined()
-            expect(noStopWireState['order_flow']).toBeDefined()
+            expect(noStopWireState['order_flow']).toEqual(
+              expect.objectContaining({
+                availability: 'UNAVAILABLE',
+                trade_side_imbalance: 'UNAVAILABLE',
+                quote_depth_availability: 'available',
+                candle_close_location_proxy: expect.any(String),
+              }),
+            )
+            expect('bar_imbalance' in (noStopWireState['order_flow'] as Record<string, unknown>)).toBe(false)
             expect(noStopWireState['rvol']).toBeDefined()
             expect(noStopWireState['opening_range']).toBeDefined()
             expect(noStopStore.recorded[0]?.action).toBe(wireMode)

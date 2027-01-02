@@ -159,11 +159,13 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       instructions: {
         question: 'Is the opening range breakout evidence identifiable from the supplied chart with market context?',
         inspect: ['chart', 'opening_range', 'vwap', 'order_flow'],
-        focus: 'Check chart readability, opening range posture, VWAP posture, order flow availability.',
+        focus:
+          'Check chart readability, opening range posture, VWAP posture, quote depth availability, candle close location proxy.',
       },
       criteria: {
-        true: 'Chart candles, opening range posture, VWAP posture, and order flow give coherent breakout evidence',
-        false: 'Breakout evidence appears unreadable, missing, or contradictory across chart and tape cues',
+        true: 'Chart candles, opening range posture, VWAP posture, observed quote depth, and candle close location proxy give coherent breakout evidence even when trade side flow is unavailable',
+        false:
+          'Breakout evidence appears unreadable, missing, or contradictory across chart, quote depth, and candle close cues',
       },
     },
     [ORB_ENTRY_QUESTION_NAMES.breakoutStructure]: {
@@ -176,7 +178,7 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       criteria: {
         clean_expansion: {
           what: 'Strong directional candle expansion on favorable VWAP posture backed by elevated relative volume with tight spread',
-          not_for: 'Thin tape drift or stretched whipsaw move stalling away from VWAP',
+          not_for: 'Thin volume drift or stretched whipsaw move stalling away from VWAP',
           examples: ['Elevated relative volume paired with favorable VWAP posture and clean breakout candles'],
         },
         orderly_followthrough: {
@@ -201,29 +203,36 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       instructions: {
         question: 'What conviction level does this opening range breakout merit?',
         inspect: ['chart', 'vwap', 'order_flow', 'rvol'],
-        focus: 'Grade conviction from chart momentum, VWAP alignment, order flow balance, relative volume.',
+        focus:
+          'Grade conviction from chart momentum, VWAP alignment, observed quote depth, candle close location proxy, relative volume while treating unavailable trade side flow as absent.',
       },
       criteria: [
         {
-          what: 'Very weak conviction with adverse VWAP posture, opposing order flow, and severe friction',
-          examples: ['Dry volume with wide spread, opposing bar imbalance, and stretched rejection'],
-        },
-        {
-          what: 'Weak conviction with limited participation support and mixed tape cues',
-          examples: ['Light relative volume with balanced flow during midday drift'],
-        },
-        {
-          what: 'Neutral conviction lacking decisive volume or order flow confirmation',
-          examples: ['Normal relative volume with flat VWAP posture and moderate spread'],
-        },
-        {
-          what: 'Firm conviction backed by favorable VWAP posture and orderly participation',
-          examples: ['Normal to elevated relative volume with favorable bar imbalance during opening breakout'],
-        },
-        {
-          what: 'High conviction backed by surging relative volume, favorable VWAP alignment, and strong order flow',
+          what: 'Very weak conviction with adverse VWAP posture, adverse quote depth, weak candle close location proxy, and severe friction',
           examples: [
-            'Surging relative volume with strong favorable bar imbalance, tight spread, and clean chart expansion',
+            'Dry volume with wide spread, adverse quote depth, adverse candle close location proxy, and stretched rejection',
+          ],
+        },
+        {
+          what: 'Weak conviction with limited participation support, mixed candle close location proxy, and absent trade side flow',
+          examples: [
+            'Light relative volume with balanced quote depth and balanced candle close location proxy during midday drift',
+          ],
+        },
+        {
+          what: 'Neutral conviction lacking decisive volume, observed quote depth, or candle close location confirmation',
+          examples: ['Normal relative volume with flat VWAP posture, unavailable trade side flow, and moderate spread'],
+        },
+        {
+          what: 'Firm conviction backed by favorable VWAP posture, supportive observed quote depth, and favorable candle close location proxy',
+          examples: [
+            'Normal to elevated relative volume with favorable quote depth and favorable candle close location proxy during opening breakout',
+          ],
+        },
+        {
+          what: 'High conviction backed by surging relative volume, favorable VWAP alignment, favorable observed quote depth, and strong candle close location proxy',
+          examples: [
+            'Surging relative volume with favorable heavy quote depth, strong favorable candle close location proxy, tight spread, and clean chart expansion',
           ],
         },
       ],
@@ -233,11 +242,13 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       instructions: {
         question: 'Does this opening range breakout carry elevated false breakout risk?',
         inspect: ['chart', 'opening_range', 'order_flow', 'rvol'],
-        focus: 'Flag trap risk using chart wicks, range stretch, opposing order flow, weak relative volume.',
+        focus:
+          'Flag trap risk using chart wicks, range stretch, adverse quote depth, adverse candle close location proxy, weak relative volume.',
       },
       criteria: {
-        true: 'Weak relative volume, opposing order flow, or stretched rejection wicks indicate trap risk',
-        false: 'Firm relative volume with supportive order flow and tight spread supports genuine continuation',
+        true: 'Weak relative volume, adverse quote depth, adverse candle close location proxy, or stretched rejection wicks indicate trap risk',
+        false:
+          'Firm relative volume with supportive observed quote depth, strong candle close location proxy, and tight spread supports genuine continuation',
       },
     },
   },
@@ -252,10 +263,11 @@ export const OPENING_RANGE_EXIT_QUESTIONS = assertLintClean(
       instructions: {
         question: 'Is the range reentry evidence identifiable from the supplied chart with market state?',
         inspect: ['chart', 'opening_range', 'order_flow', 'position'],
-        focus: 'Check chart readability, opening range posture, order flow availability, quote spread.',
+        focus:
+          'Check chart readability, opening range posture, observed quote depth availability, candle close location proxy, quote spread.',
       },
       criteria: {
-        true: 'Chart and reentry posture show clear structural evidence inside the frozen range',
+        true: 'Chart, reentry posture, observed quote depth, and candle close location proxy show clear structural evidence inside the frozen range even when trade side flow is unavailable',
         false: 'Reentry posture lacks coherent signal due to unreadable data or wide quote friction',
       },
     },
@@ -291,11 +303,12 @@ export const OPENING_RANGE_EXIT_QUESTIONS = assertLintClean(
         question: 'Does the return into the frozen range confirm a failed breakout thesis?',
         inspect: ['opening_range', 'position', 'vwap', 'order_flow'],
         focus:
-          'Assess thesis failure from range penetration, position posture, adverse VWAP alignment, opposing order flow.',
+          'Assess thesis failure from range penetration, position posture, adverse VWAP alignment, adverse quote depth, adverse candle close location proxy.',
       },
       criteria: {
-        true: 'Deep penetration inside the frozen range with adverse VWAP posture and opposing order flow confirms failure',
-        false: 'Shallow boundary retest without strong opposing order flow keeps the breakout thesis alive',
+        true: 'Deep penetration inside the frozen range with adverse VWAP posture, adverse observed quote depth, and adverse candle close location proxy confirms failure',
+        false:
+          'Shallow boundary retest with supportive or balanced observed quote depth and resilient candle close location proxy keeps the breakout thesis alive',
       },
     },
   },
@@ -367,19 +380,25 @@ const presentOrderFlowBlock = (orderFlow: OpeningRangeOrderFlowEvidence | undefi
   if (orderFlow === undefined) {
     return freezeEvidence({
       availability: 'UNAVAILABLE' as const,
-      bar_imbalance: 'UNAVAILABLE' as const,
-      quote_depth_balance: 'UNAVAILABLE' as const,
+      trade_side_imbalance: 'UNAVAILABLE' as const,
+      candle_close_location_proxy: 'UNAVAILABLE' as const,
       recent_bar_path: 'UNAVAILABLE' as const,
+      quote_depth_availability: 'UNAVAILABLE' as const,
+      quote_depth_balance: 'UNAVAILABLE' as const,
       spread_condition: spreadConditionToken,
     })
   }
   return freezeEvidence({
-    availability: orderFlow.availability === 'AVAILABLE' ? 'available' : 'UNAVAILABLE',
-    bar_imbalance:
-      orderFlow.barImbalancePosture === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.barImbalancePosture.toLowerCase(),
+    availability: 'UNAVAILABLE' as const,
+    trade_side_imbalance: 'UNAVAILABLE' as const,
+    candle_close_location_proxy:
+      orderFlow.candleCloseLocationPosture === 'UNAVAILABLE'
+        ? 'UNAVAILABLE'
+        : orderFlow.candleCloseLocationPosture.toLowerCase(),
+    recent_bar_path: orderFlow.recentBarPath === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.recentBarPath.toLowerCase(),
+    quote_depth_availability: orderFlow.quoteDepthAvailability === 'AVAILABLE' ? 'available' : 'UNAVAILABLE',
     quote_depth_balance:
       orderFlow.quoteDepthBalance === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.quoteDepthBalance.toLowerCase(),
-    recent_bar_path: orderFlow.recentBarPath === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.recentBarPath.toLowerCase(),
     spread_condition: spreadConditionToken,
   })
 }
