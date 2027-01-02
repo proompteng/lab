@@ -2056,12 +2056,24 @@ export const runPolicyComparisonReplay = (
           if (operatingCosts === undefined) {
             return yield* fail(`Missing operating cost evidence for arm ${armReg.armId} on ${sessionDate}`)
           }
+          // Apply prior-session delayed fees incurred at or before this session's open before recording
+          // the new session baseline, keeping current-session same-clock fees separate.
+          for (let i = pendingDelayedFees.length - 1; i >= 0; i--) {
+            const fee = pendingDelayedFees[i]!
+            if (compareIntradayInstants(fee.incurredAt, calendarSession.openAt) <= 0) {
+              pendingDelayedFees.splice(i, 1)
+              cumulativeAppliedDelayedFeesMicros += BigInt(fee.amountMicros)
+            }
+          }
           const delayedFees = sessionInput.delayedFees?.[slotKey] ?? []
           for (const fee of delayedFees) {
             if (fee.armId !== armReg.armId || fee.accountId !== armReg.accountId) {
               return yield* fail(`Wrong-arm delayed fee ${fee.feeEventId} in arm ${armReg.armId}`)
             }
-            if (fee.incurredAt < calendarSession.openAt || fee.incurredAt > replay.asOf) {
+            if (
+              compareIntradayInstants(fee.incurredAt, calendarSession.openAt) < 0 ||
+              compareIntradayInstants(fee.incurredAt, replay.asOf) > 0
+            ) {
               return yield* fail(
                 `Delayed fee ${fee.feeEventId} incurredAt ${fee.incurredAt} falls outside [${calendarSession.openAt}, ${replay.asOf}]`,
               )
@@ -2245,7 +2257,9 @@ export const runPolicyComparisonReplay = (
             Result.gen(function* () {
               const markQuotes = options.markQuotes ?? true
               const feeEligible = (fee: typeof DelayedFeeEvidenceSchema.Type): boolean =>
-                options.feePredicate !== undefined ? options.feePredicate(fee) : fee.incurredAt <= targetAt
+                options.feePredicate !== undefined
+                  ? options.feePredicate(fee)
+                  : compareIntradayInstants(fee.incurredAt, targetAt) <= 0
 
               while (true) {
                 let eventTime: string | undefined
@@ -2257,7 +2271,10 @@ export const runPolicyComparisonReplay = (
                   }
                 }
                 for (const fee of pendingDelayedFees) {
-                  if (feeEligible(fee) && (eventTime === undefined || fee.incurredAt < eventTime)) {
+                  if (
+                    feeEligible(fee) &&
+                    (eventTime === undefined || compareIntradayInstants(fee.incurredAt, eventTime) < 0)
+                  ) {
                     eventTime = fee.incurredAt
                   }
                 }
@@ -2298,7 +2315,7 @@ export const runPolicyComparisonReplay = (
 
                 // Phase 2: delayed fees incurred at eventTime.
                 const feesAtTime = pendingDelayedFees
-                  .filter((fee) => fee.incurredAt === eventTime && feeEligible(fee))
+                  .filter((fee) => compareIntradayInstants(fee.incurredAt, eventTime) === 0 && feeEligible(fee))
                   .toSorted((a, b) => compareCodePoint(a.feeEventId, b.feeEventId))
                 for (const fee of feesAtTime) {
                   didExitOrFee = true
@@ -3161,10 +3178,10 @@ export const runPolicyComparisonReplay = (
               includePendingEntries: false,
               markQuotes: false,
               feePredicate: (fee) =>
-                fee.incurredAt > calendarSession.closeAt &&
+                compareIntradayInstants(fee.incurredAt, calendarSession.closeAt) > 0 &&
                 (nextCalendarSession === undefined
-                  ? fee.incurredAt <= replay.asOf
-                  : fee.incurredAt < nextCalendarSession.openAt),
+                  ? compareIntradayInstants(fee.incurredAt, replay.asOf) <= 0
+                  : compareIntradayInstants(fee.incurredAt, nextCalendarSession.openAt) < 0),
             },
           )
 

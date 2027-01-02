@@ -2142,4 +2142,211 @@ describe('policy comparison registration and report', () => {
     dupEv.arms.control.sessions[0]!.judgments.push({ ...dj, responseHash: otherAnswerHash })
     expect(Result.isFailure(assessPolicyComparison(dupEv, dup.registrationHash, dup.artifacts))).toBe(true)
   })
+
+  test('review fix (PRRT_kwDOLkRLus7LTd2x): reconciles prior-session and same-clock opening fees, post-close prior-session drawdown, and missing-mark gaps', () => {
+    // 1. Prior-session fee at open_1 + same-clock current-session fee at open_1.
+    const f0 = 2_000_000n
+    const f1 = 3_000_000n
+    const openBoundary = makeComparisonFixture({
+      controlPnls: ['0', '0'],
+      treatmentPnls: ['0', '0'],
+    })
+    const obEv = cloneMutable(openBoundary.evidence)
+    obEv.arms.treatment.sessions[0]!.delayedFees.push({
+      feeEventId: 'dfee-s0-at-open1',
+      armId: 'TREATMENT',
+      accountId: openBoundary.registration.arms.treatment.accountId,
+      amountMicros: f0.toString(),
+      verified: true,
+      incurredAt: '2026-12-30T14:30:00.000Z',
+    })
+    obEv.arms.treatment.sessions[1]!.delayedFees.push({
+      feeEventId: 'dfee-s1-at-open1',
+      armId: 'TREATMENT',
+      accountId: openBoundary.registration.arms.treatment.accountId,
+      amountMicros: f1.toString(),
+      verified: true,
+      incurredAt: '2026-12-30T14:30:00.000Z',
+    })
+    obEv.arms.treatment.sessions[1]!.marks[0]!.equityMicros = (100_000_000_000n - f0).toString()
+    obEv.arms.treatment.sessions[1]!.marks[1]!.equityMicros = (100_000_000_000n - f0 - f1).toString()
+    const obReport = Result.getOrThrow(
+      assessPolicyComparison(obEv, openBoundary.registrationHash, openBoundary.artifacts),
+    )
+    expect(obReport.arms.treatment.sessions.every((s) => s.complete)).toBe(true)
+    expect(obReport.arms.treatment.sessions[0]?.netEconomicPnlMicros).toBe((-f0).toString())
+    expect(obReport.arms.treatment.sessions[1]?.netEconomicPnlMicros).toBe((-f1).toString())
+    expect(obReport.arms.treatment.totalNetProfitMicros).toBe((-(f0 + f1)).toString())
+    expect(obReport.arms.treatment.sessions[1]?.maxSessionLossMicros).toBe(f1.toString())
+    expect(obReport.arms.treatment.maxDrawdownMicros).toBe((f0 + f1).toString())
+
+    // Omitting prior-session fee from session 1 opening mark fails closed.
+    const omitF0Ev = cloneMutable(obEv)
+    omitF0Ev.arms.treatment.sessions[1]!.marks[0]!.equityMicros = '100000000000'
+    expect(
+      Result.isFailure(assessPolicyComparison(omitF0Ev, openBoundary.registrationHash, openBoundary.artifacts)),
+    ).toBe(true)
+
+    // Prematurely deducting current-session same-clock fee from session 1 opening mark fails closed.
+    const prematureF1Ev = cloneMutable(obEv)
+    prematureF1Ev.arms.treatment.sessions[1]!.marks[0]!.equityMicros = (100_000_000_000n - f0 - f1).toString()
+    expect(
+      Result.isFailure(assessPolicyComparison(prematureF1Ev, openBoundary.registrationHash, openBoundary.artifacts)),
+    ).toBe(true)
+
+    // 2. Prior-session fee incurred after session 1 close mark feeds session 1 drawdown/session-loss and arm drawdown.
+    const postFee = 4_000_000n
+    const priorPost = makeComparisonFixture({
+      controlPnls: ['0', '0'],
+      treatmentPnls: ['0', '0'],
+    })
+    const ppEv = cloneMutable(priorPost.evidence)
+    ppEv.arms.treatment.sessions[0]!.delayedFees.push({
+      feeEventId: 'dfee-s0-after-close1',
+      armId: 'TREATMENT',
+      accountId: priorPost.registration.arms.treatment.accountId,
+      amountMicros: postFee.toString(),
+      verified: true,
+      incurredAt: '2026-12-30T21:30:00.000Z',
+    })
+    const ppReport = Result.getOrThrow(assessPolicyComparison(ppEv, priorPost.registrationHash, priorPost.artifacts))
+    expect(ppReport.arms.treatment.sessions.every((s) => s.complete)).toBe(true)
+    expect(ppReport.arms.treatment.sessions[0]?.netEconomicPnlMicros).toBe((-postFee).toString())
+    expect(ppReport.arms.treatment.sessions[1]?.netEconomicPnlMicros).toBe('0')
+    expect(ppReport.arms.treatment.sessions[1]?.maxDrawdownMicros).toBe(postFee.toString())
+    expect(ppReport.arms.treatment.sessions[1]?.maxSessionLossMicros).toBe(postFee.toString())
+    expect(ppReport.arms.treatment.maxDrawdownMicros).toBe(postFee.toString())
+
+    // 3. 3-session fixture: MISSING_MARK gap in session 1 does not trigger stale session 0 -> session 2 failure.
+    const threeBase = makeComparisonFixture({
+      controlPnls: ['0', '0'],
+      treatmentPnls: ['1000000', '5000000'],
+    })
+    const threeDates = ['2026-12-29', '2026-12-30', '2026-12-31'] as const
+    const threeAsOf = '2026-12-31T23:00:00.000Z'
+    const threeCalendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
+      Result.getOrThrow(
+        normalizeMarketCalendarResult(
+          threeDates.map((date) => ({
+            date,
+            open: '09:30',
+            close: '16:00',
+            session_open: '0400',
+            session_close: '2000',
+          })),
+          { start: threeDates[0], end: threeDates[2] },
+        ),
+      ),
+    )
+    const threeReg: PolicyComparisonRegistration = {
+      ...threeBase.registration,
+      calendar: threeCalendar,
+    }
+    const threeRegHash = hash(threeReg)
+    const threeCostHash = threeBase.evidence.arms.control.sessions[0]!.operatingCosts.coverage[0]!.sourceHash
+    const makeThreeArm = (
+      baseArm: ComparisonArmEvidence,
+      s2OpenEquity: string,
+      s2CloseEquity: string,
+      s1MissingMark: boolean,
+    ): ComparisonArmEvidence => {
+      const s2Template = cloneMutable(baseArm.sessions[1]!)
+      const s2ReqHash = sha256(`${baseArm.armId}:2026-12-31:req`)
+      const s2OrderId = `${baseArm.armId}-2026-12-31-ord-1`
+      const s2JudgmentId = `${baseArm.armId}-2026-12-31-j1`
+      s2Template.sessionDate = '2026-12-31'
+      s2Template.scheduledWork = [{ workId: `${baseArm.armId}-2026-12-31-w1`, completedOnTime: true }]
+      s2Template.attempts = [
+        {
+          attemptId: `${baseArm.armId}-2026-12-31-a1`,
+          workId: `${baseArm.armId}-2026-12-31-w1`,
+          succeeded: true,
+        },
+      ]
+      s2Template.plans = [
+        {
+          ...s2Template.plans[0]!,
+          planId: `${baseArm.armId}-2026-12-31-p1`,
+          symbolChecks: s2Template.plans[0]!.symbolChecks.map((check) => ({
+            ...check,
+            planId: `${baseArm.armId}-2026-12-31-p1`,
+          })),
+        },
+      ]
+      s2Template.judgments = [
+        {
+          ...s2Template.judgments[0]!,
+          judgmentId: s2JudgmentId,
+          requestHash: s2ReqHash,
+          decisionCutoffAt: '2026-12-31T15:00:00.000Z',
+          evidenceCutoffAt: '2026-12-31T14:59:59.000Z',
+          receiptRequestHash: s2ReqHash,
+          receiptHash: threeBase.retainReceipt({
+            armId: baseArm.armId,
+            protocolHash: baseArm.protocolHash,
+            requestHash: s2ReqHash,
+            opportunityKey: 'opp-15:00',
+            judgmentId: s2JudgmentId,
+          }),
+        },
+      ]
+      s2Template.decisions = [
+        {
+          ...s2Template.decisions[0]!,
+          decisionId: `${baseArm.armId}-2026-12-31-d1`,
+        },
+      ]
+      s2Template.orders = [{ ...s2Template.orders[0]!, brokerOrderId: s2OrderId }]
+      s2Template.executions = [
+        {
+          ...s2Template.executions[0]!,
+          brokerEventId: `${baseArm.armId}-2026-12-31-fill-1`,
+          brokerOrderId: s2OrderId,
+          realizedPnlMicros: '0',
+          executedAt: '2026-12-31T15:30:00.000Z',
+        },
+      ]
+      s2Template.marks = [
+        { markId: `${baseArm.armId}-2026-12-31-m1`, at: '2026-12-31T14:30:00.000Z', equityMicros: s2OpenEquity },
+        { markId: `${baseArm.armId}-2026-12-31-m2`, at: '2026-12-31T21:00:00.000Z', equityMicros: s2CloseEquity },
+      ]
+      s2Template.inferenceCalls = [
+        {
+          ...s2Template.inferenceCalls[0]!,
+          callId: `${baseArm.armId}-2026-12-31-call-1`,
+          requestHash: s2ReqHash,
+          startedAt: '2026-12-31T15:00:00.000Z',
+        },
+      ]
+      const accountBindingHash = baseArm.sessions[0]!.operatingCosts.accountBindingHash
+      s2Template.operatingCosts = makeOperatingCosts(accountBindingHash, '2026-12-31', threeAsOf, threeCostHash)
+
+      const sessions = [cloneMutable(baseArm.sessions[0]!), cloneMutable(baseArm.sessions[1]!), s2Template]
+      sessions[0]!.operatingCosts = makeOperatingCosts(accountBindingHash, '2026-12-29', threeAsOf, threeCostHash)
+      sessions[1]!.operatingCosts = makeOperatingCosts(accountBindingHash, '2026-12-30', threeAsOf, threeCostHash)
+      if (s1MissingMark) {
+        sessions[1]!.marks[1]!.missingMark = true
+        sessions[1]!.marks[1]!.equityMicros = null
+      }
+      return { ...baseArm, sessions }
+    }
+
+    const gapThreeEv: PolicyComparisonEvidence = {
+      ...threeBase.evidence,
+      registration: threeReg,
+      asOf: threeAsOf,
+      arms: {
+        control: makeThreeArm(threeBase.evidence.arms.control, '100000000000', '100000000000', false),
+        treatment: makeThreeArm(threeBase.evidence.arms.treatment, '100006000000', '100006000000', true),
+      },
+    }
+    const gapThreeReport = Result.getOrThrow(assessPolicyComparison(gapThreeEv, threeRegHash, threeBase.artifacts))
+    expect(gapThreeReport.verdict).toBe('INCONCLUSIVE')
+    expect(
+      gapThreeReport.incompleteReasons.some(
+        (r) => r.armId === 'TREATMENT' && r.sessionDate === '2026-12-30' && r.code === 'MISSING_MARK',
+      ),
+    ).toBe(true)
+    expect(gapThreeReport.arms.treatment.sessions[2]?.complete).toBe(true)
+  })
 })

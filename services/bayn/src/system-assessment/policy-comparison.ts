@@ -1535,6 +1535,8 @@ const evaluateArm = (
       const markValues: bigint[] = []
       if (sortedMarks.length === 0) {
         addReason('MISSING_MARK', `No marks recorded for ${armReg.armId} on ${sessionEv.sessionDate}`)
+        prevLastMarkAt = undefined
+        prevCloseAdjustedEquity = undefined
       } else {
         for (const mark of sortedMarks) {
           while (
@@ -1570,28 +1572,19 @@ const evaluateArm = (
           let inSessionDelayedFees = 0n
           let postLastMarkDelayedFeesBeforeNextOpen = 0n
           for (const fee of armDelayedFees) {
-            if (fee.sessionIndex < index) {
+            const cmpFirst = compareIntradayInstants(fee.incurredAt, firstMark.at)
+            const cmpLast = compareIntradayInstants(fee.incurredAt, lastMark.at)
+            if (cmpLast > 0) {
               if (
-                prevLastMarkAt !== undefined &&
-                compareIntradayInstants(fee.incurredAt, prevLastMarkAt) > 0 &&
-                compareIntradayInstants(fee.incurredAt, firstMark.at) <= 0
-              ) {
-                interSessionDelayedFees += fee.amountMicros
-              } else if (
-                compareIntradayInstants(fee.incurredAt, firstMark.at) > 0 &&
-                compareIntradayInstants(fee.incurredAt, lastMark.at) <= 0
-              ) {
-                inSessionDelayedFees += fee.amountMicros
-              }
-            } else if (fee.sessionIndex === index) {
-              if (compareIntradayInstants(fee.incurredAt, lastMark.at) <= 0) {
-                inSessionDelayedFees += fee.amountMicros
-              } else if (
                 nextCalendarSession === undefined ||
                 compareIntradayInstants(fee.incurredAt, nextCalendarSession.openAt) < 0
               ) {
                 postLastMarkDelayedFeesBeforeNextOpen += fee.amountMicros
               }
+            } else if (fee.sessionIndex === index || cmpFirst > 0) {
+              inSessionDelayedFees += fee.amountMicros
+            } else if (prevLastMarkAt !== undefined && compareIntradayInstants(fee.incurredAt, prevLastMarkAt) > 0) {
+              interSessionDelayedFees += fee.amountMicros
             }
           }
           if (
@@ -1626,6 +1619,9 @@ const evaluateArm = (
           }
           prevLastMarkAt = lastMark.at
           prevCloseAdjustedEquity = closeAdjustedEquity
+        } else {
+          prevLastMarkAt = undefined
+          prevCloseAdjustedEquity = undefined
         }
       }
       while (flowIndex < nonTradingFlows.length) {

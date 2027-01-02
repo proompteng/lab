@@ -6566,4 +6566,200 @@ describe('policy comparison runnable replay and public CLI', () => {
       longSlip100.arms.control.sessions[0]!.turnoverNotionalMicros,
     )
   }, 60_000)
+
+  test('review fix (PRRT_kwDOLkRLus7LTd2x): applies prior-session opening-boundary delayed fees before baseline while keeping same-clock current-session fees separate across sessions', () => {
+    const base = buildReplayFixture()
+    const ctrlAccountId = base.registration.arms.control.accountId
+    const ctrlAccountBindingHash = base.registration.arms.control.accountBindingHash
+    const treatAccountBindingHash = base.registration.arms.treatment.accountBindingHash
+    const costCoverageHash = base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash
+    const baseSingle = singleWindowInput(base, { controlOnly: true })
+
+    const makeFee = (
+      feeEventId: string,
+      amountMicros: bigint,
+      incurredAt: string,
+    ): PolicyComparisonReplayInput['sessions'][number]['delayedFees'] extends
+      | { readonly control: readonly (infer F)[] }
+      | undefined
+      ? F
+      : never => ({
+      feeEventId,
+      armId: 'CONTROL',
+      accountId: ctrlAccountId,
+      amountMicros: amountMicros.toString(),
+      verified: true,
+      incurredAt,
+    })
+
+    const withFeesBySession = (
+      input: PolicyComparisonReplayInput,
+      feesBySession: readonly (readonly ReturnType<typeof makeFee>[])[],
+    ): PolicyComparisonReplayInput => ({
+      ...input,
+      sessions: input.sessions.map((session, sIdx) => ({
+        ...session,
+        delayedFees: {
+          control: feesBySession[sIdx] ?? [],
+          treatment: [],
+        },
+      })),
+    })
+
+    const baseReport = Result.getOrThrow(runPolicyComparisonReplay(baseSingle, base.registrationHash, base.artifacts))
+    const baseS0Net = BigInt(baseReport.arms.control.sessions[0]!.netEconomicPnlMicros!)
+    const baseS1Net = BigInt(baseReport.arms.control.sessions[1]!.netEconomicPnlMicros!)
+    const baseTotalNet = BigInt(baseReport.arms.control.totalNetProfitMicros!)
+
+    // 1. Isolation: prior-session fee at open_1 vs same-clock current-session fee at open_1 vs both.
+    const f0AtOpen1 = 1_100_000n
+    const f1AtOpen1 = 2_200_000n
+    const onlyF0 = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        withFeesBySession(baseSingle, [[makeFee('f0-at-open1', f0AtOpen1, '2026-12-30T14:30:00.000Z')], []]),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    const onlyF1 = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        withFeesBySession(baseSingle, [[], [makeFee('f1-at-open1', f1AtOpen1, '2026-12-30T14:30:00.000Z')]]),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    const bothOpen1 = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        withFeesBySession(baseSingle, [
+          [makeFee('f0-at-open1', f0AtOpen1, '2026-12-30T14:30:00.000Z')],
+          [makeFee('f1-at-open1', f1AtOpen1, '2026-12-30T14:30:00.000Z')],
+        ]),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    expect(onlyF0.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(onlyF0.arms.control.sessions[0]?.delayedFeeMicros).toBe(f0AtOpen1.toString())
+    expect(onlyF0.arms.control.sessions[1]?.delayedFeeMicros).toBe('0')
+    expect(onlyF0.arms.control.sessions[1]?.maxSessionLossMicros).toBe('0')
+    expect(BigInt(onlyF0.arms.control.sessions[0]!.netEconomicPnlMicros!)).toBe(baseS0Net - f0AtOpen1)
+    expect(BigInt(onlyF0.arms.control.totalNetProfitMicros!)).toBe(baseTotalNet - f0AtOpen1)
+
+    expect(onlyF1.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(onlyF1.arms.control.sessions[0]?.delayedFeeMicros).toBe('0')
+    expect(onlyF1.arms.control.sessions[1]?.delayedFeeMicros).toBe(f1AtOpen1.toString())
+    expect(onlyF1.arms.control.sessions[1]?.maxSessionLossMicros).toBe(f1AtOpen1.toString())
+    expect(BigInt(onlyF1.arms.control.sessions[1]!.netEconomicPnlMicros!)).toBe(baseS1Net - f1AtOpen1)
+    expect(BigInt(onlyF1.arms.control.totalNetProfitMicros!)).toBe(baseTotalNet - f1AtOpen1)
+
+    expect(bothOpen1.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(bothOpen1.arms.control.sessions[0]?.delayedFeeMicros).toBe(f0AtOpen1.toString())
+    expect(bothOpen1.arms.control.sessions[1]?.delayedFeeMicros).toBe(f1AtOpen1.toString())
+    expect(bothOpen1.arms.control.sessions[1]?.maxSessionLossMicros).toBe(f1AtOpen1.toString())
+    expect(BigInt(bothOpen1.arms.control.sessions[0]!.netEconomicPnlMicros!)).toBe(baseS0Net - f0AtOpen1)
+    expect(BigInt(bothOpen1.arms.control.sessions[1]!.netEconomicPnlMicros!)).toBe(baseS1Net - f1AtOpen1)
+    expect(BigInt(bothOpen1.arms.control.totalNetProfitMicros!)).toBe(baseTotalNet - f0AtOpen1 - f1AtOpen1)
+
+    // 2. Boundary neighbors: post-close0, exact open_1 (both sessions), in-s1, and post-close1.
+    const f0PostClose0 = 300_000n
+    const f0InS1 = 400_000n
+    const f0AfterClose1 = 500_000n
+    const f0NeighborTotal = f0PostClose0 + f0AtOpen1 + f0InS1 + f0AfterClose1
+    const neighborsInput = withFeesBySession(baseSingle, [
+      [
+        makeFee('f0-post-close0', f0PostClose0, '2026-12-29T21:30:00.000Z'),
+        makeFee('f0-at-open1', f0AtOpen1, '2026-12-30T14:30:00.000Z'),
+        makeFee('f0-in-s1', f0InS1, '2026-12-30T16:00:00.000Z'),
+        makeFee('f0-after-close1', f0AfterClose1, '2026-12-30T21:30:00.000Z'),
+      ],
+      [makeFee('f1-at-open1', f1AtOpen1, '2026-12-30T14:30:00.000Z')],
+    ])
+    const neighborsRun1 = Result.getOrThrow(
+      runPolicyComparisonReplay(neighborsInput, base.registrationHash, base.artifacts),
+    )
+    const neighborsRun2 = Result.getOrThrow(
+      runPolicyComparisonReplay(neighborsInput, base.registrationHash, base.artifacts),
+    )
+    expect(neighborsRun1.reportHash).toBe(neighborsRun2.reportHash)
+    expect(neighborsRun1.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(neighborsRun1.arms.control.sessions[0]?.delayedFeeMicros).toBe(f0NeighborTotal.toString())
+    expect(neighborsRun1.arms.control.sessions[1]?.delayedFeeMicros).toBe(f1AtOpen1.toString())
+    expect(BigInt(neighborsRun1.arms.control.sessions[0]!.netEconomicPnlMicros!)).toBe(baseS0Net - f0NeighborTotal)
+    expect(BigInt(neighborsRun1.arms.control.sessions[1]!.netEconomicPnlMicros!)).toBe(baseS1Net - f1AtOpen1)
+    expect(BigInt(neighborsRun1.arms.control.totalNetProfitMicros!)).toBe(baseTotalNet - f0NeighborTotal - f1AtOpen1)
+    expect(neighborsRun1.arms.control.sessions[1]?.maxSessionLossMicros).toBe(
+      (f1AtOpen1 + f0InS1 + f0AfterClose1).toString(),
+    )
+
+    // 3. Large prior-session fee at open_1 triggers risk breach while reconciling cleanly without error.
+    const breachFee = BigInt(base.registration.arms.control.riskPolicy.maxDrawdownMicros) + 1_000_000n
+    const breachReport = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        withFeesBySession(baseSingle, [[makeFee('f0-breach-open1', breachFee, '2026-12-30T14:30:00.000Z')], []]),
+        base.registrationHash,
+        base.artifacts,
+      ),
+    )
+    expect(breachReport.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(BigInt(breachReport.arms.control.maxDrawdownMicros!)).toBeGreaterThan(
+      BigInt(base.registration.arms.control.riskPolicy.maxDrawdownMicros),
+    )
+    expect(breachReport.arms.control.sessions[1]?.maxSessionLossMicros).toBe('0')
+    if (breachReport.checks !== null) {
+      expect(breachReport.checks.withinRiskLimits).toBe(false)
+    }
+
+    // 4. 3-session replay: prior-session fees at open_1 and open_2 + same-clock session-2 fee, zero double-charging.
+    const threeDates = ['2026-12-29', '2026-12-30', '2026-12-31'] as const
+    const threeAsOf = '2026-12-31T23:00:00.000Z'
+    const threeReg: PolicyComparisonRegistration = {
+      ...base.registration,
+      calendar: makeCalendarForDates(threeDates),
+    }
+    const threeRegHash = hash(threeReg)
+    const f0AtOpen2 = 700_000n
+    const f1AtOpen2 = 800_000n
+    const f2AtOpen2 = 900_000n
+    const threeInput: PolicyComparisonReplayInput = {
+      ...baseSingle,
+      registration: threeReg,
+      asOf: threeAsOf,
+      retainedResponses: [],
+      sessions: threeDates.map((sessionDate, sIdx) => ({
+        sessionDate,
+        checkpoints: [],
+        delayedFees: {
+          control:
+            sIdx === 0
+              ? [
+                  makeFee('s0-at-open1', f0AtOpen1, '2026-12-30T14:30:00.000Z'),
+                  makeFee('s0-at-open2', f0AtOpen2, '2026-12-31T14:30:00.000Z'),
+                ]
+              : sIdx === 1
+                ? [makeFee('s1-at-open2', f1AtOpen2, '2026-12-31T14:30:00.000Z')]
+                : [makeFee('s2-at-open2', f2AtOpen2, '2026-12-31T14:30:00.000Z')],
+          treatment: [],
+        },
+        operatingCosts: {
+          control: makeOperatingCosts(ctrlAccountBindingHash, sessionDate, threeAsOf, costCoverageHash),
+          treatment: makeOperatingCosts(treatAccountBindingHash, sessionDate, threeAsOf, costCoverageHash),
+        },
+      })),
+    }
+    const threeReport = Result.getOrThrow(runPolicyComparisonReplay(threeInput, threeRegHash, base.artifacts))
+    expect(threeReport.arms.control.sessions.length).toBe(3)
+    expect(threeReport.arms.control.sessions.every((s) => s.complete)).toBe(true)
+    expect(threeReport.arms.control.sessions[0]?.delayedFeeMicros).toBe((f0AtOpen1 + f0AtOpen2).toString())
+    expect(threeReport.arms.control.sessions[1]?.delayedFeeMicros).toBe(f1AtOpen2.toString())
+    expect(threeReport.arms.control.sessions[2]?.delayedFeeMicros).toBe(f2AtOpen2.toString())
+    expect(threeReport.arms.control.sessions[0]?.netEconomicPnlMicros).toBe((-(f0AtOpen1 + f0AtOpen2)).toString())
+    expect(threeReport.arms.control.sessions[1]?.netEconomicPnlMicros).toBe((-f1AtOpen2).toString())
+    expect(threeReport.arms.control.sessions[2]?.netEconomicPnlMicros).toBe((-f2AtOpen2).toString())
+    expect(threeReport.arms.control.totalNetProfitMicros).toBe(
+      (-(f0AtOpen1 + f0AtOpen2 + f1AtOpen2 + f2AtOpen2)).toString(),
+    )
+    expect(threeReport.arms.control.sessions[1]?.maxSessionLossMicros).toBe('0')
+    expect(threeReport.arms.control.sessions[2]?.maxSessionLossMicros).toBe(f2AtOpen2.toString())
+    expect(threeReport.arms.control.maxDrawdownMicros).toBe((f0AtOpen1 + f0AtOpen2 + f1AtOpen2 + f2AtOpen2).toString())
+  })
 })
