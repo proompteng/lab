@@ -7,6 +7,7 @@ import { Data, Effect, Fiber, Queue, Result, Schedule, Schema } from 'effect'
 import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { readJevConsultationMetrics } from '@/src/db/jev-exit-advice-postgres'
 import { checkPinnedChartPngRuntime } from '@/src/jev/chart-runtime'
 import {
   JevPositionMarkSchema,
@@ -2048,6 +2049,24 @@ const readSession = (
       return outcome === undefined || outcome === null ? entry : { ...entry, intentTerminalOutcome: outcome }
     })
 
+    const jevMetrics = yield* readJevConsultationMetrics(sql, account, date, endAt).pipe(
+      Effect.mapError((cause) => new AuditScopeError({ message: cause.message })),
+    )
+    const jevConsultationFields =
+      jevMetrics.status === 'UNAVAILABLE'
+        ? {
+            jevConsultations: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+            jevHttpStatusByPurpose: { status: 'UNAVAILABLE' as const, reason: 'INSUFFICIENT_PRIVILEGES' as const },
+          }
+        : {
+            ...(jevMetrics.jevConsultations.total > 0 ? { jevConsultations: jevMetrics.jevConsultations } : {}),
+            ...(jevMetrics.jevHttpStatusByPurpose.ENTRY.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.MANAGE.total > 0 ||
+            jevMetrics.jevHttpStatusByPurpose.OTHER.total > 0
+              ? { jevHttpStatusByPurpose: jevMetrics.jevHttpStatusByPurpose }
+              : {}),
+          }
+
     const sessionEnd = endAt.toISOString()
     return {
       date,
@@ -2061,6 +2080,7 @@ const readSession = (
       entries: attributedEntries,
       ...(skippedEntries.length > 0 ? { skippedEntries } : {}),
       ...(jevEvaluations.length > 0 ? { jevEvaluations } : {}),
+      ...jevConsultationFields,
       orders,
       fills,
       available,

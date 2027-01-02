@@ -12,10 +12,13 @@ import {
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
   jevExitAdviceCooldownMinutes,
+  jevExitAdvicePolicy,
   JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
+  JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
   jevExitAdvicePolicyHash,
+  lintJevExitAdviceRequest,
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
@@ -394,12 +397,20 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(built.request.state).toHaveProperty('technical')
     expect(built.request.state).toHaveProperty('tape')
     expect(built.request.state).toHaveProperty('market')
+    expect(lintJevExitAdviceRequest(built.request)).toEqual([])
+    expect(built.request.state).toMatchObject({ schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION })
+    const chartKey = (built.request.state as Record<string, unknown>)['chart']
     const stateIssues: SingleStageJaggednessLintIssue[] = []
-    checkSingleStageStateValue(built.request.state, '$', stateIssues, new Set(), {
-      path: '$.symbol',
-      value: facts.symbol,
-    })
-    expect(stateIssues).toEqual([])
+    checkSingleStageStateValue(
+      built.request.state,
+      '$',
+      stateIssues,
+      new Set(),
+      typeof chartKey === 'string' && chartKey.startsWith('bayn_chart_image_')
+        ? { path: '$.chart', value: chartKey }
+        : { path: '$.symbol', value: facts.symbol },
+    )
+    expect(stateIssues.filter((issue) => issue.path !== '$.symbol')).toEqual([])
     const stateBytes = Buffer.byteLength(JSON.stringify(built.request.state), 'utf8')
     expect(stateBytes).toBeLessThanOrEqual(SINGLE_STAGE_MAX_STATE_BYTES)
     expect(stateBytes).toBeLessThan(3_000)
@@ -424,6 +435,22 @@ describe('Jev exit advice fact computation and truth table', () => {
     expect(
       evaluateJevExitAdviceResponse({ facts: wideFacts, request: built.request, rawResponse: rawExit }).action,
     ).toBe('HOLD')
+  })
+
+  test('versions MANAGE state and policy identity to v2 while preserving model, thresholds, and cooldowns', () => {
+    expect(JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION).toBe('bayn.jev-exit-advice-state.v2')
+    expect(jevExitAdvicePolicy.schemaVersion).toBe('bayn.jev-exit-advice-policy.v2')
+    expect(jevExitAdvicePolicy.stateSchemaVersion).toBe('bayn.jev-exit-advice-state.v2')
+    expect(jevExitAdvicePolicy.model).toBe(jevModel)
+    expect(jevExitAdvicePolicy.minElapsedMinutes).toBe(5)
+    expect(jevExitAdvicePolicy.cooldownScheduleMinutes).toEqual([5, 10, 15])
+    expect(jevExitAdvicePolicy.maxEvaluationsPerPosition).toBe(12)
+    expect(jevExitAdvicePolicy.minRemainingHoldMs).toBe(120_000)
+    expect(jevExitAdvicePolicy.maxSpreadBps).toBe(35)
+    expect(jevExitAdvicePolicy.evidenceIdentifiableAtLeastMicros).toBe(700_000n)
+    expect(jevExitAdvicePolicyHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(buildJevExitAdviceQuestions('LONG')).toBeDefined()
+    expect(buildJevExitAdviceQuestions('SHORT')).toBeDefined()
   })
 
   test('Priority 2 PROTECT_WINNER fires on reversal after >=30bp peak & >=15bp giveback, but holds orderly pullback', () => {
@@ -690,6 +717,138 @@ describe('Jev exit advice fact computation and truth table', () => {
           decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
           advice: { ...advice, factsObservedAt: '2026-09-04T14:47:00.420Z' },
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('hard-migrates runtime to v2 only: makeJevExitAdviceEvaluationRequest and verifyJevExitAdviceTrigger reject v1 requests and policy hashes', () => {
+    const { native, symbol, facts: baseFacts, fillAt, at, contextSnapshot } = buildFailedTradeScenario()
+    const facts = { ...baseFacts, hasChart: false }
+    const v2Built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+    const v1Request = {
+      ...v2Built.request,
+      state: {
+        ...(v2Built.request.state as Record<string, unknown>),
+        schemaVersion: 'bayn.jev-exit-advice-state.v1' as const,
+      },
+    }
+    const v1RequestHash = Result.getOrThrow(canonicalHashV1Result(v1Request))
+    const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+    const checkpointMinuteEndAt = '2026-09-04T14:47:00.000Z'
+    const snapshotId = Result.getOrThrow(
+      computeJevExitAdviceSnapshotId({
+        cycleId,
+        entryDecisionHash: native.portfolio.entryDecisionHash,
+        symbol,
+        checkpointMinuteEndAt,
+        contextSnapshotId: contextSnapshot.manifest.snapshotId,
+        factsHash,
+      }),
+    )
+
+    // New MANAGE evaluation requests reject v1 state.
+    expect(
+      Result.isFailure(
+        makeJevExitAdviceEvaluationRequest({
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          symbol,
+          observedAt: at,
+          expiresAt: new Date(Date.parse(at) + v60.inferenceValidityMs).toISOString(),
+          requestHash: v1RequestHash,
+          request: v1Request,
+        }),
+      ),
+    ).toBe(true)
+
+    const v1RequestId = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.jev-evaluation-request.v1' as const,
+        cycleId,
+        authorityGenerationHash,
+        snapshotId,
+        symbol,
+        observedAt: at,
+        expiresAt: new Date(Date.parse(at) + v60.inferenceValidityMs).toISOString(),
+        requestHash: v1RequestHash,
+        request: v1Request,
+      }),
+    )
+    const rawResponse = makeRawResponse(v1Request)
+    const decoded = Result.getOrThrow(decodeJevResponse(v1Request, rawResponse))
+    const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+    const startedAt = '2026-09-04T14:47:10.100Z'
+    const completedAt = '2026-09-04T14:47:10.250Z'
+    const inference = {
+      requestHash: v1RequestHash,
+      responseHash,
+      startedAt,
+      completedAt,
+      response: authenticateJevResponse(v1RequestHash, responseHash, decoded),
+    }
+    const receiptHash = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.jev-evaluation-receipt.v1' as const,
+        requestId: v1RequestId,
+        startedAt,
+        completedAt,
+        outcome: { status: 'RECEIVED' as const, inference },
+      }),
+    )
+    const decision = evaluateJevExitAdviceResponse({ facts, request: v1Request, rawResponse })
+    const oldPolicyHash = Result.getOrThrow(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.jev-exit-advice-policy.v1',
+        model: jevExitAdvicePolicy.model,
+        stateSchemaVersion: 'bayn.jev-exit-advice-state.v1',
+      }),
+    )
+    const v1Advice = {
+      schemaVersion: 'bayn.jev-exit-advice.v1' as const,
+      cycleId,
+      entryDecisionHash: native.portfolio.entryDecisionHash,
+      authorityGenerationHash,
+      symbol,
+      positionSide: facts.positionSide,
+      factsObservedAt: at,
+      checkpointMinuteEndAt,
+      contextSnapshotId: contextSnapshot.manifest.snapshotId,
+      facts,
+      request: v1Request,
+      requestHash: v1RequestHash,
+      requestId: v1RequestId,
+      inference,
+      receiptHash,
+      policyHash: oldPolicyHash,
+      decision,
+    }
+    const commonVerify = {
+      cycleId,
+      entryDecisionHash: native.portfolio.entryDecisionHash,
+      symbol,
+      positionSide: facts.positionSide,
+      firstFillOccurredAt: fillAt,
+      exitObservedAt: '2026-09-04T14:47:10.400Z',
+      decisionDelaySeconds: v60.decisionDelaySeconds,
+      inferenceValidityMs: v60.inferenceValidityMs,
+    }
+    // Runtime verifier accepts only v2 policy and v2 request format.
+    expect(Result.isFailure(verifyJevExitAdviceTrigger({ ...commonVerify, advice: v1Advice }))).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          ...commonVerify,
+          advice: { ...v1Advice, policyHash: jevExitAdvicePolicyHash },
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        verifyJevExitAdviceTrigger({
+          ...commonVerify,
+          advice: { ...v1Advice, request: v2Built.request, requestHash: v2Built.requestHash },
         }),
       ),
     ).toBe(true)

@@ -23,7 +23,7 @@ The MCP handshake reports `agents-control-plane`. The in-cluster equivalent is
 `http://agents.agents.svc.cluster.local/mcp`. This URL-only setup does not send an operator
 credential. Successful creation or `get_agent_run` does not prove steering access.
 
-## Authenticated inspection and steering
+## Authenticated submission, inspection, and steering
 
 For a desktop connector that uses OAuth, use the **private Agents Shell** connection
 (`https://agents-shell.proompteng.ai/mcp`) or **Agents Shell Tunnel**, signed in as the existing
@@ -48,10 +48,14 @@ include it in tool arguments, or substitute a runner's projected token or an Age
 
 Start with `inspect_agent_run` using the Kubernetes resource `name` and `namespace`, not the
 projection ID used by `get_agent_run`. On the control plane, `error.data.status: 401` and
-`Steering bearer token required` mean the request reached the tool without a usable bearer header.
+`Steering bearer token required` mean a steering request reached the tool without a usable bearer header.
+For `create_agent_run` targeting a workload-isolated provider such as `agy-ultra`, `POST /mcp` forwards the HTTP
+`Authorization` header to `POST /v1/agent-runs`; calling without a usable bearer header returns `error.data.status: 401`
+and `Kubernetes bearer token required to submit workload-isolated provider <provider>`.
 `Invalid steering bearer token` means Kubernetes TokenReview rejected the supplied credential.
 A `403` means the identity is not allowed to act as an operator on that run. The control plane
-requires `get` on the named AgentRun for inspection and both `get` and `patch` for steering.
+requires `get` on the named AgentRun for inspection, both `get` and `patch` for steering, and `create` on `agentruns`
+in the target namespace for workload-isolated submissions.
 See [live AgentRun supervision](agentrun-supervision.md) for the directive and acknowledgement contract.
 
 ## Required tools
@@ -123,7 +127,9 @@ or `payload.implementationSpecRef.name`.
 
 If a run requests `payload.secrets`, `payload.vcsRef`, or a VCS policy that
 needs credentials, also pass `secretBindingRef` or set
-`payload.policy.secretBindingRef`. VCS runs must set
+`payload.policy.secretBindingRef` (except `agents/agy-ultra` with
+`vcsRef.name: "github"` on an allowed repository such as `proompteng/lab`,
+which defaults to `SecretBinding/agy-ultra-github-token`). VCS runs must set
 `payload.parameters.repository`.
 
 ## Dry run behavior
@@ -218,16 +224,20 @@ use the same authenticated Shell tool. Select an agent with `payload.agentRef.na
 and use `dryRun: true` to check submission without starting a job. No provider token
 belongs in a prompt or tool argument.
 
-For workload-isolated providers, the API verifies the Shell’s short-lived submission
-token against its configured Deployment and namespace, then checks Kubernetes RBAC.
-The URL-only control-plane MCP has no Shell identity. Direct API operators continue
-to use their own credentials.
+For workload-isolated providers (including `agy-ultra` with `spec.authorization.mode: none`), the API verifies either
+the Shell’s short-lived submission token against its configured Deployment and namespace or the bearer token forwarded by
+the authenticated control-plane `POST /mcp` (`agents-operator`) endpoint, then checks Kubernetes RBAC
+(`create agentruns`). The URL-only control-plane MCP sends no bearer header and fails closed (`401`). Direct API
+operators continue to use their own bearer credentials.
 
-Use a stable `deliveryId` for retries. Submit `payload.runtime.type: job` and put
-the complete task in `payload.implementation.text`. Omit `goal.tokenBudget` unless
-the user requests a token budget. Keep the returned projection ID for subsequent
-status and cancellation calls. The old `agent_start`, `agent_status`, `agent_read`,
-and `agent_cancel` tools are removed.
+Use a stable `deliveryId` for retries. Submit `payload.runtime.type: job` (also the MCP default when `payload.runtime`
+is omitted) and put the complete task in `payload.implementation.text`. Omit `payload.workload.image` for pinned-runner
+providers such as `agy-ultra`. For `agents/agy-ultra` with `vcsRef: { name: "github" }` and an allowed repository (such
+as `proompteng/lab`), `secretBindingRef` defaults to `agy-ultra-github-token` (`github-token` only; `codex-github-token`
+still omits `agy-ultra`). Use `vcsPolicy: { required: false, mode: "none" }` for credentialless runs without VCS. Omit
+`goal.tokenBudget` unless the user requests a token budget. Keep the returned projection ID for
+subsequent status and cancellation calls. The old `agent_start`, `agent_status`, `agent_read`, and `agent_cancel` tools
+are removed.
 
 The Codex worker runs `codex app-server` inside the Kubernetes Job. The shared
 runtime and generated protocol types are pinned to Codex `0.177.3`.

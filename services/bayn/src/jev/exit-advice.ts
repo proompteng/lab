@@ -1,6 +1,6 @@
 import { Context, Effect, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, sha256 } from '../hash'
 import type { OperationalError } from '../errors'
 import { freezeEvidence } from '../immutable-evidence'
 import type { IntradayQuote } from '../market-data/intraday/model'
@@ -11,6 +11,7 @@ import {
   NonNegativeFiniteSchema,
   Sha256Schema,
   StrictNonEmptyStringSchema,
+  strictParseOptions,
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
@@ -49,6 +50,10 @@ import {
   sameKeySet,
   shrinkScoreToMicros,
   SINGLE_STAGE_MAX_STATE_BYTES,
+  SINGLE_STAGE_MAX_WIRE_BYTES,
+  SINGLE_STAGE_PNG_BASE64_PATTERN,
+  SINGLE_STAGE_SHA256_PATTERN,
+  SingleStageChartLegendSchema,
   type SingleStageJaggednessLintIssue,
   type SingleStageQuestion,
 } from './single-stage-kernel'
@@ -76,9 +81,12 @@ export const JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS = 500
 export const JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS = 2_500
 export const JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS = 30_000
 export const JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS = 2_000
-export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v1' as const
+export const JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION = 'bayn.jev-exit-advice-state.v2' as const
 export const JEV_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-exit-advice.v1' as const
 export const JEV_EXIT_ADVICE_CHART_ASSET_PREFIX = 'bayn_chart_image_' as const
+export const JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN = /^bayn_chart_image_[0-9a-f]{64}$/
+const JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN = /bayn_chart_image_[0-9a-f]{64}/g
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
 export const JEV_EXIT_ADVICE_QUESTION_NAMES = Object.freeze({
   evidenceIdentifiable: 'exit_evidence_identifiable',
@@ -102,7 +110,7 @@ const TRAJECTORY_OPTIONS = Object.freeze({
 })
 
 export const jevExitAdvicePolicy = Object.freeze({
-  schemaVersion: 'bayn.jev-exit-advice-policy.v1' as const,
+  schemaVersion: 'bayn.jev-exit-advice-policy.v2' as const,
   model: jevModel,
   stateSchemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
   minElapsedMinutes: JEV_EXIT_ADVICE_MIN_ELAPSED_MINUTES,
@@ -1186,6 +1194,245 @@ export const renderJevExitAdviceChart = (
   })
 }
 
+const decodeAndVerifyExitAdvicePngBase64 = (
+  pngBase64: string,
+  expectedPngHash: string,
+): Result.Result<{ readonly pngHash: string; readonly assetKey: string }, JevContractError> => {
+  if (!SINGLE_STAGE_PNG_BASE64_PATTERN.test(pngBase64) || pngBase64.length % 4 !== 0) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset must be valid base64-encoded PNG' }))
+  }
+  const pngBytes = Buffer.from(pngBase64, 'base64')
+  if (pngBytes.byteLength < PNG_SIGNATURE.byteLength || !pngBytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset bytes lack a valid PNG signature' }))
+  }
+  const pngHash = sha256(pngBytes)
+  if (!SINGLE_STAGE_SHA256_PATTERN.test(expectedPngHash) || expectedPngHash !== pngHash) {
+    return Result.fail(new JevContractError({ message: 'Exit advice chart asset pngHash mismatch' }))
+  }
+  return Result.succeed({ pngHash, assetKey: `${JEV_EXIT_ADVICE_CHART_ASSET_PREFIX}${pngHash}` })
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const countAssetHandleMatches = (value: unknown, pattern: RegExp): number => {
+  if (typeof value === 'string') return (value.match(pattern) ?? []).length
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + countAssetHandleMatches(item, pattern), 0)
+  if (isPlainObject(value)) {
+    return Object.entries(value).reduce(
+      (sum, [key, child]) => sum + countAssetHandleMatches(key, pattern) + countAssetHandleMatches(child, pattern),
+      0,
+    )
+  }
+  return 0
+}
+
+const decodeExitAdviceSymbol = Schema.decodeUnknownResult(SymbolSchema, strictParseOptions)
+const decodeExitAdviceLegend = Schema.decodeUnknownResult(SingleStageChartLegendSchema, strictParseOptions)
+
+/** Strict fail-closed validator for Jev System One MANAGE requests and chart asset bindings. */
+export const lintJevExitAdviceRequest = (request: unknown): readonly SingleStageJaggednessLintIssue[] => {
+  const issues: SingleStageJaggednessLintIssue[] = []
+  if (!isPlainObject(request)) {
+    return [{ code: 'request', path: '$', detail: 'Request must be a JSON object' }]
+  }
+  if (request['model'] !== jevModel) {
+    issues.push({ code: 'model', path: '$.model', detail: `Expected pinned model ${jevModel}` })
+  }
+  const allowedTopKeys = new Set(['model', 'state', 'questions', 'assets'])
+  const extraTopKeys = Object.keys(request)
+    .filter((k) => !allowedTopKeys.has(k))
+    .sort()
+  if (extraTopKeys.length > 0) {
+    issues.push({ code: 'request', path: '$', detail: `Unexpected top-level keys: ${extraTopKeys.join(',')}` })
+  }
+  const serialized = JSON.stringify(request)
+  const wireBytes = Buffer.byteLength(serialized, 'utf8')
+  if (wireBytes > SINGLE_STAGE_MAX_WIRE_BYTES) {
+    issues.push({
+      code: 'payload',
+      path: '$',
+      detail: `Payload ${wireBytes} bytes exceeds ${SINGLE_STAGE_MAX_WIRE_BYTES}`,
+    })
+  }
+
+  let verifiedChartAssetKey: string | null = null
+  const hasAssets = 'assets' in request && request['assets'] !== undefined
+  if (hasAssets) {
+    const assets = request['assets']
+    if (!isPlainObject(assets)) {
+      issues.push({ code: 'assets', path: '$.assets', detail: 'assets must be an object containing 1 PNG asset' })
+    } else {
+      const assetEntries = Object.entries(assets)
+      if (assetEntries.length !== 1) {
+        issues.push({ code: 'assets', path: '$.assets', detail: 'Exit advice requires exactly 1 PNG asset when set' })
+      } else {
+        const [assetKey, assetVal] = assetEntries[0]!
+        if (!JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(assetKey)) {
+          issues.push({
+            code: 'assets',
+            path: `$.assets.${assetKey}`,
+            detail: 'Asset key must match bayn_chart_image_<sha256>',
+          })
+        } else if (!isPlainObject(assetVal)) {
+          issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: 'Invalid PNG asset object' })
+        } else {
+          const dataBase64 = assetVal['data_base64']
+          if (assetVal['type'] !== 'image' || assetVal['format'] !== 'png' || typeof dataBase64 !== 'string') {
+            issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: 'Invalid PNG base64 asset' })
+          } else {
+            const expectedHash = assetKey.slice(JEV_EXIT_ADVICE_CHART_ASSET_PREFIX.length)
+            const verified = decodeAndVerifyExitAdvicePngBase64(dataBase64, expectedHash)
+            if (Result.isFailure(verified)) {
+              issues.push({ code: 'assets', path: `$.assets.${assetKey}`, detail: verified.failure.message })
+            } else {
+              verifiedChartAssetKey = verified.success.assetKey
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const state = request['state']
+  let side: 'LONG' | 'SHORT' | null = null
+  const stateStrings = new Set<string>()
+  if (!isPlainObject(state) || Object.keys(state).length === 0) {
+    issues.push({ code: 'state', path: '$.state', detail: 'State must be a non-empty object' })
+  } else {
+    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
+    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
+      issues.push({
+        code: 'state_size',
+        path: '$.state',
+        detail: `State ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+      })
+    }
+    if (state['schemaVersion'] !== JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION) {
+      issues.push({
+        code: 'state_schema',
+        path: '$.state.schemaVersion',
+        detail: `Expected ${JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION}`,
+      })
+    }
+    const task = state['task']
+    if (!isPlainObject(task) || task['decisionPurpose'] !== 'MANAGE') {
+      issues.push({
+        code: 'task_purpose',
+        path: '$.state.task.decisionPurpose',
+        detail: 'Exit advice requires decisionPurpose MANAGE',
+      })
+    }
+    if (Result.isFailure(decodeExitAdviceSymbol(state['symbol']))) {
+      issues.push({ code: 'symbol', path: '$.state.symbol', detail: 'Invalid symbol in exit advice state' })
+    }
+    const position = state['position']
+    if (isPlainObject(position) && (position['side'] === 'LONG' || position['side'] === 'SHORT')) {
+      side = position['side']
+    } else {
+      issues.push({ code: 'position_side', path: '$.state.position.side', detail: 'Expected LONG or SHORT' })
+    }
+
+    const { symbol: _symbol, ...stateWithoutSymbol } = state
+    checkSingleStageStateValue(
+      stateWithoutSymbol,
+      '$.state',
+      issues,
+      stateStrings,
+      verifiedChartAssetKey === null ? null : { path: '$.state.chart', value: verifiedChartAssetKey },
+    )
+
+    if (!hasAssets) {
+      if (state['chart'] !== 'UNAVAILABLE') {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: 'No-chart exit advice state must set chart to UNAVAILABLE',
+        })
+      }
+      if ('legend' in state && state['legend'] !== undefined) {
+        issues.push({
+          code: 'legend',
+          path: '$.state.legend',
+          detail: 'No-chart exit advice state must omit legend',
+        })
+      }
+      if (
+        countAssetHandleMatches(
+          { state, questions: request['questions'] },
+          JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN,
+        ) !== 0
+      ) {
+        issues.push({
+          code: 'assets',
+          path: '$.state',
+          detail: 'No-chart exit advice request must not reference any chart asset handle',
+        })
+      }
+    } else if (verifiedChartAssetKey !== null) {
+      if (state['chart'] !== verifiedChartAssetKey) {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: 'Asset key must match state.chart',
+        })
+      }
+      if (Result.isFailure(decodeExitAdviceLegend(state['legend']))) {
+        issues.push({
+          code: 'legend',
+          path: '$.state.legend',
+          detail: 'Chart exit advice state requires a valid legend',
+        })
+      }
+      const exactMatches = countAssetHandleMatches(
+        { state, questions: request['questions'] },
+        new RegExp(verifiedChartAssetKey, 'g'),
+      )
+      const totalMatches = countAssetHandleMatches(
+        { state, questions: request['questions'] },
+        JEV_EXIT_ADVICE_CHART_ASSET_KEY_GLOBAL_PATTERN,
+      )
+      if (exactMatches !== 1 || totalMatches !== 1) {
+        issues.push({
+          code: 'assets',
+          path: '$.state.chart',
+          detail: `Chart asset handle must appear exactly once (found exact=${exactMatches}, total=${totalMatches})`,
+        })
+      }
+    }
+  }
+
+  lintSingleStageQuestions(
+    request['questions'],
+    {
+      maxQuestions: 16,
+      boxForbiddenDetail: 'exit advice forbids Box questions',
+      choiceCompanionNouls: JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
+    },
+    issues,
+  )
+  if (side !== null && !canonicalJsonEqualV1(request['questions'], buildJevExitAdviceQuestions(side))) {
+    issues.push({
+      code: 'questions',
+      path: '$.questions',
+      detail: `Questions do not match expected ${side} exit advice template`,
+    })
+  }
+  return issues
+}
+
+export const validateJevExitAdviceRequest = (request: unknown): Result.Result<JevRequest, JevContractError> => {
+  const issues = lintJevExitAdviceRequest(request)
+  if (issues.length > 0) {
+    return Result.fail(
+      new JevContractError({
+        message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+      }),
+    )
+  }
+  return prepareJevRequest(request).pipe(Result.map((prepared) => prepared.request))
+}
+
 export const buildJevExitAdviceRequest = (
   facts: JevExitAdviceFacts,
 ): Result.Result<{ readonly request: JevRequest; readonly requestHash: string }, JevContractError> =>
@@ -1210,7 +1457,7 @@ export const buildJevExitAdviceRequest = (
         holdStage: bucketHoldStage(facts.holdProgressFraction),
       },
       ...buildJevExitAdviceEvidenceState(facts),
-      chart: chart === null ? 'UNAVAILABLE' : 'AVAILABLE',
+      chart: chart === null ? 'UNAVAILABLE' : chart.assetKey,
       ...(chart === null
         ? {}
         : {
@@ -1223,19 +1470,6 @@ export const buildJevExitAdviceRequest = (
               directional_arrow: 'Held position direction indicator',
             },
           }),
-    }
-    const stateIssues: SingleStageJaggednessLintIssue[] = []
-    checkSingleStageStateValue(state, '$', stateIssues, new Set(), { path: '$.symbol', value: facts.symbol })
-    if (stateIssues.length > 0) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `Exit advice state failed jaggedness lint: ${stateIssues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
-        }),
-      )
-    }
-    const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
-    if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
-      return yield* Result.fail(new JevContractError({ message: 'Exit advice state exceeds maximum byte limit' }))
     }
     const candidate: JevRequest = {
       model: jevModel,
@@ -1252,6 +1486,14 @@ export const buildJevExitAdviceRequest = (
               },
             },
           }),
+    }
+    const issues = lintJevExitAdviceRequest(candidate)
+    if (issues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
     }
     const prepared = yield* prepareJevRequest(candidate)
     return { request: prepared.request, requestHash: prepared.requestHash }
@@ -1410,6 +1652,14 @@ export const makeJevExitAdviceEvaluationRequest = (input: {
     const prepared = yield* prepareJevRequest(input.request)
     if (prepared.requestHash !== input.requestHash || prepared.request.model !== jevModel) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request hash or model mismatch' }))
+    }
+    const issues = lintJevExitAdviceRequest(prepared.request)
+    if (issues.length > 0) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+        }),
+      )
     }
     const lifetime = Date.parse(input.expiresAt) - Date.parse(input.observedAt)
     if (!Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 10_000) {
