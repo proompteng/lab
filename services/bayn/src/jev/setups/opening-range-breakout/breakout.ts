@@ -54,7 +54,7 @@ export type OpeningRangeVwapDistanceBand =
   | 'MODERATE_FAVORABLE'
   | 'FAR_FAVORABLE'
   | 'UNAVAILABLE'
-export type OpeningRangeOrderFlowPosture =
+export type OpeningRangeCandleCloseLocationPosture =
   | 'STRONG_FAVORABLE'
   | 'FAVORABLE'
   | 'BALANCED'
@@ -68,7 +68,7 @@ export type OpeningRangeQuoteDepthBalance =
   | 'ADVERSE_LEAN'
   | 'ADVERSE_HEAVY'
   | 'UNAVAILABLE'
-export type OpeningRangeBarDeltaPath =
+export type OpeningRangeBarPath =
   | 'FAVORABLE_ACCELERATING'
   | 'FAVORABLE_STEADY'
   | 'MIXED_CHOP'
@@ -85,15 +85,14 @@ export interface OpeningRangeVwapEvidence {
 }
 
 export interface OpeningRangeOrderFlowEvidence {
-  readonly availability: 'AVAILABLE' | 'UNAVAILABLE'
-  readonly buyVolume: number | null
-  readonly sellVolume: number | null
-  readonly netVolumeDelta: number | null
-  readonly directionalImbalanceRatio: number | null
-  readonly barImbalancePosture: OpeningRangeOrderFlowPosture
+  readonly availability: 'UNAVAILABLE'
+  readonly tradeSideFlowAvailability: 'UNAVAILABLE'
+  readonly candleCloseLocationRatio: number | null
+  readonly candleCloseLocationPosture: OpeningRangeCandleCloseLocationPosture
+  readonly quoteDepthAvailability: 'AVAILABLE' | 'UNAVAILABLE'
   readonly quoteDepthImbalanceRatio: number | null
   readonly quoteDepthBalance: OpeningRangeQuoteDepthBalance
-  readonly recentBarPath: OpeningRangeBarDeltaPath
+  readonly recentBarPath: OpeningRangeBarPath
 }
 
 export interface OpeningRangeRvolEvidence {
@@ -548,37 +547,29 @@ export const computeOpeningRangeOrderFlowEvidence = (
   direction: BreakoutDirection,
 ): OpeningRangeOrderFlowEvidence => {
   const dir = direction === 'LONG' ? 1 : -1
-  let buyVolumeSum = 0
-  let sellVolumeSum = 0
+  let weightedCloseLocationSum = 0
   let totalVolume = 0
   for (const bar of recentBars) {
     if (!Number.isFinite(bar.volume) || bar.volume <= 0) continue
     const span = bar.high - bar.low
-    const buyFraction =
+    const closeLocation =
       span > 0
-        ? Math.max(0, Math.min(1, (bar.close - bar.low) / span))
+        ? Math.max(-1, Math.min(1, (2 * (bar.close - bar.low)) / span - 1))
         : bar.close > bar.open
           ? 1
           : bar.close < bar.open
-            ? 0
-            : 0.5
-    buyVolumeSum += bar.volume * buyFraction
-    sellVolumeSum += bar.volume * (1 - buyFraction)
+            ? -1
+            : 0
+    weightedCloseLocationSum += bar.volume * closeLocation
     totalVolume += bar.volume
   }
 
-  let buyVolume: number | null = null
-  let sellVolume: number | null = null
-  let netVolumeDelta: number | null = null
-  let directionalImbalanceRatio: number | null = null
-  let barImbalancePosture: OpeningRangeOrderFlowPosture = 'UNAVAILABLE'
+  let candleCloseLocationRatio: number | null = null
+  let candleCloseLocationPosture: OpeningRangeCandleCloseLocationPosture = 'UNAVAILABLE'
   if (totalVolume > 0) {
-    buyVolume = round2(buyVolumeSum)
-    sellVolume = round2(sellVolumeSum)
-    netVolumeDelta = round2(buyVolumeSum - sellVolumeSum)
-    const directional = dir * ((buyVolumeSum - sellVolumeSum) / totalVolume)
-    directionalImbalanceRatio = round4(directional)
-    barImbalancePosture =
+    const directional = dir * (weightedCloseLocationSum / totalVolume)
+    candleCloseLocationRatio = round4(directional)
+    candleCloseLocationPosture =
       directional >= 0.5
         ? 'STRONG_FAVORABLE'
         : directional >= 0.15
@@ -622,7 +613,7 @@ export const computeOpeningRangeOrderFlowEvidence = (
     }
   }
 
-  let recentBarPath: OpeningRangeBarDeltaPath = 'UNAVAILABLE'
+  let recentBarPath: OpeningRangeBarPath = 'UNAVAILABLE'
   if (recentBars.length >= 2) {
     const first = recentBars[0]!
     const prev = recentBars.at(-2)!
@@ -643,16 +634,14 @@ export const computeOpeningRangeOrderFlowEvidence = (
     recentBarPath = body > 0 ? 'FAVORABLE_STEADY' : body < 0 ? 'ADVERSE_REVERSAL' : 'MIXED_CHOP'
   }
 
-  const availability =
-    barImbalancePosture !== 'UNAVAILABLE' || quoteDepthBalance !== 'UNAVAILABLE' ? 'AVAILABLE' : 'UNAVAILABLE'
+  const quoteDepthAvailability = quoteDepthBalance !== 'UNAVAILABLE' ? 'AVAILABLE' : 'UNAVAILABLE'
 
   return freezeEvidence({
-    availability,
-    buyVolume,
-    sellVolume,
-    netVolumeDelta,
-    directionalImbalanceRatio,
-    barImbalancePosture,
+    availability: 'UNAVAILABLE' as const,
+    tradeSideFlowAvailability: 'UNAVAILABLE' as const,
+    candleCloseLocationRatio,
+    candleCloseLocationPosture,
+    quoteDepthAvailability,
     quoteDepthImbalanceRatio,
     quoteDepthBalance,
     recentBarPath,

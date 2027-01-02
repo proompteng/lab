@@ -250,7 +250,7 @@ const VWAP_DISTANCE_BANDS: ReadonlySet<string> = new Set([
   'FAR_FAVORABLE',
   'UNAVAILABLE',
 ])
-const ORDER_FLOW_POSTURES: ReadonlySet<string> = new Set([
+const CANDLE_CLOSE_LOCATION_POSTURES: ReadonlySet<string> = new Set([
   'STRONG_FAVORABLE',
   'FAVORABLE',
   'BALANCED',
@@ -266,7 +266,7 @@ const QUOTE_DEPTH_BALANCES: ReadonlySet<string> = new Set([
   'ADVERSE_HEAVY',
   'UNAVAILABLE',
 ])
-const BAR_DELTA_PATHS: ReadonlySet<string> = new Set([
+const BAR_PATHS: ReadonlySet<string> = new Set([
   'FAVORABLE_ACCELERATING',
   'FAVORABLE_STEADY',
   'MIXED_CHOP',
@@ -309,37 +309,64 @@ const decodeOptionalVwapEvidence = (
   })
 }
 
+const LEGACY_ORDER_FLOW_KEYS = [
+  'buyVolume',
+  'sellVolume',
+  'netVolumeDelta',
+  'directionalImbalanceRatio',
+  'barImbalancePosture',
+] as const
+
 const decodeOptionalOrderFlowEvidence = (
   raw: unknown,
 ): Result.Result<OpeningRangeOrderFlowEvidence | undefined, JevContractError> => {
   if (raw === undefined) return Result.succeed(undefined)
+  if (!isRecord(raw)) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
+  }
+  if (LEGACY_ORDER_FLOW_KEYS.some((key) => Object.prototype.hasOwnProperty.call(raw, key))) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
+  }
+  const candleCloseLocationPosture = raw['candleCloseLocationPosture']
+  const candleCloseLocationRatio = raw['candleCloseLocationRatio']
+  const quoteDepthAvailability = raw['quoteDepthAvailability']
+  const quoteDepthImbalanceRatio = raw['quoteDepthImbalanceRatio']
+  const quoteDepthBalance = raw['quoteDepthBalance']
+  const recentBarPath = raw['recentBarPath']
   if (
-    !isRecord(raw) ||
-    (raw['availability'] !== 'AVAILABLE' && raw['availability'] !== 'UNAVAILABLE') ||
-    !isNullableFiniteNumber(raw['buyVolume']) ||
-    !isNullableFiniteNumber(raw['sellVolume']) ||
-    !isNullableFiniteNumber(raw['netVolumeDelta']) ||
-    !isNullableFiniteNumber(raw['directionalImbalanceRatio']) ||
-    typeof raw['barImbalancePosture'] !== 'string' ||
-    !ORDER_FLOW_POSTURES.has(raw['barImbalancePosture']) ||
-    !isNullableFiniteNumber(raw['quoteDepthImbalanceRatio']) ||
-    typeof raw['quoteDepthBalance'] !== 'string' ||
-    !QUOTE_DEPTH_BALANCES.has(raw['quoteDepthBalance']) ||
-    typeof raw['recentBarPath'] !== 'string' ||
-    !BAR_DELTA_PATHS.has(raw['recentBarPath'])
+    raw['availability'] !== 'UNAVAILABLE' ||
+    raw['tradeSideFlowAvailability'] !== 'UNAVAILABLE' ||
+    typeof candleCloseLocationPosture !== 'string' ||
+    !CANDLE_CLOSE_LOCATION_POSTURES.has(candleCloseLocationPosture) ||
+    !isNullableFiniteNumber(candleCloseLocationRatio) ||
+    (candleCloseLocationPosture === 'UNAVAILABLE'
+      ? candleCloseLocationRatio !== null
+      : candleCloseLocationRatio === null || candleCloseLocationRatio < -1 || candleCloseLocationRatio > 1) ||
+    (quoteDepthAvailability !== 'AVAILABLE' && quoteDepthAvailability !== 'UNAVAILABLE') ||
+    !isNullableFiniteNumber(quoteDepthImbalanceRatio) ||
+    typeof quoteDepthBalance !== 'string' ||
+    !QUOTE_DEPTH_BALANCES.has(quoteDepthBalance) ||
+    (quoteDepthAvailability === 'UNAVAILABLE'
+      ? quoteDepthImbalanceRatio !== null || quoteDepthBalance !== 'UNAVAILABLE'
+      : quoteDepthImbalanceRatio === null ||
+        quoteDepthImbalanceRatio < -1 ||
+        quoteDepthImbalanceRatio > 1 ||
+        quoteDepthBalance === 'UNAVAILABLE') ||
+    typeof recentBarPath !== 'string' ||
+    !BAR_PATHS.has(recentBarPath)
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB orderFlowEvidence payload' }))
   }
   return Result.succeed({
-    availability: raw['availability'],
-    buyVolume: raw['buyVolume'],
-    sellVolume: raw['sellVolume'],
-    netVolumeDelta: raw['netVolumeDelta'],
-    directionalImbalanceRatio: raw['directionalImbalanceRatio'],
-    barImbalancePosture: raw['barImbalancePosture'] as OpeningRangeOrderFlowEvidence['barImbalancePosture'],
-    quoteDepthImbalanceRatio: raw['quoteDepthImbalanceRatio'],
-    quoteDepthBalance: raw['quoteDepthBalance'] as OpeningRangeOrderFlowEvidence['quoteDepthBalance'],
-    recentBarPath: raw['recentBarPath'] as OpeningRangeOrderFlowEvidence['recentBarPath'],
+    availability: 'UNAVAILABLE',
+    tradeSideFlowAvailability: 'UNAVAILABLE',
+    candleCloseLocationRatio,
+    candleCloseLocationPosture:
+      candleCloseLocationPosture as OpeningRangeOrderFlowEvidence['candleCloseLocationPosture'],
+    quoteDepthAvailability,
+    quoteDepthImbalanceRatio,
+    quoteDepthBalance: quoteDepthBalance as OpeningRangeOrderFlowEvidence['quoteDepthBalance'],
+    recentBarPath: recentBarPath as OpeningRangeOrderFlowEvidence['recentBarPath'],
   })
 }
 
@@ -514,7 +541,7 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
     (rawPenetrationBps !== undefined && !isFiniteNumber(rawPenetrationBps)) ||
     (rawFillPriceMicros !== undefined && !isPositiveDecimalString(rawFillPriceMicros)) ||
     (rawStopPriceMicros !== undefined && !isPositiveDecimalString(rawStopPriceMicros)) ||
-    (rawStopDistanceBps !== undefined && !isFiniteNumber(rawStopDistanceBps))
+    (rawStopDistanceBps !== undefined && (!isFiniteNumber(rawStopDistanceBps) || rawStopDistanceBps <= 0))
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts evidence numeric fields' }))
   }
@@ -787,13 +814,16 @@ export const createOpeningRangeBreakoutSetup = (
       }
       const rawStopPriceMicros = input.positionSourceMeta?.['stopPriceMicros']
       const rawStopDistanceBps = input.positionSourceMeta?.['stopDistanceBps']
+      const hasValidStopPriceMicros = isPositiveDecimalString(rawStopPriceMicros)
       const checkpoint = evaluateFrozenRangeReentryCheckpoint({
         frozenRange: frozenRangeResult.success,
         direction: input.direction,
         openedAt: input.openedAt,
         fillPriceMicros: input.fillPriceMicros,
-        ...(isPositiveDecimalString(rawStopPriceMicros) ? { stopPriceMicros: rawStopPriceMicros } : {}),
-        ...(isFiniteNumber(rawStopDistanceBps) ? { stopDistanceBps: rawStopDistanceBps } : {}),
+        ...(hasValidStopPriceMicros ? { stopPriceMicros: rawStopPriceMicros } : {}),
+        ...(hasValidStopPriceMicros && isFiniteNumber(rawStopDistanceBps) && rawStopDistanceBps > 0
+          ? { stopDistanceBps: rawStopDistanceBps }
+          : {}),
         maximumHoldExitAt: input.maximumHoldExitAt,
         maximumQuoteAgeMs: input.maximumQuoteAgeMs,
         decisionDelaySeconds: input.decisionDelaySeconds,

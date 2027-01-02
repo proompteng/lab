@@ -808,7 +808,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(entryWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
         expect(entryWireAssets?.[entryWireState['chart'] as string]?.['format']).toBe('png')
         expect(entryWireState['vwap']).toBeDefined()
-        expect(entryWireState['order_flow']).toBeDefined()
+        expect(entryWireState['order_flow']).toEqual(
+          expect.objectContaining({
+            availability: 'UNAVAILABLE',
+            trade_side_imbalance: 'UNAVAILABLE',
+            quote_depth_availability: 'available',
+            candle_close_location_proxy: expect.any(String),
+          }),
+        )
+        expect('bar_imbalance' in (entryWireState['order_flow'] as Record<string, unknown>)).toBe(false)
         expect(entryWireState['rvol']).toBeDefined()
         expect(entryWireState['opening_range']).toBeDefined()
 
@@ -1020,7 +1028,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(manageWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
         expect(manageWireAssets?.[manageWireState['chart'] as string]?.['format']).toBe('png')
         expect(manageWireState['vwap']).toBeDefined()
-        expect(manageWireState['order_flow']).toBeDefined()
+        expect(manageWireState['order_flow']).toEqual(
+          expect.objectContaining({
+            availability: 'UNAVAILABLE',
+            trade_side_imbalance: 'UNAVAILABLE',
+            quote_depth_availability: 'available',
+            candle_close_location_proxy: expect.any(String),
+          }),
+        )
+        expect('bar_imbalance' in (manageWireState['order_flow'] as Record<string, unknown>)).toBe(false)
         expect(manageWireState['rvol']).toBeDefined()
         expect(manageWireState['opening_range']).toBeDefined()
         expect(holdStore.recorded[0]?.action).toBe('HOLD')
@@ -1061,6 +1077,103 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         expect(exitTarget!.reason).toBe(JevExitReason.JevExitAdvice)
         expect(exitTarget!.targetWeights[breakingSymbol]).toBe(0)
         expect(exitStore.recorded[0]?.action).toBe('EXIT')
+
+        // Omitted stopPriceMicros in entrySource.state omits chart/legend/assets on the wire without inventing a stop,
+        // while preserving legitimate ORB management (HOLD and EXIT) and structured evidence.
+        expect(exitPlan.levels.source.setup).toBe('SETUP_POLICY')
+        if (exitPlan.levels.source.setup === 'SETUP_POLICY') {
+          expect(exitPlan.levels.source.state).toBeDefined()
+        }
+        if (exitPlan.levels.source.setup === 'SETUP_POLICY' && exitPlan.levels.source.state !== undefined) {
+          const {
+            stopPriceMicros: _omittedStopMicros,
+            stopDistanceBps: _omittedStopBps,
+            ...stateWithoutStop
+          } = exitPlan.levels.source.state as Record<string, unknown>
+          const exitPlanWithoutStop = {
+            ...exitPlan,
+            levels: {
+              ...exitPlan.levels,
+              source: {
+                ...exitPlan.levels.source,
+                state: stateWithoutStop as Record<string, Schema.Json>,
+              },
+            },
+          } as FundedEntryExitPlan
+          const holdWithoutStop = buildManagedHoldFromEntryTarget({
+            protocolDocument: protocolCase.document,
+            protocol,
+            symbol: breakingSymbol,
+            exitPolicy: {
+              ...entryTarget.exitPolicy,
+              plans: { ...entryTarget.exitPolicy.plans, [breakingSymbol]: exitPlanWithoutStop },
+            } as typeof entryTarget.exitPolicy,
+            exitPlan: exitPlanWithoutStop,
+            fillAt,
+            observedAt: checkpoint1At,
+            fillPrice,
+            bidPrice: insidePrice - 0.01,
+            askPrice: insidePrice + 0.01,
+          })
+          const insideHoldWithoutStop = Result.getOrThrow(holdWithoutStop.holdResult) as JevPositionHold
+          for (const wireMode of ['HOLD', 'EXIT'] as const) {
+            const noStopStore = makeInMemoryAdviceStore()
+            const noStopHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload(wireMode)))
+            const noStopLayer = Layer.mergeAll(
+              Logger.layer([]),
+              JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(noStopHttp.layer)),
+              Layer.succeed(JevExitAdviceStore, noStopStore.store),
+            )
+            const noStopMarketData = makeOrbManagementMarketData({
+              protocol,
+              symbol: breakingSymbol,
+              direction,
+              postFillClose: insidePrice,
+              quotePrice: insidePrice,
+            })
+            const noStopOutcome = await Effect.runPromise(
+              Effect.gen(function* () {
+                yield* TestClock.setTime(Date.parse(checkpoint1At))
+                const prepared = yield* prepareJevPositionExitConsultation({
+                  hold: insideHoldWithoutStop,
+                  cycle: holdWithoutStop.cycle,
+                  calendar: xenonTestSession.calendar,
+                  marketData: noStopMarketData,
+                  loadContextSnapshot: makeJevExitContextLoader(noStopMarketData),
+                  beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+                  servingPolicy,
+                })
+                expect(prepared).toBeDefined()
+                return yield* executeJevPositionExitConsultation(prepared!)
+              }).pipe(Effect.provide(noStopLayer), Effect.provide(TestClock.layer())),
+            )
+            expect(noStopHttp.captured).toHaveLength(1)
+            const noStopWire = noStopHttp.captured[0]!
+            const noStopWireState = noStopWire['state'] as Record<string, unknown>
+            expect(noStopWireState['chart']).toBe('UNAVAILABLE')
+            expect('legend' in noStopWireState).toBe(false)
+            expect(noStopWire['assets']).toBeUndefined()
+            expect(noStopWireState['vwap']).toBeDefined()
+            expect(noStopWireState['order_flow']).toEqual(
+              expect.objectContaining({
+                availability: 'UNAVAILABLE',
+                trade_side_imbalance: 'UNAVAILABLE',
+                quote_depth_availability: 'available',
+                candle_close_location_proxy: expect.any(String),
+              }),
+            )
+            expect('bar_imbalance' in (noStopWireState['order_flow'] as Record<string, unknown>)).toBe(false)
+            expect(noStopWireState['rvol']).toBeDefined()
+            expect(noStopWireState['opening_range']).toBeDefined()
+            expect(noStopStore.recorded[0]?.action).toBe(wireMode)
+            if (wireMode === 'HOLD') {
+              expect(noStopOutcome).toBeUndefined()
+            } else {
+              expect(noStopOutcome).toBeDefined()
+              expect(noStopOutcome!.targetWeights[breakingSymbol]).toBe(0)
+            }
+          }
+        }
 
         const coldExit = Result.getOrThrow(decideJevExit(exitTarget!.evidence, { servingPolicy }))
         expect(coldExit.reason).toBe(JevExitReason.JevExitAdvice)
