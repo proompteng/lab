@@ -94,6 +94,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/system-assessment/alpha-baseline-witness.integration.test.ts',
   'src/system-assessment/operational-source-cut.integration.test.ts',
   'src/db/risk-clock-rejection.integration.test.ts',
+  'src/observe-composition/close-fill-confirmation.integration.test.ts',
 ]
 
 export const shadowDecisionsFile = 'src/shadow-decision.test.ts'

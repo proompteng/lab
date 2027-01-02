@@ -71,7 +71,12 @@ import {
   restrictMutationAuthority,
 } from '../mutation-interpreter'
 import { advancePositionProtection } from '../position-protection-interpreter'
-import { ensureExecutionCycleClosure, entryExecutionCycleIntentEvidence } from './closure'
+import {
+  ensureExecutionCycleClosure,
+  entryExecutionCycleIntentEvidence,
+  isExecutionCycleReconciledFlat,
+  ownedSymbolsForDocument,
+} from './closure'
 import {
   blockedEntryRequiresCloseOnlyContainment,
   closeWindowForCycle,
@@ -471,7 +476,11 @@ export const executeBoundExecutionCycle = (
     let closeOnly = false
     let phaseInput = entryPhaseInput
     let step: PreparedMutationCycleStep | undefined
-    let entryContinuationAllowed = false
+    let fullFillContinuationAllowed = false
+    let activeDocument: ExecutionDecisionDocument = document
+    let phaseReconcile: typeof reconcile = reconcile
+    let activeCloseDocument: ExecutionDecisionDocument | undefined
+    let activeSubmitCutoffAt = entrySubmissionCutoffAt
     const confirmedReconciledTerminalIntentIds = new Map<string, string>()
     let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
       type: 'START',
@@ -631,12 +640,16 @@ export const executeBoundExecutionCycle = (
               executionCycleCloseExpiresAt: boundCloseWindow.expiresAt,
             }
           : entryPhaseInput
-        entryContinuationAllowed = !closeOnly
+        fullFillContinuationAllowed = true
+        activeDocument = closeDocument ?? document
+        phaseReconcile = closeReconciliation === undefined ? reconcile : Effect.succeed(closeReconciliation)
+        activeCloseDocument = closeDocument
+        activeSubmitCutoffAt = closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt
         const submissionObservedAt = yield* currentUtcInstant
         const allowSubmit = executionMutationSubmissionAllowed({
           capability: capability._tag,
           phase: closeOnly ? 'CLOSE' : 'ENTRY',
-          submissionCutoffAt: closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt,
+          submissionCutoffAt: activeSubmitCutoffAt,
           observedAt: submissionObservedAt,
         })
         const nextStep = yield* prepareNextMutationIntent({
@@ -644,11 +657,11 @@ export const executeBoundExecutionCycle = (
           preparation,
           policy,
           cycle,
-          document: closeDocument ?? document,
-          reconcile: closeReconciliation === undefined ? reconcile : Effect.succeed(closeReconciliation),
+          document: activeDocument,
+          reconcile: phaseReconcile,
           allowSubmit,
           allowCancel: capability._tag !== 'RecoveryOnly',
-          ...(entryContinuationAllowed ? { confirmedReconciledTerminalIntentIds } : {}),
+          confirmedReconciledTerminalIntentIds,
         })
         step =
           nextStep._tag === 'Execute'
@@ -666,12 +679,12 @@ export const executeBoundExecutionCycle = (
     ) =>
       executePreparedMutationCycleStep(cycle, preparedStep, capability, stepCloseOnly, undefined, regularEquityCloseAt)
     if (step._tag === 'Execute') {
-      if (!entryContinuationAllowed) {
+      if (!fullFillContinuationAllowed) {
         return yield* executeStep(step, closeOnly)
       }
       const intentStore = yield* IntentStore
       const mutationStore = yield* MutationStore
-      for (let continuation = 0; continuation < document.orderedIntentIds.length; continuation += 1) {
+      for (let continuation = 0; continuation < activeDocument.orderedIntentIds.length; continuation += 1) {
         if (step._tag !== 'Execute') break
         if (confirmedReconciledTerminalIntentIds.has(step.intentId)) {
           return yield* mutationRunnerError({
@@ -725,22 +738,27 @@ export const executeBoundExecutionCycle = (
         }
         confirmedReconciledTerminalIntentIds.set(step.intentId, latest.brokerOrderId)
         const nextObservedAt = yield* currentUtcInstant
-        step = yield* prepareNextMutationIntent({
+        const allowSubmit = executionMutationSubmissionAllowed({
+          capability: capability._tag,
+          phase: closeOnly ? 'CLOSE' : 'ENTRY',
+          submissionCutoffAt: activeSubmitCutoffAt,
+          observedAt: nextObservedAt,
+        })
+        const nextStep = yield* prepareNextMutationIntent({
           input: phaseInput,
           preparation,
           policy,
           cycle,
-          document,
-          reconcile,
+          document: activeDocument,
+          reconcile: phaseReconcile,
           allowCancel: capability._tag !== 'RecoveryOnly',
-          allowSubmit: executionMutationSubmissionAllowed({
-            capability: capability._tag,
-            phase: 'ENTRY',
-            submissionCutoffAt: entrySubmissionCutoffAt,
-            observedAt: nextObservedAt,
-          }),
+          allowSubmit,
           confirmedReconciledTerminalIntentIds,
         })
+        step =
+          nextStep._tag === 'Execute' || !closeOnly
+            ? nextStep
+            : withWorkingCloseDeadline(nextStep, activeCloseDocument, allowSubmit, activeSubmitCutoffAt)
       }
       if (step._tag === 'Execute') {
         return yield* mutationRunnerError({
@@ -754,6 +772,13 @@ export const executeBoundExecutionCycle = (
     const terminalFacts = yield* reconcile.pipe(
       Effect.mapError((cause) => reconciliationRunnerError(cause, 'entry execution terminal reconciliation failed')),
     )
+    if (closeOnly && !isExecutionCycleReconciledFlat(terminalFacts, ownedSymbolsForDocument(document))) {
+      return {
+        _tag: 'Wait',
+        observedAt: yield* currentUtcInstant,
+        waitReason: isPerLegAlphaClosure && !closeDue ? 'JEV_POSITION_HELD' : 'CLOSE_RECONCILIATION_PENDING',
+      }
+    }
     const entryIntentEvidence = yield* entryExecutionCycleIntentEvidence(document, terminalFacts.brokerState.orders)
     if (entryIntentEvidence === 'MISSING') {
       return { _tag: 'Block', reason: CycleTerminalReason.MissedSubmission, observedAt: step.observedAt }

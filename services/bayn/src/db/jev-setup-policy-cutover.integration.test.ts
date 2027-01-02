@@ -451,9 +451,13 @@ describePostgres('migration 0300 Jev setup policy cutover, recovery and fencing'
         const [meta] = yield* sql<{
           max_id: number
         }>`SELECT max(migration_id)::integer AS max_id FROM schema_migrations`
+        const [cutoverRow] = yield* sql<{ name: string }>`
+          SELECT name FROM schema_migrations WHERE migration_id = 300
+        `
         const [stateCount] = yield* sql<{ cnt: number }>`SELECT count(*)::integer AS cnt FROM authority_state`
         const [genCount] = yield* sql<{ cnt: number }>`SELECT count(*)::integer AS cnt FROM authority_generations`
-        expect(meta?.max_id).toBe(300)
+        expect(meta?.max_id).toBeGreaterThanOrEqual(300)
+        expect(cutoverRow?.name).toBe('jev_setup_policy_cutover')
         expect(stateCount?.cnt).toBe(0)
         expect(genCount?.cnt).toBe(0)
       }),
@@ -1383,7 +1387,7 @@ describePostgres('migration 0300 Jev setup policy cutover, recovery and fencing'
         yield* PgMigrator.run({ loader: migrationLoader, table: 'schema_migrations' })
 
         const applied = yield* sql<{ migration_id: number; name: string }>`
-          SELECT migration_id::integer, name FROM schema_migrations WHERE migration_id >= 297 ORDER BY migration_id
+          SELECT migration_id::integer, name FROM schema_migrations WHERE migration_id >= 297 AND migration_id <= 300 ORDER BY migration_id
         `
         expect(applied).toEqual([
           { migration_id: 297, name: 'jev_exit_advice_v2' },
