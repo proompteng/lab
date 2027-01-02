@@ -8,7 +8,7 @@ import {
   type TechnicalSnapshotEvidenceSchema,
 } from './evidence-schema'
 import { strictParseOptions } from '../../schemas'
-import type { TaSignalsSnapshotEvidence } from './ta-signals-projection'
+import type { TaSignalsSnapshotEvidence, ObservedTaSignal } from './ta-signals-projection'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
@@ -33,7 +33,12 @@ import type { NativeMarketFeature } from '../features/native-feature'
 import type { KafkaProjectionCut, LiveKafkaProjectionCut } from './kafka'
 import type { KafkaBootstrapEvidence, KafkaPartitionPosition } from './bootstrap'
 import { kafkaBootstrapComplete, verifyKafkaSourceBounds } from './bootstrap'
-import { topicPartitionKey, type StreamingProjection, type ObservedMarketValue } from './projection'
+import {
+  topicPartitionKey,
+  type ObservedFeature,
+  type StreamingProjection,
+  type ObservedMarketValue,
+} from './projection'
 import { inspectObservedPricingQuote, selectStreamingInputs } from './inputs'
 import {
   buildHftOfiGateCandidate,
@@ -458,6 +463,584 @@ type SnapshotProvenance =
       }
     }
 
+export type SelectedStreamingInputs =
+  ReturnType<typeof selectStreamingInputs> extends Result.Result<infer A, unknown> ? A : never
+
+export const preselectedStreamingInputsKey = '__baynPreselectedStreamingInputs' as const
+
+type MapArraySnapshot<A> = readonly (readonly [string, readonly A[]])[]
+type TaSignalsMapSnapshot = readonly (readonly [
+  string,
+  StreamingProjection['taSignals']['symbols'] extends ReadonlyMap<string, infer W>
+    ? W extends { readonly pt1s: infer S; readonly pt1m: infer M }
+      ? readonly [S, M]
+      : never
+    : never,
+])[]
+type WebullMqttMapSnapshot = readonly (readonly [
+  string,
+  StreamingProjection['webull']['mqtt'] extends ReadonlyMap<string, infer S>
+    ? S extends { readonly quotes: infer Q; readonly ticks: infer T; readonly buckets: infer B }
+      ? readonly [Q, T, B]
+      : never
+    : never,
+])[]
+
+export const observedFeatureMatchesReceipt = <A>(
+  entry: ObservedFeature<A>,
+  receipt: StreamingFeatureReceipt<A>,
+): boolean =>
+  entry.value === receipt.value &&
+  entry.topic === receipt.topic &&
+  entry.partition === receipt.partition &&
+  entry.offset === receipt.offset &&
+  entry.availableAtMs === receipt.availableAtMs &&
+  entry.sequence === receipt.sequence
+
+interface PreselectedStreamingCutStateIdentity {
+  readonly sequence: number
+  readonly epoch: string
+  readonly availabilityMode: StreamingProjection['availabilityMode']
+  readonly minimumObservationMs: number
+  readonly source: StreamingProjection['sources'] extends ReadonlyMap<string, infer U> ? U | undefined : never
+  readonly technicalTopic: string | undefined
+  readonly taSignalsTopic: string | undefined
+  readonly webullTopic: string | undefined
+  readonly webullDiscardedThroughSequence: number
+  readonly webullMqttDiscardedThroughSequence: number
+  readonly controlStateDigest: string
+  readonly bars: MapArraySnapshot<
+    StreamingProjection['bars'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly quoteHistory: MapArraySnapshot<
+    StreamingProjection['quoteHistory'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly tradeHistory: MapArraySnapshot<
+    StreamingProjection['tradeHistory'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly features: MapArraySnapshot<
+    StreamingProjection['features'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly technicalFeatures: MapArraySnapshot<
+    StreamingProjection['technicalFeatures'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly taSignals: TaSignalsMapSnapshot
+  readonly webullBars: MapArraySnapshot<
+    StreamingProjection['webull']['bars'] extends ReadonlyMap<string, readonly (infer A)[]> ? A : never
+  >
+  readonly webullMqtt: WebullMqttMapSnapshot
+}
+
+interface PreselectedStreamingCut {
+  readonly request: IntradaySnapshotQuery
+  readonly selected: SelectedStreamingInputs
+  readonly stateIdentity: PreselectedStreamingCutStateIdentity
+}
+
+type CompactedStreamingProjection = StreamingProjection & {
+  readonly [preselectedStreamingInputsKey]?: PreselectedStreamingCut
+}
+
+const snapshotMapArrays = <A>(map: ReadonlyMap<string, readonly A[]>): MapArraySnapshot<A> =>
+  [...map].map(([key, entries]) => [key, entries.slice()])
+
+const sameArrayRefs = <A>(actual: readonly A[], expected: readonly A[]): boolean => {
+  if (actual.length !== expected.length) return false
+  for (let i = 0; i < expected.length; i++) {
+    if (actual[i] !== expected[i]) return false
+  }
+  return true
+}
+
+const sameMapArrayRefs = <A>(map: ReadonlyMap<string, readonly A[]>, expected: MapArraySnapshot<A>): boolean => {
+  if (map.size !== expected.length) return false
+  for (const [key, expectedEntries] of expected) {
+    const actual = map.get(key)
+    if (actual === undefined || !sameArrayRefs(actual, expectedEntries)) return false
+  }
+  return true
+}
+
+const snapshotTaSignalsMap = (symbols: StreamingProjection['taSignals']['symbols']): TaSignalsMapSnapshot =>
+  [...symbols].map(([symbol, windows]) => [symbol, [windows.pt1s.slice(), windows.pt1m.slice()] as const] as const)
+
+const sameTaSignalsMapRefs = (
+  symbols: StreamingProjection['taSignals']['symbols'],
+  expected: TaSignalsMapSnapshot,
+): boolean => {
+  if (symbols.size !== expected.length) return false
+  for (const [symbol, [expectedPt1s, expectedPt1m]] of expected) {
+    const actual = symbols.get(symbol)
+    if (actual === undefined || !sameArrayRefs(actual.pt1s, expectedPt1s) || !sameArrayRefs(actual.pt1m, expectedPt1m))
+      return false
+  }
+  return true
+}
+
+const snapshotWebullMqttMap = (mqtt: StreamingProjection['webull']['mqtt']): WebullMqttMapSnapshot =>
+  [...mqtt].map(
+    ([symbol, state]) => [symbol, [state.quotes.slice(), state.ticks.slice(), state.buckets.slice()] as const] as const,
+  )
+
+const sameWebullMqttMapRefs = (
+  mqtt: StreamingProjection['webull']['mqtt'],
+  expected: WebullMqttMapSnapshot,
+): boolean => {
+  if (mqtt.size !== expected.length) return false
+  for (const [symbol, [expectedQuotes, expectedTicks, expectedBuckets]] of expected) {
+    const actual = mqtt.get(symbol)
+    if (
+      actual === undefined ||
+      !sameArrayRefs(actual.quotes, expectedQuotes) ||
+      !sameArrayRefs(actual.ticks, expectedTicks) ||
+      !sameArrayRefs(actual.buckets, expectedBuckets)
+    )
+      return false
+  }
+  return true
+}
+
+const sortMapEntries = <A>(map: ReadonlyMap<string, A>): readonly (readonly [string, A])[] =>
+  [...map].toSorted(([left], [right]) => compareCodePoint(left, right))
+
+const preselectedControlStateDigest = (state: StreamingProjection): string | undefined => {
+  if (
+    state.technicalRejections.length === 0 &&
+    state.technicalRejectionsDiscardedThrough === null &&
+    state.discardedRejectionsThroughMs.size === 0 &&
+    state.rejections.size === 0 &&
+    state.fullBarWindowStarts.size === 0 &&
+    state.minimumQuoteObservationMs.size === 0 &&
+    state.minimumTradeObservationMs.size === 0 &&
+    state.minimumBarRevisionObservationMs.size === 0 &&
+    state.taSignals.conflictsByPartition.size === 0 &&
+    state.taSignals.rejections.length === 0 &&
+    state.webull.rejections.length === 0 &&
+    state.webull.mqttRejections.length === 0
+  ) {
+    return ''
+  }
+  const hashed = canonicalHashV1Result([
+    state.technicalRejections,
+    state.technicalRejectionsDiscardedThrough,
+    sortMapEntries(state.discardedRejectionsThroughMs),
+    sortMapEntries(state.rejections),
+    sortMapEntries(state.fullBarWindowStarts),
+    sortMapEntries(state.minimumQuoteObservationMs),
+    sortMapEntries(state.minimumTradeObservationMs),
+    sortMapEntries(state.minimumBarRevisionObservationMs).map(
+      ([symbol, minutes]) => [symbol, sortMapEntries(minutes)] as const,
+    ),
+    sortMapEntries(state.taSignals.conflictsByPartition),
+    state.taSignals.rejections,
+    state.webull.rejections,
+    state.webull.mqttRejections,
+  ])
+  return Result.isSuccess(hashed) ? hashed.success : undefined
+}
+
+const matchPrimaryEntries = (
+  state: StreamingProjection,
+  selected: SelectedStreamingInputs,
+  observedAtMs: number,
+): boolean => {
+  const retainedEntries = new Set<unknown>()
+  const retainedBarPublications = new Set<unknown>()
+  for (const [symbol, entries] of state.bars) {
+    for (const entry of entries) {
+      if (entry.value.symbol !== symbol || entry.availableAtMs > observedAtMs || entry.sequence > state.sequence) {
+        return false
+      }
+      if (entry.firstPublication !== undefined) {
+        if (entry.firstPublication.availableAtMs > observedAtMs || entry.firstPublication.sequence >= entry.sequence) {
+          return false
+        }
+        retainedBarPublications.add(entry.firstPublication)
+      }
+      retainedEntries.add(entry)
+    }
+  }
+  for (const [symbol, entries] of state.quoteHistory) {
+    for (const entry of entries) {
+      if (entry.value.symbol !== symbol || entry.availableAtMs > observedAtMs || entry.sequence > state.sequence) {
+        return false
+      }
+      retainedEntries.add(entry)
+    }
+  }
+  for (const [symbol, entries] of state.tradeHistory) {
+    for (const entry of entries) {
+      if (entry.value.symbol !== symbol || entry.availableAtMs > observedAtMs || entry.sequence > state.sequence) {
+        return false
+      }
+      retainedEntries.add(entry)
+    }
+  }
+  if (
+    retainedEntries.size !== selected.entries.length ||
+    retainedBarPublications.size !== selected.barPublications.length
+  ) {
+    return false
+  }
+  for (const entry of selected.entries) {
+    if (!retainedEntries.has(entry)) return false
+  }
+  for (const pub of selected.barPublications) {
+    if (!retainedBarPublications.has(pub)) return false
+  }
+  return true
+}
+
+const matchFeatureReceipts = <A extends { readonly material: { readonly symbol: string } }>(
+  histories: ReadonlyMap<string, readonly ObservedFeature<A>[]>,
+  receipts: readonly StreamingFeatureReceipt<A>[],
+  observedAtMs: number,
+): boolean => {
+  let retainedCount = 0
+  for (const [symbol, entries] of histories) {
+    for (const entry of entries) {
+      if (entry.value.material.symbol !== symbol) return false
+      retainedCount++
+    }
+  }
+  if (retainedCount !== receipts.length) return false
+  if (receipts.length === 0) return true
+  const used = new Map<string, Set<number>>()
+  for (const receipt of receipts) {
+    if (receipt.availableAtMs > observedAtMs) return false
+    const symbol = receipt.value.material.symbol
+    const candidates = histories.get(symbol)
+    if (candidates === undefined) return false
+    let usedIndices = used.get(symbol)
+    if (usedIndices === undefined) {
+      usedIndices = new Set<number>()
+      used.set(symbol, usedIndices)
+    }
+    let matchedIndex = -1
+    for (let i = 0; i < candidates.length; i++) {
+      if (!usedIndices.has(i) && observedFeatureMatchesReceipt(candidates[i]!, receipt)) {
+        matchedIndex = i
+        break
+      }
+    }
+    if (matchedIndex === -1) return false
+    usedIndices.add(matchedIndex)
+  }
+  return true
+}
+
+const taSignalMatchesReceipt = (
+  entry: ObservedTaSignal,
+  receipt: TaSignalsSnapshotEvidence['records'][number],
+  topic: string,
+  observedAtMs: number,
+  observedAtNanos: bigint,
+): boolean =>
+  entry.topic === topic &&
+  entry.value.symbol === receipt.symbol &&
+  entry.partition === receipt.partition &&
+  entry.offset === receipt.offset &&
+  entry.sequence === receipt.sequence &&
+  entry.availableAtMs === receipt.availableAtMs &&
+  entry.rawValue === receipt.value &&
+  entry.availableAtMs <= observedAtMs &&
+  entry.ingestNanos <= observedAtNanos &&
+  entry.windowEndNanos <= observedAtNanos
+
+const matchTaSignalReceipts = (
+  symbols: StreamingProjection['taSignals']['symbols'],
+  taSignals: TaSignalsSnapshotEvidence | undefined,
+  observedAtMs: number,
+  observedAtNanos: bigint,
+): boolean => {
+  const expected = taSignals?.records ?? []
+  let retainedCount = 0
+  for (const [symbol, windows] of symbols) {
+    for (const entry of windows.pt1s) {
+      if (entry.windowSize !== 'PT1S' || entry.value.symbol !== symbol) return false
+      retainedCount++
+    }
+    for (const entry of windows.pt1m) {
+      if (entry.windowSize !== 'PT1M' || entry.value.symbol !== symbol) return false
+      retainedCount++
+    }
+  }
+  if (retainedCount !== expected.length) return false
+  if (expected.length === 0 || taSignals === undefined) return true
+  const used = new Map<string, Set<number>>()
+  for (const receipt of expected) {
+    const windows = symbols.get(receipt.symbol)
+    if (windows === undefined) return false
+    let usedIndices = used.get(receipt.symbol)
+    if (usedIndices === undefined) {
+      usedIndices = new Set<number>()
+      used.set(receipt.symbol, usedIndices)
+    }
+    let matchedIndex = -1
+    const total = windows.pt1s.length + windows.pt1m.length
+    for (let i = 0; i < total; i++) {
+      if (usedIndices.has(i)) continue
+      const entry = i < windows.pt1s.length ? windows.pt1s[i]! : windows.pt1m[i - windows.pt1s.length]!
+      if (taSignalMatchesReceipt(entry, receipt, taSignals.topic, observedAtMs, observedAtNanos)) {
+        matchedIndex = i
+        break
+      }
+    }
+    if (matchedIndex === -1) return false
+    usedIndices.add(matchedIndex)
+  }
+  return true
+}
+
+const matchWebullReceipts = (
+  state: StreamingProjection,
+  webull: WebullSnapshotEvidence | undefined,
+  observedAtMs: number,
+): boolean => {
+  const expectedBars = webull?.bars ?? []
+  const expectedCaptures = new Map((webull?.captures ?? []).map((delivery) => [delivery.sequence, delivery] as const))
+  let retainedBarCount = 0
+  for (const [symbol, entries] of state.webull.bars) {
+    for (const entry of entries) {
+      if (entry.value.symbol !== symbol) return false
+      retainedBarCount++
+    }
+  }
+  if (retainedBarCount !== expectedBars.length) return false
+  if (expectedBars.length > 0) {
+    const usedBars = new Map<string, Set<number>>()
+    for (const barRef of expectedBars) {
+      const candidates = state.webull.bars.get(barRef.symbol)
+      if (candidates === undefined) return false
+      let usedIndices = usedBars.get(barRef.symbol)
+      if (usedIndices === undefined) {
+        usedIndices = new Set<number>()
+        usedBars.set(barRef.symbol, usedIndices)
+      }
+      let matchedIndex = -1
+      for (let i = 0; i < candidates.length; i++) {
+        if (usedIndices.has(i)) continue
+        const entry = candidates[i]!
+        const expectedDelivery = expectedCaptures.get(entry.delivery.sequence)
+        if (
+          entry.captureId === barRef.captureId &&
+          expectedDelivery !== undefined &&
+          entry.delivery === expectedDelivery &&
+          entry.delivery.availableAtMs <= observedAtMs &&
+          entry.delivery.sequence <= state.sequence &&
+          entry.delivery.sequence > state.webull.discardedThroughSequence
+        ) {
+          matchedIndex = i
+          break
+        }
+      }
+      if (matchedIndex === -1) return false
+      usedIndices.add(matchedIndex)
+    }
+  }
+  const mqtt = webull?.mqtt
+  const expectedQuotes = mqtt?.quotes ?? []
+  const expectedTicks = mqtt?.ticks ?? []
+  const expectedBuckets = mqtt?.tradeBuckets ?? []
+  let retainedQuoteCount = 0
+  let retainedTickCount = 0
+  let retainedBucketCount = 0
+  for (const [symbol, symbolState] of state.webull.mqtt) {
+    for (const quote of symbolState.quotes) {
+      if (quote.value.symbol !== symbol) return false
+      retainedQuoteCount++
+    }
+    for (const tick of symbolState.ticks) {
+      if (tick.value.symbol !== symbol) return false
+      retainedTickCount++
+    }
+    for (const bucket of symbolState.buckets) {
+      if (bucket.symbol !== symbol) return false
+      retainedBucketCount++
+    }
+  }
+  if (
+    retainedQuoteCount !== expectedQuotes.length ||
+    retainedTickCount !== expectedTicks.length ||
+    retainedBucketCount !== expectedBuckets.length
+  ) {
+    return false
+  }
+  if (mqtt !== undefined) {
+    const mqttCaptures = new Map(mqtt.captures.map((delivery) => [delivery.sequence, delivery] as const))
+    const matchMqttWitness = (
+      kind: 'quotes' | 'ticks',
+      refs: readonly { readonly symbol: string; readonly captureId: string }[],
+    ): boolean => {
+      const used = new Map<string, Set<number>>()
+      for (const ref of refs) {
+        const candidates = state.webull.mqtt.get(ref.symbol)?.[kind]
+        if (candidates === undefined) return false
+        let usedIndices = used.get(ref.symbol)
+        if (usedIndices === undefined) {
+          usedIndices = new Set<number>()
+          used.set(ref.symbol, usedIndices)
+        }
+        let matchedIndex = -1
+        for (let i = 0; i < candidates.length; i++) {
+          if (usedIndices.has(i)) continue
+          const entry = candidates[i]!
+          const expectedDelivery = mqttCaptures.get(entry.delivery.sequence)
+          if (
+            entry.captureId === ref.captureId &&
+            expectedDelivery !== undefined &&
+            entry.delivery === expectedDelivery &&
+            entry.delivery.availableAtMs <= observedAtMs &&
+            entry.delivery.sequence <= state.sequence &&
+            entry.delivery.sequence > state.webull.mqttDiscardedThroughSequence
+          ) {
+            matchedIndex = i
+            break
+          }
+        }
+        if (matchedIndex === -1) return false
+        usedIndices.add(matchedIndex)
+      }
+      return true
+    }
+    if (!matchMqttWitness('quotes', expectedQuotes) || !matchMqttWitness('ticks', expectedTicks)) return false
+    const usedBuckets = new Map<string, Set<number>>()
+    for (const expectedBucket of expectedBuckets) {
+      const candidates = state.webull.mqtt.get(expectedBucket.symbol)?.buckets
+      if (candidates === undefined) return false
+      let usedIndices = usedBuckets.get(expectedBucket.symbol)
+      if (usedIndices === undefined) {
+        usedIndices = new Set<number>()
+        usedBuckets.set(expectedBucket.symbol, usedIndices)
+      }
+      let matchedIndex = -1
+      for (let i = 0; i < candidates.length; i++) {
+        if (usedIndices.has(i)) continue
+        const bucket = candidates[i]!
+        if (
+          bucket.maxAvailableAtMs <= observedAtMs &&
+          bucket.lastSequence <= state.sequence &&
+          bucket.firstSequence > state.webull.mqttDiscardedThroughSequence &&
+          bucket.lastSequence > state.webull.mqttDiscardedThroughSequence &&
+          isDeepStrictEqual(bucket, expectedBucket)
+        ) {
+          matchedIndex = i
+          break
+        }
+      }
+      if (matchedIndex === -1) return false
+      usedIndices.add(matchedIndex)
+    }
+  }
+  return true
+}
+
+/**
+ * Attach worker-selected streaming inputs onto a compacted projection so the main thread can
+ * skip redundant `selectStreamingInputs` validation after structured-clone IPC while still
+ * falling back to full recomputation on any query change or post-compaction mutation.
+ */
+export const attachPreselectedStreamingCut = (
+  projection: StreamingProjection,
+  request: IntradaySnapshotQuery,
+  selected: SelectedStreamingInputs,
+): StreamingProjection => {
+  const controlStateDigest = preselectedControlStateDigest(projection)
+  if (controlStateDigest === undefined) return projection
+  const preselected: PreselectedStreamingCut = {
+    request: structuredClone(request),
+    selected,
+    stateIdentity: {
+      sequence: projection.sequence,
+      epoch: projection.epoch,
+      availabilityMode: projection.availabilityMode,
+      minimumObservationMs: projection.minimumObservationMs,
+      source: structuredClone(projection.sources.get(request.universeId)),
+      technicalTopic: projection.technicalTopic,
+      taSignalsTopic: projection.taSignals.topic,
+      webullTopic: projection.webull.topic,
+      webullDiscardedThroughSequence: projection.webull.discardedThroughSequence,
+      webullMqttDiscardedThroughSequence: projection.webull.mqttDiscardedThroughSequence,
+      controlStateDigest,
+      bars: snapshotMapArrays(projection.bars),
+      quoteHistory: snapshotMapArrays(projection.quoteHistory),
+      tradeHistory: snapshotMapArrays(projection.tradeHistory),
+      features: snapshotMapArrays(projection.features),
+      technicalFeatures: snapshotMapArrays(projection.technicalFeatures),
+      taSignals: snapshotTaSignalsMap(projection.taSignals.symbols),
+      webullBars: snapshotMapArrays(projection.webull.bars),
+      webullMqtt: snapshotWebullMqttMap(projection.webull.mqtt),
+    },
+  }
+  const attached: CompactedStreamingProjection = {
+    ...projection,
+    [preselectedStreamingInputsKey]: preselected,
+  }
+  return attached
+}
+
+const isPreselectedStreamingCut = (value: unknown): value is PreselectedStreamingCut =>
+  typeof value === 'object' && value !== null && 'request' in value && 'selected' in value && 'stateIdentity' in value
+
+const readPreselectedStreamingCut = (
+  state: StreamingProjection,
+  request: IntradaySnapshotQuery,
+): SelectedStreamingInputs | undefined => {
+  if (!(preselectedStreamingInputsKey in state)) return undefined
+  const raw: unknown = Reflect.get(state, preselectedStreamingInputsKey)
+  if (!isPreselectedStreamingCut(raw)) return undefined
+  const { request: cachedRequest, selected, stateIdentity } = raw
+  if (
+    state.sequence !== stateIdentity.sequence ||
+    state.epoch !== stateIdentity.epoch ||
+    state.availabilityMode !== stateIdentity.availabilityMode ||
+    state.minimumObservationMs !== stateIdentity.minimumObservationMs ||
+    state.technicalTopic !== stateIdentity.technicalTopic ||
+    state.taSignals.topic !== stateIdentity.taSignalsTopic ||
+    state.webull.topic !== stateIdentity.webullTopic ||
+    state.webull.discardedThroughSequence !== stateIdentity.webullDiscardedThroughSequence ||
+    state.webull.mqttDiscardedThroughSequence !== stateIdentity.webullMqttDiscardedThroughSequence
+  ) {
+    return undefined
+  }
+  // Verify exact wrapper object identity across all compacted collections (structuredClone
+  // deduplicates shared references within one IPC payload, while any post-compaction swap,
+  // wrapper edit, or clear breaks identity and falls back cleanly to selectStreamingInputs).
+  if (
+    !sameMapArrayRefs(state.bars, stateIdentity.bars) ||
+    !sameMapArrayRefs(state.quoteHistory, stateIdentity.quoteHistory) ||
+    !sameMapArrayRefs(state.tradeHistory, stateIdentity.tradeHistory) ||
+    !sameMapArrayRefs(state.features, stateIdentity.features) ||
+    !sameMapArrayRefs(state.technicalFeatures, stateIdentity.technicalFeatures) ||
+    !sameTaSignalsMapRefs(state.taSignals.symbols, stateIdentity.taSignals) ||
+    !sameMapArrayRefs(state.webull.bars, stateIdentity.webullBars) ||
+    !sameWebullMqttMapRefs(state.webull.mqtt, stateIdentity.webullMqtt)
+  ) {
+    return undefined
+  }
+  const controlStateDigest = preselectedControlStateDigest(state)
+  if (
+    controlStateDigest === undefined ||
+    controlStateDigest !== stateIdentity.controlStateDigest ||
+    !isDeepStrictEqual(state.sources.get(request.universeId), stateIdentity.source) ||
+    !isDeepStrictEqual(cachedRequest, request)
+  ) {
+    return undefined
+  }
+  const observedAtMs = Date.parse(request.observedAt)
+  const observedAtNanos = intradayInstantNanos(request.observedAt)
+  if (
+    !matchPrimaryEntries(state, selected, observedAtMs) ||
+    !matchFeatureReceipts(state.features, selected.featureReceipts, observedAtMs) ||
+    !matchFeatureReceipts(state.technicalFeatures, selected.technical?.features ?? [], observedAtMs) ||
+    !matchTaSignalReceipts(state.taSignals.symbols, selected.taSignals, observedAtMs, observedAtNanos) ||
+    !matchWebullReceipts(state, selected.webull, observedAtMs)
+  ) {
+    return undefined
+  }
+  return selected
+}
+
 const constructSnapshotMaterial = <P extends SnapshotProvenance>(
   state: StreamingProjection,
   request: IntradaySnapshotQuery,
@@ -465,6 +1048,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
   provenance: P,
 ) =>
   Result.gen(function* () {
+    const preselected = state.availabilityMode === 'observed' ? readPreselectedStreamingCut(state, request) : undefined
     const {
       symbols,
       entries,
@@ -479,7 +1063,7 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       availability,
       exclusions,
       excluded,
-    } = yield* selectStreamingInputs(state, request)
+    } = preselected ?? (yield* selectStreamingInputs(state, request))
     if (
       request.purpose === undefined &&
       request.candidateSymbols !== undefined &&

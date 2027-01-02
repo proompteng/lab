@@ -10,10 +10,12 @@ import { Result } from 'effect'
 import type { MarketFeatureFailure } from '../features/contract'
 import {
   decodeTaSignal,
+  decodeTaSignalForUniverse,
   decodeTaSignalKafkaRecord,
   getTaSignalAvroSchemaFingerprintSha256,
   taSignalAvroSchema,
   taSignalMaxPayloadBytes,
+  taSignalRecovered1mSource,
   taSignalSchemaId,
   taSignalSchemaVersion,
   taSignalSupportedEnvelopeVersion,
@@ -255,6 +257,7 @@ describe('ta-signal schema contract', () => {
     expect(taSignalSchemaVersion).toBe(1)
     expect(taSignalSupportedEnvelopeVersion).toBe(2)
     expect(taSignalSupportedSource).toBe('ta')
+    expect(taSignalRecovered1mSource).toBe('rest')
   })
 
   test('embedded schema matches canonical dorvud ta-signals.avsc exactly and differs from drifted docs copy', () => {
@@ -363,6 +366,77 @@ describe('decodeTaSignal valid frames', () => {
     expect(decoded.imbalance).toBeNull()
     expect(decoded.volRealized).toBeNull()
     expect(decoded.microstructureSignalV1).toBeNull()
+  })
+
+  test('decodes verified REST-recovered PT1M TA signals while preserving all envelope, window, and indicator checks', () => {
+    const raw = encodeSignal(basePt1mFixture({ source: 'rest' }))
+    const decoded = Result.getOrThrow(decodeTaSignal(raw, defaultOptions))
+    expect(decoded.source).toBe('rest')
+    expect(decoded.window.size).toBe('PT1M')
+    expect(decoded.eventTs).toBe(decoded.window.start)
+    expect(decoded.symbol).toBe('AAPL')
+
+    // REST-recovered PT1M must still enforce finality, window alignment, and indicator bounds.
+    expectFailureReason(decodeTaSignal(encodeSignal(basePt1mFixture({ source: 'rest', is_final: false }))), 'identity')
+    expectFailureReason(
+      decodeTaSignal(encodeSignal(basePt1mFixture({ source: 'rest', event_ts: '2026-09-11T14:01:00Z' }))),
+      'window',
+    )
+    expectFailureReason(decodeTaSignal(encodeSignal(basePt1mFixture({ source: 'rest', rsi14: 101 }))), 'input')
+    expectFailureReason(decodeTaSignal(encodeSignal(basePt1mFixture({ source: 'ws' }))), 'identity')
+  })
+
+  test('decodeTaSignalForUniverse ignores non-Bayn symbols cleanly while rejecting corrupt framing and invalid Bayn records', () => {
+    const allowedSymbols = ['AAPL', 'SPY'] as const
+    const nonEquity = encodeSignal(basePt1mFixture({ symbol: 'BTC/USD', source: 'rest' }))
+    const dottedForeign = encodeSignal(basePt1sFixture({ symbol: 'BRK.B', source: 'ws' }))
+    const foreignBadEnvelope = encodeSignal(
+      basePt1sFixture({ symbol: 'TSLA', source: 'rest', is_final: false, version: 1 }),
+    )
+    for (const [frame, expectedSymbol] of [
+      [nonEquity, 'BTC/USD'],
+      [dottedForeign, 'BRK.B'],
+      [foreignBadEnvelope, 'TSLA'],
+    ] as const) {
+      const outcome = Result.getOrThrow(
+        decodeTaSignalForUniverse(frame, { observedAtMs: defaultObservedAtMs, allowedSymbols }),
+      )
+      expect(outcome).toEqual({ kind: 'ignored', symbol: expectedSymbol })
+    }
+
+    const acceptedRestPt1m = Result.getOrThrow(
+      decodeTaSignalForUniverse(encodeSignal(basePt1mFixture({ symbol: 'AAPL', source: 'rest' })), {
+        observedAtMs: defaultObservedAtMs,
+        allowedSymbols,
+      }),
+    )
+    expect(acceptedRestPt1m.kind).toBe('accepted')
+    if (acceptedRestPt1m.kind === 'accepted') {
+      expect(acceptedRestPt1m.signal.source).toBe('rest')
+    }
+
+    // Bayn symbol with invalid PT1S source='rest' or empty symbol or corrupt wire framing still fails closed.
+    expectFailureReason(
+      decodeTaSignalForUniverse(encodeSignal(basePt1sFixture({ symbol: 'AAPL', source: 'rest' })), {
+        observedAtMs: defaultObservedAtMs,
+        allowedSymbols,
+      }),
+      'identity',
+    )
+    expectFailureReason(
+      decodeTaSignalForUniverse(encodeSignal(basePt1sFixture({ symbol: '' })), {
+        observedAtMs: defaultObservedAtMs,
+        allowedSymbols,
+      }),
+      'identity',
+    )
+    expectFailureReason(
+      decodeTaSignalForUniverse(Buffer.from([0, 0, 0, 0, 9, 0xff]), {
+        observedAtMs: defaultObservedAtMs,
+        allowedSymbols,
+      }),
+      'schema',
+    )
   })
 
   test('decodes a sliced Uint8Array with non-zero byteOffset and preserves one-sided IEX quote withdrawal', () => {
