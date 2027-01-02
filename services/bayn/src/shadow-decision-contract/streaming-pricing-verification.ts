@@ -1,12 +1,18 @@
 import { Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { guardEquityClosingQuote, type ExitPositionSide, type GuardedExitTrade } from '../execution/exit-pricing'
 import { MarketKind, instrumentMarket } from '../instruments'
 import { JevEntryExclusion } from '../jev/batch'
 import { JevContractError } from '../jev/contract'
 import { jevEntryQuoteMaximumAgeMs } from '../jev/decision'
 import { jevProtectiveQuoteIsFresh } from '../jev/exit'
-import { usesTimedAlphaFilter, usesXenonExecutionParityV2, usesXenonJevSystemOneFilter } from '../jev/protocol-features'
+import {
+  isJevProtocolV62OrNewer,
+  usesTimedAlphaFilter,
+  usesXenonExecutionParityV2,
+  usesXenonJevSystemOneFilter,
+} from '../jev/protocol-features'
 import { isMegaCapShortLiquidityTierSymbol } from '../jev/short-liquidity-gate'
 import {
   TradeAnchoredEntrySide,
@@ -17,12 +23,14 @@ import {
 } from '../jev/trade-anchored-entry'
 import { jevEntryQuoteExclusion, prior1mBarVolumeWholeShares } from '../jev/trading-signals'
 import { shortLiquidityGatePolicyForProtocol, tradeAnchoredEntryPolicyForProtocol } from '../jev/v47-equity-policy'
+import { resolveV62ClosingPricingPlan } from '../jev/v62-risk-policy'
+import { marketFeatureClockSkewAllowanceMs } from '../market-data/features/feature-core'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { decodeIntradayBarRows, decodeIntradayTradeRows } from '../market-data/intraday/rows'
-import { compareIntradayInstants } from '../market-data/intraday/time'
+import { compareIntradayInstants, intradayInstantNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { normalizeBar, normalizeTrade } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
-import { sameMarketHours } from '../market-hours'
+import { isContinuousMarket, regularEquitySessions, sameMarketHours } from '../market-hours'
 import { quantityFromNumber } from '../quantity'
 import { reconciledStateHash } from '../reconciliation/broker-model'
 import { priceNumberToMicros } from '../strategy/execution-model/fixed-point'
@@ -108,6 +116,78 @@ export const quoteBoundLiquidationSnapshotIssues = (
     ]
   }
 
+  const exitTarget =
+    document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' ? document.strategyDecision : undefined
+  const v62PassivePlan = (() => {
+    if (exitTarget === undefined || !isJevProtocolV62OrNewer(exitTarget.evidence.protocol)) return undefined
+    const evaluatedMs = Date.parse(document.createdAt)
+    const exitObservedMs = Date.parse(exitTarget.observedAt)
+    const elapsedCloseMs =
+      Number.isFinite(evaluatedMs) && Number.isFinite(exitObservedMs) ? Math.max(0, evaluatedMs - exitObservedMs) : 0
+    const regular =
+      executionSession === undefined || isContinuousMarket(executionSession.calendar)
+        ? undefined
+        : regularEquitySessions(executionSession.calendar).find(
+            ({ date }) => date === executionSession.executionSession.date,
+          )
+    const sessionCloseAt =
+      regular !== undefined && regular.closeAt < executionSession!.executionSession.closeAt
+        ? regular.closeAt
+        : executionSession?.executionSession.closeAt
+    const regularCloseMs = sessionCloseAt === undefined ? Number.NaN : Date.parse(sessionCloseAt)
+    const flatLeadMs = exitTarget.evidence.protocol.flattenBeforeCloseMinutes * 60_000
+    const isEodFlatten =
+      (sessionCloseAt !== undefined && document.createdAt >= sessionCloseAt) ||
+      (Number.isFinite(evaluatedMs) && Number.isFinite(regularCloseMs) && evaluatedMs >= regularCloseMs - flatLeadMs)
+    const portfolio = exitTarget.evidence.portfolio
+    const profitExitRequested = portfolio.purpose === 'MANAGE' && portfolio.profitExitRequested === true
+    const plan = resolveV62ClosingPricingPlan({
+      exitReason: exitTarget.reason,
+      profitExitRequested,
+      isEodFlatten,
+      elapsedCloseMs,
+      policyMaxAdverseSlippageBps: document.riskPolicy?.maxAdverseSlippageBps ?? 25,
+    })
+    return plan.urgency === 'PASSIVE_TIMED' ? plan : undefined
+  })()
+
+  const latestFreshClosingTrade = (symbol: string, maximumTradeAgeMs: number): GuardedExitTrade | null => {
+    const observedAtNanos = intradayInstantNanos(binding.observedAt)
+    const skewNanos = millisecondsAsNanos(marketFeatureClockSkewAllowanceMs)
+    let latest: { readonly eventAtNanos: bigint; readonly trade: GuardedExitTrade } | undefined
+    for (const trade of snapshot.trades) {
+      if (trade.symbol !== symbol) continue
+      const price = priceNumberToMicros(trade.price, `trade price for ${symbol}`, 'NEAREST')
+      if (Result.isFailure(price) || price.success <= 0n) continue
+      try {
+        const eventAtNanos = intradayInstantNanos(trade.eventAt)
+        const rawIngestedNanos = intradayInstantNanos(trade.ingestedAt)
+        if (eventAtNanos > observedAtNanos) continue
+        let ingestedAt = trade.ingestedAt
+        let ingestedAtNanos = rawIngestedNanos
+        if (rawIngestedNanos < eventAtNanos && eventAtNanos - rawIngestedNanos <= skewNanos) {
+          ingestedAt = trade.eventAt
+          ingestedAtNanos = eventAtNanos
+        } else if (rawIngestedNanos > observedAtNanos && rawIngestedNanos - observedAtNanos <= skewNanos) {
+          ingestedAt = binding.observedAt
+          ingestedAtNanos = observedAtNanos
+        }
+        if (eventAtNanos > ingestedAtNanos || ingestedAtNanos > observedAtNanos) continue
+        const ageNanos = observedAtNanos - eventAtNanos
+        if (ageNanos < 0n || ageNanos > millisecondsAsNanos(maximumTradeAgeMs)) continue
+        if (latest === undefined || eventAtNanos >= latest.eventAtNanos) {
+          latest = {
+            eventAtNanos,
+            trade: { priceMicros: price.success, eventAt: trade.eventAt, ingestedAt },
+          }
+        }
+      } catch {
+        continue
+      }
+    }
+    return latest?.trade ?? null
+  }
+
   for (const symbol of binding.symbols) {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) {
@@ -141,12 +221,53 @@ export const quoteBoundLiquidationSnapshotIssues = (
         },
       ]
     }
-    const bid = quantizeInstrumentPriceMicros(symbol, converted.success.bid, 'DOWN').toString()
-    const ask = quantizeInstrumentPriceMicros(symbol, converted.success.ask, 'UP').toString()
+    const rawBid = quantizeInstrumentPriceMicros(symbol, converted.success.bid, 'DOWN')
+    const rawAsk = quantizeInstrumentPriceMicros(symbol, converted.success.ask, 'UP')
+    let expectedBid = rawBid.toString()
+    let expectedAsk = rawAsk.toString()
+    if (v62PassivePlan !== undefined && instrumentMarket(symbol) === MarketKind.Equity) {
+      const held = document.plannerInput?.brokerState?.positions.find((position) => position.symbol === symbol)
+      const positionSide: ExitPositionSide = held !== undefined && BigInt(held.quantityAtoms) < 0n ? 'SHORT' : 'LONG'
+      const guarded = guardEquityClosingQuote({
+        symbol,
+        positionSide,
+        urgency: 'PASSIVE_TIMED',
+        observedAt: binding.observedAt,
+        quote: {
+          bidPriceMicros: converted.success.bid,
+          askPriceMicros: converted.success.ask,
+          eventAt: quote.eventAt,
+          ingestedAt: quote.ingestedAt,
+        },
+        bidSize: quote.bidSize,
+        askSize: quote.askSize,
+        trade: latestFreshClosingTrade(symbol, v62PassivePlan.guardedExitPolicy.maximumTradeAgeMs),
+        maximumQuoteAgeMs: binding.maximumQuoteAgeMs,
+        clockSkewAllowanceMs: marketFeatureClockSkewAllowanceMs,
+        policy: v62PassivePlan.guardedExitPolicy,
+      })
+      if (Result.isFailure(guarded)) {
+        return [
+          ...timingIssues,
+          {
+            path: ['plannerInput', 'referencePrices'],
+            issue: 'quote-bound liquidation passive exit price could not be verified',
+          },
+        ]
+      }
+      const limit = guarded.success.limitPriceMicros
+      if (positionSide === 'LONG') {
+        expectedBid = limit.toString()
+        if (limit > rawAsk) expectedAsk = expectedBid
+      } else {
+        expectedAsk = limit.toString()
+        if (limit < rawBid) expectedBid = expectedAsk
+      }
+    }
     if (
-      referencePrices.bidPriceMicros[symbol] !== bid ||
-      referencePrices.askPriceMicros[symbol] !== ask ||
-      referencePrices.priceMicros[symbol] !== ask
+      referencePrices.bidPriceMicros[symbol] !== expectedBid ||
+      referencePrices.askPriceMicros[symbol] !== expectedAsk ||
+      referencePrices.priceMicros[symbol] !== expectedAsk
     ) {
       return [
         ...timingIssues,

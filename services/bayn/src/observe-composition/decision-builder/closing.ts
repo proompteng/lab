@@ -566,8 +566,10 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       const positionSides: Readonly<Record<string, ExitPositionSide>> = Object.fromEntries(
         symbols.map((symbol) => [symbol, (positionQuantities.get(symbol) ?? 0n) < 0n ? 'SHORT' : 'LONG']),
       )
+      const closingUrgency = closingPricing.v62Plan?.urgency
       let quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
         positionSides,
+        ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
         ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
       })
       if (
@@ -627,6 +629,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         if (Object.keys(entryAnchors.trades).length > 0 || Object.keys(priorBarCloseMicros).length > 0) {
           quotePricesResult = adverseClosingQuotePrices(snapshot, symbols, {
             positionSides,
+            ...(closingUrgency === undefined ? {} : { urgency: closingUrgency }),
             ...(closingPricing.guardedExitPolicy === undefined ? {} : { policy: closingPricing.guardedExitPolicy }),
             trades: entryAnchors.trades,
             priorBarCloseMicros,
