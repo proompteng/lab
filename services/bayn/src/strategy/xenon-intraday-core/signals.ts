@@ -186,6 +186,12 @@ export interface XenonBarInput {
     order: XenonPlannedEnterOrder,
     pinnedOrders?: readonly XenonPlannedEnterOrder[],
   ) => boolean
+  readonly selectRollingCoreAlternative?: (input: {
+    readonly side: XenonOrderSide
+    readonly controlCoreLegs: readonly XenonObservedRankedCandidate[]
+    readonly rankedCoreCandidates: readonly XenonObservedRankedCandidate[]
+    readonly isCandidateEligible: (leg: XenonObservedRankedCandidate) => boolean
+  }) => { readonly replacedSymbol: string; readonly alternativeSymbol: string } | null
   readonly preferIndependent?: XenonExposurePreference
   readonly pinnedSymbols?: ReadonlySet<string>
   readonly totalMinutes: number
@@ -1837,11 +1843,71 @@ export class XenonIntradayCorePlanner {
             })
           let used = 0.0
           if (input.eligibleObservedP2Order === undefined) {
+            let finalCoreLegs: readonly XenonObservedRankedCandidate[] = selected.coreLegs
+            const finalEtfLegs: readonly XenonObservedRankedCandidate[] = selected.etfLegs
+            if (input.rollingEntry === true && input.selectRollingCoreAlternative !== undefined) {
+              const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
+              let targetIdxForCheck = -1
+              for (let i = 0; i < finalCoreLegs.length; i++) {
+                if (finalCoreLegs[i]?.pinned !== true) targetIdxForCheck = i
+              }
+              const canRebuildWith = (altLeg: XenonObservedRankedCandidate): boolean => {
+                if (targetIdxForCheck < 0) return false
+                const candidateCoreLegs = finalCoreLegs
+                  .map((entry, index) => (index === targetIdxForCheck ? altLeg : entry))
+                  .toSorted(compareObservedP2Priority)
+                let checkUsed = 0.0
+                for (const entry of candidateCoreLegs) {
+                  const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - checkUsed)
+                  const o = makeCoreOrder(entry, nU)
+                  if (o === null) return false
+                  checkUsed += o.notionalUsd
+                }
+                return true
+              }
+              const replacement = input.selectRollingCoreAlternative({
+                side: orderSide,
+                controlCoreLegs: finalCoreLegs,
+                rankedCoreCandidates: selected.rankedCoreCandidates,
+                isCandidateEligible: canRebuildWith,
+              })
+              if (replacement !== null) {
+                const targetIdx = finalCoreLegs.findIndex((leg) => leg.sym === replacement.replacedSymbol)
+                const altLeg = selected.rankedCoreCandidates.find((leg) => leg.sym === replacement.alternativeSymbol)
+                if (targetIdx >= 0 && altLeg !== undefined) {
+                  const candidateCoreLegs = finalCoreLegs.map((leg, index) => (index === targetIdx ? altLeg : leg))
+                  let rebuiltUsed = 0.0
+                  let valid = true
+                  for (const leg of candidateCoreLegs) {
+                    const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - rebuiltUsed)
+                    const o = makeCoreOrder(leg, nU)
+                    if (o === null) {
+                      valid = false
+                      break
+                    }
+                    rebuiltUsed += o.notionalUsd
+                  }
+                  if (valid) {
+                    finalCoreLegs = candidateCoreLegs.toSorted(compareObservedP2Priority)
+                    const netSignalBpsBySymbol = new Map<string, number>()
+                    for (const leg of [...finalCoreLegs, ...finalEtfLegs]) {
+                      if (!leg.pinned) netSignalBpsBySymbol.set(leg.sym, side * leg.netRet30Bps)
+                    }
+                    this.lastObservedP2 = {
+                      ...selected,
+                      coreLegs: finalCoreLegs,
+                      etfLegs: finalEtfLegs,
+                      netSignalBpsBySymbol,
+                    }
+                  }
+                }
+              }
+            }
             const plannedEntries: {
               readonly leg: XenonObservedRankedCandidate
               readonly order: XenonPlannedEnterOrder
             }[] = []
-            for (const leg of selected.coreLegs) {
+            for (const leg of finalCoreLegs) {
               const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - used)
               const o = makeCoreOrder(leg, nU)
               if (o !== null) {
@@ -1849,7 +1915,7 @@ export class XenonIntradayCorePlanner {
                 used += o.notionalUsd
               }
             }
-            for (const etf of selected.etfLegs) {
+            for (const etf of finalEtfLegs) {
               const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - used)
               const o = makeEtfOrder(etf, nU)
               if (o !== null) {
@@ -2113,12 +2179,88 @@ export class XenonIntradayCorePlanner {
               }
             }
 
-            const admittedCoreLegs = chosen.passCoreLegs
+            let admittedCoreLegs: readonly XenonObservedRankedCandidate[] = chosen.passCoreLegs
             const admittedEtfLegs = chosen.passEtfLegs
+            let admittedCoreOrders: readonly XenonPlannedEnterOrder[] = chosen.passCoreOrders
+            let admittedEtfOrders: readonly XenonPlannedEnterOrder[] = chosen.passEtfOrders
             const testedCoreEligibility = chosen.passTested
             const testedEtfEligibility = chosen.passTestedEtf
             const pinnedOrders = chosenPinned.pinnedOrders
             const orderSide: XenonOrderSide = side > 0 ? 'LONG' : 'SHORT'
+            let rebuiltUsed = chosen.passUsed
+            if (input.rollingEntry === true && input.selectRollingCoreAlternative !== undefined) {
+              let targetIdxForCheck = -1
+              for (let i = 0; i < admittedCoreLegs.length; i++) {
+                if (admittedCoreLegs[i]?.pinned !== true) targetIdxForCheck = i
+              }
+              const canRebuildWith = (altLeg: XenonObservedRankedCandidate): boolean => {
+                if (targetIdxForCheck < 0) return false
+                const candidateCoreLegs = admittedCoreLegs
+                  .map((entry, index) => (index === targetIdxForCheck ? altLeg : entry))
+                  .toSorted(compareObservedP2Priority)
+                let checkUsed = 0.0
+                for (const entry of candidateCoreLegs) {
+                  const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - checkUsed)
+                  const o = makeCoreOrder(entry, nU)
+                  if (o === null || (!entry.pinned && !eligibleOrder(o, pinnedOrders))) return false
+                  checkUsed += o.notionalUsd
+                }
+                for (const etf of admittedEtfLegs) {
+                  const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - checkUsed)
+                  const o = makeEtfOrder(etf, nU)
+                  if (o === null || (!etf.pinned && !eligibleOrder(o, pinnedOrders))) return false
+                  checkUsed += o.notionalUsd
+                }
+                return true
+              }
+              const replacement = input.selectRollingCoreAlternative({
+                side: orderSide,
+                controlCoreLegs: admittedCoreLegs,
+                rankedCoreCandidates: selected.rankedCoreCandidates,
+                isCandidateEligible: canRebuildWith,
+              })
+              if (replacement !== null) {
+                const targetIdx = admittedCoreLegs.findIndex((leg) => leg.sym === replacement.replacedSymbol)
+                const altLeg = selected.rankedCoreCandidates.find((leg) => leg.sym === replacement.alternativeSymbol)
+                if (targetIdx >= 0 && altLeg !== undefined) {
+                  const candidateCoreLegs = admittedCoreLegs
+                    .map((leg, index) => (index === targetIdx ? altLeg : leg))
+                    .toSorted(compareObservedP2Priority)
+                  const nextCoreOrders: XenonPlannedEnterOrder[] = []
+                  const nextEtfOrders: XenonPlannedEnterOrder[] = []
+                  let nextUsed = 0.0
+                  let valid = true
+                  for (const leg of candidateCoreLegs) {
+                    const nU = Math.min(this.sizing.p2EquityCapUsd * vsc, budget - nextUsed)
+                    const o = makeCoreOrder(leg, nU)
+                    if (o === null || (!leg.pinned && !eligibleOrder(o, pinnedOrders))) {
+                      valid = false
+                      break
+                    }
+                    nextCoreOrders.push(o)
+                    nextUsed += o.notionalUsd
+                  }
+                  if (valid) {
+                    for (const etf of admittedEtfLegs) {
+                      const nU = Math.min(this.sizing.etfCapUsd * vsc, budget - nextUsed)
+                      const o = makeEtfOrder(etf, nU)
+                      if (o === null || (!etf.pinned && !eligibleOrder(o, pinnedOrders))) {
+                        valid = false
+                        break
+                      }
+                      nextEtfOrders.push(o)
+                      nextUsed += o.notionalUsd
+                    }
+                  }
+                  if (valid) {
+                    admittedCoreLegs = candidateCoreLegs
+                    admittedCoreOrders = nextCoreOrders
+                    admittedEtfOrders = nextEtfOrders
+                    rebuiltUsed = nextUsed
+                  }
+                }
+              }
+            }
             const admittedSyms = new Set([
               ...admittedCoreLegs.map((leg) => leg.sym),
               ...admittedEtfLegs.map((leg) => leg.sym),
@@ -2152,15 +2294,15 @@ export class XenonIntradayCorePlanner {
               readonly leg: XenonObservedRankedCandidate
               readonly order: XenonPlannedEnterOrder
             }[] = []
-            for (let idx = 0; idx < chosen.passCoreOrders.length; idx++) {
-              plannedEntries.push({ leg: chosen.passCoreLegs[idx]!, order: chosen.passCoreOrders[idx]! })
+            for (let idx = 0; idx < admittedCoreOrders.length; idx++) {
+              plannedEntries.push({ leg: admittedCoreLegs[idx]!, order: admittedCoreOrders[idx]! })
             }
-            for (let idx = 0; idx < chosen.passEtfOrders.length; idx++) {
-              plannedEntries.push({ leg: chosen.passEtfLegs[idx]!, order: chosen.passEtfOrders[idx]! })
+            for (let idx = 0; idx < admittedEtfOrders.length; idx++) {
+              plannedEntries.push({ leg: admittedEtfLegs[idx]!, order: admittedEtfOrders[idx]! })
             }
             plannedEntries.sort((a, b) => compareObservedP2Priority(a.leg, b.leg))
             for (const entry of plannedEntries) orders.push(entry.order)
-            used = chosen.passUsed
+            used = rebuiltUsed
 
             const netSignalBpsBySymbol = new Map<string, number>()
             for (const leg of [...admittedCoreLegs, ...admittedEtfLegs]) {

@@ -309,3 +309,66 @@ export const researchStrategyPolicyMaterial = (binding: ResearchStrategyBinding)
     executionModel: protocol.executionModel,
   }
 }
+
+export const exactStrategyPolicyMaterial = (raw: ResearchStrategyBinding) =>
+  Result.gen(function* () {
+    const binding = yield* validateResearchStrategyBinding(raw)
+    const material = researchStrategyPolicyMaterial(binding)
+    const promptsHash = yield* canonicalHashV1Result(material.prompts)
+    const continuationAndExitsHash = yield* canonicalHashV1Result(material.continuationAndExits)
+    const executionModelHash = yield* canonicalHashV1Result(material.executionModel)
+    const policyMaterialHash = yield* canonicalHashV1Result({
+      schemaVersion: 'bayn.exact-strategy-policy-material.v1',
+      strategyHash: binding.strategy.behaviorHash,
+      parametersHash: binding.strategy.parameterHash,
+      protocolHash: binding.protocolHash,
+      promptsHash,
+      continuationAndExitsHash,
+      executionModelHash,
+    })
+    return {
+      binding,
+      strategyHash: binding.strategy.behaviorHash,
+      parametersHash: binding.strategy.parameterHash,
+      protocolHash: binding.protocolHash,
+      promptsHash,
+      continuationAndExitsHash,
+      executionModelHash,
+      policyMaterialHash,
+    }
+  })
+
+/** Match only the unique compiled entry with identical canonical binding and protocolHash. */
+export const resolveExactResearchStrategyBinding = (
+  raw: ResearchStrategyBinding,
+  compiledCatalog: readonly ResearchStrategyBinding[],
+) =>
+  Result.gen(function* () {
+    const binding = yield* validateResearchStrategyBinding(raw)
+    const validatedCatalog = yield* Result.all(compiledCatalog.map(validateResearchStrategyBinding))
+    const seenProtocolHashes = new Set<string>()
+    for (const entry of validatedCatalog) {
+      if (seenProtocolHashes.has(entry.protocolHash))
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: 'Compiled strategy catalog contains duplicate protocolHash entries',
+          }),
+        )
+      seenProtocolHashes.add(entry.protocolHash)
+    }
+    const bindingHash = yield* canonicalHashV1Result(binding)
+    const matches: ResearchStrategyBinding[] = []
+    for (const entry of validatedCatalog) {
+      if (entry.protocolHash === binding.protocolHash && (yield* canonicalHashV1Result(entry)) === bindingHash) {
+        matches.push(entry)
+      }
+    }
+    const exact = matches[0]
+    if (matches.length !== 1 || exact === undefined)
+      return yield* Result.fail(
+        new SystemAssessmentError({
+          message: 'Research strategy binding has no unique exact match in the compiled catalog',
+        }),
+      )
+    return exact
+  })

@@ -91,10 +91,18 @@ export const strategyQualificationRuntime = (config: LoadedRuntimeConfig, bindin
 export const configuredQualificationRuntime = (
   config: LoadedRuntimeConfig,
   registered: typeof QualificationRuntimeSchema.Type,
+  explicitBinding?: ServingResearchStrategyBinding,
 ) =>
   Result.gen(function* () {
     if (registered.schemaVersion !== 'bayn.qualification-runtime.v3')
       return qualificationRuntime(config, yield* loadSharedJevProtocol())
+    if (explicitBinding !== undefined) {
+      const serving = yield* Schema.decodeUnknownResult(
+        ServingResearchStrategyBindingSchema,
+        strictParseOptions,
+      )(explicitBinding)
+      return yield* strategyQualificationRuntime(config, serving)
+    }
     const binding = yield* makeResearchStrategyBinding({
       engine: ResearchStrategyEngine.Jev,
       parameters: yield* loadActiveStrategyProtocol(),

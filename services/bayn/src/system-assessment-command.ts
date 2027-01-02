@@ -37,10 +37,12 @@ import {
 import { readSystemSourceCut } from './system-assessment/source-cut'
 import { reportingLogger, requireReportingRuntime, withReportResourceMeasurement } from './reporting-runtime'
 import { assessSizingResearch } from './system-assessment/sizing-research'
+import { assessPolicyComparison } from './system-assessment/policy-comparison'
+import { isPolicyComparisonReplayInput, runPolicyComparisonReplay } from './system-assessment/policy-comparison-replay'
 import { readSizingReplayObserver } from './system-assessment/sizing-replay-observation'
 
 export const SYSTEM_ASSESSMENT_COMMAND_USAGE =
-  'Usage: bayn-system-assessment --system-history <packet.json> | --system-register <packet.json> | --system-capture <registration-sha256> | --system-capture-replay <packet.json> | --system-assess <packet.json> | --system-assess-sizing <packet.json> --registration-sha256 <sha256> --packet-sha256 <sha256> [--observe-replay <observation.json> --observation-sha256 <sha256> [--docker-socket <socket-path>]] | --help'
+  'Usage: bayn-system-assessment --system-history <packet.json> | --system-register <packet.json> | --system-capture <registration-sha256> | --system-capture-replay <packet.json> | --system-assess <packet.json> | --system-assess-sizing <packet.json> --registration-sha256 <sha256> --packet-sha256 <sha256> [--observe-replay <observation.json> --observation-sha256 <sha256> [--docker-socket <socket-path>]] | --system-compare-policies <packet.json> --registration-sha256 <sha256> --packet-sha256 <sha256> | --help'
 
 export class SystemAssessmentCommandArgumentError extends Data.TaggedError('SystemAssessmentCommandArgumentError')<{
   readonly message: string
@@ -60,12 +62,30 @@ type SystemAssessmentCommand =
       readonly packetHash: string
       readonly observation?: { readonly path: string; readonly sha256: string; readonly socket?: string }
     }
+  | {
+      readonly _tag: 'SystemComparePolicies'
+      readonly path: string
+      readonly registrationHash: string
+      readonly packetHash: string
+    }
 
 export const parseSystemAssessmentCommandArgs = (
   args: readonly string[],
 ): Result.Result<SystemAssessmentCommand, SystemAssessmentCommandArgumentError> => {
   if (args.length === 1 && args[0] === '--help') return Result.succeed({ _tag: 'Help' })
   const [, path, registrationFlag, registrationHash, packetFlag, packetHash] = args
+  if (
+    args[0] === '--system-compare-policies' &&
+    args.length === 6 &&
+    path !== undefined &&
+    path.trim() !== '' &&
+    registrationFlag === '--registration-sha256' &&
+    Schema.is(Sha256Schema)(registrationHash) &&
+    packetFlag === '--packet-sha256' &&
+    Schema.is(Sha256Schema)(packetHash)
+  ) {
+    return Result.succeed({ _tag: 'SystemComparePolicies', path, registrationHash, packetHash })
+  }
   if (
     args[0] === '--system-assess-sizing' &&
     path !== undefined &&
@@ -108,7 +128,9 @@ export const parseSystemAssessmentCommandArgs = (
   return Result.fail(new SystemAssessmentCommandArgumentError({ message: SYSTEM_ASSESSMENT_COMMAND_USAGE }))
 }
 
-const runSystem = (command: Exclude<SystemAssessmentCommand, { readonly _tag: 'Help' | 'SystemAssessSizing' }>) =>
+const runSystem = (
+  command: Exclude<SystemAssessmentCommand, { readonly _tag: 'Help' | 'SystemAssessSizing' | 'SystemComparePolicies' }>,
+) =>
   Effect.scoped(
     Effect.gen(function* () {
       // Assess the trading member of this source-bound image cohort. The research image cannot be activated.
@@ -232,7 +254,21 @@ const program = Effect.gen(function* () {
   if (command._tag !== 'Help') yield* requireReportingRuntime
   let output: string
   if (command._tag === 'Help') output = SYSTEM_ASSESSMENT_COMMAND_USAGE
-  else if (command._tag === 'SystemAssessSizing') {
+  else if (command._tag === 'SystemComparePolicies') {
+    const report = yield* Effect.gen(function* () {
+      const packet = yield* readSystemEvidencePacket(command.path, command.packetHash)
+      return yield* Effect.fromResult(
+        isPolicyComparisonReplayInput(packet.payload)
+          ? runPolicyComparisonReplay(packet.payload, command.registrationHash, packet.artifacts)
+          : assessPolicyComparison(packet.payload, command.registrationHash, packet.artifacts),
+      )
+    }).pipe(
+      Effect.tapError((error) =>
+        Effect.logError(error instanceof SystemAssessmentError ? error.message : String(error)),
+      ),
+    )
+    output = yield* Effect.fromResult(canonicalJsonV1Result(report))
+  } else if (command._tag === 'SystemAssessSizing') {
     const assessment = yield* Effect.gen(function* () {
       const packet = yield* readSystemEvidencePacket(command.path, command.packetHash)
       const observer =
@@ -244,7 +280,11 @@ const program = Effect.gen(function* () {
               command.observation.socket,
             )
       return yield* assessSizingResearch(packet.payload, command.registrationHash, packet.artifacts, observer)
-    }).pipe(Effect.tapError((error) => Effect.logError(error.message)))
+    }).pipe(
+      Effect.tapError((error) =>
+        Effect.logError(error instanceof SystemAssessmentError ? error.message : String(error)),
+      ),
+    )
     output = yield* Effect.fromResult(canonicalJsonV1Result(assessment))
   } else {
     return yield* withReportResourceMeasurement('system-assessment', runSystem(command)).pipe(

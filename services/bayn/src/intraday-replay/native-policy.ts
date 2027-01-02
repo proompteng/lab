@@ -26,6 +26,7 @@ import {
   makeResearchStrategyBinding,
   ResearchStrategyEngine,
   researchStrategyEngineMatchesRole,
+  resolveExactResearchStrategyBinding,
   validateResearchStrategyBinding,
   type ResearchStrategyBinding,
 } from '../system-assessment/strategy-binding'
@@ -119,6 +120,75 @@ export const nativeReplayStrategyManifest = (protocol: JevProtocol) =>
     }),
   ])
 
+const deduplicateCompiledBindings = (entries: readonly ResearchStrategyBinding[]) =>
+  Result.gen(function* () {
+    const unique: ResearchStrategyBinding[] = []
+    const digestByProtocolHash = new Map<string, string>()
+    for (const entry of entries) {
+      const digest = yield* canonicalHashV1Result(entry)
+      const existing = digestByProtocolHash.get(entry.protocolHash)
+      if (existing !== undefined) {
+        if (existing !== digest) {
+          return yield* Result.fail(
+            new SystemAssessmentError({
+              message: 'Compiled strategy manifest contains conflicting duplicate protocolHash entries',
+            }),
+          )
+        }
+        continue
+      }
+      digestByProtocolHash.set(entry.protocolHash, digest)
+      unique.push(entry)
+    }
+    return unique
+  })
+
+export const nativeReplayStrategyManifestForProtocols = (protocols: readonly JevProtocol[]) =>
+  Result.gen(function* () {
+    const baseProtocol = protocols[0]
+    if (baseProtocol === undefined)
+      return yield* Result.fail(
+        new SystemAssessmentError({ message: 'Compiled strategy manifest requires at least one Jev protocol' }),
+      )
+    const jevBindings = yield* Result.all(
+      protocols.map((protocol) =>
+        makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+      ),
+    )
+    const nonJevBindings = yield* Result.all([
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.IntradayAlpha,
+        parameters: makeIntradayAlphaPolicy(baseProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.PureEtf,
+        parameters: makePureEtfPolicy(baseProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.IntradayAlphaV4,
+        parameters: makeIntradayAlphaV4Policy(baseProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.EntryAblation,
+        parameters: makeEntryAblationPolicy(baseProtocol),
+      }),
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.RepeatedMomentum,
+        parameters: makeRepeatedMomentumPolicy(baseProtocol),
+      }),
+    ])
+    const all = [...jevBindings, ...nonJevBindings]
+    const seen = new Set<string>()
+    for (const entry of all) {
+      if (seen.has(entry.protocolHash))
+        return yield* Result.fail(
+          new SystemAssessmentError({ message: 'Compiled strategy manifest contains duplicate protocolHash entries' }),
+        )
+      seen.add(entry.protocolHash)
+    }
+    return all
+  })
+
 /**
  * Full v6 compiled replay manifest: emits the single authenticated serving root plus distinct
  * installed Jev research definitions sharing `ResearchStrategyEngine.Jev`, and every unrelated
@@ -157,37 +227,44 @@ export const compiledReplayStrategyManifest = () =>
     return [...jevBindings, ...nonJevBindings]
   })
 
+const isCompiledCatalog = (
+  value: JevProtocol | readonly ResearchStrategyBinding[],
+): value is readonly ResearchStrategyBinding[] => Array.isArray(value)
+
 export const nativeReplayStrategyIdentity = (
   policy: NativeReplayPolicy,
   raw: ResearchStrategyBinding,
-  protocol: JevProtocol,
+  protocolOrCompiled: JevProtocol | readonly ResearchStrategyBinding[],
 ) =>
   Result.gen(function* () {
     const binding = yield* validateResearchStrategyBinding(raw)
-    const bindingHash = yield* canonicalHashV1Result(binding)
-    const compiledForProtocol = yield* nativeReplayStrategyManifest(protocol)
-    const compiledFull = yield* compiledReplayStrategyManifest()
-    const candidates = [...compiledForProtocol, ...compiledFull]
-    const exact = yield* Result.gen(function* () {
-      for (const entry of candidates) {
-        if (entry.engine === binding.engine && (yield* canonicalHashV1Result(entry)) === bindingHash) {
-          return entry
-        }
-      }
-      return undefined
-    })
-    if (!researchStrategyEngineMatchesRole(policy, binding.engine) || exact === undefined)
+    if (!researchStrategyEngineMatchesRole(policy, binding.engine))
       return yield* Result.fail(
         new SystemAssessmentError({ message: 'Replay binding differs from its compiled engine or policy role' }),
       )
+    const compiled = isCompiledCatalog(protocolOrCompiled)
+      ? protocolOrCompiled
+      : yield* deduplicateCompiledBindings([
+          ...(yield* nativeReplayStrategyManifest(protocolOrCompiled)),
+          ...(yield* compiledReplayStrategyManifest()),
+        ])
+    const exact = yield* resolveExactResearchStrategyBinding(binding, compiled).pipe(
+      Result.mapError(
+        (cause) =>
+          new SystemAssessmentError({
+            message: 'Replay binding differs from its compiled engine or policy role',
+            cause,
+          }),
+      ),
+    )
     return {
       policy,
-      strategy: binding.strategy,
-      protocolHash: binding.protocolHash,
+      strategy: exact.strategy,
+      protocolHash: exact.protocolHash,
       planVersion:
-        binding.engine === ResearchStrategyEngine.Jev
+        exact.engine === ResearchStrategyEngine.Jev
           ? JevBatchPlanVersion.V8
-          : binding.engine === ResearchStrategyEngine.EntryAblation
+          : exact.engine === ResearchStrategyEngine.EntryAblation
             ? JevBatchPlanVersion.Ablation
             : null,
     }

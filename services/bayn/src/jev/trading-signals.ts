@@ -1492,7 +1492,41 @@ const openingHistoryFor = (
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
-) => indexedXenonRequest(observation, ctx, signalIndexFor(observation.snapshot))
+  options?: {
+    readonly companionContexts?: readonly XenonCandidateFeatureContext[]
+    readonly featureFlags?: BaynFeatureFlags
+    readonly expiresAt?: string
+  },
+) =>
+  Result.gen(function* () {
+    const index = signalIndexFor(observation.snapshot)
+    const setupBindingContext: SetupBindingBuildContext | undefined = usesSetupPolicyBinding(observation.protocol)
+      ? {
+          protocolHash: yield* canonicalHashV1Result(observation.protocol).pipe(
+            Result.mapError(
+              (cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause }),
+            ),
+          ),
+          expiresAt:
+            options?.expiresAt ??
+            utcInstantFromEpochMillis(Date.parse(observation.observedAt) + observation.protocol.inferenceValidityMs),
+          companionSetHash: yield* hashXenonCompanionSet(
+            (options?.companionContexts ?? [ctx]).map((entry) => ({
+              symbol: entry.order.symbol,
+              side: entry.order.side,
+              tag: entry.order.tag,
+              originatingMinute: entry.originatingMinute,
+            })),
+          ),
+          recordedFlagsHash: hashRecordedEntryFlags(
+            hasEnabledBaynFeatureFlag(options?.featureFlags)
+              ? formatRecordedEntryFeatureFlags(options.featureFlags)
+              : undefined,
+          ),
+        }
+      : undefined
+    return yield* indexedXenonRequest(observation, ctx, index, undefined, 'active', setupBindingContext)
+  })
 
 type V60EntrySemanticsMode = 'active' | 'retained_pre_economics'
 

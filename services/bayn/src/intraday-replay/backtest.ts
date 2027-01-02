@@ -3,7 +3,12 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument, JevProtocolSchema, type JevProtocol } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  JevProtocolSchema,
+  sourceJevProtocolDocument,
+  type JevProtocol,
+} from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
 import { hasCompositeEntryProtocol } from '../jev/protocol-features'
@@ -358,15 +363,22 @@ const prepareDecodedReplayInput = (
         : null
     const baselineProtocol = yield* Result.gen(function* () {
       if (registeredProtocol !== undefined) return registeredProtocol
-      const activeProtocol = yield* loadActiveStrategyProtocol()
-      const activeParameterHash = yield* canonicalHashV1Result(activeProtocol)
       if (strategyBinding !== null) {
         if (strategyBinding.engine === ResearchStrategyEngine.Jev) {
           const installed = resolveInstalledJevProtocolByHash(strategyBinding.protocolHash)
           if (installed !== undefined) return installed
-          if ((yield* canonicalHashV1Result(strategyBinding.parameters)) === activeParameterHash) return activeProtocol
+          const expected = sourceJevProtocolDocument(strategyBinding.parameters)
+          if ((yield* canonicalHashV1Result(strategyBinding.parameters)) !== (yield* canonicalHashV1Result(expected)))
+            return yield* Result.fail(
+              new ReplayBrokerFailure({ message: 'Replay must use the unchanged source-controlled strategy' }),
+            )
+          return strategyBinding.parameters
         }
-      } else if (
+        return yield* loadSharedJevProtocol()
+      }
+      const activeProtocol = yield* loadActiveStrategyProtocol()
+      const activeParameterHash = yield* canonicalHashV1Result(activeProtocol)
+      if (
         (supplied.policy === JevResearchPolicy.Candidate || supplied.policy === JevResearchPolicy.Incumbent) &&
         supplied.build.strategyBehaviorHash === activeStrategyBehaviorHash &&
         supplied.build.strategyParameterHash === activeParameterHash
