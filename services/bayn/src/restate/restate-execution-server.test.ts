@@ -872,6 +872,7 @@ describe('native Restate execution server', () => {
       'BaynBrokerSourceProjector',
       'BaynBrokerActivities',
       'BaynEntryInference',
+      'BaynExitAdviceInference',
     ]
     expect(prefixed).toBe(
       names.reduce(
@@ -919,6 +920,7 @@ describe('native Restate execution server', () => {
       { name: 'BaynBrokerSourceProjector', handlers: ['project'] },
       { name: 'BaynBrokerActivities', handlers: ['cursor', 'ingest', 'catchup', 'heartbeat'] },
       { name: 'BaynEntryInference', handlers: ['watch', 'evaluate'] },
+      { name: 'BaynExitAdviceInference', handlers: ['evaluate'] },
     ])
     expect(services[0]?.handlers?.find(({ name }) => name === 'prepareActivation')).toMatchObject({
       ty: 'SHARED',
@@ -974,6 +976,11 @@ describe('native Restate execution server', () => {
       journalRetention: 0,
     })
     expect(services[4]?.handlers?.find(({ name }) => name === 'watch')).toMatchObject({ ingressPrivate: true })
+    expect(services[5]?.handlers?.find(({ name }) => name === 'evaluate')).toMatchObject({
+      ingressPrivate: true,
+      idempotencyRetention: 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[1]?.handlers?.find(({ name }) => name === 'notify')).toMatchObject({
       ty: 'SHARED',
       ingressPrivate: false,

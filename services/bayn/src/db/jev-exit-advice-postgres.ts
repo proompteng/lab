@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Duration, Effect, Layer, Option, Result, Schema } from 'effect'
 
 import { operationalError } from '../errors'
+import { KillState } from '../execution/contracts'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import {
   computeJevExitAdviceSnapshotId,
@@ -13,6 +14,7 @@ import {
   jevExitAdvicePolicyHash,
   JevExitAdviceStore,
   SetupExitAdviceFactsSchema,
+  type JevExitAdviceClaimedRequest,
   type JevExitAdvicePositionHistory,
   type JevExitAdviceRecordedExit,
   type JevExitAdviceRecordedExitActionStatus,
@@ -30,7 +32,13 @@ import {
   type JevHttpStatusRow,
 } from '../jev/exit-advice-reporting'
 import { JevResolutionSchema } from '../jev/resolution'
-import { NonNegativeIntegerSchema, UtcDatabaseInstantSchema, isUtcInstant, strictParseOptions } from '../schemas'
+import {
+  NonNegativeIntegerSchema,
+  Sha256Schema,
+  UtcDatabaseInstantSchema,
+  isUtcInstant,
+  strictParseOptions,
+} from '../schemas'
 import { parseUtcMillis } from '../time'
 
 const EXIT_ADVICE_STATEMENT_TIMEOUT_MS = 5_000
@@ -323,6 +331,65 @@ export const recordedExitAuthorization = (
     AND receipt.receipt_hash=${binding.receiptHash} AND receipt.payload #>> '{outcome,status}'='RECEIVED'
     AND resolution.payload->>'status'='RECORDED'
 )`
+
+const ClaimedExitAdviceRowSchema = Schema.Struct({
+  entryDecisionHash: Sha256Schema,
+  checkpointMinuteEndAt: UtcDatabaseInstantSchema,
+  request: JevExitAdviceEvaluationRequestSchema,
+  action: Schema.NullOr(Schema.Literals(['HOLD', 'EXIT'])),
+  subreason: Schema.NullOr(Schema.Literals(['FAILED_THESIS', 'PROTECT_WINNER'])),
+  receiptHash: Schema.NullOr(Sha256Schema),
+  completedAt: Schema.NullOr(UtcDatabaseInstantSchema),
+  outcomeStatus: Schema.NullOr(Schema.Literals(['RECEIVED', 'FAILED'])),
+})
+const decodeClaimedExitAdviceRows = Schema.decodeUnknownEffect(
+  Schema.Array(ClaimedExitAdviceRowSchema).check(Schema.isMaxLength(1)),
+  strictParseOptions,
+)
+
+const FenceStatusRowSchema = Schema.Struct({
+  controllerMatches: Schema.Boolean,
+  authorityMatches: Schema.Boolean,
+})
+const decodeFenceStatusRows = Schema.decodeUnknownEffect(Schema.Tuple([FenceStatusRowSchema]), strictParseOptions)
+
+/** Verify the controller epoch and authority generation remain active before spending a paid exit-advice call. */
+export const verifyExitAdviceExecutionFence = (
+  sql: PgClient.PgClient,
+  scope: {
+    readonly controllerKey: string
+    readonly planHash: string
+    readonly epoch: number
+    readonly authorityGenerationHash: string
+  },
+) =>
+  sql`
+    SELECT
+      EXISTS (
+        SELECT 1
+        FROM execution_controller_status AS controller
+        WHERE controller.controller_key = ${scope.controllerKey}
+          AND controller.plan_hash = ${scope.planHash}
+          AND controller.active = TRUE
+          AND controller.epoch = ${scope.epoch}
+      ) AS "controllerMatches",
+      EXISTS (
+        SELECT 1
+        FROM authority_state AS authority
+        WHERE authority.singleton
+          AND authority.generation_hash = ${scope.authorityGenerationHash}
+          AND authority.kill_state = ${KillState.Clear}
+          AND authority.effective = authority.maximum
+      ) AS "authorityMatches"
+  `.pipe(
+    Effect.flatMap(decodeFenceStatusRows),
+    Effect.map(([row]) => {
+      if (!row.controllerMatches) return 'STALE_EPOCH' as const
+      if (!row.authorityMatches) return 'STALE_AUTHORITY' as const
+      return 'ACTIVE' as const
+    }),
+    Effect.mapError(persistError),
+  )
 
 export const makeJevExitAdviceStore = Effect.gen(function* () {
   const sql = yield* PgClient.PgClient
@@ -1241,10 +1308,62 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
       )
     }).pipe(Effect.mapError(persistError), Effect.asVoid)
 
+  const readClaimedRequest = (input: {
+    readonly requestId: string
+    readonly timeoutMs?: number
+  }): Effect.Effect<JevExitAdviceClaimedRequest | null, ReturnType<typeof persistError>> => {
+    const timeouts = boundedTimeouts(input.timeoutMs)
+    return withOptionalTimeout(
+      sql.withTransaction(
+        Effect.gen(function* () {
+          yield* setReadTxTimeout(sql, timeouts.statementTimeoutMs)
+          const rows = yield* sql`
+            SELECT
+              claim.entry_decision_hash AS "entryDecisionHash",
+              to_char(claim.checkpoint_minute_end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "checkpointMinuteEndAt",
+              req.payload AS request,
+              ev.action AS action,
+              ev.subreason AS subreason,
+              rec.receipt_hash AS "receiptHash",
+              to_char(ev.evaluated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt",
+              COALESCE(rec.outcome_status, rec.payload #>> '{outcome,status}') AS "outcomeStatus"
+            FROM jev_exit_advice_claims claim
+            JOIN jev_evaluation_requests req USING (request_id)
+            LEFT JOIN jev_exit_advice_evaluations ev USING (request_id)
+            LEFT JOIN jev_evaluation_receipts rec USING (request_id)
+            WHERE claim.request_id = ${input.requestId}
+            LIMIT 1
+          `.pipe(Effect.flatMap(decodeClaimedExitAdviceRows))
+          const row = rows[0]
+          if (row === undefined) return null
+          const recordedOutcome =
+            row.action !== null && row.receiptHash !== null && row.completedAt !== null && row.outcomeStatus !== null
+              ? {
+                  action: row.action,
+                  subreason: row.subreason,
+                  receiptHash: row.receiptHash,
+                  completedAt: row.completedAt,
+                  outcomeStatus: row.outcomeStatus,
+                }
+              : undefined
+          return {
+            request: row.request,
+            entryDecisionHash: row.entryDecisionHash,
+            checkpointMinuteEndAt: row.checkpointMinuteEndAt,
+            ...(recordedOutcome === undefined ? {} : { recordedOutcome }),
+          } satisfies JevExitAdviceClaimedRequest
+        }),
+      ),
+      timeouts.totalTimeoutMs,
+      'Jev exit advice claimed request read exceeded its timeout',
+    ).pipe(Effect.mapError(persistError))
+  }
+
   return {
     readPositionHistory,
     claimRequest,
     recordOutcome,
+    readClaimedRequest,
   } satisfies JevExitAdviceStore['Service']
 })
 

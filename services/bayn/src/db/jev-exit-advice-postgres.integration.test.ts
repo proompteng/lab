@@ -118,6 +118,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { jevPricingQuery } from '../jev/runtime'
 import {
   makeJevExitAdviceStore,
+  verifyExitAdviceExecutionFence,
   readJevConsultationMetrics,
   recordedExitAuthorization,
 } from './jev-exit-advice-postgres'
@@ -4788,6 +4789,112 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         )
         expect(fallbackRes.ok.exitRequestedAt).toBe(cancelRequestedAt)
         expect(Result.isFailure(fallbackRes.denied)).toBe(true)
+      }),
+    )
+  })
+
+  test('readClaimedRequest round-trips unrecorded and recorded outcomes and verifyExitAdviceExecutionFence enforces epoch and authority', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
+        const cycleId = yield* seedV61CycleAndAuthority(native)
+        const store = yield* makeJevExitAdviceStore
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slot = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt, 0.0003, v61)
+
+        expect(yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })).toBeNull()
+        expect(
+          yield* store.claimRequest({
+            request: slot.evalRequest,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('CLAIMED')
+
+        const beforeRecord = yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })
+        expect(beforeRecord).not.toBeNull()
+        expect(beforeRecord?.request.requestId).toBe(slot.evalRequest.requestId)
+        expect(beforeRecord?.recordedOutcome).toBeUndefined()
+
+        const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const startedAt = '2026-09-04T14:47:10.050Z'
+        const completedAt = '2026-09-04T14:47:10.200Z'
+        const inference = {
+          requestHash: slot.evalRequest.requestHash,
+          responseHash,
+          startedAt,
+          completedAt,
+          response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+        }
+        const receipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+            startedAt,
+            completedAt,
+            outcome: { status: 'RECEIVED', inference },
+          }),
+        )
+        const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+
+        yield* store.recordOutcome({
+          request: slot.evalRequest,
+          receipt,
+          resolution,
+          entryDecisionHash: slot.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          factsHash: slot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot.contextSnapshotId,
+          facts: slot.facts,
+        })
+
+        const afterRecord = yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })
+        expect(afterRecord?.recordedOutcome).toMatchObject({
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          receiptHash: receipt.receiptHash,
+          outcomeStatus: 'RECEIVED',
+        })
+
+        // Verify execution controller epoch and authority generation fence checks.
+        const controllerKey = '1'.repeat(64)
+        const planHash = '2'.repeat(64)
+        const authorityGen = slot.evalRequest.authorityGenerationHash
+        yield* sql`INSERT INTO execution_controller_status (
+          controller_key, plan_hash, active, epoch, next_sequence, updated_at
+        ) VALUES (
+          ${controllerKey}, ${planHash}, true, 4, 10, '2026-09-04T14:47:10.000Z'::timestamptz
+        ) ON CONFLICT (controller_key) DO UPDATE SET
+          plan_hash = EXCLUDED.plan_hash, active = EXCLUDED.active, epoch = EXCLUDED.epoch`
+
+        expect(
+          yield* verifyExitAdviceExecutionFence(sql, {
+            controllerKey,
+            planHash,
+            epoch: 4,
+            authorityGenerationHash: authorityGen,
+          }),
+        ).toBe('ACTIVE')
+        expect(
+          yield* verifyExitAdviceExecutionFence(sql, {
+            controllerKey,
+            planHash,
+            epoch: 3,
+            authorityGenerationHash: authorityGen,
+          }),
+        ).toBe('STALE_EPOCH')
+        expect(
+          yield* verifyExitAdviceExecutionFence(sql, {
+            controllerKey,
+            planHash,
+            epoch: 4,
+            authorityGenerationHash: 'f'.repeat(64),
+          }),
+        ).toBe('STALE_AUTHORITY')
       }),
     )
   })

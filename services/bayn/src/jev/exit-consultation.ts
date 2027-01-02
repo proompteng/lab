@@ -1,7 +1,7 @@
-import { Duration, Effect, Exit, Latch, Option, Redacted, Result, Schema } from 'effect'
+import { Context, Duration, Effect, Exit, Latch, Option, Redacted, Result, Schema } from 'effect'
 import { compareCodePoint } from '../compare'
 import type { AutonomousCycle } from '../cycle/model'
-import type { OperationalError } from '../errors'
+import { operationalError, type OperationalError } from '../errors'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import {
   IntradaySnapshotPurpose,
@@ -35,6 +35,7 @@ import {
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceOptionalCutoffMs,
   computeJevExitAdviceSnapshotId,
+  evaluateJevExitAdviceResponse,
   isExitAdviceSpreadWithinCap,
   isIncumbentExitAdviceFacts,
   isJevExitAdviceCooldownElapsed,
@@ -49,8 +50,11 @@ import {
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
   prepareJevExitAdviceQuote,
+  prewarmJevExitAdviceChart,
   resolveJevExitAdviceCheckpointSlot,
   validateSetupExitAdviceRequest,
+  type ExitAdviceInferenceCompletion,
+  type ExitAdviceStepDispatch,
   type JevExitAdviceDecision,
   type JevExitAdviceEvaluationReceipt,
   type JevExitAdviceEvaluationRequest,
@@ -79,6 +83,21 @@ import type { AnySetupDefinition, CompiledServingPolicy, ManagementRule, SetupWo
 
 const MAX_OBSERVED_WINDOWS = 128
 const EXIT_ADVICE_READ_TIMEOUT = Duration.millis(750)
+
+export interface ExitAdviceAsyncDispatchCollector {
+  readonly canEnqueue: () => boolean
+  readonly enqueue: (dispatch: ExitAdviceStepDispatch) => boolean
+}
+
+export const CurrentExitAdviceAsyncDispatcher = Context.Reference<ExitAdviceAsyncDispatchCollector | undefined>(
+  '@proompteng/bayn/jev/exit-consultation/CurrentExitAdviceAsyncDispatcher',
+  { defaultValue: () => undefined },
+)
+
+export const withExitAdviceAsyncDispatcher = <A, E, R>(
+  dispatcher: ExitAdviceAsyncDispatchCollector,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => Effect.provideService(effect, CurrentExitAdviceAsyncDispatcher, dispatcher)
 
 interface ObservedWindowEntry {
   readonly summary: JevExitAdviceWindowBarSummary
@@ -1025,6 +1044,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
         factsHash: checkpoint.factsHash,
         policyHash: workflow.managementPolicyHash,
         evaluation,
+        asyncDispatch: undefined as ExitAdviceStepDispatch | undefined,
         urgencyFacts: {
           symbol,
           actionableZone: 'FAILED_TRADE' as const,
@@ -1135,6 +1155,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
     if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
 
     const exitRule = exitControls.exit
+    yield* prewarmJevExitAdviceChart(facts)
     const { request, requestHash } = yield* Effect.fromResult(exitRule.present(facts))
     const factsHash = yield* Effect.fromResult(canonicalHashV1Result(facts))
     const snapshotId = yield* Effect.fromResult(
@@ -1152,6 +1173,24 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
         request,
       }),
     )
+    const asyncDispatch: ExitAdviceStepDispatch = {
+      schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+      cycleId,
+      entryDecisionHash,
+      authorityGenerationHash,
+      symbol,
+      checkpointMinuteEndAt,
+      requestId: evaluation.requestId,
+      requestHash: evaluation.requestHash,
+      expiresAt: evaluation.expiresAt,
+      optionalCutoffAt: utcInstantFromEpochMillis(optionalCutoffMs),
+      safetyDeadlineAt: utcInstantFromEpochMillis(safetyDeadlineMs),
+      holdValidUntil: hold.validUntil,
+      contextSnapshotId,
+      factsHash,
+      policyHash: jevExitAdvicePolicyHash,
+      facts,
+    }
     return {
       mode: 'CONSULT' as const,
       input,
@@ -1166,6 +1205,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       factsHash,
       policyHash: jevExitAdvicePolicyHash,
       evaluation,
+      asyncDispatch,
       urgencyFacts: facts as ExitPriority,
       persistExtraOnExit: { contextSnapshotId, facts },
       interpret: (inference: {
@@ -1308,7 +1348,11 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       acceptedSubreason = prepared.acceptedSubreason
       acceptedAdvice = prepared.acceptedAdvice
     } else {
-      const { store, client, remaining, factsHash, policyHash, persistExtraOnExit } = prepared
+      const { store, client, remaining, factsHash, policyHash, persistExtraOnExit, asyncDispatch } = prepared
+      const asyncDispatcher = yield* CurrentExitAdviceAsyncDispatcher
+      if (asyncDispatcher !== undefined && asyncDispatch !== undefined && !asyncDispatcher.canEnqueue()) {
+        return
+      }
       const preClaimNowMs = Date.parse(yield* currentUtcInstant)
       if (preClaimNowMs >= optionalCutoffMs || remaining(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
         yield* recordJevExitConsultationOutcomeMetric('EXPIRED', null)
@@ -1326,6 +1370,18 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       })
       if (claim !== 'CLAIMED') {
         yield* recordJevExitConsultationOutcomeMetric('SKIPPED', null)
+        return
+      }
+      if (asyncDispatcher !== undefined && asyncDispatch !== undefined && asyncDispatcher.enqueue(asyncDispatch)) {
+        yield* Effect.logInfo('Jev position consultation dispatched asynchronously').pipe(
+          Effect.annotateLogs({
+            cycleId,
+            symbol,
+            checkpointMinuteEndAt,
+            requestId: evaluation.requestId,
+            expiresAt,
+          }),
+        )
         return
       }
       const startedAt = yield* currentUtcInstant
@@ -1469,3 +1525,238 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       ),
     ),
   )
+
+/**
+ * Stateless worker execution for a durably claimed MANAGE exit-advice consultation.
+ * Runs the slow Jev HTTP call and Postgres outcome persistence completely off the
+ * exclusive `BaynExecutionController` lock, preserving idempotency and epoch/authority fencing.
+ */
+export const executeJevExitAdviceInference = (
+  dispatch: ExitAdviceStepDispatch,
+  options?: {
+    readonly checkFence?: () => Effect.Effect<'ACTIVE' | 'STALE_EPOCH' | 'STALE_AUTHORITY', OperationalError>
+  },
+): Effect.Effect<ExitAdviceInferenceCompletion | null, OperationalError, JevExitAdviceStore | JevClient> =>
+  Effect.gen(function* () {
+    const store = yield* JevExitAdviceStore
+    const client = yield* JevClient
+    if (store.readClaimedRequest === undefined) {
+      return yield* operationalError({
+        component: 'strategy',
+        operation: 'jev-exit-advice',
+        message: 'Async exit advice inference requires JevExitAdviceStore.readClaimedRequest',
+      })
+    }
+    const claimed = yield* store.readClaimedRequest({ requestId: dispatch.requestId })
+    if (claimed === null) return null
+    if (
+      claimed.request.requestId !== dispatch.requestId ||
+      claimed.request.requestHash !== dispatch.requestHash ||
+      claimed.request.cycleId !== dispatch.cycleId ||
+      claimed.request.authorityGenerationHash !== dispatch.authorityGenerationHash ||
+      claimed.request.symbol !== dispatch.symbol ||
+      claimed.request.expiresAt !== dispatch.expiresAt ||
+      claimed.entryDecisionHash !== dispatch.entryDecisionHash ||
+      claimed.checkpointMinuteEndAt !== dispatch.checkpointMinuteEndAt ||
+      dispatch.policyHash !== jevExitAdvicePolicyHash
+    ) {
+      return null
+    }
+    const computedFactsHash = canonicalHashV1Result(dispatch.facts)
+    if (Result.isFailure(computedFactsHash) || computedFactsHash.success !== dispatch.factsHash) {
+      return null
+    }
+    const expectedSnapshotId = computeJevExitAdviceSnapshotId({
+      cycleId: dispatch.cycleId,
+      entryDecisionHash: dispatch.entryDecisionHash,
+      symbol: dispatch.symbol,
+      checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+      contextSnapshotId: dispatch.contextSnapshotId,
+      factsHash: dispatch.factsHash,
+    })
+    if (Result.isFailure(expectedSnapshotId) || expectedSnapshotId.success !== claimed.request.snapshotId) {
+      return null
+    }
+    if (options?.checkFence !== undefined) {
+      const fence = yield* options.checkFence()
+      if (fence !== 'ACTIVE') {
+        return {
+          schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+          status: 'Fenced' as const,
+          requestId: dispatch.requestId,
+          cycleId: dispatch.cycleId,
+          authorityGenerationHash: dispatch.authorityGenerationHash,
+          symbol: dispatch.symbol,
+          reason: fence === 'STALE_EPOCH' ? ('stale-epoch' as const) : ('stale-authority' as const),
+          completedAt: yield* currentUtcInstant,
+        }
+      }
+    }
+    if (claimed.recordedOutcome !== undefined) {
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Completed' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        action: claimed.recordedOutcome.action,
+        subreason: claimed.recordedOutcome.subreason,
+        receiptHash: claimed.recordedOutcome.receiptHash,
+        expiresAt: dispatch.expiresAt,
+        completedAt: claimed.recordedOutcome.completedAt,
+        outcomeStatus: claimed.recordedOutcome.outcomeStatus,
+      }
+    }
+    const evaluation = claimed.request
+    const startedAt = yield* currentUtcInstant
+    const startedMs = Date.parse(startedAt)
+    const expiresAtMs = Date.parse(dispatch.expiresAt)
+    const optionalCutoffMs = Date.parse(dispatch.optionalCutoffAt)
+    const safetyDeadlineMs = Date.parse(dispatch.safetyDeadlineAt)
+    const holdValidUntilMs = Date.parse(dispatch.holdValidUntil)
+    const budget =
+      startedMs >= optionalCutoffMs
+        ? 0
+        : computeJevExitAdviceInferenceBudgetMs({
+            protocolInferenceValidityMs: expiresAtMs - startedMs,
+            remainingHoldMs: safetyDeadlineMs - startedMs,
+            brokerFreshRemainingMs: holdValidUntilMs - startedMs,
+          })
+    const response =
+      budget < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
+        ? Result.fail(new JevError({ failure: JevFailure.Request, message: 'Exit evidence expired before inference' }))
+        : yield* client.evaluate(evaluation.request, budget).pipe(
+            Effect.timeoutOrElse({
+              duration: Duration.millis(budget),
+              orElse: () =>
+                Effect.fail(
+                  new JevError({
+                    failure: JevFailure.Timeout,
+                    message: 'Position consultation exhausted its budget',
+                  }),
+                ),
+            }),
+            Effect.result,
+          )
+    const completedAt = yield* currentUtcInstant
+    const rejectedResponse = Result.isFailure(response) ? rejectedUsage(response.failure, dispatch.requestHash) : null
+    const responseHash =
+      rejectedResponse === null
+        ? null
+        : yield* Effect.fromResult(canonicalHashV1Result(rejectedResponse)).pipe(
+            Effect.mapError((cause) =>
+              operationalError({
+                component: 'strategy',
+                operation: 'jev-exit-advice',
+                message: 'Rejected exit advice response could not be canonically hashed',
+                cause,
+              }),
+            ),
+          )
+    const receipt = yield* Effect.fromResult(
+      makeJevExitAdviceEvaluationReceipt(evaluation, {
+        startedAt,
+        completedAt,
+        outcome: Result.isSuccess(response)
+          ? { status: 'RECEIVED', inference: response.success }
+          : {
+              status: 'FAILED',
+              failure: response.failure.failure,
+              httpStatus: response.failure.status ?? null,
+              responseHash,
+              rejectedResponse,
+            },
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'jev-exit-advice',
+          message: 'Exit advice evaluation receipt failed validation',
+          cause,
+        }),
+      ),
+    )
+    const resolution = yield* Effect.fromResult(makeJevExitAdviceResolution(evaluation, receipt)).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'jev-exit-advice',
+          message: 'Exit advice evaluation resolution failed validation',
+          cause,
+        }),
+      ),
+    )
+    const decision = Result.isSuccess(response)
+      ? evaluateJevExitAdviceResponse({
+          facts: dispatch.facts,
+          request: evaluation.request,
+          rawResponse: response.success.response,
+        })
+      : undefined
+    const action = decision?.action ?? 'HOLD'
+    const subreason = decision?.subreason ?? null
+    yield* store.recordOutcome({
+      request: evaluation,
+      receipt,
+      resolution,
+      entryDecisionHash: dispatch.entryDecisionHash,
+      checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+      factsHash: dispatch.factsHash,
+      policyHash: dispatch.policyHash,
+      action,
+      subreason,
+      ...(action === 'EXIT' ? { contextSnapshotId: dispatch.contextSnapshotId, facts: dispatch.facts } : {}),
+    })
+    const derivedOutcome = yield* Effect.fromResult(
+      deriveJevExitConsultationOutcome({
+        request: evaluation,
+        checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+        receipt,
+        evaluation: { requestId: evaluation.requestId, action, subreason },
+        actionTaken: false,
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'strategy',
+          operation: 'jev-exit-advice',
+          message: 'Exit advice consultation outcome derivation failed',
+          cause,
+        }),
+      ),
+    )
+    yield* recordJevExitConsultationOutcomeMetric(derivedOutcome.outcome, derivedOutcome.httpStatus)
+    yield* Effect.logInfo('Jev position consultation recorded').pipe(
+      Effect.annotateLogs({
+        cycleId: dispatch.cycleId,
+        symbol: dispatch.symbol,
+        checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+        requestId: evaluation.requestId,
+        receiptHash: receipt.receiptHash,
+        consultationOutcome: derivedOutcome.outcome,
+        httpStatus: derivedOutcome.httpStatus,
+        usageStatus: derivedOutcome.usageStatus,
+        safeAction: action,
+        action,
+        subreason,
+        outcome: Result.isFailure(response) ? response.failure.failure : 'RECEIVED',
+        executionMode: 'async-worker',
+      }),
+    )
+    return {
+      schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+      status: 'Completed' as const,
+      requestId: dispatch.requestId,
+      cycleId: dispatch.cycleId,
+      authorityGenerationHash: dispatch.authorityGenerationHash,
+      symbol: dispatch.symbol,
+      action,
+      subreason,
+      receiptHash: receipt.receiptHash,
+      expiresAt: dispatch.expiresAt,
+      completedAt: receipt.completedAt,
+      outcomeStatus: Result.isSuccess(response) ? ('RECEIVED' as const) : ('FAILED' as const),
+    }
+  })
