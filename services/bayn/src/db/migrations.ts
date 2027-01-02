@@ -37,6 +37,7 @@ import brokerOrderVersions from '../../migrations/0294_broker_order_versions'
 import cycleEvidenceReferences from '../../migrations/0295_cycle_evidence_references'
 import compactControllerStatus from '../../migrations/0296_compact_controller_status'
 import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
+import jevExitAdviceRecovery from '../../migrations/0298_jev_exit_advice_recovery'
 import v59SessionSchedule from '../../migrations/0261_v59_session_schedule'
 import dropUnusedV48AndLegacyTables from '../../migrations/0262_drop_unused_v48_and_legacy_tables'
 import dropArchivedLegacyTables from '../../migrations/0263_drop_archived_legacy_tables'
@@ -342,6 +343,7 @@ export const migrationLoader = PgMigrator.fromRecord({
   '295_cycle_evidence_references': cycleEvidenceReferences,
   '296_compact_controller_status': compactControllerStatus,
   '297_jev_exit_advice_v2': jevExitAdviceV2,
+  '298_jev_exit_advice_recovery': jevExitAdviceRecovery,
   '253_v52_protocol_cutover': v52ProtocolCutover,
   '252_execution_shadow_decision_metadata': executionShadowDecisionMetadata,
   '251_intraday_alpha_v4_admission': intradayAlphaV4Admission,

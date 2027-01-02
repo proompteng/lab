@@ -61,7 +61,11 @@ import {
   makeJevExitContextLoader,
   makeJevExitConsultationQueue,
 } from '../jev/exit-consultation'
-import { JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS, JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS } from '../jev/exit-advice'
+import {
+  JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+  JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+} from '../jev/exit-advice'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
@@ -332,6 +336,7 @@ type ExitAdviceCandidate = {
   readonly protectionDecisionInput: Parameters<typeof decidePositionProtection>[0]
   readonly open: readonly Order[]
   readonly holdDeadlineAt?: string
+  readonly protectionCancelTarget?: { readonly intentId: string; readonly brokerOrderId: string }
 }
 
 type CoordinatorAction =
@@ -1491,6 +1496,12 @@ export const advancePositionProtection = (request: {
       }
       if (action._tag === 'Wait' && management._tag === 'Wait') {
         const holdDeadlineAt = maximumHoldWakeAt(management.details)
+        const cancelOrder =
+          protection._tag === 'Armed' ? selectProtectionCancelOrder(open, protection.intentId) : undefined
+        const protectionCancelTarget =
+          cancelOrder?.intentId !== undefined
+            ? { intentId: cancelOrder.intentId, brokerOrderId: cancelOrder.brokerOrderId }
+            : undefined
         const exitAdviceCandidate: ExitAdviceCandidate | undefined =
           !request.closeDue &&
           !brokerManagedExits &&
@@ -1513,6 +1524,7 @@ export const advancePositionProtection = (request: {
                 protectionDecisionInput,
                 open,
                 ...(holdDeadlineAt === undefined ? {} : { holdDeadlineAt }),
+                ...(protectionCancelTarget === undefined ? {} : { protectionCancelTarget }),
               }
             : undefined
         pushWait(symbol, management.details, be30Candidate, exitAdviceCandidate)
@@ -1754,9 +1766,11 @@ export const advancePositionProtection = (request: {
             cycleBeforeMs,
             Date.parse(maximumHoldWakeAt(mergedDetails) ?? request.closeExpiresAt),
           )
+          const sharedOptionalCutoffMs = earliestHoldDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
+          const recoveryHorizonMs = JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS - (protocol.inferenceValidityMs ?? 0)
           if (
-            cycleBeforeMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS &&
-            earliestHoldDeadlineMs - Date.parse(observedAt) >= JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS &&
+            cycleBeforeMs - Date.parse(observedAt) >= recoveryHorizonMs &&
+            Date.parse(observedAt) < sharedOptionalCutoffMs &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             !request.closeDue &&
             isV60PaperXenonProtocol(protocol) &&
@@ -1774,14 +1788,14 @@ export const advancePositionProtection = (request: {
             const loadSharedExitAdviceContext = makeJevExitContextLoader(marketData)
             const prepNowMs = Date.parse(yield* currentUtcInstant)
             const eligibleCandidates =
-              earliestHoldDeadlineMs - prepNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
+              prepNowMs >= sharedOptionalCutoffMs
                 ? []
                 : exitAdviceCandidates.flatMap((candidate) => {
                     const candidateBeforeMs = Math.min(
                       cycleBeforeMs,
                       Date.parse(candidate.holdDeadlineAt ?? request.closeExpiresAt),
                     )
-                    return candidateBeforeMs - prepNowMs >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+                    return candidateBeforeMs - prepNowMs >= recoveryHorizonMs
                       ? [{ ...candidate, beforeMs: candidateBeforeMs }]
                       : []
                   })
@@ -1793,16 +1807,35 @@ export const advancePositionProtection = (request: {
               beforeMs: candidate.beforeMs,
               loadContextSnapshot: loadSharedExitAdviceContext,
               passDeadlineMs: earliestHoldDeadlineMs,
+              ...(candidate.protectionCancelTarget === undefined
+                ? {}
+                : { protectionCancelTarget: candidate.protectionCancelTarget }),
             }))
             while (true) {
               const next = yield* consultations.next
               if (next === undefined) break
               const { candidate, prepared } = next
               const candidateNowMs = Date.parse(yield* currentUtcInstant)
-              if (earliestHoldDeadlineMs - candidateNowMs < JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS) break
-              if (prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) continue
+              if (candidateNowMs >= sharedOptionalCutoffMs) break
+              if (
+                prepared.mode === 'CONSULT' &&
+                prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+              ) {
+                continue
+              }
+              if (prepared.mode === 'AWAIT_CANCEL_PUBLICATION') {
+                return wait('PROTECTION_PUBLICATION_PENDING')
+              }
               const advised = yield* executeJevPositionExitConsultation(prepared)
               if (advised === undefined) continue
+              const dispatchNowMs = Date.parse(yield* currentUtcInstant)
+              if (dispatchNowMs >= sharedOptionalCutoffMs) break
+              if (
+                dispatchNowMs >= Date.parse(candidate.hold.validUntil) - JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS ||
+                dispatchNowMs >= Date.parse(advised.commitDeadlineAt)
+              ) {
+                continue
+              }
               const advisedObservedAt = advised.observedAt
               const rechecked = decidePositionProtection({
                 ...candidate.protectionDecisionInput,
