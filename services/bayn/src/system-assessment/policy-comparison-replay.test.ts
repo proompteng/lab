@@ -2892,8 +2892,9 @@ describe('policy comparison runnable replay and public CLI', () => {
 
   test('review fix (PRRT_kwDOLkRLus7LR6bN): enforces frozen inferenceValidityMs deadline while retaining late-call costs', () => {
     const base = buildReplayFixture()
-    const cp1Cutoff = base.replayInput.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
-    const cp1ObsQuotes = base.replayInput.sessions[0]!.checkpoints[0]!.observation.rows.quotes as readonly {
+    const input = singleWindowInput(base)
+    const cp1Cutoff = input.sessions[0]!.checkpoints[0]!.observation.observedAt // 2026-12-29T17:31:01.000Z
+    const cp1ObsQuotes = input.sessions[0]!.checkpoints[0]!.observation.rows.quotes as readonly {
       readonly symbol: string
       readonly event_at: string
       readonly ask_price: string
@@ -2907,20 +2908,12 @@ describe('policy comparison runnable replay and public CLI', () => {
         nvdaAskMicros = BigInt(Math.round(Number(q.ask_price) * 1_000_000))
       }
     }
-    const baseReport = Result.getOrThrow(
-      runPolicyComparisonReplay(base.replayInput, base.registrationHash, base.artifacts),
-    )
-    const patchNvdaControl = (patch: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>) => ({
-      ...base.replayInput,
-      retainedResponses: base.replayInput.retainedResponses.map((entry) =>
-        entry.armId === 'CONTROL' &&
-        entry.sessionDate === '2026-12-29' &&
-        entry.opportunityKey === 'opp-180' &&
-        entry.symbol === 'NVDA'
-          ? { ...entry, ...patch }
-          : entry,
-      ),
-    })
+    const baseReport = Result.getOrThrow(runPolicyComparisonReplay(input, base.registrationHash, base.artifacts))
+    expect(baseReport.arms.control.sessions[0]!.executionCount).toBeGreaterThanOrEqual(2)
+    const patchNvdaControl = (patch: Partial<PolicyComparisonReplayInput['retainedResponses'][number]>) =>
+      singleWindowInput(base, {
+        patchControl: (entry) => (entry.symbol === 'NVDA' ? { ...entry, ...patch } : entry),
+      })
 
     // Sub-case A: +9.999s (strictly before 10s inferenceValidityMs deadline) executes cleanly.
     const beforeDeadline = patchNvdaControl({
