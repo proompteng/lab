@@ -1029,24 +1029,53 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             yield* sql.unsafe(`
               PREPARE q_exit_detail_explain (text, text, text, timestamptz) AS
               WITH position_claims AS MATERIALIZED (
-                SELECT checkpoint_minute_end_at, request_id
-                FROM jev_exit_advice_claims
-                WHERE cycle_id = $1
-                  AND entry_decision_hash = $2
-                  AND symbol = $3
-              ),
-              position_exits AS MATERIALIZED (
                 SELECT
                   claim.checkpoint_minute_end_at,
                   claim.request_id,
+                  decision.request_id IS NULL AS is_unrecorded,
+                  decision.action,
                   decision.context_snapshot_id,
-                  decision.facts_hash
-                FROM position_claims claim
-                JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
-                WHERE decision.action = 'EXIT'
-                  AND decision.facts IS NOT NULL
+                  decision.facts,
+                  decision.facts_hash,
+                  decision.policy_hash,
+                  decision.subreason
+                FROM jev_exit_advice_claims claim
+                LEFT JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
+                WHERE claim.cycle_id = $1
+                  AND claim.entry_decision_hash = $2
+                  AND claim.symbol = $3
+              ),
+              position_exits AS MATERIALIZED (
+                SELECT
+                  checkpoint_minute_end_at,
+                  request_id,
+                  context_snapshot_id,
+                  facts_hash
+                FROM position_claims
+                WHERE action = 'EXIT'
+                  AND facts IS NOT NULL
               )
               SELECT
+                (SELECT count(*)::integer FROM position_claims) AS "evaluationCount",
+                (
+                  SELECT to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                  FROM position_claims
+                ) AS "latestCheckpointMinuteEndAt",
+                (
+                  SELECT to_char(
+                    max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
+                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                  )
+                  FROM position_claims pc
+                  JOIN LATERAL (
+                    SELECT r.expires_at, r.payload
+                    FROM jev_evaluation_requests r
+                    WHERE r.request_id = pc.request_id
+                      AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > $4
+                    LIMIT 1
+                  ) r ON true
+                  WHERE pc.is_unrecorded
+                ) AS "unrecordedClaimExpiresAt",
                 le."pendingCheckpointMinuteEndAt",
                 le."pendingContextSnapshotId",
                 le."pendingFactsHash"
@@ -1660,6 +1689,182 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         expect(recovered.evaluationCount).toBe(1)
         expect(recovered.pendingExit?.request.requestId).toBe(slotA.evalRequest.requestId)
         expect(recovered.pendingExit?.actionStatus).toBe('PENDING')
+      }),
+    )
+  })
+
+  test('recovers a racing EXIT committed between probe and expiry/detail reads on both detail paths without poisoning cooldown cache', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const intentId = native.portfolio.entryIntentIds[0]!
+        const cancelTargets = [
+          undefined,
+          { intentId, brokerOrderId: `${native.portfolio.entryFills[0]!.symbol.toLowerCase()}-tp-race` },
+        ] as const
+
+        const recordExitForSlot = (
+          store: Effect.Success<typeof makeJevExitAdviceStore>,
+          slot: ReturnType<typeof buildRequestForSlot>,
+          slotMinute: string,
+          startedAt: string,
+          completedAt: string,
+        ) => {
+          const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          const receipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+              startedAt,
+              completedAt,
+              outcome: {
+                status: 'RECEIVED',
+                inference: {
+                  requestHash: slot.evalRequest.requestHash,
+                  responseHash,
+                  startedAt,
+                  completedAt,
+                  response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+                },
+              },
+            }),
+          )
+          const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+          return store.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: slot.contextSnapshotId,
+            facts: slot.facts,
+          })
+        }
+
+        const makeAfterProbeHookSql = (onAfterProbe: () => Effect.Effect<void, unknown>) => {
+          let triggered = false
+          return {
+            wasTriggered: () => triggered,
+            client: new Proxy(sql, {
+              apply(target, thisArg, argArray) {
+                const statement = Reflect.apply(target as (...args: unknown[]) => unknown, thisArg, argArray)
+                const strings = argArray[0] as TemplateStringsArray | undefined
+                if (!triggered && Array.isArray(strings) && strings.join('?').includes('AS "hasUnrecorded"')) {
+                  return Effect.tap(statement as Effect.Effect<unknown, unknown>, () =>
+                    Effect.suspend(() => {
+                      if (triggered) return Effect.void
+                      triggered = true
+                      return Effect.promise(() => runtime.runPromise(onAfterProbe()))
+                    }),
+                  )
+                }
+                return statement
+              },
+            }) as PgClient.PgClient,
+          }
+        }
+
+        for (const protectionCancelTarget of cancelTargets) {
+          yield* resetAndMigratePostgresSchema
+          yield* seedV60CycleAndAuthority(native)
+          const storeA = yield* makeJevExitAdviceStore
+
+          // Race 1: probe sees an unrecorded claim (hasUnrecorded=true, hasExit=false);
+          // Worker A commits a valid paid EXIT before readUnrecordedClaimExpiryTx runs.
+          const slot1Minute = '2026-09-04T14:47:00.000Z'
+          const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z')
+          expect(
+            yield* storeA.claimRequest({
+              request: slot1.evalRequest,
+              entryDecisionHash: slot1.entryDecisionHash,
+              checkpointMinuteEndAt: slot1Minute,
+            }),
+          ).toBe('CLAIMED')
+
+          const hook1 = makeAfterProbeHookSql(() =>
+            recordExitForSlot(storeA, slot1, slot1Minute, '2026-09-04T14:47:10.050Z', '2026-09-04T14:47:10.200Z'),
+          )
+          const storeB1 = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, hook1.client))
+          const readInput1 = {
+            cycleId,
+            entryDecisionHash: slot1.entryDecisionHash,
+            symbol: slot1.symbol,
+            checkpointMinuteEndAt: slot1Minute,
+            ...(protectionCancelTarget === undefined ? {} : { protectionCancelTarget }),
+          }
+
+          const racingRead1 = yield* storeB1.readPositionHistory({
+            ...readInput1,
+            observedAt: '2026-09-04T14:47:11.000Z',
+          })
+          expect(hook1.wasTriggered()).toBe(true)
+          expect(racingRead1.evaluationCount).toBe(1)
+          expect(racingRead1.latestCheckpointMinuteEndAt).toBe(slot1Minute)
+          expect(racingRead1.pendingExit?.request.requestId).toBe(slot1.evalRequest.requestId)
+          expect(racingRead1.pendingExit?.actionStatus).toBe('PENDING')
+
+          const nextRead1 = yield* storeB1.readPositionHistory({
+            ...readInput1,
+            observedAt: '2026-09-04T14:47:12.000Z',
+          })
+          expect(nextRead1.evaluationCount).toBe(1)
+          expect(nextRead1.pendingExit?.request.requestId).toBe(slot1.evalRequest.requestId)
+          expect(nextRead1.pendingExit?.actionStatus).toBe('PENDING')
+
+          // Race 2: probe sees an expired prior EXIT (hasExit=true, hasUnrecorded=false);
+          // Worker A claims a new unrecorded slot before readPendingExitDetail*Tx runs, then records EXIT.
+          const slot2Minute = '2026-09-04T14:52:00.000Z'
+          const slot2 = buildRequestForSlot(native, cycleId, slot2Minute, '2026-09-04T14:52:10.000Z')
+          const hook2 = makeAfterProbeHookSql(() =>
+            storeA
+              .claimRequest({
+                request: slot2.evalRequest,
+                entryDecisionHash: slot2.entryDecisionHash,
+                checkpointMinuteEndAt: slot2Minute,
+              })
+              .pipe(
+                Effect.flatMap((outcome) =>
+                  Effect.sync(() => {
+                    expect(outcome).toBe('CLAIMED')
+                  }),
+                ),
+              ),
+          )
+          const storeB2 = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, hook2.client))
+          const readInput2 = {
+            cycleId,
+            entryDecisionHash: slot2.entryDecisionHash,
+            symbol: slot2.symbol,
+            checkpointMinuteEndAt: slot2Minute,
+            ...(protectionCancelTarget === undefined ? {} : { protectionCancelTarget }),
+          }
+
+          const racingRead2 = yield* storeB2.readPositionHistory({
+            ...readInput2,
+            observedAt: '2026-09-04T14:52:11.000Z',
+          })
+          expect(hook2.wasTriggered()).toBe(true)
+          expect(racingRead2.evaluationCount).toBe(2)
+          expect(racingRead2.latestCheckpointMinuteEndAt).toBe(slot2Minute)
+          expect(racingRead2.pendingExit).toBeUndefined()
+
+          yield* recordExitForSlot(storeA, slot2, slot2Minute, '2026-09-04T14:52:10.050Z', '2026-09-04T14:52:10.200Z')
+
+          const nextRead2 = yield* storeB2.readPositionHistory({
+            ...readInput2,
+            observedAt: '2026-09-04T14:52:12.000Z',
+          })
+          expect(nextRead2.evaluationCount).toBe(2)
+          expect(nextRead2.pendingExit?.request.requestId).toBe(slot2.evalRequest.requestId)
+          expect(nextRead2.pendingExit?.actionStatus).toBe('PENDING')
+        }
       }),
     )
   })

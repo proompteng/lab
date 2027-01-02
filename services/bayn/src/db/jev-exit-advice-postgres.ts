@@ -27,7 +27,7 @@ import {
   type JevHttpStatusRow,
 } from '../jev/exit-advice-reporting'
 import { JevResolutionSchema } from '../jev/resolution'
-import { UtcDatabaseInstantSchema, isUtcInstant, strictParseOptions } from '../schemas'
+import { NonNegativeIntegerSchema, UtcDatabaseInstantSchema, isUtcInstant, strictParseOptions } from '../schemas'
 import { parseUtcMillis } from '../time'
 
 const EXIT_ADVICE_STATEMENT_TIMEOUT_MS = 5_000
@@ -37,6 +37,8 @@ const EXIT_ADVICE_LOCK_TIMEOUT = `${EXIT_ADVICE_LOCK_TIMEOUT_MS}ms`
 const MAX_TRACKED_POSITION_HISTORIES = 256
 
 const PendingExitDetailRowSchema = Schema.Struct({
+  evaluationCount: NonNegativeIntegerSchema,
+  latestCheckpointMinuteEndAt: Schema.NullOr(UtcDatabaseInstantSchema),
   unrecordedClaimExpiresAt: Schema.NullOr(UtcDatabaseInstantSchema),
   pendingCheckpointMinuteEndAt: Schema.NullOr(UtcDatabaseInstantSchema),
   pendingRequest: Schema.NullOr(Schema.Unknown),
@@ -154,11 +156,25 @@ const parseProbeRow = (rows: ReadonlyArray<Record<string, unknown>>) => {
 
 const parseUnrecordedExpiryRow = (rows: ReadonlyArray<Record<string, unknown>>) => {
   if (rows.length !== 1) return Effect.fail(validationError('Invalid exit advice unrecorded claim expiry row'))
-  const unrecordedClaimExpiresAt = parseValidUtcInstantOrNull(rows[0]!['unrecordedClaimExpiresAt'])
-  if (unrecordedClaimExpiresAt === undefined) {
+  const row = rows[0]!
+  const evaluationCount = row['evaluationCount']
+  const latestCheckpointMinuteEndAt = parseValidUtcInstantOrNull(row['latestCheckpointMinuteEndAt'])
+  const hasExit = row['hasExit']
+  const unrecordedClaimExpiresAt = parseValidUtcInstantOrNull(row['unrecordedClaimExpiresAt'])
+  if (
+    !isSafeNonNegativeInt(evaluationCount) ||
+    latestCheckpointMinuteEndAt === undefined ||
+    typeof hasExit !== 'boolean' ||
+    unrecordedClaimExpiresAt === undefined
+  ) {
     return Effect.fail(validationError('Invalid exit advice unrecorded claim expiry row'))
   }
-  return Effect.succeed(unrecordedClaimExpiresAt)
+  return Effect.succeed({
+    evaluationCount,
+    latestCheckpointMinuteEndAt,
+    hasExit,
+    unrecordedClaimExpiresAt,
+  })
 }
 
 const setTxTimeouts = (
@@ -355,24 +371,48 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
     readonly entryDecisionHash: string
     readonly symbol: string
     readonly observedAt: string
-  }): Effect.Effect<string | null, ReturnType<typeof persistError>> =>
+  }): Effect.Effect<
+    {
+      readonly evaluationCount: number
+      readonly latestCheckpointMinuteEndAt: string | null
+      readonly hasExit: boolean
+      readonly unrecordedClaimExpiresAt: string | null
+    },
+    ReturnType<typeof persistError>
+  > =>
     sql`
-      WITH position_unrecorded AS MATERIALIZED (
-        SELECT c.request_id
+      WITH position_claims AS MATERIALIZED (
+        SELECT
+          c.checkpoint_minute_end_at,
+          c.request_id,
+          d.request_id IS NULL AS is_unrecorded,
+          COALESCE(d.action = 'EXIT' AND d.facts IS NOT NULL, false) AS is_exit
         FROM jev_exit_advice_claims c
         LEFT JOIN jev_exit_advice_evaluations d ON d.request_id = c.request_id
         WHERE c.cycle_id = ${input.cycleId}
           AND c.entry_decision_hash = ${input.entryDecisionHash}
           AND c.symbol = ${input.symbol}
-          AND d.request_id IS NULL
       )
-      SELECT to_char(
-        max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
-        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-      ) AS "unrecordedClaimExpiresAt"
-      FROM position_unrecorded u
-      JOIN jev_evaluation_requests r ON r.request_id = u.request_id
-      WHERE COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
+      SELECT
+        count(*)::integer AS "evaluationCount",
+        to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "latestCheckpointMinuteEndAt",
+        COALESCE(bool_or(is_exit), false) AS "hasExit",
+        (
+          SELECT to_char(
+            max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+          )
+          FROM position_claims u
+          JOIN LATERAL (
+            SELECT r.expires_at, r.payload
+            FROM jev_evaluation_requests r
+            WHERE r.request_id = u.request_id
+              AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
+            LIMIT 1
+          ) r ON true
+          WHERE u.is_unrecorded
+        ) AS "unrecordedClaimExpiresAt"
+      FROM position_claims
     `.pipe(Effect.flatMap(parseUnrecordedExpiryRow), Effect.mapError(persistError))
 
   const readPendingExitDetailWithCancelTargetTx = (input: {
@@ -380,43 +420,60 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
     readonly entryDecisionHash: string
     readonly symbol: string
     readonly observedAt: string
-    readonly hasUnrecorded: boolean
     readonly protectionCancelTarget: { readonly intentId: string; readonly brokerOrderId: string }
   }) =>
     sql`
       WITH position_claims AS MATERIALIZED (
-        SELECT checkpoint_minute_end_at, request_id
-        FROM jev_exit_advice_claims
-        WHERE cycle_id = ${input.cycleId}
-          AND entry_decision_hash = ${input.entryDecisionHash}
-          AND symbol = ${input.symbol}
-      ),
-      position_exits AS MATERIALIZED (
         SELECT
           claim.checkpoint_minute_end_at,
           claim.request_id,
+          decision.request_id IS NULL AS is_unrecorded,
+          decision.action,
           decision.context_snapshot_id,
           decision.facts,
           decision.facts_hash,
           decision.policy_hash,
           decision.subreason
-        FROM position_claims claim
-        JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
-        WHERE decision.action = 'EXIT'
-          AND decision.facts IS NOT NULL
+        FROM jev_exit_advice_claims claim
+        LEFT JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
+        WHERE claim.cycle_id = ${input.cycleId}
+          AND claim.entry_decision_hash = ${input.entryDecisionHash}
+          AND claim.symbol = ${input.symbol}
+      ),
+      position_exits AS MATERIALIZED (
+        SELECT
+          checkpoint_minute_end_at,
+          request_id,
+          context_snapshot_id,
+          facts,
+          facts_hash,
+          policy_hash,
+          subreason
+        FROM position_claims
+        WHERE action = 'EXIT'
+          AND facts IS NOT NULL
       )
       SELECT
-        CASE WHEN ${input.hasUnrecorded} THEN (
+        (SELECT count(*)::integer FROM position_claims) AS "evaluationCount",
+        (
+          SELECT to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          FROM position_claims
+        ) AS "latestCheckpointMinuteEndAt",
+        (
           SELECT to_char(
             max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
             'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
           )
           FROM position_claims pc
-          LEFT JOIN jev_exit_advice_evaluations d2 ON d2.request_id = pc.request_id
-          JOIN jev_evaluation_requests r ON r.request_id = pc.request_id
-          WHERE d2.request_id IS NULL
-            AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
-        ) END AS "unrecordedClaimExpiresAt",
+          JOIN LATERAL (
+            SELECT r.expires_at, r.payload
+            FROM jev_evaluation_requests r
+            WHERE r.request_id = pc.request_id
+              AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
+            LIMIT 1
+          ) r ON true
+          WHERE pc.is_unrecorded
+        ) AS "unrecordedClaimExpiresAt",
         le."pendingCheckpointMinuteEndAt",
         le."pendingRequest",
         le."pendingReceipt",
@@ -503,42 +560,59 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
     readonly entryDecisionHash: string
     readonly symbol: string
     readonly observedAt: string
-    readonly hasUnrecorded: boolean
   }) =>
     sql`
       WITH position_claims AS MATERIALIZED (
-        SELECT checkpoint_minute_end_at, request_id
-        FROM jev_exit_advice_claims
-        WHERE cycle_id = ${input.cycleId}
-          AND entry_decision_hash = ${input.entryDecisionHash}
-          AND symbol = ${input.symbol}
-      ),
-      position_exits AS MATERIALIZED (
         SELECT
           claim.checkpoint_minute_end_at,
           claim.request_id,
+          decision.request_id IS NULL AS is_unrecorded,
+          decision.action,
           decision.context_snapshot_id,
           decision.facts,
           decision.facts_hash,
           decision.policy_hash,
           decision.subreason
-        FROM position_claims claim
-        JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
-        WHERE decision.action = 'EXIT'
-          AND decision.facts IS NOT NULL
+        FROM jev_exit_advice_claims claim
+        LEFT JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
+        WHERE claim.cycle_id = ${input.cycleId}
+          AND claim.entry_decision_hash = ${input.entryDecisionHash}
+          AND claim.symbol = ${input.symbol}
+      ),
+      position_exits AS MATERIALIZED (
+        SELECT
+          checkpoint_minute_end_at,
+          request_id,
+          context_snapshot_id,
+          facts,
+          facts_hash,
+          policy_hash,
+          subreason
+        FROM position_claims
+        WHERE action = 'EXIT'
+          AND facts IS NOT NULL
       )
       SELECT
-        CASE WHEN ${input.hasUnrecorded} THEN (
+        (SELECT count(*)::integer FROM position_claims) AS "evaluationCount",
+        (
+          SELECT to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          FROM position_claims
+        ) AS "latestCheckpointMinuteEndAt",
+        (
           SELECT to_char(
             max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
             'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
           )
           FROM position_claims pc
-          LEFT JOIN jev_exit_advice_evaluations d2 ON d2.request_id = pc.request_id
-          JOIN jev_evaluation_requests r ON r.request_id = pc.request_id
-          WHERE d2.request_id IS NULL
-            AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
-        ) END AS "unrecordedClaimExpiresAt",
+          JOIN LATERAL (
+            SELECT r.expires_at, r.payload
+            FROM jev_evaluation_requests r
+            WHERE r.request_id = pc.request_id
+              AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > ${input.observedAt}::timestamptz
+            LIMIT 1
+          ) r ON true
+          WHERE pc.is_unrecorded
+        ) AS "unrecordedClaimExpiresAt",
         le."pendingCheckpointMinuteEndAt",
         le."pendingRequest",
         le."pendingReceipt",
@@ -646,6 +720,36 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
             unrecordedClaimExpiresAt: null,
           })
         }
+        const readPendingExitDetail = () => {
+          const detail =
+            input.protectionCancelTarget === undefined
+              ? readPendingExitDetailByRequestIdTx({
+                  cycleId: input.cycleId,
+                  entryDecisionHash: input.entryDecisionHash,
+                  symbol: input.symbol,
+                  observedAt: input.observedAt,
+                })
+              : readPendingExitDetailWithCancelTargetTx({
+                  cycleId: input.cycleId,
+                  entryDecisionHash: input.entryDecisionHash,
+                  symbol: input.symbol,
+                  observedAt: input.observedAt,
+                  protectionCancelTarget: input.protectionCancelTarget,
+                })
+          return detail.pipe(
+            Effect.map(([row]) => {
+              const pendingExit = decodePendingExit(row, input.entryDecisionHash)
+              return {
+                history: {
+                  evaluationCount: row.evaluationCount,
+                  latestCheckpointMinuteEndAt: row.latestCheckpointMinuteEndAt,
+                  ...(pendingExit === undefined ? {} : { pendingExit }),
+                },
+                unrecordedClaimExpiresAt: row.unrecordedClaimExpiresAt,
+              }
+            }),
+          )
+        }
         if (!probe.hasExit) {
           return readUnrecordedClaimExpiryTx({
             cycleId: input.cycleId,
@@ -653,45 +757,19 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
             symbol: input.symbol,
             observedAt: input.observedAt,
           }).pipe(
-            Effect.map((unrecordedClaimExpiresAt) => ({
-              history: {
-                evaluationCount: probe.evaluationCount,
-                latestCheckpointMinuteEndAt: probe.latestCheckpointMinuteEndAt,
-              },
-              unrecordedClaimExpiresAt,
-            })),
+            Effect.flatMap((expiry) => {
+              if (expiry.hasExit) return readPendingExitDetail()
+              return Effect.succeed({
+                history: {
+                  evaluationCount: expiry.evaluationCount,
+                  latestCheckpointMinuteEndAt: expiry.latestCheckpointMinuteEndAt,
+                },
+                unrecordedClaimExpiresAt: expiry.unrecordedClaimExpiresAt,
+              })
+            }),
           )
         }
-        const detail =
-          input.protectionCancelTarget === undefined
-            ? readPendingExitDetailByRequestIdTx({
-                cycleId: input.cycleId,
-                entryDecisionHash: input.entryDecisionHash,
-                symbol: input.symbol,
-                observedAt: input.observedAt,
-                hasUnrecorded: probe.hasUnrecorded,
-              })
-            : readPendingExitDetailWithCancelTargetTx({
-                cycleId: input.cycleId,
-                entryDecisionHash: input.entryDecisionHash,
-                symbol: input.symbol,
-                observedAt: input.observedAt,
-                hasUnrecorded: probe.hasUnrecorded,
-                protectionCancelTarget: input.protectionCancelTarget,
-              })
-        return detail.pipe(
-          Effect.map(([row]) => {
-            const pendingExit = decodePendingExit(row, input.entryDecisionHash)
-            return {
-              history: {
-                evaluationCount: probe.evaluationCount,
-                latestCheckpointMinuteEndAt: probe.latestCheckpointMinuteEndAt,
-                ...(pendingExit === undefined ? {} : { pendingExit }),
-              },
-              unrecordedClaimExpiresAt: row.unrecordedClaimExpiresAt,
-            }
-          }),
-        )
+        return readPendingExitDetail()
       }),
     )
 
