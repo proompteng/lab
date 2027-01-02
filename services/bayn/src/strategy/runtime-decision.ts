@@ -2,8 +2,10 @@ import { Schema } from 'effect'
 import { IsoDateSchema, StrictNonEmptyStringSchema, SymbolSchema } from '../schemas'
 import { IntradayMomentumTargetPortfolioSchema } from './intraday-momentum/model'
 import { EntryAblationTargetSchema } from '../jev/entry-ablation'
-import { JevEntryTargetSchema } from '../jev/decision'
-import { JevExitTargetSchema } from '../jev/exit'
+import { JevEntryTargetSchema, makeJevEntryTargetSchema } from '../jev/decision'
+import { JevExitTargetSchema, makeJevExitTargetSchema } from '../jev/exit'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { RepeatedMomentumTargetSchema } from './repeated-momentum/decision'
 import { IntradayAlphaTargetSchema, type IntradayAlphaTarget } from './intraday-alpha/decision'
 import { IntradayAlphaPhase } from './intraday-alpha/constants'
@@ -41,6 +43,22 @@ export const RuntimeStrategyDecisionSchema = Schema.Union([
   IntradayMomentumTargetPortfolioSchema,
   FlatExecutionTargetSchema,
 ])
+
+export const makeRuntimeStrategyDecisionSchema = (options?: {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}) =>
+  options?.servingPolicy === undefined ||
+  options.servingPolicy.policyVersionHash === incumbentXenonPolicyDescriptor.policyVersionHash
+    ? RuntimeStrategyDecisionSchema
+    : Schema.Union([
+        makeJevEntryTargetSchema(options),
+        EntryAblationTargetSchema,
+        RepeatedMomentumTargetSchema,
+        IntradayAlphaTargetSchema,
+        makeJevExitTargetSchema(options),
+        IntradayMomentumTargetPortfolioSchema,
+        FlatExecutionTargetSchema,
+      ])
 
 export type RuntimeStrategyDecision = typeof RuntimeStrategyDecisionSchema.Type
 /** Read-only evidence may carry an exact retained target; the runtime schema above remains current-only. */

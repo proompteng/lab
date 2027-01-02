@@ -40,6 +40,8 @@ import {
   type JevExitTarget,
 } from './jev/exit'
 import { JevPurpose, isOwnedJevPortfolio } from './jev/portfolio'
+import { incumbentXenonServingPolicy } from './jev/setups/incumbent'
+import type { AnySetupDefinition, CompiledServingPolicy } from './jev/setups/types'
 import {
   decodeChartJevProtocol,
   retainedJevProtocolV38Document,
@@ -76,6 +78,7 @@ import {
   FlatExecutionTargetSchema,
   isFlatExecutionTarget,
   isProtectedEntryTarget,
+  makeRuntimeStrategyDecisionSchema,
   protectedEntryBuyPriceCeilings,
   protectedEntrySellPriceFloors,
 } from './strategy/runtime-decision'
@@ -140,6 +143,7 @@ const executionMaterialIssues = (
   document: ExecutionDecisionValidationMaterial,
   expectedJevProtocol?: JevProtocol,
   capturedStrategyDecision?: { readonly target: object | undefined; readonly targetHash: string | undefined },
+  options?: DecisionValidationPolicyOptions,
 ): readonly Schema.FilterIssue[] => {
   const issues: Schema.FilterIssue[] = []
   const planned = document.targetPlan.status === TargetPlanStatus.Planned
@@ -177,8 +181,8 @@ const executionMaterialIssues = (
   const strategyDecision = document.strategyDecision
   if (strategyDecision !== undefined) {
     const knownStrategyHash =
-      verifiedJevEntryTargetHash(strategyDecision) ??
-      verifiedJevExitTargetHash(strategyDecision) ??
+      verifiedJevEntryTargetHash(strategyDecision, options) ??
+      verifiedJevExitTargetHash(strategyDecision, options) ??
       (capturedStrategyDecision?.target === strategyDecision ? capturedStrategyDecision.targetHash : undefined)
     const strategyDecisionHash =
       knownStrategyHash !== undefined ? Result.succeed(knownStrategyHash) : canonicalHashV1Result(strategyDecision)
@@ -377,7 +381,7 @@ const executionMaterialIssues = (
     }
   }
   if (document.bindings.strategyName === 'jev' && !isClosePlan)
-    issues.push(...jevEntryEvidenceIssues(document, expectedJevProtocol))
+    issues.push(...jevEntryEvidenceIssues(document, expectedJevProtocol, options?.servingPolicy))
   issues.push(...jevExitEvidenceIssues(document, expectedJevProtocol))
   if (document.bindings.strategyName === 'intraday-momentum' && !isClosePlan) {
     if (document.plannerInput === undefined) {
@@ -970,13 +974,66 @@ export const decisionSourceRows = (document: CycleDecisionDocument | RecordedExe
       ? document.decisionMarketDataRows
       : undefined
 
+export interface DecisionValidationPolicyOptions {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}
+
+const policyVersionHashOf = (options?: DecisionValidationPolicyOptions): string =>
+  (options?.servingPolicy ?? incumbentXenonServingPolicy).policyVersionHash
+
+const hasCustomServingPolicy = (options?: DecisionValidationPolicyOptions): boolean =>
+  options?.servingPolicy !== undefined &&
+  options.servingPolicy.policyVersionHash !== incumbentXenonServingPolicy.policyVersionHash
+
+const makeExecutionDecisionMaterialSchema = (options?: DecisionValidationPolicyOptions) =>
+  !hasCustomServingPolicy(options)
+    ? ExecutionDecisionMaterialSchema
+    : Schema.Struct({
+        ...ExecutionDecisionMaterialSchema.fields,
+        strategyDecision: Schema.optionalKey(makeRuntimeStrategyDecisionSchema(options)),
+      })
+
+const makeExecutionDecisionMaterialValidatedSchema = (options?: DecisionValidationPolicyOptions) =>
+  !hasCustomServingPolicy(options)
+    ? ExecutionDecisionMaterialValidatedSchema
+    : makeExecutionDecisionMaterialSchema(options).check(
+        Schema.makeFilter((document) => executionMaterialIssues(document, undefined, undefined, options)),
+      )
+
+export const makeExecutionDecisionDocumentSchema = (options?: DecisionValidationPolicyOptions) =>
+  !hasCustomServingPolicy(options)
+    ? ExecutionDecisionDocumentSchema
+    : Schema.Struct({
+        ...makeExecutionDecisionMaterialSchema(options).fields,
+        contentHash: Sha256Schema,
+      }).check(
+        Schema.makeFilter((document) => executionMaterialIssues(document, undefined, undefined, options)),
+        Schema.makeFilter((document) => {
+          const { contentHash, ...material } = document
+          const expectedHash = canonicalHashV1Result(material)
+          return Result.isFailure(expectedHash) || expectedHash.success !== contentHash
+            ? [{ path: ['contentHash'], issue: 'must match the canonical execution decision material' }]
+            : []
+        }),
+      )
+
 // The bundled constructor worker transfers a validated graph into this owner's heap.
 // Other copies and stored JSON still require full validation; a claimed hash earns no reuse.
-const verifiedCycleDocumentSlot = createInternalSlot<CycleDecisionDocument>('bayn.decision.verifiedCycleDocument')
-export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(owned: A): A => {
-  if (verifiedCycleDocumentSlot.get(owned) === owned) return owned
+const verifiedCycleDocumentSlot = createInternalSlot<{
+  readonly document: CycleDecisionDocument
+  readonly policyVersionHash: string
+}>('bayn.decision.verifiedCycleDocument')
+export const retainVerifiedCycleDocument = <A extends CycleDecisionDocument>(
+  owned: A,
+  options?: DecisionValidationPolicyOptions,
+): A => {
+  const policyVersionHash = policyVersionHashOf(options)
+  const existing = verifiedCycleDocumentSlot.get(owned)
+  if (existing !== undefined && existing.document === owned && existing.policyVersionHash === policyVersionHash) {
+    return owned
+  }
   const target = Object.isExtensible(owned) ? owned : ({ ...owned } as A)
-  verifiedCycleDocumentSlot.attach(target, target)
+  verifiedCycleDocumentSlot.attach(target, { document: target, policyVersionHash })
   const freeze = (value: unknown): void => {
     if (typeof value !== 'object' || value === null || isFrozenEvidence(value) || Object.isFrozen(value)) return
     if (Array.isArray(value)) {
@@ -1044,10 +1101,19 @@ const detachCanonicalValue = (value: unknown): unknown => {
   return copy
 }
 
-const verifiedFrozenJevExitTargetHashSlot = createInternalSlot<string>('bayn.decision.verifiedFrozenJevExitTargetHash')
+const verifiedFrozenJevExitTargetHashSlot = createInternalSlot<{
+  readonly hash: string
+  readonly policyVersionHash: string
+}>('bayn.decision.verifiedFrozenJevExitTargetHash')
 
-export const verifiedJevExitTargetHash = (value: unknown): string | undefined =>
-  isFrozenEvidence(value) ? verifiedFrozenJevExitTargetHashSlot.get(value) : undefined
+export const verifiedJevExitTargetHash = (
+  value: unknown,
+  options?: DecisionValidationPolicyOptions,
+): string | undefined => {
+  if (!isFrozenEvidence(value)) return undefined
+  const record = verifiedFrozenJevExitTargetHashSlot.get(value)
+  return record !== undefined && record.policyVersionHash === policyVersionHashOf(options) ? record.hash : undefined
+}
 
 const JevExitTargetBaseSchema = Schema.Struct({
   ...JevExitTargetSchema.fields,
@@ -1092,9 +1158,10 @@ const isPlainEvidenceRecord = (value: unknown): value is Record<string, unknown>
  */
 export const verifyOwnedJevExitTarget = (
   input: unknown,
+  options?: DecisionValidationPolicyOptions,
 ): { readonly target: JevExitTarget; readonly canonicalBytes: Uint8Array; readonly hash: string } | undefined => {
   if (!isPlainEvidenceRecord(input) || input['schemaVersion'] !== 'bayn.jev-exit-target.v5') return undefined
-  const existingHash = verifiedJevExitTargetHash(input)
+  const existingHash = verifiedJevExitTargetHash(input, options)
   if (existingHash !== undefined) {
     const existingBytes = canonicalUtf8BytesV1Result(input)
     if (Result.isSuccess(existingBytes)) {
@@ -1109,14 +1176,14 @@ export const verifyOwnedJevExitTarget = (
   }
   const decoded = decodeJevExitTargetWithUnknownPortfolio(input)
   if (Result.isFailure(decoded) || decoded.success.evidence.portfolio !== rawPortfolio) return undefined
-  const reproduced = deriveJevExitTargetMaterial(decoded.success.evidence as JevExitEvidence)
+  const reproduced = deriveJevExitTargetMaterial(decoded.success.evidence as JevExitEvidence, options)
   if (Result.isFailure(reproduced) || !canonicalJsonEqualV1(reproduced.success, input)) return undefined
   const detached = detachCanonicalValue(reproduced.success) as JevExitTarget
   const bytesResult = canonicalUtf8BytesV1Result(detached)
   if (Result.isFailure(bytesResult)) return undefined
   const hash = sha256(bytesResult.success)
   const target = Object.isExtensible(detached) ? detached : ({ ...detached } as JevExitTarget)
-  verifiedFrozenJevExitTargetHashSlot.attach(target, hash)
+  verifiedFrozenJevExitTargetHashSlot.attach(target, { hash, policyVersionHash: policyVersionHashOf(options) })
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
   if (!attachVerifiedFrozenCanonicalBytes(target, bytesResult.success, hash)) return undefined
@@ -1130,8 +1197,11 @@ export const verifyOwnedJevExitTarget = (
  * verified frozen orders to reuse cached canonical bytes, and seal the frozen target
  * so downstream `makeExecutionDecisionDocument` skips redundant re-validation.
  */
-export const verifyJevExitTargetOnce = (input: unknown): Result.Result<JevExitTarget, unknown> => {
-  if (verifiedJevExitTargetHash(input) !== undefined) return Result.succeed(input as JevExitTarget)
+export const verifyJevExitTargetOnce = (
+  input: unknown,
+  options?: DecisionValidationPolicyOptions,
+): Result.Result<JevExitTarget, unknown> => {
+  if (verifiedJevExitTargetHash(input, options) !== undefined) return Result.succeed(input as JevExitTarget)
   let preVerifiedOrders: readonly Order[] | undefined
   if (isPlainEvidenceRecord(input) && input['schemaVersion'] === 'bayn.jev-exit-target.v5') {
     const rawEvidence = input['evidence']
@@ -1145,7 +1215,7 @@ export const verifyJevExitTargetOnce = (input: unknown): Result.Result<JevExitTa
   const decoded = decodeJevExitTargetBase(input)
   if (Result.isFailure(decoded)) return Result.fail(decoded.failure)
   const target = decoded.success
-  const reproduced = deriveJevExitTargetMaterial(target.evidence)
+  const reproduced = deriveJevExitTargetMaterial(target.evidence, options)
   if (Result.isFailure(reproduced)) return Result.fail(reproduced.failure)
   const { evidence: reproducedEvidence, ...reproducedHeader } = reproduced.success
   const { evidence: targetEvidence, ...targetHeader } = target
@@ -1174,7 +1244,7 @@ export const verifyJevExitTargetOnce = (input: unknown): Result.Result<JevExitTa
   if (Result.isFailure(bytesResult)) return Result.fail(bytesResult.failure)
   const hash = sha256(bytesResult.success)
   const sealed = Object.isExtensible(detached) ? detached : ({ ...detached } as JevExitTarget)
-  verifiedFrozenJevExitTargetHashSlot.attach(sealed, hash)
+  verifiedFrozenJevExitTargetHashSlot.attach(sealed, { hash, policyVersionHash: policyVersionHashOf(options) })
   freezeEvidence(sealed)
   if (isFrozenEvidence(sealed)) {
     attachVerifiedFrozenCanonicalBytes(sealed, bytesResult.success, hash)
@@ -1241,8 +1311,8 @@ export const replaceVerifiedExitTargetOrders = (target: JevExitTarget, orders: r
   const sameElements =
     existingOrders.length === orders.length && existingOrders.every((order, index) => order === orders[index])
   if (!sameElements) return target
-  const existingHash = verifiedJevExitTargetHash(target)
-  const existingBytes = existingHash !== undefined ? canonicalUtf8BytesV1Result(target) : undefined
+  const existingRecord = isFrozenEvidence(target) ? verifiedFrozenJevExitTargetHashSlot.get(target) : undefined
+  const existingBytes = existingRecord !== undefined ? canonicalUtf8BytesV1Result(target) : undefined
   const updated: JevExitTarget = {
     ...target,
     evidence: {
@@ -1256,11 +1326,11 @@ export const replaceVerifiedExitTargetOrders = (target: JevExitTarget, orders: r
       },
     },
   }
-  if (existingHash !== undefined) {
-    verifiedFrozenJevExitTargetHashSlot.attach(updated, existingHash)
+  if (existingRecord !== undefined) {
+    verifiedFrozenJevExitTargetHashSlot.attach(updated, existingRecord)
     freezeEvidence(updated)
     if (isFrozenEvidence(updated) && existingBytes !== undefined && Result.isSuccess(existingBytes)) {
-      attachVerifiedFrozenCanonicalBytes(updated, existingBytes.success, existingHash)
+      attachVerifiedFrozenCanonicalBytes(updated, existingBytes.success, existingRecord.hash)
     }
   }
   return updated
@@ -1276,6 +1346,7 @@ export const retainCompactOwnedWorkerExitTarget = (
   input: unknown,
   canonicalUtf8Bytes: Uint8Array,
   expectedHash: string,
+  options?: DecisionValidationPolicyOptions,
 ): JevExitTarget | undefined => {
   if (!(canonicalUtf8Bytes instanceof Uint8Array) || typeof expectedHash !== 'string') return undefined
   if (sha256(canonicalUtf8Bytes) !== expectedHash) return undefined
@@ -1290,20 +1361,27 @@ export const retainCompactOwnedWorkerExitTarget = (
   const target = Object.isExtensible(decoded.success)
     ? decoded.success
     : ({ ...decoded.success } as typeof decoded.success)
-  verifiedFrozenJevExitTargetHashSlot.attach(target, expectedHash)
+  verifiedFrozenJevExitTargetHashSlot.attach(target, {
+    hash: expectedHash,
+    policyVersionHash: policyVersionHashOf(options),
+  })
   freezeEvidence(target)
   if (!isFrozenEvidence(target)) return undefined
   if (!attachVerifiedFrozenCanonicalBytes(target, canonicalUtf8Bytes, expectedHash)) return undefined
   return target as unknown as JevExitTarget
 }
 
-export const decodeCycleDecisionDocument = (input: unknown) => {
+export const decodeCycleDecisionDocument = (input: unknown, options?: DecisionValidationPolicyOptions) => {
   const verified = verifiedCycleDocumentSlot.get(input)
-  return verified === undefined
-    ? Result.map(Schema.decodeUnknownResult(CycleDecisionDocumentSchema, strictParseOptions)(input), (decoded) =>
-        retainVerifiedCycleDocument(structuredClone(decoded)),
-      )
-    : Result.succeed(verified)
+  if (verified !== undefined && verified.policyVersionHash === policyVersionHashOf(options)) {
+    return Result.succeed(verified.document)
+  }
+  const schema = hasCustomServingPolicy(options)
+    ? Schema.Union([ObserveShadowDecisionDocumentSchema, makeExecutionDecisionDocumentSchema(options)])
+    : CycleDecisionDocumentSchema
+  return Result.map(Schema.decodeUnknownResult(schema, strictParseOptions)(input), (decoded) =>
+    retainVerifiedCycleDocument(structuredClone(decoded) as CycleDecisionDocument, options),
+  )
 }
 
 interface MakeShadowDecisionDocumentIssue {
@@ -1409,6 +1487,7 @@ export const decodeObserveShadowDecisionDocument = (
 
 export const makeExecutionDecisionDocument = (
   material: unknown,
+  options?: DecisionValidationPolicyOptions,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> => {
   if (typeof material !== 'object' || material === null || Array.isArray(material)) {
     return Result.fail(makeDocumentFailure('contract', 'execution decision material must be an object'))
@@ -1432,8 +1511,8 @@ export const makeExecutionDecisionDocument = (
       const detachedTarget = detached['strategyDecision']
       const hasVerifiedTarget =
         detachedTarget !== undefined &&
-        (verifiedJevEntryTargetHash(detachedTarget) !== undefined ||
-          verifiedJevExitTargetHash(detachedTarget) !== undefined)
+        (verifiedJevEntryTargetHash(detachedTarget, options) !== undefined ||
+          verifiedJevExitTargetHash(detachedTarget, options) !== undefined)
       if (hasVerifiedTarget) {
         const detachedBindings = detached['bindings']
         const ownedDecisionMarketData =
@@ -1560,26 +1639,41 @@ export const makeExecutionDecisionDocument = (
                 }),
               }
             }
-            const issues = executionMaterialIssues(decoded as ExecutionDecisionValidationMaterial)
+            const issues = executionMaterialIssues(
+              decoded as ExecutionDecisionValidationMaterial,
+              undefined,
+              undefined,
+              options,
+            )
             if (issues.length > 0) {
               return Result.fail(
                 makeDocumentFailure('contract', 'execution decision material failed its durable contract', issues),
               )
             }
             return Result.succeed(
-              retainVerifiedCycleDocument({
-                ...(restoreRetainedExecutionRows(decoded) as ExecutionDecisionDocument),
-                contentHash: hash,
-              }),
+              retainVerifiedCycleDocument(
+                {
+                  ...(restoreRetainedExecutionRows(decoded) as ExecutionDecisionDocument),
+                  contentHash: hash,
+                },
+                options,
+              ),
             )
           },
         )
       }
+      const decodeValidated = hasCustomServingPolicy(options)
+        ? Schema.decodeUnknownResult(makeExecutionDecisionMaterialValidatedSchema(options), strictParseOptions)
+        : decodeExecutionDecisionMaterialValidated
       return Result.map(
-        Result.mapError(decodeExecutionDecisionMaterialValidated(detached), (cause) =>
+        Result.mapError(decodeValidated(detached), (cause) =>
           makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
         ),
-        (decoded) => retainVerifiedCycleDocument({ ...restoreRetainedExecutionRows(decoded), contentHash: hash }),
+        (decoded) =>
+          retainVerifiedCycleDocument(
+            { ...restoreRetainedExecutionRows(decoded as ExecutionDecisionDocument), contentHash: hash },
+            options,
+          ),
       )
     },
   )
@@ -1587,10 +1681,30 @@ export const makeExecutionDecisionDocument = (
 
 export const decodeExecutionDecisionDocument = (
   input: unknown,
+  options?: DecisionValidationPolicyOptions,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> => {
+  const expectedPolicyHash = policyVersionHashOf(options)
   if (typeof input === 'object' && input !== null) {
     const verified = verifiedCycleDocumentSlot.get(input)
-    if (verified !== undefined && verified.mode === legacyExecutionAuthorityToken) return Result.succeed(verified)
+    if (
+      verified !== undefined &&
+      verified.document === input &&
+      verified.document.mode === legacyExecutionAuthorityToken &&
+      verified.policyVersionHash === expectedPolicyHash
+    ) {
+      return Result.succeed(verified.document)
+    }
+  }
+  if (hasCustomServingPolicy(options)) {
+    return Schema.decodeUnknownResult(
+      makeExecutionDecisionDocumentSchema(options),
+      strictParseOptions,
+    )(input).pipe(
+      Result.map((decoded) => retainVerifiedCycleDocument(decoded as ExecutionDecisionDocument, options)),
+      Result.mapError((cause) =>
+        decodeDocumentFailure('contract', 'execution decision document failed its durable contract', cause),
+      ),
+    )
   }
   return Result.mapError(decodeExecutionDocumentResult(input), (cause) =>
     decodeDocumentFailure('contract', 'execution decision document failed its durable contract', cause),
@@ -1606,15 +1720,22 @@ export interface DecodedRegisteredJevExecutionDecision {
 export const decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence = (
   input: unknown,
   expectedProtocol: JevProtocol,
+  options?: DecisionValidationPolicyOptions,
 ): Result.Result<DecodedRegisteredJevExecutionDecision, ShadowDecisionContractFailure> =>
   Result.gen(function* () {
     const protocol = yield* Result.mapError(decodeChartJevProtocol(expectedProtocol), (cause) =>
       decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
     )
     const { result, capture } = withVerifiedJevTargetCapture((jevCapture) => {
-      const schema = ExecutionDecisionDocumentBaseSchema.check(
+      const baseSchema = hasCustomServingPolicy(options)
+        ? Schema.Struct({
+            ...makeExecutionDecisionMaterialSchema(options).fields,
+            contentHash: Sha256Schema,
+          })
+        : ExecutionDecisionDocumentBaseSchema
+      const schema = baseSchema.check(
         Schema.makeFilter((document) => {
-          const issues = [...executionMaterialIssues(document, protocol, jevCapture)]
+          const issues = [...executionMaterialIssues(document, protocol, jevCapture, options)]
           if (
             document.bindings.strategyName !== 'jev' ||
             !recordedJevProtocolIdentityMatches(protocol, document.bindings.strategyProtocolHash, protocol)
@@ -1634,13 +1755,13 @@ export const decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence = (
       )
       return Schema.decodeUnknownResult(schema, strictParseOptions)(input)
     })
-    const document = yield* Result.mapError(result, (cause) =>
+    const document = (yield* Result.mapError(result, (cause) =>
       decodeDocumentFailure(
         'contract',
         'registered Jev execution decision document failed its durable contract',
         cause,
       ),
-    )
+    )) as ExecutionDecisionDocument
     const verifiedJevEvidence =
       document.strategyDecision !== undefined && capture.target === document.strategyDecision
         ? capture.source
@@ -1652,7 +1773,8 @@ export const decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence = (
 export const decodeRegisteredJevExecutionDecisionDocument = (
   input: unknown,
   expectedProtocol: JevProtocol,
+  options?: DecisionValidationPolicyOptions,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
-  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(input, expectedProtocol).pipe(
+  decodeRegisteredJevExecutionDecisionDocumentWithAuditEvidence(input, expectedProtocol, options).pipe(
     Result.map(({ document }) => document),
   )

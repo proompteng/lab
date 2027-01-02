@@ -53,6 +53,7 @@ import {
   readProtectionReleaseReferenceByClaim,
   recordProtectionReleaseProof,
   rejectProtectionProbe,
+  type ProtectionReleasePolicyOptions,
 } from '../db/protection-release'
 import {
   activeSharedExecutionPostgresPools,
@@ -405,6 +406,7 @@ export const interruptedBrokerCaptureCooldownMs = 10_000
 export const acquireBrokerObservationRuntime = (
   plan: ApplicationPlan,
   sharedPools?: SharedExecutionPostgresPools,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
 ): Effect.Effect<
   {
     readonly runtime: BrokerObservationRuntime
@@ -535,12 +537,17 @@ export const acquireBrokerObservationRuntime = (
         const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
         if (retained !== undefined) return { proof: retained }
         const maximumReadMs = Math.min(1_800, captureTimeoutMs)
-        const basis = yield* readProtectionReleaseBasis(accountId, cycleId, {
-          coalescingDelayMs,
-          maximumReadMs,
-          maximumAgeMs: config.maxAgeMs,
-          ...(onRejection === undefined ? {} : { onRejection }),
-        })
+        const basis = yield* readProtectionReleaseBasis(
+          accountId,
+          cycleId,
+          {
+            coalescingDelayMs,
+            maximumReadMs,
+            maximumAgeMs: config.maxAgeMs,
+            ...(onRejection === undefined ? {} : { onRejection }),
+          },
+          protectionReleaseOptions,
+        )
         if (basis === undefined) return undefined
         const now = yield* Clock.currentTimeMillis
         const elapsed = now - Date.parse(basis.acceptedAt)

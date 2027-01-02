@@ -601,7 +601,12 @@ describe('Jev exit advice integration with position protection', () => {
     const target = canceledTargets[0]
     expect(target?.reason).toBe(JevExitReason.JevExitAdvice)
     if (target?.evidence.trigger.reason === JevExitReason.JevExitAdvice) {
-      expect(target.evidence.trigger.advice.decision.subreason).toBe('FAILED_THESIS')
+      const advice = target.evidence.trigger.advice
+      expect(advice.decision.subreason).toBe('FAILED_THESIS')
+      expect(advice.schemaVersion).toBe('bayn.jev-exit-advice.v1')
+      if (advice.schemaVersion !== 'bayn.jev-exit-advice.v1') {
+        throw new Error('Expected incumbent exit advice')
+      }
       expect(
         Result.isSuccess(
           verifyJevExitAdviceTrigger({
@@ -613,7 +618,7 @@ describe('Jev exit advice integration with position protection', () => {
             exitObservedAt: target.observedAt,
             decisionDelaySeconds: sc.protocol.decisionDelaySeconds,
             inferenceValidityMs: sc.protocol.inferenceValidityMs,
-            advice: target.evidence.trigger.advice,
+            advice,
           }),
         ),
       ).toBe(true)

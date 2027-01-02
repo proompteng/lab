@@ -5,7 +5,9 @@ import { JevPositionExitPolicySchema } from '../jev/exit-policy'
 import { XenonHistorySchema } from '../jev/xenon-history'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
-import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { JevExitReason, JevExitTargetSchema, makeJevExitTargetSchema } from '../jev/exit'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { readOnlyOpeningEntry } from './xenon-opening'
 
 import { operationalError } from '../errors'
@@ -39,6 +41,7 @@ const requireMatch = Schema.decodeUnknownEffect(
 export interface VerifyJevPortfolioSourcesOptions {
   readonly skipAlreadyReadSelfChecks?: boolean
   readonly skipReconciliationCheck?: boolean
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }
 
 const verifyJevPortfolioSourcesWithOptions = (
@@ -233,6 +236,7 @@ const verifyJevPortfolioSourcesWithOptions = (
         portfolio.protectionEvidenceVersion,
         r.reconciledAt,
         portfolio.managedSymbol,
+        options?.servingPolicy === undefined ? undefined : { servingPolicy: options.servingPolicy },
       )
       if (
         !canonicalJsonEqualV1(protection.be30Command ?? null, portfolio.be30Command ?? null) ||
@@ -323,6 +327,7 @@ export const readProtectionEvidence = (
   version?: typeof currentProtectionEvidenceVersion,
   asOf?: string,
   managedSymbol?: string,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
 ) =>
   Effect.gen(function* () {
     const cutoff =
@@ -463,6 +468,11 @@ export const readProtectionEvidence = (
     FROM requests
   `,
     )
+    const exitTargetSchema =
+      options?.servingPolicy !== undefined &&
+      options.servingPolicy.policyVersionHash !== incumbentXenonPolicyDescriptor.policyVersionHash
+        ? makeJevExitTargetSchema(options)
+        : JevExitTargetSchema
     const [request] = yield* Schema.decodeUnknownEffect(
       Schema.Array(
         Schema.Struct({
@@ -472,7 +482,7 @@ export const readProtectionEvidence = (
           targetEntryDecisionHash: Schema.NullOr(Schema.String),
           targetObservedAt: Schema.NullOr(UtcInstantSchema),
           targetProfitExitRequested: Schema.Boolean,
-          target: Schema.NullOr(JevExitTargetSchema),
+          target: Schema.NullOr(exitTargetSchema),
           requestedAt: UtcInstantSchema,
           bound: Schema.Literal(true),
         }),
@@ -645,26 +655,30 @@ export const readProtectionEvidence = (
     }
   })
 
-export const makeJevPositionStore = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  return {
-    read: ({ cycleId, entryDecisionHash, brokerState, managedSymbol }) =>
-      Effect.gen(function* () {
-        // Extract all needed fields from the potentially multi-MB TOASTed decision document in one pass.
-        const [entry] = yield* Schema.decodeUnknownEffect(
-          Schema.Tuple([
-            Schema.Struct({
-              orderedIntentIds: Schema.Array(Sha256Schema).check(Schema.isMinLength(1)),
-              exitPolicy: JevPositionExitPolicySchema,
-              xenonHistory: Schema.NullOr(XenonHistorySchema),
-              entryFeatureFlags: Schema.NullOr(RecordedEntryFeatureFlagsSchema),
-              protocolVersion: Schema.NullOr(Schema.String),
-              equityPolicyHash: Schema.NullOr(Schema.String),
-            }),
-          ]),
-          strictParseOptions,
-        )(
-          yield* sql`
+export const makeJevPositionStoreWithOptions = (options?: {
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const policyOption = options?.servingPolicy === undefined ? undefined : { servingPolicy: options.servingPolicy }
+    return {
+      read: ({ cycleId, entryDecisionHash, brokerState, managedSymbol }) =>
+        Effect.gen(function* () {
+          // Extract all needed fields from the potentially multi-MB TOASTed decision document in one pass.
+          const [entry] = yield* Schema.decodeUnknownEffect(
+            Schema.Tuple([
+              Schema.Struct({
+                orderedIntentIds: Schema.Array(Sha256Schema).check(Schema.isMinLength(1)),
+                exitPolicy: JevPositionExitPolicySchema,
+                xenonHistory: Schema.NullOr(XenonHistorySchema),
+                entryFeatureFlags: Schema.NullOr(RecordedEntryFeatureFlagsSchema),
+                protocolVersion: Schema.NullOr(Schema.String),
+                equityPolicyHash: Schema.NullOr(Schema.String),
+              }),
+            ]),
+            strictParseOptions,
+          )(
+            yield* sql`
           WITH entry_meta AS MATERIALIZED (
             SELECT
               meta.ordered_intent_ids AS "orderedIntentIds",
@@ -695,25 +709,25 @@ export const makeJevPositionStore = Effect.gen(function* () {
           WHERE NOT EXISTS (SELECT 1 FROM entry_meta)
             AND decision.cycle_id = ${cycleId} AND decision.decision_hash = ${entryDecisionHash}
         `,
-        )
-        const intents = yield* Schema.decodeUnknownEffect(
-          Schema.Array(Schema.Struct({ intent_id: Sha256Schema })).check(Schema.isMinLength(1)),
-          strictParseOptions,
-        )(
-          yield* sql`
+          )
+          const intents = yield* Schema.decodeUnknownEffect(
+            Schema.Array(Schema.Struct({ intent_id: Sha256Schema })).check(Schema.isMinLength(1)),
+            strictParseOptions,
+          )(
+            yield* sql`
         SELECT intent_id FROM intents
         WHERE cycle_id = ${cycleId}
           AND account_id = ${brokerState.account.accountId}
           AND intent_id = ANY(${entry.orderedIntentIds}::text[])
         ORDER BY intent_id COLLATE "C"
       `,
-        )
-        const entryIntentIds = intents.map(({ intent_id }) => intent_id)
-        const rows = yield* Schema.decodeUnknownEffect(
-          Schema.Array(Schema.Struct({ fill: FillSchema })),
-          strictParseOptions,
-        )(
-          yield* sql`
+          )
+          const entryIntentIds = intents.map(({ intent_id }) => intent_id)
+          const rows = yield* Schema.decodeUnknownEffect(
+            Schema.Array(Schema.Struct({ fill: FillSchema })),
+            strictParseOptions,
+          )(
+            yield* sql`
         SELECT jsonb_build_object(
           'schemaVersion', fill.schema_version, 'accountId', fill.account_id, 'fillId', fill.fill_id,
           'brokerOrderId', fill.broker_order_id, 'clientOrderId', fill.client_order_id, 'intentId', fill.intent_id,
@@ -728,68 +742,74 @@ export const makeJevPositionStore = Effect.gen(function* () {
           AND intent.intent_id = ANY(${entryIntentIds}::text[])
         ORDER BY event.occurred_at, fill.fill_id COLLATE "C"
       `,
-        )
-        const concurrentDisjointManage =
-          entry.protocolVersion !== null && isJevProtocolV52OrNewer({ schemaVersion: entry.protocolVersion })
-        const entryFills = rows.map(({ fill }) => fill)
-        const xenonOpeningEntryOnly =
-          entry.protocolVersion !== null &&
-          entry.equityPolicyHash !== null &&
-          usesReconciledXenonBaskets({
-            schemaVersion: entry.protocolVersion,
-            equityPolicyHash: entry.equityPolicyHash,
-          }) &&
-          (yield* readOnlyOpeningEntry(sql, { brokerState, entryFills, exitPolicy: entry.exitPolicy }))
-        const portfolio = yield* Effect.fromResult(
-          decodeJevPortfolio({
-            purpose: JevPurpose.Manage,
-            protectionEvidenceVersion: currentProtectionEvidenceVersion,
-            ...(concurrentDisjointManage ? { concurrentDisjointPositions: true as const } : {}),
-            brokerState,
-            entryDecisionHash,
-            ...(managedSymbol === undefined ? {} : { managedSymbol }),
-            ...(yield* readProtectionEvidence(
-              sql,
-              cycleId,
+          )
+          const concurrentDisjointManage =
+            entry.protocolVersion !== null && isJevProtocolV52OrNewer({ schemaVersion: entry.protocolVersion })
+          const entryFills = rows.map(({ fill }) => fill)
+          const xenonOpeningEntryOnly =
+            entry.protocolVersion !== null &&
+            entry.equityPolicyHash !== null &&
+            usesReconciledXenonBaskets({
+              schemaVersion: entry.protocolVersion,
+              equityPolicyHash: entry.equityPolicyHash,
+            }) &&
+            (yield* readOnlyOpeningEntry(sql, { brokerState, entryFills, exitPolicy: entry.exitPolicy }))
+          const portfolio = yield* Effect.fromResult(
+            decodeJevPortfolio({
+              purpose: JevPurpose.Manage,
+              protectionEvidenceVersion: currentProtectionEvidenceVersion,
+              ...(concurrentDisjointManage ? { concurrentDisjointPositions: true as const } : {}),
+              brokerState,
               entryDecisionHash,
-              currentProtectionEvidenceVersion,
-              brokerState.reconciliation.reconciledAt,
-              managedSymbol,
-            )),
-            exitPolicy: entry.exitPolicy,
-            ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
-            ...(entry.entryFeatureFlags === null ? {} : { entryFeatureFlags: entry.entryFeatureFlags }),
-            entryIntentIds,
-            entryFills,
-            ...(xenonOpeningEntryOnly ? { xenonOpeningEntryOnly } : {}),
-            entryInventoryDebit: yield* readEntryInventoryDebit(
-              sql,
-              brokerState.account.accountId,
-              [...new Set(rows.map(({ fill }) => fill.symbol))].sort(),
-              rows[0]?.fill.occurredAt ?? brokerState.reconciliation.reconciledAt,
-              brokerState.reconciliation.reconciledAt,
-            ),
-          }),
-        )
-        if (portfolio.purpose !== JevPurpose.Manage)
-          return yield* operationalError({
-            component: 'database',
-            operation: 'jev-position',
-            message: 'Expected a held Jev position',
+              ...(managedSymbol === undefined ? {} : { managedSymbol }),
+              ...(yield* readProtectionEvidence(
+                sql,
+                cycleId,
+                entryDecisionHash,
+                currentProtectionEvidenceVersion,
+                brokerState.reconciliation.reconciledAt,
+                managedSymbol,
+                policyOption,
+              )),
+              exitPolicy: entry.exitPolicy,
+              ...(entry.xenonHistory === null ? {} : { xenonHistory: entry.xenonHistory }),
+              ...(entry.entryFeatureFlags === null ? {} : { entryFeatureFlags: entry.entryFeatureFlags }),
+              entryIntentIds,
+              entryFills,
+              ...(xenonOpeningEntryOnly ? { xenonOpeningEntryOnly } : {}),
+              entryInventoryDebit: yield* readEntryInventoryDebit(
+                sql,
+                brokerState.account.accountId,
+                [...new Set(rows.map(({ fill }) => fill.symbol))].sort(),
+                rows[0]?.fill.occurredAt ?? brokerState.reconciliation.reconciledAt,
+                brokerState.reconciliation.reconciledAt,
+              ),
+            }),
+          )
+          if (portfolio.purpose !== JevPurpose.Manage)
+            return yield* operationalError({
+              component: 'database',
+              operation: 'jev-position',
+              message: 'Expected a held Jev position',
+            })
+          yield* verifyJevPortfolioSourcesWithOptions(sql, cycleId, portfolio, {
+            skipAlreadyReadSelfChecks: true,
+            ...policyOption,
           })
-        yield* verifyJevPortfolioSourcesWithOptions(sql, cycleId, portfolio, { skipAlreadyReadSelfChecks: true })
-        return portfolio
-      }).pipe(
-        Effect.mapError((cause) =>
-          operationalError({
-            component: 'database',
-            operation: 'jev-position',
-            message: 'Accounted Jev position evidence could not be verified',
-            cause,
-          }),
+          return portfolio
+        }).pipe(
+          Effect.mapError((cause) =>
+            operationalError({
+              component: 'database',
+              operation: 'jev-position',
+              message: 'Accounted Jev position evidence could not be verified',
+              cause,
+            }),
+          ),
         ),
-      ),
-  } satisfies JevPositionStore['Service']
-})
+    } satisfies JevPositionStore['Service']
+  })
+
+export const makeJevPositionStore = makeJevPositionStoreWithOptions()
 
 export const JevPositionStoreLive = Layer.effect(JevPositionStore, makeJevPositionStore)

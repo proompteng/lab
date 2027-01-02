@@ -24,13 +24,14 @@ import {
 } from './protocol-features'
 import { computeCausalSessionVwap } from './annotated-chart-renderer'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
-import { incumbentJevServingPolicy } from './serving-policy'
 import {
   hashRecordedEntryFlags,
   hashXenonCompanionSet,
   hashXenonSetupProposal,
   makeJevSetupProposalBinding,
+  servingPolicyHashForCompiledPolicy,
 } from './setup-binding'
+import type { SetupCandidateNumericalContext } from './setup-candidate'
 import { v60OrderFlowXenonJevPolicyHash } from './v59-xenon-prompt'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 import { usesXenonVetoes } from './protocol-schema'
@@ -48,8 +49,16 @@ import type {
   ObservedP2SelectionExclusion,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import { incumbentXenonServingPolicy } from './setups/incumbent'
-import { boundAdmittedSetupGroups, requireSetupByTag } from './setups/registry'
-import type { ProposalBatch } from './setups/types'
+import { boundAdmittedSetupGroups, lookupSetupByTag, resolveSetupGroupConflicts } from './setups/registry'
+import { compileSetupSchedule, originatingMinuteForSetup } from './setups/schedule'
+import type {
+  AnySetupDefinition,
+  CompiledServingPolicy,
+  DispatchedSetupProposalLeg,
+  ProposalBatch,
+  ProposalLeg,
+  SetupProposalContext,
+} from './setups/types'
 import { usdToMicros, type XenonOrderSide } from '../strategy/xenon-intraday-core/signals'
 import {
   defaultXenonIntradayCorePolicy,
@@ -1535,6 +1544,7 @@ interface SetupBindingBuildContext {
   readonly expiresAt: string
   readonly companionSetHash: string
   readonly recordedFlagsHash: string
+  readonly policy?: CompiledServingPolicy<AnySetupDefinition>
 }
 
 const indexedXenonRequest = (
@@ -1817,77 +1827,83 @@ const indexedXenonRequest = (
             policyBaseHoldingMinutes: policyBaseHoldMinutes,
           })
         : undefined
-    return yield* prepareEntryInferenceInput({
-      ...material,
-      chartSource: { ...material.chartSource, bars: built.bars },
-      numericalState: {
-        ...material.numericalState,
-        ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
-        ...(v60HoldMinutes === undefined
-          ? {}
-          : useV60Economics
-            ? {
-                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-                ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
-                ...(v60Execution === undefined ? {} : { execution: v60Execution }),
-              }
-            : {
-                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-                ...(material.numericalState.entryEconomics === null
-                  ? {}
-                  : {
-                      entryEconomics: {
-                        ...material.numericalState.entryEconomics,
-                        maximumHoldingMinutes: v60HoldMinutes,
-                      },
-                    }),
-              }),
-        candidate: {
-          ...candidateState,
-          bars1m: built.bars,
-          ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
-          ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
-          ...(webullTapeEvidence === undefined ? {} : { webullTapeEvidence }),
-          ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
-            ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
-            : {}),
-        },
-        xenonCandidate: {
-          ...built.context,
-          featureInputs: { ...built.context.featureInputs, ...supplemental },
-          ...(openingHistory === undefined ? {} : { openingHistory }),
-          ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
-          ...(setupBindingContext === undefined
+    return yield* prepareEntryInferenceInput(
+      {
+        ...material,
+        chartSource: { ...material.chartSource, bars: built.bars },
+        numericalState: {
+          ...material.numericalState,
+          ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
+          ...(v60HoldMinutes === undefined
             ? {}
-            : {
-                setupBinding: makeJevSetupProposalBinding({
-                  protocolHash: setupBindingContext.protocolHash,
-                  authorityGenerationHash: observation.authorityGenerationHash,
-                  observationHash: observation.contentHash,
-                  availableAt: snapshot.manifest.observedAt,
-                  expiresAt: setupBindingContext.expiresAt,
-                  proposalHash: yield* hashXenonSetupProposal({
-                    symbol,
-                    side: built.context.side,
-                    tag: built.context.tag,
-                    stopBps: built.context.stopBps,
-                    entryPriceMicros: built.context.entryPriceMicros,
-                    stopPriceMicros: built.context.stopPriceMicros,
-                    originatingMinute: built.context.originatingMinute,
-                    signalMinute: built.context.signalMinute,
-                    originatingBarCloseMicros: built.context.originatingBarCloseMicros,
-                  }),
-                  companionSetHash: setupBindingContext.companionSetHash,
-                  questionSetHash: v60OrderFlowXenonJevPolicyHash,
-                  recordedFlagsHash: setupBindingContext.recordedFlagsHash,
-                  symbol,
-                  side: built.context.side,
-                  groupTag: built.context.tag,
+            : useV60Economics
+              ? {
+                  task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                  ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
+                  ...(v60Execution === undefined ? {} : { execution: v60Execution }),
+                }
+              : {
+                  task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                  ...(material.numericalState.entryEconomics === null
+                    ? {}
+                    : {
+                        entryEconomics: {
+                          ...material.numericalState.entryEconomics,
+                          maximumHoldingMinutes: v60HoldMinutes,
+                        },
+                      }),
                 }),
-              }),
+          candidate: {
+            ...candidateState,
+            bars1m: built.bars,
+            ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
+            ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
+            ...(webullTapeEvidence === undefined ? {} : { webullTapeEvidence }),
+            ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
+              ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
+              : {}),
+          },
+          xenonCandidate: {
+            ...built.context,
+            featureInputs: { ...built.context.featureInputs, ...supplemental },
+            ...(openingHistory === undefined ? {} : { openingHistory }),
+            ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
+            ...(setupBindingContext === undefined
+              ? {}
+              : {
+                  setupBinding: makeJevSetupProposalBinding(
+                    {
+                      protocolHash: setupBindingContext.protocolHash,
+                      authorityGenerationHash: observation.authorityGenerationHash,
+                      observationHash: observation.contentHash,
+                      availableAt: snapshot.manifest.observedAt,
+                      expiresAt: setupBindingContext.expiresAt,
+                      proposalHash: yield* hashXenonSetupProposal({
+                        symbol,
+                        side: built.context.side,
+                        tag: built.context.tag,
+                        stopBps: built.context.stopBps,
+                        entryPriceMicros: built.context.entryPriceMicros,
+                        stopPriceMicros: built.context.stopPriceMicros,
+                        originatingMinute: built.context.originatingMinute,
+                        signalMinute: built.context.signalMinute,
+                        originatingBarCloseMicros: built.context.originatingBarCloseMicros,
+                      }),
+                      companionSetHash: setupBindingContext.companionSetHash,
+                      questionSetHash: v60OrderFlowXenonJevPolicyHash,
+                      recordedFlagsHash: setupBindingContext.recordedFlagsHash,
+                      symbol,
+                      side: built.context.side,
+                      groupTag: built.context.tag,
+                    },
+                    setupBindingContext.policy,
+                  ),
+                }),
+          },
         },
       },
-    })
+      setupBindingContext?.policy === undefined ? undefined : { servingPolicy: setupBindingContext.policy },
+    )
   })
 
 const buildXenonV59CandidateContext = (
@@ -2113,8 +2129,13 @@ const xenonV59RequestForSymbol = (
         mode === 'legacy' ? { ...xenonOptions, ...pickJevTradingSignalOptions(options) } : xenonOptions,
       ),
     ),
-    Result.flatMap((contexts) =>
+    Result.flatMap((allContexts) =>
       Result.gen(function* () {
+        const activePolicy = options?.servingPolicy ?? incumbentXenonServingPolicy
+        const contexts =
+          options?.servingPolicy === undefined
+            ? allContexts
+            : allContexts.filter((entry) => Result.isSuccess(lookupSetupByTag(activePolicy, entry.order.tag)))
         const ctx = contexts.find((entry) => entry.order.symbol === symbol)
         if (ctx === undefined) return yield* unavailable(`No Xenon v2d candidate leg for ${symbol}`)
         const setupBindingContext: SetupBindingBuildContext | undefined = usesSetupPolicyBinding(observation.protocol)
@@ -2142,6 +2163,7 @@ const xenonV59RequestForSymbol = (
                   ? formatRecordedEntryFeatureFlags(options.featureFlags)
                   : undefined,
               ),
+              policy: activePolicy,
             }
           : undefined
         return yield* indexedXenonRequest(observation, ctx, index, undefined, v60SemanticsMode, setupBindingContext)
@@ -2176,7 +2198,7 @@ export const reproduceJevRequestFromVerifiedObservation = (
 ) =>
   Result.gen(function* () {
     const request = isPaperXenonV60OrNewerProtocol(observation.protocol)
-      ? yield* decodeJevEvaluationRequest(inputRequest)
+      ? yield* decodeJevEvaluationRequest(inputRequest, options?.servingPolicy)
       : inputRequest
     if (
       request.cycleId !== observation.cycleId ||
@@ -2226,15 +2248,21 @@ export const reproduceJevRequestFromVerifiedObservation = (
 
 export interface JevTradingSignalOptions extends SessionReentrySourceOptions {
   readonly featureFlags?: BaynFeatureFlags
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }
 
 export const pickJevTradingSignalOptions = (options?: JevTradingSignalOptions): JevTradingSignalOptions | undefined => {
   const reentry = pickSessionReentrySourceOptions(options)
-  if (options?.featureFlags === undefined && Object.keys(reentry).length === 0) {
+  if (
+    options?.featureFlags === undefined &&
+    options?.servingPolicy === undefined &&
+    Object.keys(reentry).length === 0
+  ) {
     return undefined
   }
   return {
     ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+    ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
     ...reentry,
   }
 }
@@ -2260,6 +2288,154 @@ export const recordedJevBatchPlanSignalOptions = (
     ...plan.sessionReentry,
     ...(featureFlags === undefined ? {} : { featureFlags }),
   })
+}
+
+const buildInstalledSetupEntryInput = (input: {
+  readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>
+  readonly index: SignalIndex
+  readonly symbol: string
+  readonly setup: AnySetupDefinition
+  readonly leg: DispatchedSetupProposalLeg
+  readonly policy: CompiledServingPolicy<AnySetupDefinition>
+  readonly setupBindingContext: SetupBindingBuildContext | undefined
+}) =>
+  Result.gen(function* () {
+    const { observation, index, symbol, setup, leg, policy, setupBindingContext } = input
+    const { snapshot } = observation
+    const material = yield* indexedRequestMaterial(snapshot, symbol, observation, null, index, false)
+    const bars1m = material.chartSource.bars.slice(-120)
+    const candidateState = material.numericalState.candidate
+    const setupBinding =
+      setupBindingContext === undefined
+        ? undefined
+        : makeJevSetupProposalBinding(
+            {
+              protocolHash: setupBindingContext.protocolHash,
+              authorityGenerationHash: observation.authorityGenerationHash,
+              observationHash: observation.contentHash,
+              availableAt: snapshot.manifest.observedAt,
+              expiresAt: setupBindingContext.expiresAt,
+              proposalHash: leg.proposalHash,
+              companionSetHash: setupBindingContext.companionSetHash,
+              questionSetHash: yield* canonicalHashV1Result(setup.entry.questions).pipe(
+                Result.mapError(
+                  (cause) => new JevContractError({ message: 'Installed setup questions cannot be hashed', cause }),
+                ),
+              ),
+              recordedFlagsHash: setupBindingContext.recordedFlagsHash,
+              symbol,
+              side: leg.side,
+              groupTag: leg.tag,
+            },
+            policy,
+          )
+    const setupCandidate: SetupCandidateNumericalContext = {
+      schemaVersion: 'bayn.setup-candidate-context.v1',
+      setupId: setup.ref.setupId,
+      setupFamily: setup.ref.family,
+      setupVersion: setup.ref.version,
+      setupVersionHash: setup.ref.versionHash,
+      policyVersionHash: policy.policyVersionHash,
+      symbol,
+      tag: leg.tag,
+      side: leg.side,
+      notionalMicros: leg.notionalMicros,
+      maximumHoldingMinutes: leg.maximumHoldingMinutes,
+      bracketMicros: leg.bracketMicros,
+      proposalHash: leg.proposalHash,
+      entryFacts: leg.entryFacts as Schema.Json,
+      ...(leg.positionSourceMeta === undefined
+        ? {}
+        : {
+            positionSourceMeta: leg.positionSourceMeta as Record<string, Schema.Json>,
+          }),
+      ...(setupBinding === undefined ? {} : { setupBinding }),
+    }
+    return yield* prepareEntryInferenceInput(
+      {
+        ...material,
+        chartSource: { ...material.chartSource, bars: bars1m },
+        numericalState: {
+          ...material.numericalState,
+          candidate: {
+            ...candidateState,
+            bars1m,
+          },
+          setupCandidate,
+        },
+      },
+      { servingPolicy: policy },
+    )
+  })
+
+const buildSetupProposalContext = (input: {
+  readonly observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>
+  readonly index: SignalIndex
+  readonly sessionClosedRoundTrips: SetupProposalContext['sessionClosedRoundTrips']
+  readonly sessionIncompleteSymbols: SetupProposalContext['sessionIncompleteSymbols']
+}): SetupProposalContext => {
+  const { observation, index, sessionClosedRoundTrips, sessionIncompleteSymbols } = input
+  const { snapshot, protocol, portfolio } = observation
+  const { manifest } = snapshot
+  const occupiedSymbols = portfolio.brokerState.positions
+    .filter((position) => BigInt(position.quantityAtoms) !== 0n)
+    .map((position) => position.symbol)
+  const closeAt = regularEquitySessionCloseAt(manifest.calendar, manifest.sessionDate)
+  const inRegular = equityClockSession(manifest.observedAt, closeAt) === 'regular'
+  const shortEligibleSymbols = inRegular
+    ? (manifest.candidateSymbols ?? []).filter((symbol) =>
+        equityShortIsEligible(
+          observation.equityShortEligibility?.[symbol],
+          portfolio.brokerState.account.accountId,
+          symbol,
+          manifest.observedAt,
+        ),
+      )
+    : []
+  const latestQuotes: Record<string, SetupProposalContext['latestQuotes'][string]> = {}
+  for (const [symbol, quote] of Object.entries(snapshot.latestQuotes)) {
+    latestQuotes[symbol] = {
+      symbol: quote.symbol,
+      eventAt: quote.eventAt,
+      ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+      bidPrice: quote.bidPrice,
+      askPrice: quote.askPrice,
+      bidSize: quote.bidSize,
+      askSize: quote.askSize,
+    }
+  }
+  return {
+    sessionDate: manifest.sessionDate,
+    observedAt: manifest.observedAt,
+    rangeStartAt: manifest.rangeStartAt,
+    rangeEndAt: manifest.rangeEndAt,
+    decisionDelaySeconds: protocol.decisionDelaySeconds,
+    calendar: manifest.calendar,
+    bars: snapshot.bars.map((bar) => ({
+      symbol: bar.symbol,
+      eventAt: bar.eventAt,
+      ingestedAt: bar.ingestedAt,
+      channel: bar.channel,
+      final: bar.final,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      ...(bar.sourceOffset === undefined ? {} : { sourceOffset: bar.sourceOffset }),
+    })),
+    latestQuotes,
+    candidateSymbols: manifest.candidateSymbols ?? [],
+    excludedSymbols: index.excludedSymbolSet,
+    occupiedSymbols,
+    shortEligibleSymbols,
+    maxConcurrentPositions: protocol.maximumPositions,
+    availableBuyingPowerMicros: portfolio.brokerState.account.buyingPowerMicros,
+    minimumOrderNotionalMicros: protocol.executionModel.precision.minimumBuyNotionalMicros,
+    equityMicros: portfolio.brokerState.account.equityMicros,
+    sessionClosedRoundTrips,
+    sessionIncompleteSymbols,
+  }
 }
 
 const batchFromObservation = (
@@ -2299,71 +2475,199 @@ const batchFromObservation = (
       planVersion === JevBatchPlanVersion.V8 &&
       observation.portfolio.purpose === JevPurpose.Entry &&
       usesXenonJevSystemOneFilter(protocol)
+    const activePolicy = validatedOptions?.servingPolicy ?? incumbentXenonServingPolicy
+    const useInstalledWorkflowDispatch = xenonJevFilter && activePolicy.hasWorkflowSetups
     const isV60 = isJevProtocolV60OrNewer(protocol)
     const protocolHash = yield* canonicalHashV1Result(protocol).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
     )
-    const resolvedLiveOptions =
-      xenonJevFilter && xenonMode !== 'legacy'
-        ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
-        : undefined
-    const evaluatedXenonPlan = xenonJevFilter
-      ? yield* evaluateXenonPlanWithFullBasket(
+
+    let resolvedLiveOptions: XenonSignalOptions | undefined
+    let evaluatedXenonPlan: Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>> | undefined
+    let xenonV59Contexts: Map<string, XenonCandidateFeatureContext> | undefined
+    let installedSetupLegs:
+      | Map<string, { readonly setup: AnySetupDefinition; readonly leg: DispatchedSetupProposalLeg }>
+      | undefined
+    let workflowSessionReentry:
+      | {
+          readonly sessionClosedRoundTrips: SetupProposalContext['sessionClosedRoundTrips']
+          readonly sessionIncompleteSymbols: SetupProposalContext['sessionIncompleteSymbols']
+        }
+      | undefined
+    let workflowOriginatingMinutesBySymbol: Map<string, number> | undefined
+
+    const groupIncumbentFeatureContexts = (
+      featureContexts: readonly XenonCandidateFeatureContext[],
+      policy: CompiledServingPolicy<AnySetupDefinition>,
+      onlySetupIds?: ReadonlySet<string>,
+    ) => {
+      const grouped = new Map<string, ProposalLeg[]>()
+      const metaByGroup = new Map<
+        string,
+        { readonly setup: AnySetupDefinition; readonly requiresCompletePair: boolean }
+      >()
+      const contextsBySymbol = new Map<string, XenonCandidateFeatureContext>()
+      for (const ctx of featureContexts) {
+        const setupResult = lookupSetupByTag(policy, ctx.order.tag)
+        if (Result.isFailure(setupResult)) continue
+        const setup = setupResult.success
+        if (onlySetupIds !== undefined && !onlySetupIds.has(setup.ref.setupId)) continue
+        contextsBySymbol.set(ctx.order.symbol, ctx)
+        const groupKey = setup.requiresCompletePair ? setup.ref.setupId : `${setup.ref.setupId}:${ctx.order.symbol}`
+        const existing = grouped.get(groupKey)
+        const proposalLeg: ProposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
+        if (existing === undefined) {
+          grouped.set(groupKey, [proposalLeg])
+          metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
+        } else {
+          existing.push(proposalLeg)
+        }
+      }
+      const groups: ProposalBatch<ProposalLeg>[] = [...grouped.entries()].map(([groupKey, legs]) => {
+        const meta = metaByGroup.get(groupKey)!
+        return {
+          kind: 'PROPOSAL',
+          setupRef: meta.setup.ref,
+          groupKey,
+          priority: meta.setup.priority,
+          requiresCompletePair: meta.requiresCompletePair,
+          legs,
+        }
+      })
+      return { groups, contextsBySymbol }
+    }
+
+    if (useInstalledWorkflowDispatch) {
+      const regularSession = isContinuousMarket(manifest.calendar)
+        ? undefined
+        : regularEquitySessions(manifest.calendar).find((entry) => entry.date === manifest.sessionDate)
+      const openMs = regularSession === undefined ? Number.NaN : Date.parse(regularSession.openAt)
+      const closeMs = regularSession === undefined ? Number.NaN : Date.parse(regularSession.closeAt)
+      const totalMinutes =
+        Number.isFinite(openMs) && Number.isFinite(closeMs) ? Math.round((closeMs - openMs) / 60_000) : 0
+      const signalMinute = Number.isFinite(openMs) ? Math.floor((index.rangeEndMs - openMs) / 60_000) - 1 : -1
+      const schedule = compileSetupSchedule(activePolicy, protocol)
+      const dueMatch =
+        totalMinutes > 0 && signalMinute >= 0 ? schedule.originatingMinuteFor(signalMinute, totalMinutes) : null
+      const dueSetupIds = new Set(dueMatch?.dueSetupIds ?? [])
+      const hasDueIncumbent = activePolicy.setups.some(
+        (setup) => setup.workflow === undefined && dueSetupIds.has(setup.ref.setupId),
+      )
+      if (hasDueIncumbent) {
+        resolvedLiveOptions =
+          xenonMode !== 'legacy'
+            ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
+            : undefined
+        evaluatedXenonPlan = yield* evaluateXenonPlanWithFullBasket(
           observation,
           resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
         )
-      : undefined
-    const xenonV59Contexts =
-      evaluatedXenonPlan === undefined
-        ? undefined
-        : (() => {
-            // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
-            const grouped = new Map<string, ProposalBatch['legs'][number][]>()
-            const metaByGroup = new Map<
-              string,
-              {
-                readonly setup: ReturnType<
-                  typeof requireSetupByTag<(typeof incumbentXenonServingPolicy)['setups'][number]>
-                >
-                readonly requiresCompletePair: boolean
-              }
-            >()
-            for (const ctx of evaluatedXenonPlan.featureContexts) {
-              const setup = requireSetupByTag(incumbentXenonServingPolicy, ctx.order.tag)
-              const groupKey = setup.requiresCompletePair
-                ? setup.ref.setupId
-                : `${setup.ref.setupId}:${ctx.order.symbol}`
-              const existing = grouped.get(groupKey)
-              const proposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
-              if (existing === undefined) {
-                grouped.set(groupKey, [proposalLeg])
-                metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
-              } else {
-                existing.push(proposalLeg)
-              }
+      }
+      const reentryHistory =
+        resolvedLiveOptions !== undefined
+          ? {
+              sessionClosedRoundTrips: resolvedLiveOptions.sessionClosedRoundTrips ?? [],
+              sessionIncompleteSymbols: resolvedLiveOptions.sessionIncompleteSymbols ?? [],
             }
-            const proposalGroups: ProposalBatch[] = [...grouped.entries()].map(([groupKey, legs]) => {
-              const meta = metaByGroup.get(groupKey)!
-              return {
-                kind: 'PROPOSAL',
-                setupRef: meta.setup.ref,
-                groupKey,
-                priority: meta.setup.priority,
-                requiresCompletePair: meta.requiresCompletePair,
-                legs,
+          : isXenonSessionReentryGateProtocol(protocol)
+            ? yield* resolveCausalSessionReentry({
+                ...pickSessionReentrySourceOptions(validatedOptions),
+                brokerOrders: observation.portfolio.brokerState.orders,
+                sessionDate: manifest.sessionDate,
+                accountId: observation.portfolio.brokerState.account.accountId,
+                cutoffAt: manifest.observedAt,
+                feeModel: protocol.executionModel,
+              })
+            : {
+                sessionClosedRoundTrips: validatedOptions?.sessionClosedRoundTrips ?? [],
+                sessionIncompleteSymbols: validatedOptions?.sessionIncompleteSymbols ?? [],
               }
+      workflowSessionReentry = reentryHistory
+      const dueWorkflowSetups = activePolicy.workflowSetups.filter((setup) => dueSetupIds.has(setup.ref.setupId))
+      const { groups: incumbentGroups, contextsBySymbol: incumbentCtxBySymbol } =
+        evaluatedXenonPlan === undefined
+          ? {
+              groups: [] as ProposalBatch<ProposalLeg>[],
+              contextsBySymbol: new Map<string, XenonCandidateFeatureContext>(),
+            }
+          : groupIncumbentFeatureContexts(evaluatedXenonPlan.featureContexts, activePolicy, dueSetupIds)
+      const workflowGroups: ProposalBatch<DispatchedSetupProposalLeg>[] = []
+      const workflowSetupByGroupKey = new Map<string, AnySetupDefinition>()
+      if (dueWorkflowSetups.length > 0) {
+        const proposalContext = buildSetupProposalContext({
+          observation,
+          index,
+          sessionClosedRoundTrips: reentryHistory.sessionClosedRoundTrips,
+          sessionIncompleteSymbols: reentryHistory.sessionIncompleteSymbols,
+        })
+        for (const setup of dueWorkflowSetups) {
+          const evaluation = setup.workflow!.propose(proposalContext)
+          for (const batch of evaluation.batches) {
+            workflowGroups.push(batch)
+            workflowSetupByGroupKey.set(batch.groupKey, setup)
+          }
+        }
+      }
+      const combinedGroups: ProposalBatch<ProposalLeg>[] = [...incumbentGroups, ...workflowGroups]
+      const resolved = resolveSetupGroupConflicts(combinedGroups)
+      const bounded = boundAdmittedSetupGroups(resolved.admitted, activePolicy)
+      const admittedIncumbentSymbols = new Set<string>()
+      installedSetupLegs = new Map()
+      workflowOriginatingMinutesBySymbol = new Map()
+      for (const group of bounded.admitted) {
+        const workflowSetup = workflowSetupByGroupKey.get(group.groupKey)
+        if (workflowSetup !== undefined) {
+          for (const leg of group.legs) {
+            installedSetupLegs.set(leg.symbol, {
+              setup: workflowSetup,
+              leg: leg as DispatchedSetupProposalLeg,
             })
-            const bounded = boundAdmittedSetupGroups(proposalGroups, incumbentXenonServingPolicy)
-            const admittedSymbols = new Set<string>()
-            for (const group of bounded.admitted) {
-              for (const leg of group.legs) admittedSymbols.add(leg.symbol)
-            }
-            return new Map(
-              evaluatedXenonPlan.featureContexts
-                .filter((ctx) => admittedSymbols.has(ctx.order.symbol))
-                .map((ctx) => [ctx.order.symbol, ctx]),
+            workflowOriginatingMinutesBySymbol.set(
+              leg.symbol,
+              originatingMinuteForSetup(workflowSetup, signalMinute, totalMinutes, protocol) ??
+                dueMatch?.originatingMinute ??
+                signalMinute,
             )
-          })()
+          }
+        } else {
+          for (const leg of group.legs) admittedIncumbentSymbols.add(leg.symbol)
+        }
+      }
+      xenonV59Contexts = new Map(
+        [...incumbentCtxBySymbol.entries()].filter(([symbol]) => admittedIncumbentSymbols.has(symbol)),
+      )
+    } else {
+      resolvedLiveOptions =
+        xenonJevFilter && xenonMode !== 'legacy'
+          ? yield* resolveXenonV59LiveSignalOptions(observation, index, validatedOptions)
+          : undefined
+      evaluatedXenonPlan = xenonJevFilter
+        ? yield* evaluateXenonPlanWithFullBasket(
+            observation,
+            resolvedLiveOptions ?? { graceMinutes: 2, ...pickJevTradingSignalOptions(validatedOptions) },
+          )
+        : undefined
+      xenonV59Contexts =
+        evaluatedXenonPlan === undefined
+          ? undefined
+          : (() => {
+              // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
+              const { groups: proposalGroups } = groupIncumbentFeatureContexts(
+                evaluatedXenonPlan.featureContexts,
+                activePolicy,
+              )
+              const bounded = boundAdmittedSetupGroups(proposalGroups, activePolicy)
+              const admittedSymbols = new Set<string>()
+              for (const group of bounded.admitted) {
+                for (const leg of group.legs) admittedSymbols.add(leg.symbol)
+              }
+              return new Map(
+                evaluatedXenonPlan.featureContexts
+                  .filter((ctx) => admittedSymbols.has(ctx.order.symbol))
+                  .map((ctx) => [ctx.order.symbol, ctx]),
+              )
+            })()
+    }
     const xenonSelectionExclusions = evaluatedXenonPlan?.selectionExclusions
     const activeFlags =
       includePlanFeatureFlags &&
@@ -2376,19 +2680,26 @@ const batchFromObservation = (
     const recordedFlags = activeFlags === undefined ? undefined : formatRecordedEntryFeatureFlags(activeFlags)
     const setupPolicyBound = xenonJevFilter && usesSetupPolicyBinding(protocol)
     const setupBindingContext: SetupBindingBuildContext | undefined =
-      setupPolicyBound && xenonV59Contexts !== undefined
+      setupPolicyBound && (xenonV59Contexts !== undefined || installedSetupLegs !== undefined)
         ? {
             protocolHash,
             expiresAt,
-            companionSetHash: yield* hashXenonCompanionSet(
-              [...xenonV59Contexts.values()].map((entry) => ({
+            companionSetHash: yield* hashXenonCompanionSet([
+              ...[...(xenonV59Contexts?.values() ?? [])].map((entry) => ({
                 symbol: entry.order.symbol,
                 side: entry.order.side,
                 tag: entry.order.tag,
                 originatingMinute: entry.originatingMinute,
               })),
-            ),
+              ...[...(installedSetupLegs?.entries() ?? [])].map(([symbol, entry]) => ({
+                symbol,
+                side: entry.leg.side,
+                tag: entry.leg.tag,
+                originatingMinute: workflowOriginatingMinutesBySymbol?.get(symbol) ?? 0,
+              })),
+            ]),
             recordedFlagsHash: hashRecordedEntryFlags(recordedFlags),
+            policy: activePolicy,
           }
         : undefined
     const candidates: PreparedJevBatchCandidate[] = []
@@ -2414,7 +2725,8 @@ const batchFromObservation = (
         continue
       }
       const xenonV59Context = xenonV59Contexts?.get(symbol)
-      if (xenonJevFilter && xenonV59Context === undefined) {
+      const installedSetupLeg = installedSetupLegs?.get(symbol)
+      if (xenonJevFilter && xenonV59Context === undefined && installedSetupLeg === undefined) {
         candidates.push({
           symbol,
           status: JevCandidatePlanStatus.Excluded,
@@ -2508,15 +2820,15 @@ const batchFromObservation = (
           const xenonPlannedSideBlocked =
             isV60 &&
             xenonJevFilter &&
-            xenonV59Context !== undefined &&
-            cooldownSides.includes(xenonV59Context.order.side)
+            ((xenonV59Context !== undefined && cooldownSides.includes(xenonV59Context.order.side)) ||
+              (installedSetupLeg !== undefined && cooldownSides.includes(installedSetupLeg.leg.side)))
           if (xenonPlannedSideBlocked || (longBlocked && !shortAvailable)) {
             candidates.push({
               symbol,
               status: JevCandidatePlanStatus.Excluded,
               reason: JevEntryExclusion.PostStopCooldown,
               message: xenonPlannedSideBlocked
-                ? `Symbol is within its post-stop cooldown window for planned ${xenonV59Context!.order.side} direction`
+                ? `Symbol is within its post-stop cooldown window for planned ${xenonV59Context?.order.side ?? installedSetupLeg!.leg.side} direction`
                 : usesTimedAlphaFilter(protocol)
                   ? 'Symbol is within its post-stop cooldown window for all eligible directions'
                   : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
@@ -2560,7 +2872,17 @@ const batchFromObservation = (
               v60SemanticsMode,
               setupBindingContext,
             )
-          : prepared
+          : xenonJevFilter && installedSetupLeg !== undefined
+            ? yield* buildInstalledSetupEntryInput({
+                observation,
+                index,
+                symbol,
+                setup: installedSetupLeg.setup,
+                leg: installedSetupLeg.leg,
+                policy: activePolicy,
+                setupBindingContext,
+              })
+            : prepared
       if (finalPrepared === undefined) {
         candidates.push({
           symbol,
@@ -2584,11 +2906,12 @@ const batchFromObservation = (
       )
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
-    const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } = resolvedLiveOptions ?? {}
+    const { sessionClosedRoundTrips = [], sessionIncompleteSymbols = [] } =
+      resolvedLiveOptions ?? workflowSessionReentry ?? {}
     const prepared = yield* prepareJevBatchPlan(
       {
         ...(recordedFlags === undefined ? {} : { featureFlags: recordedFlags }),
-        ...(setupPolicyBound ? { setupPolicyHash: incumbentJevServingPolicy.policyHash } : {}),
+        ...(setupPolicyBound ? { setupPolicyHash: servingPolicyHashForCompiledPolicy(activePolicy) } : {}),
         ...(sessionClosedRoundTrips.length > 0 || sessionIncompleteSymbols.length > 0
           ? { sessionReentry: { sessionClosedRoundTrips, sessionIncompleteSymbols } }
           : {}),
@@ -2602,6 +2925,7 @@ const batchFromObservation = (
         expiresAt,
       },
       candidates,
+      xenonJevFilter ? validatedOptions?.servingPolicy : undefined,
     )
     if (resolvedLiveOptions !== undefined) {
       preparedBatchXenonLiveOptions.set(prepared, resolvedLiveOptions)
@@ -2656,10 +2980,20 @@ export const selectionExclusionsForPreparedBatch = (
 
 export const isPreparedJevBatch = (batch: unknown): batch is PreparedJevBatch => preparedBatchInputs.has(batch)
 
-const signalInputsHash = (options?: JevTradingSignalOptions) =>
-  canonicalHashV1Result(pickJevTradingSignalOptions(options) ?? {}).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Cannot bind Jev signal inputs', cause })),
-  )
+const signalInputsHash = (options?: JevTradingSignalOptions) => {
+  const picked = pickJevTradingSignalOptions(options)
+  if (picked === undefined) {
+    return canonicalHashV1Result({}).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Cannot bind Jev signal inputs', cause })),
+    )
+  }
+  const { servingPolicy, ...rest } = picked
+  const includePolicyHash =
+    servingPolicy !== undefined && servingPolicy.policyVersionHash !== incumbentXenonServingPolicy.policyVersionHash
+  return canonicalHashV1Result(
+    includePolicyHash ? { ...rest, servingPolicyHash: servingPolicy.policyVersionHash } : rest,
+  ).pipe(Result.mapError((cause) => new JevContractError({ message: 'Cannot bind Jev signal inputs', cause })))
+}
 
 export const prepareJevTradingSignalBatch = (
   source: OwnedJevObservation,
@@ -2683,6 +3017,7 @@ export const prepareJevTradingSignalBatch = (
       ? yield* signalInputsHash({
           ...batch.plan.sessionReentry,
           ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+          ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
         })
       : null
     preparedBatchInputs.attach(batch, admittedInputs)
@@ -2699,6 +3034,7 @@ const resolveV60BatchSemanticsMode = (
   let detected: V60EntrySemanticsMode | undefined
   for (const candidate of plan.candidates) {
     if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+    if (candidate.request.request.numericalState['setupCandidate'] !== undefined) continue
     const kind = classifyV60EntrySemantics(candidate.request.request)
     if (kind === 'invalid') {
       return unavailable('Jev batch carries invalid or mixed V60 entry economics semantics')
@@ -2751,12 +3087,14 @@ const reproduceXenonCompatibleBatch = (
       effectiveOptions = {
         ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
         ...(validatedOptions ?? sessionReentry),
+        ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
         featureFlags: planFlags,
       }
     } else {
       effectiveOptions = {
         ...(sessionReentry === undefined ? {} : { sessionIncompleteSymbols: sessionReentry.sessionIncompleteSymbols }),
         ...(validatedOptions ?? sessionReentry),
+        ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
       }
     }
     const v60SemanticsMode =
@@ -2832,7 +3170,7 @@ export const reproduceJevTradingSignalBatchEvidence = (
   options?: JevTradingSignalOptions,
 ) =>
   Result.gen(function* () {
-    const plan = isVerifiedJevBatchPlan(input)
+    const plan = isVerifiedJevBatchPlan(input, options?.servingPolicy)
       ? input
       : yield* Result.gen(function* () {
           const decoded = yield* decodeBatchPlan(input)

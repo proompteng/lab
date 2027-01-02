@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 
 import { ExecutionBuildSchema, type ExecutionBuild } from '../../build'
+import type { ProtectionReleasePolicyOptions } from '../../db/protection-release'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { operationalError } from '../../errors'
 import { strictParseOptions } from '../../schemas'
@@ -18,12 +19,15 @@ import { makeMutationOutcomePostgres } from './postgres/outcome'
 import { makeMutationStartPostgres } from './postgres/start'
 import { WriterFence, WriterFenceError } from '../writer-fence'
 
-const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
+const buildPostgresMutationStore = (
+  executionBuild?: ExecutionBuild,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const fence = yield* WriterFence
     const events = makeMutationEventPostgres(sql)
-    const start = makeMutationStartPostgres(sql, fence, events, executionBuild)
+    const start = makeMutationStartPostgres(sql, fence, events, executionBuild, protectionReleaseOptions)
     const outcome = makeMutationOutcomePostgres(sql, fence, events, executionBuild)
 
     const run = <A, E, R>(
@@ -198,9 +202,15 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
     } satisfies MutationStoreShape
   })
 
-export const makePostgresMutationStore = buildPostgresMutationStore()
+export const makePostgresMutationStoreWithOptions = (protectionReleaseOptions?: ProtectionReleasePolicyOptions) =>
+  buildPostgresMutationStore(undefined, protectionReleaseOptions)
 
-export const makeNativePostgresMutationStore = (executionBuild: ExecutionBuild) =>
+export const makePostgresMutationStore = makePostgresMutationStoreWithOptions()
+
+export const makeNativePostgresMutationStore = (
+  executionBuild: ExecutionBuild,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
+) =>
   Schema.decodeUnknownEffect(
     ExecutionBuildSchema,
     strictParseOptions,
@@ -213,7 +223,7 @@ export const makeNativePostgresMutationStore = (executionBuild: ExecutionBuild) 
         cause,
       }),
     ),
-    Effect.flatMap(buildPostgresMutationStore),
+    Effect.flatMap((build) => buildPostgresMutationStore(build, protectionReleaseOptions)),
   )
 
 export const MutationStoreLive = Layer.effect(MutationStore, makePostgresMutationStore)
