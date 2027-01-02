@@ -369,18 +369,30 @@ export interface JevExitAdviceStoreRecordOutcomeInput {
   readonly facts?: JevExitAdviceRecordedFacts
 }
 
-export interface JevExitAdviceClaimedRequest {
-  readonly request: JevExitAdviceEvaluationRequest
-  readonly entryDecisionHash: string
-  readonly checkpointMinuteEndAt: string
-  readonly recordedOutcome?: {
-    readonly action: 'HOLD' | 'EXIT'
-    readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
-    readonly receiptHash: string
-    readonly completedAt: string
-    readonly outcomeStatus: 'RECEIVED' | 'FAILED'
-  }
+export interface JevExitAdviceExecutionFence {
+  readonly controllerKey: string
+  readonly planHash: string
+  readonly epoch: number
 }
+
+export type JevExitAdviceExecutionClaim =
+  | { readonly status: 'CLAIMED' }
+  | {
+      readonly status: 'ALREADY_RECORDED'
+      readonly recordedOutcome: {
+        readonly action: 'HOLD' | 'EXIT'
+        readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
+        readonly receiptHash: string
+        readonly completedAt: string
+        readonly outcomeStatus: 'RECEIVED' | 'FAILED'
+      }
+    }
+  | { readonly status: 'ALREADY_CLAIMED_UNRECORDED' }
+  | { readonly status: 'SLOT_ALREADY_CLAIMED' }
+  | { readonly status: 'CONTENDED' }
+  | { readonly status: 'STALE_EPOCH' }
+  | { readonly status: 'STALE_AUTHORITY' }
+  | { readonly status: 'MISMATCH' }
 
 export const maximumDispatchedExitAdvicePerTick = 8
 
@@ -391,6 +403,7 @@ export const ExitAdviceStepDispatchSchema = Schema.Struct({
   authorityGenerationHash: Sha256Schema,
   symbol: SymbolSchema,
   checkpointMinuteEndAt: UtcInstantSchema,
+  observedAt: UtcInstantSchema,
   requestId: Sha256Schema,
   requestHash: Sha256Schema,
   expiresAt: UtcInstantSchema,
@@ -429,6 +442,35 @@ export const ExitAdviceInferenceCompletionSchema = Schema.Union([
     reason: Schema.Literals(['stale-epoch', 'stale-authority']),
     completedAt: UtcInstantSchema,
   }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Ambiguous'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    reason: Schema.Literal('claim-unrecorded'),
+    completedAt: UtcInstantSchema,
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Duplicate'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    reason: Schema.Literals(['slot-already-claimed', 'contended']),
+    completedAt: UtcInstantSchema,
+  }),
+  Schema.Struct({
+    schemaVersion: Schema.Literal('bayn.exit-advice-completion.v1'),
+    status: Schema.Literal('Expired'),
+    requestId: Sha256Schema,
+    cycleId: Sha256Schema,
+    authorityGenerationHash: Sha256Schema,
+    symbol: SymbolSchema,
+    completedAt: UtcInstantSchema,
+  }),
 ])
 export type ExitAdviceInferenceCompletion = typeof ExitAdviceInferenceCompletionSchema.Type
 
@@ -451,10 +493,13 @@ export class JevExitAdviceStore extends Context.Service<
       readonly timeoutMs?: number
     }) => Effect.Effect<'CLAIMED' | 'DUPLICATE', OperationalError>
     readonly recordOutcome: (input: JevExitAdviceStoreRecordOutcomeInput) => Effect.Effect<void, OperationalError>
-    readonly readClaimedRequest?: (input: {
-      readonly requestId: string
+    readonly claimExecution?: (input: {
+      readonly request: JevExitAdviceEvaluationRequest
+      readonly entryDecisionHash: string
+      readonly checkpointMinuteEndAt: string
+      readonly fence?: JevExitAdviceExecutionFence
       readonly timeoutMs?: number
-    }) => Effect.Effect<JevExitAdviceClaimedRequest | null, OperationalError>
+    }) => Effect.Effect<JevExitAdviceExecutionClaim, OperationalError>
   }
 >()('@proompteng/bayn/JevExitAdviceStore') {}
 

@@ -78,7 +78,6 @@ import {
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import { kafkaHandoffReadiness, KafkaHandoffReadiness } from '../market-data/streaming/bootstrap'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
-import { verifyExitAdviceExecutionFence } from '../db/jev-exit-advice-postgres'
 import { awaitJevInferenceDispatch, type JevInferenceDispatchListener } from '../db/jev-inference-work-postgres'
 import { IntradayMarketData } from '../market-data/intraday/model'
 import { BaynFeatureFlagsService } from '../feature-flags/service'
@@ -195,45 +194,37 @@ export const makeNativeEntryInferenceRuntime = (
 }
 
 export const makeNativeExitAdviceInferenceRuntime = (
-  runtime: Pick<
-    ManagedRuntime.ManagedRuntime<JevExitAdviceStore | JevClient | PgClient.PgClient, unknown>,
-    'runPromise'
-  >,
+  runtime: Pick<ManagedRuntime.ManagedRuntime<JevExitAdviceStore | JevClient, unknown>, 'runPromise'>,
   account: Pick<JevInferenceController, 'planHash'>,
 ): ExitAdviceInferenceRuntime => ({
   executeExitAdvice: (command, signal) => {
-    const effect = PgClient.PgClient.pipe(
-      Effect.flatMap((sql) =>
-        executeJevExitAdviceInference(
-          {
-            schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
-            cycleId: command.cycleId,
-            entryDecisionHash: command.entryDecisionHash,
-            authorityGenerationHash: command.authorityGenerationHash,
-            symbol: command.symbol,
-            checkpointMinuteEndAt: command.checkpointMinuteEndAt,
-            requestId: command.requestId,
-            requestHash: command.requestHash,
-            expiresAt: command.expiresAt,
-            optionalCutoffAt: command.optionalCutoffAt,
-            safetyDeadlineAt: command.safetyDeadlineAt,
-            holdValidUntil: command.holdValidUntil,
-            contextSnapshotId: command.contextSnapshotId,
-            factsHash: command.factsHash,
-            policyHash: command.policyHash,
-            facts: command.facts,
-          },
-          {
-            checkFence: () =>
-              verifyExitAdviceExecutionFence(sql, {
-                controllerKey: command.controllerKey,
-                planHash: account.planHash,
-                epoch: command.epoch,
-                authorityGenerationHash: command.authorityGenerationHash,
-              }),
-          },
-        ),
-      ),
+    const effect = executeJevExitAdviceInference(
+      {
+        schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+        cycleId: command.cycleId,
+        entryDecisionHash: command.entryDecisionHash,
+        authorityGenerationHash: command.authorityGenerationHash,
+        symbol: command.symbol,
+        checkpointMinuteEndAt: command.checkpointMinuteEndAt,
+        observedAt: command.observedAt,
+        requestId: command.requestId,
+        requestHash: command.requestHash,
+        expiresAt: command.expiresAt,
+        optionalCutoffAt: command.optionalCutoffAt,
+        safetyDeadlineAt: command.safetyDeadlineAt,
+        holdValidUntil: command.holdValidUntil,
+        contextSnapshotId: command.contextSnapshotId,
+        factsHash: command.factsHash,
+        policyHash: command.policyHash,
+        facts: command.facts,
+      },
+      {
+        fence: {
+          controllerKey: command.controllerKey,
+          planHash: account.planHash,
+          epoch: command.epoch,
+        },
+      },
     )
     const parent = currentOpenTelemetryParentSpan()
     return runtime.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), { signal })

@@ -32,6 +32,7 @@ import {
 } from './exit'
 import { jevProfitTargetCrossed } from './profit-target'
 import {
+  buildJevExitAdviceRequest,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceOptionalCutoffMs,
   computeJevExitAdviceSnapshotId,
@@ -59,6 +60,7 @@ import {
   type JevExitAdviceEvaluationReceipt,
   type JevExitAdviceEvaluationRequest,
   type JevExitAdviceEvidence,
+  type JevExitAdviceExecutionFence,
   type JevExitAdviceFacts,
   type JevExitAdviceRecordedExit,
   type JevExitAdviceWindowBarSummary,
@@ -1180,6 +1182,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       authorityGenerationHash,
       symbol,
       checkpointMinuteEndAt,
+      observedAt,
       requestId: evaluation.requestId,
       requestHash: evaluation.requestHash,
       expiresAt: evaluation.expiresAt,
@@ -1358,6 +1361,18 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
         yield* recordJevExitConsultationOutcomeMetric('EXPIRED', null)
         return
       }
+      if (asyncDispatcher !== undefined && asyncDispatch !== undefined && asyncDispatcher.enqueue(asyncDispatch)) {
+        yield* Effect.logInfo('Jev position consultation dispatched asynchronously').pipe(
+          Effect.annotateLogs({
+            cycleId,
+            symbol,
+            checkpointMinuteEndAt,
+            requestId: evaluation.requestId,
+            expiresAt,
+          }),
+        )
+        return
+      }
       const claimTimeoutMs = Math.max(
         1,
         Math.min(Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT), optionalCutoffMs - preClaimNowMs),
@@ -1370,18 +1385,6 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       })
       if (claim !== 'CLAIMED') {
         yield* recordJevExitConsultationOutcomeMetric('SKIPPED', null)
-        return
-      }
-      if (asyncDispatcher !== undefined && asyncDispatch !== undefined && asyncDispatcher.enqueue(asyncDispatch)) {
-        yield* Effect.logInfo('Jev position consultation dispatched asynchronously').pipe(
-          Effect.annotateLogs({
-            cycleId,
-            symbol,
-            checkpointMinuteEndAt,
-            requestId: evaluation.requestId,
-            expiresAt,
-          }),
-        )
         return
       }
       const startedAt = yield* currentUtcInstant
@@ -1527,39 +1530,28 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
   )
 
 /**
- * Stateless worker execution for a durably claimed MANAGE exit-advice consultation.
- * Runs the slow Jev HTTP call and Postgres outcome persistence completely off the
- * exclusive `BaynExecutionController` lock, preserving idempotency and epoch/authority fencing.
+ * Stateless worker execution for an off-lock MANAGE exit-advice consultation.
+ * Deterministically rebuilds the request, atomically claims durable one-spend ownership
+ * (and verifies epoch/authority fences) in PostgreSQL BEFORE invoking Jev HTTP, and never
+ * repeats a paid call or fabricates a HOLD receipt on ambiguity, duplication, or expiry.
  */
 export const executeJevExitAdviceInference = (
   dispatch: ExitAdviceStepDispatch,
   options?: {
-    readonly checkFence?: () => Effect.Effect<'ACTIVE' | 'STALE_EPOCH' | 'STALE_AUTHORITY', OperationalError>
+    readonly fence?: JevExitAdviceExecutionFence
   },
 ): Effect.Effect<ExitAdviceInferenceCompletion | null, OperationalError, JevExitAdviceStore | JevClient> =>
   Effect.gen(function* () {
     const store = yield* JevExitAdviceStore
     const client = yield* JevClient
-    if (store.readClaimedRequest === undefined) {
+    if (store.claimExecution === undefined) {
       return yield* operationalError({
         component: 'strategy',
         operation: 'jev-exit-advice',
-        message: 'Async exit advice inference requires JevExitAdviceStore.readClaimedRequest',
+        message: 'Async exit advice inference requires JevExitAdviceStore.claimExecution',
       })
     }
-    const claimed = yield* store.readClaimedRequest({ requestId: dispatch.requestId })
-    if (claimed === null) return null
-    if (
-      claimed.request.requestId !== dispatch.requestId ||
-      claimed.request.requestHash !== dispatch.requestHash ||
-      claimed.request.cycleId !== dispatch.cycleId ||
-      claimed.request.authorityGenerationHash !== dispatch.authorityGenerationHash ||
-      claimed.request.symbol !== dispatch.symbol ||
-      claimed.request.expiresAt !== dispatch.expiresAt ||
-      claimed.entryDecisionHash !== dispatch.entryDecisionHash ||
-      claimed.checkpointMinuteEndAt !== dispatch.checkpointMinuteEndAt ||
-      dispatch.policyHash !== jevExitAdvicePolicyHash
-    ) {
+    if (dispatch.policyHash !== jevExitAdvicePolicyHash) {
       return null
     }
     const computedFactsHash = canonicalHashV1Result(dispatch.facts)
@@ -1574,25 +1566,82 @@ export const executeJevExitAdviceInference = (
       contextSnapshotId: dispatch.contextSnapshotId,
       factsHash: dispatch.factsHash,
     })
-    if (Result.isFailure(expectedSnapshotId) || expectedSnapshotId.success !== claimed.request.snapshotId) {
+    if (Result.isFailure(expectedSnapshotId)) {
       return null
     }
-    if (options?.checkFence !== undefined) {
-      const fence = yield* options.checkFence()
-      if (fence !== 'ACTIVE') {
-        return {
-          schemaVersion: 'bayn.exit-advice-completion.v1' as const,
-          status: 'Fenced' as const,
-          requestId: dispatch.requestId,
-          cycleId: dispatch.cycleId,
-          authorityGenerationHash: dispatch.authorityGenerationHash,
-          symbol: dispatch.symbol,
-          reason: fence === 'STALE_EPOCH' ? ('stale-epoch' as const) : ('stale-authority' as const),
-          completedAt: yield* currentUtcInstant,
-        }
+    yield* prewarmJevExitAdviceChart(dispatch.facts)
+    const built = buildJevExitAdviceRequest(dispatch.facts)
+    if (Result.isFailure(built) || built.success.requestHash !== dispatch.requestHash) {
+      return null
+    }
+    const rebuiltEvaluation = makeJevExitAdviceEvaluationRequest({
+      cycleId: dispatch.cycleId,
+      authorityGenerationHash: dispatch.authorityGenerationHash,
+      snapshotId: expectedSnapshotId.success,
+      symbol: dispatch.symbol,
+      observedAt: dispatch.observedAt,
+      expiresAt: dispatch.expiresAt,
+      requestHash: built.success.requestHash,
+      request: built.success.request,
+    })
+    if (Result.isFailure(rebuiltEvaluation) || rebuiltEvaluation.success.requestId !== dispatch.requestId) {
+      return null
+    }
+    const evaluation = rebuiltEvaluation.success
+    const expiresAtMs = Date.parse(dispatch.expiresAt)
+    const optionalCutoffMs = Date.parse(dispatch.optionalCutoffAt)
+    const safetyDeadlineMs = Date.parse(dispatch.safetyDeadlineAt)
+    const holdValidUntilMs = Date.parse(dispatch.holdValidUntil)
+    const budgetAt = (nowMs: number) =>
+      !Number.isFinite(nowMs) || nowMs >= optionalCutoffMs
+        ? 0
+        : computeJevExitAdviceInferenceBudgetMs({
+            protocolInferenceValidityMs: expiresAtMs - nowMs,
+            remainingHoldMs: safetyDeadlineMs - nowMs,
+            brokerFreshRemainingMs: holdValidUntilMs - nowMs,
+          })
+    const preClaimNow = yield* currentUtcInstant
+    const preClaimNowMs = Date.parse(preClaimNow)
+    if (
+      !Number.isFinite(preClaimNowMs) ||
+      preClaimNowMs >= optionalCutoffMs ||
+      budgetAt(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
+    ) {
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Expired' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        completedAt: preClaimNow,
       }
     }
-    if (claimed.recordedOutcome !== undefined) {
+    const claimTimeoutMs = Math.max(
+      1,
+      Math.min(Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT), optionalCutoffMs - preClaimNowMs),
+    )
+    const claim = yield* store.claimExecution({
+      request: evaluation,
+      entryDecisionHash: dispatch.entryDecisionHash,
+      checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+      ...(options?.fence === undefined ? {} : { fence: options.fence }),
+      timeoutMs: claimTimeoutMs,
+    })
+    if (claim.status === 'MISMATCH') return null
+    if (claim.status === 'STALE_EPOCH' || claim.status === 'STALE_AUTHORITY') {
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Fenced' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        reason: claim.status === 'STALE_EPOCH' ? ('stale-epoch' as const) : ('stale-authority' as const),
+        completedAt: yield* currentUtcInstant,
+      }
+    }
+    if (claim.status === 'ALREADY_RECORDED') {
       return {
         schemaVersion: 'bayn.exit-advice-completion.v1' as const,
         status: 'Completed' as const,
@@ -1600,45 +1649,94 @@ export const executeJevExitAdviceInference = (
         cycleId: dispatch.cycleId,
         authorityGenerationHash: dispatch.authorityGenerationHash,
         symbol: dispatch.symbol,
-        action: claimed.recordedOutcome.action,
-        subreason: claimed.recordedOutcome.subreason,
-        receiptHash: claimed.recordedOutcome.receiptHash,
+        action: claim.recordedOutcome.action,
+        subreason: claim.recordedOutcome.subreason,
+        receiptHash: claim.recordedOutcome.receiptHash,
         expiresAt: dispatch.expiresAt,
-        completedAt: claimed.recordedOutcome.completedAt,
-        outcomeStatus: claimed.recordedOutcome.outcomeStatus,
+        completedAt: claim.recordedOutcome.completedAt,
+        outcomeStatus: claim.recordedOutcome.outcomeStatus,
       }
     }
-    const evaluation = claimed.request
+    if (claim.status === 'ALREADY_CLAIMED_UNRECORDED') {
+      yield* Effect.logWarning(
+        'Jev exit advice claim already exists without a committed receipt; failing closed without duplicate spend',
+      ).pipe(
+        Effect.annotateLogs({
+          cycleId: dispatch.cycleId,
+          symbol: dispatch.symbol,
+          checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+          requestId: dispatch.requestId,
+        }),
+      )
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Ambiguous' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        reason: 'claim-unrecorded' as const,
+        completedAt: yield* currentUtcInstant,
+      }
+    }
+    if (claim.status === 'SLOT_ALREADY_CLAIMED' || claim.status === 'CONTENDED') {
+      yield* Effect.logInfo('Jev exit advice slot already claimed or contended; skipping duplicate spend').pipe(
+        Effect.annotateLogs({
+          cycleId: dispatch.cycleId,
+          symbol: dispatch.symbol,
+          checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+          requestId: dispatch.requestId,
+          claimStatus: claim.status,
+        }),
+      )
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Duplicate' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        reason: claim.status === 'CONTENDED' ? ('contended' as const) : ('slot-already-claimed' as const),
+        completedAt: yield* currentUtcInstant,
+      }
+    }
     const startedAt = yield* currentUtcInstant
     const startedMs = Date.parse(startedAt)
-    const expiresAtMs = Date.parse(dispatch.expiresAt)
-    const optionalCutoffMs = Date.parse(dispatch.optionalCutoffAt)
-    const safetyDeadlineMs = Date.parse(dispatch.safetyDeadlineAt)
-    const holdValidUntilMs = Date.parse(dispatch.holdValidUntil)
-    const budget =
-      startedMs >= optionalCutoffMs
-        ? 0
-        : computeJevExitAdviceInferenceBudgetMs({
-            protocolInferenceValidityMs: expiresAtMs - startedMs,
-            remainingHoldMs: safetyDeadlineMs - startedMs,
-            brokerFreshRemainingMs: holdValidUntilMs - startedMs,
-          })
-    const response =
-      budget < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
-        ? Result.fail(new JevError({ failure: JevFailure.Request, message: 'Exit evidence expired before inference' }))
-        : yield* client.evaluate(evaluation.request, budget).pipe(
-            Effect.timeoutOrElse({
-              duration: Duration.millis(budget),
-              orElse: () =>
-                Effect.fail(
-                  new JevError({
-                    failure: JevFailure.Timeout,
-                    message: 'Position consultation exhausted its budget',
-                  }),
-                ),
+    const budget = budgetAt(startedMs)
+    if (budget < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
+      yield* Effect.logWarning(
+        'Jev exit advice expired after claim before dispatch; skipping provider call without fabricating HOLD',
+      ).pipe(
+        Effect.annotateLogs({
+          cycleId: dispatch.cycleId,
+          symbol: dispatch.symbol,
+          checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+          requestId: dispatch.requestId,
+        }),
+      )
+      return {
+        schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+        status: 'Expired' as const,
+        requestId: dispatch.requestId,
+        cycleId: dispatch.cycleId,
+        authorityGenerationHash: dispatch.authorityGenerationHash,
+        symbol: dispatch.symbol,
+        completedAt: startedAt,
+      }
+    }
+    const response = yield* client.evaluate(evaluation.request, budget).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(budget),
+        orElse: () =>
+          Effect.fail(
+            new JevError({
+              failure: JevFailure.Timeout,
+              message: 'Position consultation exhausted its budget',
             }),
-            Effect.result,
-          )
+          ),
+      }),
+      Effect.result,
+    )
     const completedAt = yield* currentUtcInstant
     const rejectedResponse = Result.isFailure(response) ? rejectedUsage(response.failure, dispatch.requestHash) : null
     const responseHash =

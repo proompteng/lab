@@ -88,8 +88,9 @@ export const makeBaynExitAdviceInference = (
           if (command.controllerKey !== config.controllerKey || command.sourceRevision !== config.sourceRevision)
             throw new restate.TerminalError('exit advice dispatch differs from its immutable account deployment')
 
-          // Strictly at-most-once provider HTTP execution for optional exit advice: Jev HTTP failures
-          // and timeouts are caught inside executeExitAdvice and persisted as safe HOLD receipts.
+          // Durable one-spend ownership is enforced atomically in PostgreSQL by store.claimExecution
+          // before any Jev HTTP call; maxRetryAttempts: 0 avoids pointless in-invocation retries after
+          // ambiguous failures, while replays of an unrecorded claim fail closed without spending twice.
           const raw = await ctx.run(
             'execute claimed Bayn exit advice inference',
             () => runtime.executeExitAdvice(command, ctx.request().attemptCompletedSignal),
@@ -106,7 +107,7 @@ export const makeBaynExitAdviceInference = (
             throw new restate.TerminalError('exit advice completion does not match its durable claim')
           }
           const completion = decoded.success
-          if (completion.status === 'Fenced') return
+          if (completion.status !== 'Completed') return
           ctx.genericSend({
             service: executionServiceName('controller', config.servicePrefix),
             method: 'wake',

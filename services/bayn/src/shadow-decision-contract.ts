@@ -117,6 +117,7 @@ import {
 } from './shadow-decision-contract/streaming-pricing-verification'
 import {
   ExecutionDecisionMaterialSchema,
+  executionDecisionLimitSlippageBpsForSymbol,
   executionDecisionPlannerInput,
   type ExecutionDecisionValidationMaterial,
 } from './shadow-decision-contract/types'
@@ -137,7 +138,11 @@ export {
   type ObserveShadowDecisionDocument,
   type ObserveShadowDecisionMaterial,
 } from './shadow-decision-contract/observe-shadow'
-export { executionCycleDecisionSchemaVersion, executionDecisionPlannerInput } from './shadow-decision-contract/types'
+export {
+  executionCycleDecisionSchemaVersion,
+  executionDecisionLimitSlippageBpsForSymbol,
+  executionDecisionPlannerInput,
+} from './shadow-decision-contract/types'
 
 const executionMaterialIssues = (
   document: ExecutionDecisionValidationMaterial,
@@ -266,6 +271,27 @@ const executionMaterialIssues = (
   const requiresLiquidationMarketData = targetExecutionTerms?.executionPurpose === 'forced-close'
   const intentTargetSymbols = document.targetPlan.intentTargets.map(({ symbol }) => symbol).toSorted()
   const plannedTargetSymbols = document.targetPlan.targets.map(({ symbol }) => symbol).toSorted()
+  if (document.entryLimitSlippageBpsBySymbol !== undefined) {
+    const bySymbol = document.entryLimitSlippageBpsBySymbol
+    const collarEntries = Object.entries(bySymbol)
+    if (
+      isClosePlan ||
+      !intradayStrategy ||
+      document.riskPolicy === undefined ||
+      collarEntries.length === 0 ||
+      intentTargetSymbols.length === 0 ||
+      !sameStrings(Object.keys(bySymbol).toSorted(), intentTargetSymbols) ||
+      collarEntries.some(([, bps]) => bps > document.riskPolicy!.maxAdverseSlippageBps) ||
+      document.entryLimitSlippageBps === undefined ||
+      document.entryLimitSlippageBps !== Math.max(...collarEntries.map(([, bps]) => bps))
+    ) {
+      issues.push({
+        path: ['entryLimitSlippageBpsBySymbol'],
+        issue:
+          'per-symbol entry limit allowances must bind every planned intraday entry leg within policy and scalar bounds',
+      })
+    }
+  }
   if (usesLiquidationMarketData !== requiresLiquidationMarketData) {
     issues.push({
       path: ['bindings', 'executionMarketData', 'purpose'],
@@ -533,6 +559,11 @@ const executionMaterialIssues = (
     targetExecutionTerms?.priceReference === 'verified-adverse-quote-boundary'
   ) {
     issues.push(...quoteBoundLiquidationSnapshotIssues(document, executionMarketData))
+  } else if (document.closeCorroborationSnapshot !== undefined) {
+    issues.push({
+      path: ['closeCorroborationSnapshot'],
+      issue: 'close corroboration snapshot is only valid for a quote-bound liquidation close',
+    })
   }
   issues.push(...targetPlannerEvidenceIssues(document))
   if (usesLiquidationMarketData && executionMarketData !== undefined) {
@@ -735,7 +766,7 @@ const executionMaterialIssues = (
               timeInForce: target.timeInForce,
               quantityAtoms: BigInt(target.quantityAtoms),
               referencePriceMicros: BigInt(plannedTarget.referencePriceMicros),
-              limitSlippageBps: BigInt(document.entryLimitSlippageBps ?? document.closeLimitSlippageBps ?? 0),
+              limitSlippageBps: BigInt(executionDecisionLimitSlippageBpsForSymbol(document, target.symbol)),
               ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
               ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
             })

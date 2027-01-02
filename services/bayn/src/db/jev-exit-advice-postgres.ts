@@ -14,7 +14,8 @@ import {
   jevExitAdvicePolicyHash,
   JevExitAdviceStore,
   SetupExitAdviceFactsSchema,
-  type JevExitAdviceClaimedRequest,
+  type JevExitAdviceExecutionClaim,
+  type JevExitAdviceExecutionFence,
   type JevExitAdvicePositionHistory,
   type JevExitAdviceRecordedExit,
   type JevExitAdviceRecordedExitActionStatus,
@@ -926,51 +927,6 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
     )
   }
 
-  const readClaimByRequestId = (input: {
-    readonly requestId: string
-    readonly cycleId: string
-    readonly entryDecisionHash: string
-    readonly symbol: string
-    readonly checkpointMinuteEndAt: string
-    readonly timeoutMs?: number
-  }) => {
-    const timeouts = boundedTimeouts(input.timeoutMs)
-    return withOptionalTimeout(
-      sql.withTransaction(
-        Effect.gen(function* () {
-          yield* setTxTimeouts(sql, timeouts)
-          const [row] = yield* sql<{
-            readonly matches: boolean
-            readonly hasReceipt: boolean
-            readonly evaluationCount: number
-            readonly latestCheckpointMinuteEndAt: string | null
-          }>`
-            SELECT
-              (claim.cycle_id = ${input.cycleId}
-                AND claim.entry_decision_hash = ${input.entryDecisionHash}
-                AND claim.symbol = ${input.symbol}
-                AND claim.checkpoint_minute_end_at = ${input.checkpointMinuteEndAt}::timestamptz) AS matches,
-              EXISTS (SELECT 1 FROM jev_evaluation_receipts r WHERE r.request_id = claim.request_id) AS "hasReceipt",
-              (SELECT count(*)::integer FROM jev_exit_advice_claims c
-                WHERE c.cycle_id = ${input.cycleId}
-                  AND c.entry_decision_hash = ${input.entryDecisionHash}
-                  AND c.symbol = ${input.symbol}) AS "evaluationCount",
-              (SELECT to_char(max(c.checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-                FROM jev_exit_advice_claims c
-                WHERE c.cycle_id = ${input.cycleId}
-                  AND c.entry_decision_hash = ${input.entryDecisionHash}
-                  AND c.symbol = ${input.symbol}) AS "latestCheckpointMinuteEndAt"
-            FROM jev_exit_advice_claims claim
-            WHERE claim.request_id = ${input.requestId}
-          `
-          return row
-        }),
-      ),
-      timeouts.totalTimeoutMs,
-      'Jev exit advice claim reconciliation exceeded its optional deadline',
-    )
-  }
-
   const claimRequest = (input: {
     readonly request: typeof JevExitAdviceEvaluationRequestSchema.Type
     readonly entryDecisionHash: string
@@ -1034,33 +990,11 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
           rememberHistory(key, { ...outcome.history, unrecordedClaimExpiresAt: request.expiresAt })
           return 'CLAIMED' as const
         }
-        if (outcome.status === 'DUPLICATE' || outcome.status === 'CONTENDED') {
-          historyCache.delete(key)
-        }
+        historyCache.delete(key)
         return 'DUPLICATE' as const
       }
-      // Ambiguous commit: reconcile once by request_id before surfacing failure.
-      const reconciled = yield* readClaimByRequestId({
-        requestId: request.requestId,
-        cycleId: request.cycleId,
-        entryDecisionHash: input.entryDecisionHash,
-        symbol: request.symbol,
-        checkpointMinuteEndAt: input.checkpointMinuteEndAt,
-        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-      }).pipe(Effect.result)
-      if (Result.isSuccess(reconciled) && reconciled.success !== undefined && reconciled.success.matches) {
-        const row = reconciled.success
-        if (row.hasReceipt) {
-          historyCache.delete(key)
-        } else {
-          rememberHistory(key, {
-            evaluationCount: row.evaluationCount,
-            latestCheckpointMinuteEndAt: row.latestCheckpointMinuteEndAt,
-            unrecordedClaimExpiresAt: request.expiresAt,
-          })
-        }
-        return row.hasReceipt ? ('DUPLICATE' as const) : ('CLAIMED' as const)
-      }
+      // Fail closed on ambiguous DB commit: never turn an unknown commit into a spendable CLAIMED token.
+      historyCache.delete(key)
       return yield* attempt.failure
     }).pipe(Effect.mapError(persistError))
 
@@ -1308,62 +1242,157 @@ export const makeJevExitAdviceStore = Effect.gen(function* () {
       )
     }).pipe(Effect.mapError(persistError), Effect.asVoid)
 
-  const readClaimedRequest = (input: {
-    readonly requestId: string
+  /**
+   * Atomically claim durable one-spend execution ownership inside a single PostgreSQL transaction.
+   * Only a freshly inserted (claim, request) pair returns `CLAIMED`; any existing unrecorded claim,
+   * slot collision, fence mismatch, contention, or ambiguous commit fails closed without spending.
+   */
+  const claimExecution = (input: {
+    readonly request: typeof JevExitAdviceEvaluationRequestSchema.Type
+    readonly entryDecisionHash: string
+    readonly checkpointMinuteEndAt: string
+    readonly fence?: JevExitAdviceExecutionFence
     readonly timeoutMs?: number
-  }): Effect.Effect<JevExitAdviceClaimedRequest | null, ReturnType<typeof persistError>> => {
-    const timeouts = boundedTimeouts(input.timeoutMs)
-    return withOptionalTimeout(
-      sql.withTransaction(
-        Effect.gen(function* () {
-          yield* setReadTxTimeout(sql, timeouts.statementTimeoutMs)
-          const rows = yield* sql`
-            SELECT
-              claim.entry_decision_hash AS "entryDecisionHash",
-              to_char(claim.checkpoint_minute_end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "checkpointMinuteEndAt",
-              req.payload AS request,
-              ev.action AS action,
-              ev.subreason AS subreason,
-              rec.receipt_hash AS "receiptHash",
-              to_char(ev.evaluated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt",
-              COALESCE(rec.outcome_status, rec.payload #>> '{outcome,status}') AS "outcomeStatus"
-            FROM jev_exit_advice_claims claim
-            JOIN jev_evaluation_requests req USING (request_id)
-            LEFT JOIN jev_exit_advice_evaluations ev USING (request_id)
-            LEFT JOIN jev_evaluation_receipts rec USING (request_id)
-            WHERE claim.request_id = ${input.requestId}
-            LIMIT 1
-          `.pipe(Effect.flatMap(decodeClaimedExitAdviceRows))
-          const row = rows[0]
-          if (row === undefined) return null
-          const recordedOutcome =
-            row.action !== null && row.receiptHash !== null && row.completedAt !== null && row.outcomeStatus !== null
-              ? {
-                  action: row.action,
-                  subreason: row.subreason,
-                  receiptHash: row.receiptHash,
-                  completedAt: row.completedAt,
-                  outcomeStatus: row.outcomeStatus,
+  }): Effect.Effect<JevExitAdviceExecutionClaim, ReturnType<typeof persistError>> =>
+    Effect.gen(function* () {
+      yield* requireAutocommit
+      const request = yield* Schema.decodeUnknownEffect(
+        JevExitAdviceEvaluationRequestSchema,
+        strictParseOptions,
+      )(input.request).pipe(Effect.mapError((cause) => validationError('Exit advice request failed validation', cause)))
+      const checkpointMs = parseUtcMillis(input.checkpointMinuteEndAt)
+      const observedMs = parseUtcMillis(request.observedAt)
+      if (checkpointMs === undefined || observedMs === undefined || checkpointMs > observedMs) {
+        return yield* Effect.fail(
+          validationError('Exit advice checkpoint minute must be a valid UTC instant at or before observedAt'),
+        )
+      }
+      const timeouts = boundedTimeouts(input.timeoutMs)
+      const key = positionKey(request.cycleId, input.entryDecisionHash, request.symbol)
+      const attempt = yield* withOptionalTimeout(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const [lock] = yield* sql<{ acquired: boolean }>`
+              SELECT
+                set_config('statement_timeout', ${`${timeouts.statementTimeoutMs}ms`}, true),
+                set_config('lock_timeout', ${`${timeouts.lockTimeoutMs}ms`}, true),
+                pg_try_advisory_xact_lock(
+                  hashtextextended(${`bayn.jev-exit-advice.v1:${request.cycleId}:${input.entryDecisionHash}:${request.symbol}`}, 0)
+                ) AS acquired
+            `
+            if (lock?.acquired !== true) return { status: 'CONTENDED' as const }
+            if (input.fence !== undefined) {
+              const [fenceRow] = yield* sql`
+                SELECT
+                  EXISTS (
+                    SELECT 1
+                    FROM execution_controller_status AS controller
+                    WHERE controller.controller_key = ${input.fence.controllerKey}
+                      AND controller.plan_hash = ${input.fence.planHash}
+                      AND controller.active = TRUE
+                      AND controller.epoch = ${input.fence.epoch}
+                    FOR SHARE
+                  ) AS "controllerMatches",
+                  EXISTS (
+                    SELECT 1
+                    FROM authority_state AS authority
+                    WHERE authority.singleton
+                      AND authority.generation_hash = ${request.authorityGenerationHash}
+                      AND authority.kill_state = ${KillState.Clear}
+                      AND authority.effective = authority.maximum
+                    FOR SHARE
+                  ) AS "authorityMatches"
+              `.pipe(Effect.flatMap(decodeFenceStatusRows))
+              if (!fenceRow.controllerMatches) return { status: 'STALE_EPOCH' as const }
+              if (!fenceRow.authorityMatches) return { status: 'STALE_AUTHORITY' as const }
+            }
+            const existingRows = yield* sql`
+              SELECT
+                claim.entry_decision_hash AS "entryDecisionHash",
+                to_char(claim.checkpoint_minute_end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "checkpointMinuteEndAt",
+                req.payload AS request,
+                ev.action AS action,
+                ev.subreason AS subreason,
+                rec.receipt_hash AS "receiptHash",
+                to_char(ev.evaluated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt",
+                COALESCE(rec.outcome_status, rec.payload #>> '{outcome,status}') AS "outcomeStatus"
+              FROM jev_exit_advice_claims claim
+              JOIN jev_evaluation_requests req USING (request_id)
+              LEFT JOIN jev_exit_advice_evaluations ev USING (request_id)
+              LEFT JOIN jev_evaluation_receipts rec USING (request_id)
+              WHERE claim.request_id = ${request.requestId}
+              LIMIT 1
+            `.pipe(Effect.flatMap(decodeClaimedExitAdviceRows))
+            const existing = existingRows[0]
+            if (existing !== undefined) {
+              if (
+                existing.entryDecisionHash !== input.entryDecisionHash ||
+                existing.checkpointMinuteEndAt !== input.checkpointMinuteEndAt ||
+                !canonicalJsonEqualV1(existing.request, request)
+              ) {
+                return { status: 'MISMATCH' as const }
+              }
+              if (
+                existing.action !== null &&
+                existing.receiptHash !== null &&
+                existing.completedAt !== null &&
+                existing.outcomeStatus !== null
+              ) {
+                return {
+                  status: 'ALREADY_RECORDED' as const,
+                  recordedOutcome: {
+                    action: existing.action,
+                    subreason: existing.subreason,
+                    receiptHash: existing.receiptHash,
+                    completedAt: existing.completedAt,
+                    outcomeStatus: existing.outcomeStatus,
+                  },
                 }
-              : undefined
-          return {
-            request: row.request,
-            entryDecisionHash: row.entryDecisionHash,
-            checkpointMinuteEndAt: row.checkpointMinuteEndAt,
-            ...(recordedOutcome === undefined ? {} : { recordedOutcome }),
-          } satisfies JevExitAdviceClaimedRequest
-        }),
-      ),
-      timeouts.totalTimeoutMs,
-      'Jev exit advice claimed request read exceeded its timeout',
-    ).pipe(Effect.mapError(persistError))
-  }
+              }
+              return { status: 'ALREADY_CLAIMED_UNRECORDED' as const }
+            }
+            const previous = yield* readPositionSummaryTx({
+              entryDecisionHash: input.entryDecisionHash,
+              cycleId: request.cycleId,
+              symbol: request.symbol,
+            })
+            if (!isJevExitAdviceCooldownElapsed(previous, input.checkpointMinuteEndAt)) {
+              return { status: 'SLOT_ALREADY_CLAIMED' as const }
+            }
+            yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+              VALUES (${request.requestId}, ${request.cycleId}, ${request.authorityGenerationHash}, ${sql.json(request)})`
+            yield* sql`INSERT INTO jev_exit_advice_claims (cycle_id,entry_decision_hash,symbol,checkpoint_minute_end_at,request_id)
+              VALUES (${request.cycleId},${input.entryDecisionHash},${request.symbol},${input.checkpointMinuteEndAt}::timestamptz,${request.requestId})`
+            return {
+              status: 'CLAIMED' as const,
+              history: {
+                evaluationCount: previous.evaluationCount + 1,
+                latestCheckpointMinuteEndAt: input.checkpointMinuteEndAt,
+              },
+            }
+          }),
+        ),
+        timeouts.totalTimeoutMs,
+        'Jev exit advice execution claim exceeded its optional deadline',
+      ).pipe(Effect.result)
+      if (Result.isSuccess(attempt)) {
+        const outcome = attempt.success
+        if (outcome.status === 'CLAIMED') {
+          rememberHistory(key, { ...outcome.history, unrecordedClaimExpiresAt: request.expiresAt })
+          return { status: 'CLAIMED' as const }
+        }
+        historyCache.delete(key)
+        return outcome
+      }
+      historyCache.delete(key)
+      return yield* attempt.failure
+    }).pipe(Effect.mapError(persistError))
 
   return {
     readPositionHistory,
     claimRequest,
     recordOutcome,
-    readClaimedRequest,
+    claimExecution,
   } satisfies JevExitAdviceStore['Service']
 })
 

@@ -19,7 +19,7 @@ import {
   prepareJevExitAdviceQuote,
   type ExitAdviceInferenceCompletion,
   type ExitAdviceStepDispatch,
-  type JevExitAdviceClaimedRequest,
+  type JevExitAdviceExecutionClaim,
   type JevExitAdviceFacts,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from '../jev/exit-advice'
@@ -183,6 +183,7 @@ const buildSampleDispatch = () => {
     authorityGenerationHash,
     symbol,
     checkpointMinuteEndAt,
+    observedAt,
     requestId: evaluation.requestId,
     requestHash: evaluation.requestHash,
     expiresAt: evaluation.expiresAt,
@@ -268,6 +269,7 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     let controllerLockHeld = false
     let jevSawLockHeld = false
 
+    const claimedIds = new Set<string>()
     const store: JevExitAdviceStore['Service'] = {
       readPositionHistory: () => Effect.succeed({ evaluationCount: 1, latestCheckpointMinuteEndAt: null }),
       claimRequest: () => Effect.succeed('CLAIMED'),
@@ -275,26 +277,24 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
         Effect.sync(() => {
           recorded.push(input)
         }),
-      readClaimedRequest: ({ requestId }) =>
-        Effect.sync((): JevExitAdviceClaimedRequest | null => {
-          if (requestId !== sample.evaluation.requestId) return null
-          const done = recorded.find((r) => r.request.requestId === requestId)
-          return {
-            request: sample.evaluation,
-            entryDecisionHash: sample.stepDispatch.entryDecisionHash,
-            checkpointMinuteEndAt: sample.stepDispatch.checkpointMinuteEndAt,
-            ...(done === undefined
-              ? {}
-              : {
-                  recordedOutcome: {
-                    action: done.action,
-                    subreason: done.subreason,
-                    receiptHash: done.receipt.receiptHash,
-                    completedAt: done.receipt.completedAt,
-                    outcomeStatus: done.receipt.outcome.status,
-                  },
-                }),
+      claimExecution: ({ request }) =>
+        Effect.sync((): JevExitAdviceExecutionClaim => {
+          const done = recorded.find((r) => r.request.requestId === request.requestId)
+          if (done !== undefined) {
+            return {
+              status: 'ALREADY_RECORDED',
+              recordedOutcome: {
+                action: done.action,
+                subreason: done.subreason,
+                receiptHash: done.receipt.receiptHash,
+                completedAt: done.receipt.completedAt,
+                outcomeStatus: done.receipt.outcome.status,
+              },
+            }
           }
+          if (claimedIds.has(request.requestId)) return { status: 'ALREADY_CLAIMED_UNRECORDED' }
+          claimedIds.add(request.requestId)
+          return { status: 'CLAIMED' }
         }),
     }
 
@@ -422,7 +422,7 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
             yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
             return yield* executeJevExitAdviceInference(
               { ...cmd, schemaVersion: 'bayn.exit-advice-step-dispatch.v1' },
-              { checkFence: () => Effect.succeed('ACTIVE') },
+              { fence: { controllerKey: cmd.controllerKey, planHash, epoch: cmd.epoch } },
             )
           }).pipe(
             Effect.provideService(JevExitAdviceStore, store),
@@ -641,16 +641,7 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
         Effect.sync(() => {
           recorded.push(input)
         }),
-      readClaimedRequest: ({ requestId }) =>
-        Effect.succeed(
-          requestId === sample.evaluation.requestId
-            ? {
-                request: sample.evaluation,
-                entryDecisionHash: sample.stepDispatch.entryDecisionHash,
-                checkpointMinuteEndAt: sample.stepDispatch.checkpointMinuteEndAt,
-              }
-            : null,
-        ),
+      claimExecution: () => Effect.succeed({ status: 'CLAIMED' }),
     }
     const timeoutClient: JevClient['Service'] = {
       evaluate: () =>
@@ -670,7 +661,7 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
             yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
             return yield* executeJevExitAdviceInference(
               { ...cmd, schemaVersion: 'bayn.exit-advice-step-dispatch.v1' },
-              { checkFence: () => Effect.succeed('ACTIVE') },
+              { fence: { controllerKey: cmd.controllerKey, planHash, epoch: cmd.epoch } },
             )
           }).pipe(
             Effect.provideService(JevExitAdviceStore, store),
@@ -740,5 +731,107 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     expect(String(unknownClaim)).toContain('durable claim')
     expect(calls).toBe(1)
     expect(wakes).toBe(0)
+  })
+
+  test('Ambiguous, Duplicate, and Expired completions send zero wakes, and tampered dispatch fails closed before claim or Jev call', async () => {
+    const sample = buildSampleDispatch()
+    const nonWakeCompletions: ExitAdviceInferenceCompletion[] = [
+      {
+        schemaVersion: 'bayn.exit-advice-completion.v1',
+        status: 'Ambiguous',
+        requestId: sample.command.requestId,
+        cycleId: sample.command.cycleId,
+        authorityGenerationHash: sample.command.authorityGenerationHash,
+        symbol: sample.command.symbol,
+        reason: 'claim-unrecorded',
+        completedAt: '2026-09-04T14:47:11.000Z',
+      },
+      {
+        schemaVersion: 'bayn.exit-advice-completion.v1',
+        status: 'Duplicate',
+        requestId: sample.command.requestId,
+        cycleId: sample.command.cycleId,
+        authorityGenerationHash: sample.command.authorityGenerationHash,
+        symbol: sample.command.symbol,
+        reason: 'slot-already-claimed',
+        completedAt: '2026-09-04T14:47:11.000Z',
+      },
+      {
+        schemaVersion: 'bayn.exit-advice-completion.v1',
+        status: 'Expired',
+        requestId: sample.command.requestId,
+        cycleId: sample.command.cycleId,
+        authorityGenerationHash: sample.command.authorityGenerationHash,
+        symbol: sample.command.symbol,
+        completedAt: '2026-09-04T14:47:20.000Z',
+      },
+    ]
+
+    for (const completion of nonWakeCompletions) {
+      const sends: unknown[] = []
+      const worker = makeEvaluateHandler({ executeExitAdvice: async () => completion })
+      await worker(
+        {
+          run: async <A>(_name: string, action: () => Promise<A>) => action(),
+          request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+          genericSend: (delivery: unknown) => sends.push(delivery),
+        } as unknown as restate.Context,
+        sample.command,
+      )
+      expect(sends).toEqual([])
+    }
+
+    // Tampered requestHash / factsHash / observedAt must fail closed before claimExecution or JevClient.evaluate.
+    let claims = 0
+    let jevCalls = 0
+    const store: JevExitAdviceStore['Service'] = {
+      readPositionHistory: () => Effect.succeed({ evaluationCount: 0, latestCheckpointMinuteEndAt: null }),
+      claimRequest: () => Effect.succeed('CLAIMED'),
+      recordOutcome: () => Effect.void,
+      claimExecution: () =>
+        Effect.sync(() => {
+          claims += 1
+          return { status: 'CLAIMED' as const }
+        }),
+    }
+    const client: JevClient['Service'] = {
+      evaluate: () =>
+        Effect.sync(() => {
+          jevCalls += 1
+          throw new Error('must not call Jev on tampered dispatch')
+        }),
+    }
+    const worker = makeEvaluateHandler({
+      executeExitAdvice: (cmd) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
+            return yield* executeJevExitAdviceInference({ ...cmd, schemaVersion: 'bayn.exit-advice-step-dispatch.v1' })
+          }).pipe(
+            Effect.provideService(JevExitAdviceStore, store),
+            Effect.provideService(JevClient, client),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+    })
+    for (const tampered of [
+      { ...sample.command, requestHash: '0'.repeat(64) },
+      { ...sample.command, factsHash: '0'.repeat(64) },
+      { ...sample.command, observedAt: '2026-09-04T14:47:11.000Z' },
+    ]) {
+      const sends: unknown[] = []
+      const err = await worker(
+        {
+          run: async <A>(_name: string, action: () => Promise<A>) => action(),
+          request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+          genericSend: (delivery: unknown) => sends.push(delivery),
+        } as unknown as restate.Context,
+        tampered,
+      ).catch((cause: unknown) => cause)
+      expect(err).toBeInstanceOf(restate.TerminalError)
+      expect(sends).toEqual([])
+    }
+    expect(claims).toBe(0)
+    expect(jevCalls).toBe(0)
   })
 })

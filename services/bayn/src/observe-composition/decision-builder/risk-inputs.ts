@@ -6,6 +6,7 @@ import { legacyRiskStateSchemaVersion } from '../../execution/legacy-wire'
 import type { ProtectionCloseBasis } from '../../execution/protection-close-basis'
 import type { CycleExecutionModel } from '../../execution-model-contract'
 import type { ExecutionSessionBinding } from '../../execution-session'
+import { isJevProtocolV62OrNewer } from '../../jev/protocol-features'
 import { BrokerMode, type EntryQuoteFreshness, type State } from '../../risk'
 import type { ExecutionDecisionInput, ShadowDeltaRiskInput } from '../../shadow-decision'
 import type { ExecutionMarketDataBinding } from '../../shadow-decision-contract'
@@ -34,6 +35,10 @@ export const executionRiskContext = (
 export type RiskInputPreparation = {
   readonly equityShortEntries?: Readonly<Record<string, EquityShortEligibility>>
   readonly limitSlippageBps: number
+  /** Optional per-symbol limit slippage override (e.g. mixed trade-anchored + tight-quoted v62 baskets). */
+  readonly limitSlippageBpsBySymbol?: Readonly<Record<string, number>>
+  /** Optional protocol version bound onto risk state strictly for dormant v62+ entries. */
+  readonly protocolSchemaVersion?: string
   readonly maximumBuyPriceMicros?: Readonly<Record<string, bigint>>
   readonly minimumSellPriceMicros?: Readonly<Record<string, bigint>>
   readonly entryQuotes?: Readonly<Record<string, EntryQuoteFreshness>>
@@ -78,6 +83,13 @@ export const reduceRiskInputs = (
         const referencePrice = BigInt(referencePriceMicros)
         const minimumSellPriceMicros = input.minimumSellPriceMicros?.[target.symbol]
         const maximumBuyPriceMicros = input.maximumBuyPriceMicros?.[target.symbol]
+        const targetSlippageBps = input.limitSlippageBpsBySymbol?.[target.symbol] ?? input.limitSlippageBps
+        const v62ProtocolSchemaVersion =
+          input.closeOnlyExpiresAt === undefined &&
+          input.protocolSchemaVersion !== undefined &&
+          isJevProtocolV62OrNewer(input.protocolSchemaVersion)
+            ? input.protocolSchemaVersion
+            : undefined
         return Result.map(
           deriveExecutionIntentPricing({
             symbol: target.symbol,
@@ -86,7 +98,7 @@ export const reduceRiskInputs = (
             timeInForce: target.timeInForce,
             quantityAtoms: BigInt(target.quantityAtoms),
             referencePriceMicros: referencePrice,
-            limitSlippageBps: BigInt(input.limitSlippageBps),
+            limitSlippageBps: BigInt(targetSlippageBps),
             ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),
             ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
           }),
@@ -129,6 +141,7 @@ export const reduceRiskInputs = (
               ...(input.closeOnlyExpiresAt === undefined
                 ? {}
                 : { closeOnly: true as const, closeOnlyExpiresAt: input.closeOnlyExpiresAt }),
+              ...(v62ProtocolSchemaVersion === undefined ? {} : { protocolSchemaVersion: v62ProtocolSchemaVersion }),
             }
             return {
               symbol: target.symbol,
@@ -157,9 +170,13 @@ export const reduceObserveRiskInputs = <R>(
   maximumBuyPriceMicros?: Readonly<Record<string, bigint>>,
   minimumSellPriceMicros?: Readonly<Record<string, bigint>>,
   equityShortEntries?: Readonly<Record<string, EquityShortEligibility>>,
+  limitSlippageBpsBySymbol?: Readonly<Record<string, number>>,
+  protocolSchemaVersion?: string,
 ): Result.Result<readonly ShadowDeltaRiskInput[], ObserveDecisionCompositionFailure> =>
   reduceRiskInputs({
     limitSlippageBps: entryLimitSlippageBps,
+    ...(limitSlippageBpsBySymbol === undefined ? {} : { limitSlippageBpsBySymbol }),
+    ...(protocolSchemaVersion === undefined ? {} : { protocolSchemaVersion }),
     ...(entryQuotes === undefined ? {} : { entryQuotes }),
     ...(maximumBuyPriceMicros === undefined ? {} : { maximumBuyPriceMicros }),
     ...(minimumSellPriceMicros === undefined ? {} : { minimumSellPriceMicros }),

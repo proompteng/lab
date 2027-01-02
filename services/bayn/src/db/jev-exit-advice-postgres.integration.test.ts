@@ -4,7 +4,7 @@ import { TestClock } from 'effect/testing'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
+import { Effect, Deferred, Fiber, Layer, Logger, ManagedRuntime, Option, Redacted, Result, Schema } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
 import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
@@ -37,8 +37,8 @@ import { makeInferenceExpenseQuote } from '../inference-expense'
 import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
-import { JevClientLive } from '../jev/client'
-import { decideJevExit, JevExitReason, makeJevExitTargetSchema } from '../jev/exit'
+import { JevClient, JevClientLive } from '../jev/client'
+import { decideJevExit, JevExitReason, jevPlanMaximumHoldDueAt, makeJevExitTargetSchema } from '../jev/exit'
 import {
   JevExitAdviceStore,
   buildJevExitAdviceRequest,
@@ -52,10 +52,13 @@ import {
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
+  type ExitAdviceStepDispatch,
   verifyJevExitAdviceTrigger,
   evaluateJevExitAdviceResponse,
 } from '../jev/exit-advice'
+import { deriveJevExitConsultationOutcome } from '../jev/exit-advice-reporting'
 import {
+  executeJevExitAdviceInference,
   executeJevPositionExitConsultation,
   makeJevExitContextLoader,
   prepareJevPositionExitConsultation,
@@ -4793,77 +4796,16 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
     )
   })
 
-  test('readClaimedRequest round-trips unrecorded and recorded outcomes and verifyExitAdviceExecutionFence enforces epoch and authority', async () => {
+  test('claimExecution enforces atomic one-spend ownership across retries, concurrent workers, ambiguous commits, and fences on real PostgreSQL', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         yield* resetAndMigratePostgresSchema
         const sql = yield* PgClient.PgClient
         const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
         const cycleId = yield* seedV61CycleAndAuthority(native)
-        const store = yield* makeJevExitAdviceStore
-        const slotMinute = '2026-09-04T14:47:00.000Z'
-        const slot = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt, 0.0003, v61)
-
-        expect(yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })).toBeNull()
-        expect(
-          yield* store.claimRequest({
-            request: slot.evalRequest,
-            entryDecisionHash: slot.entryDecisionHash,
-            checkpointMinuteEndAt: slotMinute,
-          }),
-        ).toBe('CLAIMED')
-
-        const beforeRecord = yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })
-        expect(beforeRecord).not.toBeNull()
-        expect(beforeRecord?.request.requestId).toBe(slot.evalRequest.requestId)
-        expect(beforeRecord?.recordedOutcome).toBeUndefined()
-
-        const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
-        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
-        const startedAt = '2026-09-04T14:47:10.050Z'
-        const completedAt = '2026-09-04T14:47:10.200Z'
-        const inference = {
-          requestHash: slot.evalRequest.requestHash,
-          responseHash,
-          startedAt,
-          completedAt,
-          response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
-        }
-        const receipt = Result.getOrThrow(
-          makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
-            startedAt,
-            completedAt,
-            outcome: { status: 'RECEIVED', inference },
-          }),
-        )
-        const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
-
-        yield* store.recordOutcome({
-          request: slot.evalRequest,
-          receipt,
-          resolution,
-          entryDecisionHash: slot.entryDecisionHash,
-          checkpointMinuteEndAt: slotMinute,
-          factsHash: slot.factsHash,
-          policyHash: jevExitAdvicePolicyHash,
-          action: 'EXIT',
-          subreason: 'FAILED_THESIS',
-          contextSnapshotId: slot.contextSnapshotId,
-          facts: slot.facts,
-        })
-
-        const afterRecord = yield* store.readClaimedRequest!({ requestId: slot.evalRequest.requestId })
-        expect(afterRecord?.recordedOutcome).toMatchObject({
-          action: 'EXIT',
-          subreason: 'FAILED_THESIS',
-          receiptHash: receipt.receiptHash,
-          outcomeStatus: 'RECEIVED',
-        })
-
-        // Verify execution controller epoch and authority generation fence checks.
         const controllerKey = '1'.repeat(64)
         const planHash = '2'.repeat(64)
-        const authorityGen = slot.evalRequest.authorityGenerationHash
+        const authorityGen = generationHash
         yield* sql`INSERT INTO execution_controller_status (
           controller_key, plan_hash, active, epoch, next_sequence, updated_at
         ) VALUES (
@@ -4871,6 +4813,52 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
         ) ON CONFLICT (controller_key) DO UPDATE SET
           plan_hash = EXCLUDED.plan_hash, active = EXCLUDED.active, epoch = EXCLUDED.epoch`
 
+        const makeDispatch = (
+          slotMinute: string,
+          observedAt: string,
+        ): {
+          readonly slot: ReturnType<typeof buildRequestForSlot>
+          readonly dispatch: ExitAdviceStepDispatch
+        } => {
+          const slot = buildRequestForSlot(native, cycleId, slotMinute, observedAt, 0.0003, v61)
+          const obsMs = Date.parse(observedAt)
+          return {
+            slot,
+            dispatch: {
+              schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+              cycleId,
+              entryDecisionHash: slot.entryDecisionHash,
+              authorityGenerationHash: authorityGen,
+              symbol: slot.symbol,
+              checkpointMinuteEndAt: slotMinute,
+              observedAt,
+              requestId: slot.evalRequest.requestId,
+              requestHash: slot.evalRequest.requestHash,
+              expiresAt: slot.evalRequest.expiresAt,
+              optionalCutoffAt: slot.evalRequest.expiresAt,
+              safetyDeadlineAt: utcInstantFromEpochMillis(obsMs + 300_000),
+              holdValidUntil: utcInstantFromEpochMillis(obsMs + 120_000),
+              contextSnapshotId: slot.contextSnapshotId,
+              factsHash: slot.factsHash,
+              policyHash: jevExitAdvicePolicyHash,
+              facts: slot.facts,
+            },
+          }
+        }
+
+        const makeInference = (slot: ReturnType<typeof buildRequestForSlot>, at: string) => {
+          const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          return {
+            requestHash: slot.evalRequest.requestHash,
+            responseHash,
+            startedAt: at,
+            completedAt: at,
+            response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+          }
+        }
+
+        // 1. Standalone verifyExitAdviceExecutionFence checks remain intact.
         expect(
           yield* verifyExitAdviceExecutionFence(sql, {
             controllerKey,
@@ -4895,6 +4883,384 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             authorityGenerationHash: 'f'.repeat(64),
           }),
         ).toBe('STALE_AUTHORITY')
+
+        // 2. Atomic fence enforcement + pre-claim expiry: zero claims inserted, zero Jev calls.
+        const freshStore = yield* makeJevExitAdviceStore
+        let jevCalls = 0
+        const zeroSpendClient: JevClient['Service'] = {
+          evaluate: () =>
+            Effect.sync(() => {
+              jevCalls += 1
+              throw new Error('must not spend')
+            }),
+        }
+        const fenced = makeDispatch('2026-09-04T14:47:00.000Z', '2026-09-04T14:47:10.000Z')
+        expect(
+          yield* Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
+            return yield* executeJevExitAdviceInference(fenced.dispatch, {
+              fence: { controllerKey, planHash, epoch: 3 },
+            })
+          }).pipe(
+            Effect.provideService(JevExitAdviceStore, freshStore),
+            Effect.provideService(JevClient, zeroSpendClient),
+            Effect.provide(TestClock.layer()),
+          ),
+        ).toMatchObject({ status: 'Fenced', reason: 'stale-epoch' })
+
+        expect(
+          yield* Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(fenced.dispatch.expiresAt))
+            return yield* executeJevExitAdviceInference(fenced.dispatch, {
+              fence: { controllerKey, planHash, epoch: 4 },
+            })
+          }).pipe(
+            Effect.provideService(JevExitAdviceStore, freshStore),
+            Effect.provideService(JevClient, zeroSpendClient),
+            Effect.provide(TestClock.layer()),
+          ),
+        ).toMatchObject({ status: 'Expired' })
+        expect(jevCalls).toBe(0)
+        const [{ preClaims }] = yield* sql<{ preClaims: number }>`
+          SELECT count(*)::integer AS "preClaims" FROM jev_exit_advice_claims
+        `
+        expect(preClaims).toBe(0)
+
+        // 3. Retry / interruption AFTER calling Jev, BEFORE receipt commits:
+        //    strictly 1 Jev call, retry returns Ambiguous, zero fabricated HOLD rows,
+        //    reporting shows PENDING before expiry and EXPIRED/UNKNOWN_USAGE after expiry,
+        //    and mandatory MaxHold exit still fires unaffected.
+        const slot1 = makeDispatch('2026-09-04T14:47:00.000Z', '2026-09-04T14:47:10.000Z')
+        let crashRecordCalls = 0
+        const crashingStore: JevExitAdviceStore['Service'] = {
+          ...freshStore,
+          recordOutcome: () =>
+            Effect.suspend(() => {
+              crashRecordCalls += 1
+              return Effect.fail(new Error('worker crashed after Jev response before receipt commit') as never)
+            }),
+        }
+        jevCalls = 0
+        const slot1Client: JevClient['Service'] = {
+          evaluate: () =>
+            Effect.sync(() => {
+              jevCalls += 1
+              return makeInference(slot1.slot, '2026-09-04T14:47:11.000Z')
+            }),
+        }
+        const firstCrash = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
+          return yield* executeJevExitAdviceInference(slot1.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, crashingStore),
+          Effect.provideService(JevClient, slot1Client),
+          Effect.provide(TestClock.layer()),
+          Effect.exit,
+        )
+        expect(firstCrash._tag).toBe('Failure')
+        expect(jevCalls).toBe(1)
+        expect(crashRecordCalls).toBe(1)
+
+        const retryStore = yield* makeJevExitAdviceStore
+        const retryResult = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:47:12.000Z'))
+          return yield* executeJevExitAdviceInference(slot1.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, retryStore),
+          Effect.provideService(JevClient, slot1Client),
+          Effect.provide(TestClock.layer()),
+        )
+        expect(retryResult).toMatchObject({ status: 'Ambiguous', reason: 'claim-unrecorded' })
+        expect(jevCalls).toBe(1)
+
+        const [slot1Counts] = yield* sql<{ claims: number; receipts: number; evals: number }>`
+          SELECT
+            (SELECT count(*)::integer FROM jev_exit_advice_claims WHERE request_id = ${slot1.dispatch.requestId}) AS claims,
+            (SELECT count(*)::integer FROM jev_evaluation_receipts WHERE request_id = ${slot1.dispatch.requestId}) AS receipts,
+            (SELECT count(*)::integer FROM jev_exit_advice_evaluations WHERE request_id = ${slot1.dispatch.requestId}) AS evals
+        `
+        expect(slot1Counts).toEqual({ claims: 1, receipts: 0, evals: 0 })
+
+        const pendingReport = Result.getOrThrow(
+          deriveJevExitConsultationOutcome({
+            request: slot1.slot.evalRequest,
+            checkpointMinuteEndAt: slot1.dispatch.checkpointMinuteEndAt,
+            receipt: null,
+            evaluation: null,
+            asOf: '2026-09-04T14:47:15.000Z',
+          }),
+        )
+        expect(pendingReport.outcome).toBe('PENDING')
+        expect(pendingReport.usageStatus).toBe('UNKNOWN_USAGE')
+        const expiredReport = Result.getOrThrow(
+          deriveJevExitConsultationOutcome({
+            request: slot1.slot.evalRequest,
+            checkpointMinuteEndAt: slot1.dispatch.checkpointMinuteEndAt,
+            receipt: null,
+            evaluation: null,
+            asOf: '2026-09-04T14:47:25.000Z',
+          }),
+        )
+        expect(expiredReport.outcome).toBe('EXPIRED')
+        expect(expiredReport.usageStatus).toBe('UNKNOWN_USAGE')
+
+        // Mandatory close remains completely independent of the unrecorded claim.
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+        const firstFill = native.portfolio.entryFills.find((fill) => fill.symbol === slot1.dispatch.symbol)!
+        const exitPlan = native.portfolio.exitPolicy.plans[slot1.dispatch.symbol]!
+        const closeAt = jevPlanMaximumHoldDueAt(firstFill.occurredAt, exitPlan)
+        const closeAccount = { ...native.portfolio.brokerState.account, observedAt: closeAt }
+        const closePositions = native.portfolio.brokerState.positions.map((p) => ({ ...p, observedAt: closeAt }))
+        const closeOrders = native.portfolio.brokerState.orders.map((o) => ({ ...o, observedAt: closeAt }))
+        const closeStateHash = yield* Effect.fromResult(
+          reconciledStateHash({
+            account: closeAccount,
+            positions: closePositions,
+            positionsObservedAt: closeAt,
+            orders: closeOrders,
+            ordersObservedAt: closeAt,
+            accountingHash: native.portfolio.brokerState.accountingHash,
+          }),
+        )
+        const closePortfolio = {
+          ...native.portfolio,
+          brokerState: {
+            ...native.portfolio.brokerState,
+            account: closeAccount,
+            positions: closePositions,
+            positionsObservedAt: closeAt,
+            orders: closeOrders,
+            ordersObservedAt: closeAt,
+            reconciliation: {
+              ...native.portfolio.brokerState.reconciliation,
+              expectedHash: closeStateHash,
+              observedHash: closeStateHash,
+              reconciledAt: closeAt,
+            },
+          },
+        }
+        const mandatoryExit = decideJevExit({
+          cycleId,
+          sessionDate: native.draft.identity.executionSessionDate,
+          protocol: v61,
+          portfolio: closePortfolio,
+          symbol: slot1.dispatch.symbol,
+          observedAt: closeAt,
+          trigger: { reason: JevExitReason.MaximumHold },
+        })
+        expect(Result.isSuccess(mandatoryExit)).toBe(true)
+
+        // 4. Concurrent worker execution (SAME requestId) against real PG with overlapping in-flight Jev call.
+        const slot2 = makeDispatch('2026-09-04T14:52:00.000Z', '2026-09-04T14:52:10.000Z')
+        const store2A = yield* makeJevExitAdviceStore
+        const store2B = yield* makeJevExitAdviceStore
+        const entered2 = yield* Deferred.make<void>()
+        const release2 = yield* Deferred.make<void>()
+        jevCalls = 0
+        const gatedClient2: JevClient['Service'] = {
+          evaluate: () =>
+            Effect.gen(function* () {
+              jevCalls += 1
+              yield* Deferred.succeed(entered2, undefined)
+              yield* Deferred.await(release2)
+              return makeInference(slot2.slot, '2026-09-04T14:52:11.000Z')
+            }),
+        }
+        const worker2A = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:52:11.000Z'))
+          return yield* executeJevExitAdviceInference(slot2.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, store2A),
+          Effect.provideService(JevClient, gatedClient2),
+          Effect.provide(TestClock.layer()),
+          Effect.forkChild,
+        )
+        yield* Deferred.await(entered2)
+        const worker2BResult = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:52:11.500Z'))
+          return yield* executeJevExitAdviceInference(slot2.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, store2B),
+          Effect.provideService(JevClient, gatedClient2),
+          Effect.provide(TestClock.layer()),
+        )
+        yield* Deferred.succeed(release2, undefined)
+        const worker2AResult = yield* Fiber.join(worker2A)
+        expect(jevCalls).toBe(1)
+        expect(worker2AResult).toMatchObject({ status: 'Completed', action: 'EXIT', outcomeStatus: 'RECEIVED' })
+        expect(worker2BResult).toMatchObject({ status: 'Ambiguous', reason: 'claim-unrecorded' })
+
+        // Replay AFTER EXIT committed returns Completed via ALREADY_RECORDED with zero extra Jev calls.
+        const replay2 = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:52:12.000Z'))
+          return yield* executeJevExitAdviceInference(slot2.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, yield* makeJevExitAdviceStore),
+          Effect.provideService(JevClient, gatedClient2),
+          Effect.provide(TestClock.layer()),
+        )
+        expect(jevCalls).toBe(1)
+        expect(replay2).toMatchObject({
+          status: 'Completed',
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          outcomeStatus: 'RECEIVED',
+          receiptHash: (worker2AResult as Extract<typeof worker2AResult, { status: 'Completed' }>).receiptHash,
+        })
+
+        // 5. Concurrent worker execution (DIFFERENT requestIds, same slot) against real PG.
+        const slot3A = makeDispatch('2026-09-04T14:57:00.000Z', '2026-09-04T14:57:10.000Z')
+        const slot3B = makeDispatch('2026-09-04T14:57:00.000Z', '2026-09-04T14:57:11.000Z')
+        expect(slot3A.dispatch.requestId).not.toBe(slot3B.dispatch.requestId)
+        const store3A = yield* makeJevExitAdviceStore
+        const store3B = yield* makeJevExitAdviceStore
+        const entered3 = yield* Deferred.make<void>()
+        const release3 = yield* Deferred.make<void>()
+        jevCalls = 0
+        const gatedClient3: JevClient['Service'] = {
+          evaluate: () =>
+            Effect.gen(function* () {
+              jevCalls += 1
+              yield* Deferred.succeed(entered3, undefined)
+              yield* Deferred.await(release3)
+              return makeInference(slot3A.slot, '2026-09-04T14:57:11.000Z')
+            }),
+        }
+        const worker3A = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:57:11.000Z'))
+          return yield* executeJevExitAdviceInference(slot3A.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, store3A),
+          Effect.provideService(JevClient, gatedClient3),
+          Effect.provide(TestClock.layer()),
+          Effect.forkChild,
+        )
+        yield* Deferred.await(entered3)
+        const worker3BResult = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T14:57:11.500Z'))
+          return yield* executeJevExitAdviceInference(slot3B.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, store3B),
+          Effect.provideService(JevClient, gatedClient3),
+          Effect.provide(TestClock.layer()),
+        )
+        yield* Deferred.succeed(release3, undefined)
+        const worker3AResult = yield* Fiber.join(worker3A)
+        expect(jevCalls).toBe(1)
+        expect(worker3AResult).toMatchObject({ status: 'Completed', action: 'EXIT', outcomeStatus: 'RECEIVED' })
+        expect(worker3BResult).toMatchObject({ status: 'Duplicate', reason: 'slot-already-claimed' })
+
+        // 6. Ambiguous DB commit fault on claimExecution and claimRequest fails closed (never CLAIMED).
+        const makePostCommitFaultSql = () => {
+          let faults = 1
+          return new Proxy(sql, {
+            get(target, prop, receiver) {
+              if (prop === 'withTransaction') {
+                return (eff: Effect.Effect<unknown, unknown, unknown>) =>
+                  target.withTransaction(eff).pipe(
+                    Effect.flatMap((value) => {
+                      if (faults > 0) {
+                        faults -= 1
+                        return Effect.fail(new Error('ambiguous commit acknowledgement lost'))
+                      }
+                      return Effect.succeed(value)
+                    }),
+                  )
+              }
+              return Reflect.get(target, prop, receiver)
+            },
+          }) as PgClient.PgClient
+        }
+        const slot4 = makeDispatch('2026-09-04T15:02:00.000Z', '2026-09-04T15:02:10.000Z')
+        const faultStore4 = yield* makeJevExitAdviceStore.pipe(
+          Effect.provideService(PgClient.PgClient, makePostCommitFaultSql()),
+        )
+        jevCalls = 0
+        const faultExec = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T15:02:11.000Z'))
+          return yield* executeJevExitAdviceInference(slot4.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, faultStore4),
+          Effect.provideService(JevClient, zeroSpendClient),
+          Effect.provide(TestClock.layer()),
+          Effect.exit,
+        )
+        expect(faultExec._tag).toBe('Failure')
+        expect(jevCalls).toBe(0)
+        // Retrying after the ambiguous commit observes the committed unrecorded claim and fails closed without spending.
+        const afterFault4 = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T15:02:12.000Z'))
+          return yield* executeJevExitAdviceInference(slot4.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, yield* makeJevExitAdviceStore),
+          Effect.provideService(JevClient, zeroSpendClient),
+          Effect.provide(TestClock.layer()),
+        )
+        expect(afterFault4).toMatchObject({ status: 'Ambiguous', reason: 'claim-unrecorded' })
+        expect(jevCalls).toBe(0)
+
+        const slot5 = makeDispatch('2026-09-04T15:12:00.000Z', '2026-09-04T15:12:10.000Z')
+        const faultStore5 = yield* makeJevExitAdviceStore.pipe(
+          Effect.provideService(PgClient.PgClient, makePostCommitFaultSql()),
+        )
+        const faultClaimReq = yield* faultStore5
+          .claimRequest({
+            request: slot5.slot.evalRequest,
+            entryDecisionHash: slot5.dispatch.entryDecisionHash,
+            checkpointMinuteEndAt: slot5.dispatch.checkpointMinuteEndAt,
+          })
+          .pipe(Effect.exit)
+        expect(faultClaimReq._tag).toBe('Failure')
+        const afterFault5 = yield* (yield* makeJevExitAdviceStore).claimRequest({
+          request: slot5.slot.evalRequest,
+          entryDecisionHash: slot5.dispatch.entryDecisionHash,
+          checkpointMinuteEndAt: slot5.dispatch.checkpointMinuteEndAt,
+        })
+        expect(afterFault5).toBe('DUPLICATE')
+
+        // 7. One-way kill switch (effective='OBSERVE', kill_state='ACTIVE') fences claimExecution atomically.
+        const slot6 = makeDispatch('2026-09-04T15:27:00.000Z', '2026-09-04T15:27:10.000Z')
+        yield* sql`UPDATE authority_state SET
+          effective = 'OBSERVE',
+          kill_state = 'ACTIVE',
+          reason = 'kill-switch test',
+          version = version + 1,
+          updated_at = '2026-09-04T15:27:10.500Z'::timestamptz
+          WHERE singleton`
+        const killedFence = yield* Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse('2026-09-04T15:27:11.000Z'))
+          return yield* executeJevExitAdviceInference(slot6.dispatch, {
+            fence: { controllerKey, planHash, epoch: 4 },
+          })
+        }).pipe(
+          Effect.provideService(JevExitAdviceStore, yield* makeJevExitAdviceStore),
+          Effect.provideService(JevClient, zeroSpendClient),
+          Effect.provide(TestClock.layer()),
+        )
+        expect(killedFence).toMatchObject({ status: 'Fenced', reason: 'stale-authority' })
+        const [{ slot6Claims }] = yield* sql<{ slot6Claims: number }>`
+          SELECT count(*)::integer AS "slot6Claims" FROM jev_exit_advice_claims WHERE request_id = ${slot6.dispatch.requestId}
+        `
+        expect(slot6Claims).toBe(0)
+        expect(jevCalls).toBe(0)
       }),
     )
   })

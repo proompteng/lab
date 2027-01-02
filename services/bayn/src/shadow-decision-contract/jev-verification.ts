@@ -304,17 +304,27 @@ export const jevEntryEvidenceIssues = (
       }
     }
   }
+  const maxAllowanceForSymbol = (symbol: string) =>
+    isIntradayAlphaTarget(target)
+      ? target.policy.entryLimitSlippageBps
+      : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps
   if (
     target.selectedSymbols.some(
       (symbol) =>
-        (document.entryLimitSlippageBps ?? 0) >
-        (isIntradayAlphaTarget(target)
-          ? target.policy.entryLimitSlippageBps
-          : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps),
-    )
+        (document.entryLimitSlippageBpsBySymbol?.[symbol] ?? document.entryLimitSlippageBps ?? 0) >
+        maxAllowanceForSymbol(symbol),
+    ) ||
+    (document.entryLimitSlippageBpsBySymbol !== undefined &&
+      Object.entries(document.entryLimitSlippageBpsBySymbol).some(
+        ([symbol, bps]) => !target.selectedSymbols.includes(symbol) || bps > maxAllowanceForSymbol(symbol),
+      ))
   )
     issues.push({
-      path: ['entryLimitSlippageBps'],
+      path: [
+        document.entryLimitSlippageBpsBySymbol !== undefined
+          ? 'entryLimitSlippageBpsBySymbol'
+          : 'entryLimitSlippageBps',
+      ],
       issue: 'entry limit allowance exceeds the inference-bound cost ceiling',
     })
   const source = document.bindings.decisionMarketData ?? document.bindings.executionMarketData

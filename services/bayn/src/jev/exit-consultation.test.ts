@@ -43,7 +43,7 @@ import {
   JevExitAdviceStore,
   verifyJevExitAdviceTrigger,
   type ExitAdviceStepDispatch,
-  type JevExitAdviceClaimedRequest,
+  type JevExitAdviceEvaluationRequest,
   type JevExitAdvicePositionHistory,
   type JevExitAdviceStoreRecordOutcomeInput,
 } from './exit-advice'
@@ -2302,7 +2302,21 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
       quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
     })
 
-    const claimedRequests = new Map<string, JevExitAdviceClaimedRequest>()
+    const claimedRequests = new Map<
+      string,
+      {
+        readonly request: JevExitAdviceEvaluationRequest
+        readonly entryDecisionHash: string
+        readonly checkpointMinuteEndAt: string
+        recordedOutcome?: {
+          readonly action: 'HOLD' | 'EXIT'
+          readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
+          readonly receiptHash: string
+          readonly completedAt: string
+          readonly outcomeStatus: 'RECEIVED' | 'FAILED'
+        }
+      }
+    >()
     const tracking = makeTrackingStore()
     const asyncStore: JevExitAdviceStore['Service'] = {
       ...tracking.store,
@@ -2326,21 +2340,35 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
             Effect.sync(() => {
               const existing = claimedRequests.get(input.request.requestId)
               if (existing !== undefined) {
-                claimedRequests.set(input.request.requestId, {
-                  ...existing,
-                  recordedOutcome: {
-                    action: input.action,
-                    subreason: input.subreason,
-                    receiptHash: input.receipt.receiptHash,
-                    completedAt: input.receipt.completedAt,
-                    outcomeStatus: input.receipt.outcome.status,
-                  },
-                })
+                existing.recordedOutcome = {
+                  action: input.action,
+                  subreason: input.subreason,
+                  receiptHash: input.receipt.receiptHash,
+                  completedAt: input.receipt.completedAt,
+                  outcomeStatus: input.receipt.outcome.status,
+                }
               }
             }),
           ),
         ),
-      readClaimedRequest: ({ requestId }) => Effect.sync(() => claimedRequests.get(requestId) ?? null),
+      claimExecution: (input) =>
+        Effect.gen(function* () {
+          const existing = claimedRequests.get(input.request.requestId)
+          if (existing !== undefined) {
+            if (existing.recordedOutcome !== undefined) {
+              return { status: 'ALREADY_RECORDED' as const, recordedOutcome: existing.recordedOutcome }
+            }
+            return { status: 'ALREADY_CLAIMED_UNRECORDED' as const }
+          }
+          const claimed = yield* tracking.store.claimRequest(input)
+          if (claimed !== 'CLAIMED') return { status: 'SLOT_ALREADY_CLAIMED' as const }
+          claimedRequests.set(input.request.requestId, {
+            request: input.request,
+            entryDecisionHash: input.entryDecisionHash,
+            checkpointMinuteEndAt: input.checkpointMinuteEndAt,
+          })
+          return { status: 'CLAIMED' as const }
+        }),
     }
 
     let jevCalls = 0
@@ -2352,7 +2380,7 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
         }),
     }
 
-    // Tick 1: with async dispatcher active, claimRequest runs and enqueues dispatch with ZERO Jev HTTP calls.
+    // Tick 1: with async dispatcher active, enqueue dispatch without claiming in the controller tick or calling Jev HTTP.
     const sc0 = buildScenarioHold({
       symbol: base.symbol,
       fillAt,
@@ -2393,9 +2421,10 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
     )
     expect(tick1Result).toBeUndefined()
     expect(jevCalls).toBe(0)
+    expect(tracking.claims).toHaveLength(0)
     expect(dispatches).toHaveLength(1)
 
-    // Off-lock worker executes Jev HTTP and persists EXIT outcome.
+    // Off-lock worker claims durably, executes Jev HTTP, and persists EXIT outcome.
     const workerCompletion = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
@@ -2408,6 +2437,7 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
     )
     expect(workerCompletion).toMatchObject({ status: 'Completed', action: 'EXIT', outcomeStatus: 'RECEIVED' })
     expect(jevCalls).toBe(1)
+    expect(tracking.claims).toHaveLength(1)
 
     // Tick 2 (triggered by worker wake): immediately recovers recorded EXIT with ZERO additional Jev HTTP calls.
     const sc1 = buildScenarioHold({
@@ -2429,5 +2459,120 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
     })
     expect(jevCalls).toBe(1)
     expect(recovered?.reason).toBe(JevExitReason.JevExitAdvice)
+  })
+
+  test('async exit-advice retry after Jev call before receipt commit returns Ambiguous with zero duplicate spend or fabricated HOLD', async () => {
+    const fillAt = '2026-09-04T14:31:00.000Z'
+    const t0 = '2026-09-04T14:47:10.000Z'
+    const beforeMs = Date.parse('2026-09-04T19:00:00.000Z')
+    const base = fixtureEntryMeta(fillAt)
+    const sign = base.short ? 1 : -1
+    const closes = Array.from({ length: 18 }, (_, i) => base.entryPrice * (1 + sign * (0.0005 + i * 0.0001)))
+    const last = closes.at(-1)!
+    const md = makeMarketData({
+      symbol: base.symbol,
+      fillAt,
+      closesForQuery: () => closes,
+      quoteBidAsk: () => ({ bid: last - 0.01, ask: last + 0.01, bidSize: 500, askSize: 500 }),
+    })
+    const claimed = new Set<string>()
+    let recordCalls = 0
+    let jevCalls = 0
+    const tracking = makeTrackingStore()
+    const failOnceStore: JevExitAdviceStore['Service'] = {
+      ...tracking.store,
+      recordOutcome: () =>
+        Effect.suspend(() => {
+          recordCalls += 1
+          return Effect.fail(
+            retryableOperationalError({
+              component: 'database',
+              operation: 'jev-exit-advice',
+              message: 'simulated crash before receipt commit',
+            }),
+          )
+        }),
+      claimExecution: (input) =>
+        Effect.sync(() => {
+          if (claimed.has(input.request.requestId)) {
+            return { status: 'ALREADY_CLAIMED_UNRECORDED' as const }
+          }
+          claimed.add(input.request.requestId)
+          return { status: 'CLAIMED' as const }
+        }),
+    }
+    const client: JevClient['Service'] = {
+      evaluate: (req) =>
+        Effect.sync(() => {
+          jevCalls += 1
+          return makeAdviceResponse(req, '2026-09-04T14:47:11.000Z', 'EXIT')
+        }),
+    }
+    const sc0 = buildScenarioHold({
+      symbol: base.symbol,
+      fillAt,
+      observedAt: t0,
+      bidPrice: last - 0.01,
+      askPrice: last + 0.01,
+      bidSize: 500,
+      askSize: 500,
+    })
+    const dispatches: ExitAdviceStepDispatch[] = []
+    await Effect.runPromise(
+      withExitAdviceAsyncDispatcher(
+        {
+          canEnqueue: () => dispatches.length < 8,
+          enqueue: (dispatch) => {
+            dispatches.push(dispatch)
+            return true
+          },
+        },
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(t0))
+          const prepared = yield* prepareJevPositionExitConsultation({
+            cycle: sc0.cycle,
+            hold: sc0.hold,
+            calendar: baseCalendar,
+            marketData: md.service,
+            beforeMs,
+            loadContextSnapshot: makeJevExitContextLoader(md.service),
+          })
+          return yield* executeJevPositionExitConsultation(prepared!)
+        }),
+      ).pipe(
+        Effect.provideService(JevExitAdviceStore, failOnceStore),
+        Effect.provideService(JevClient, client),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(dispatches).toHaveLength(1)
+
+    const first = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.000Z'))
+        return yield* executeJevExitAdviceInference(dispatches[0]!).pipe(Effect.exit)
+      }).pipe(
+        Effect.provideService(JevExitAdviceStore, failOnceStore),
+        Effect.provideService(JevClient, client),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(first._tag).toBe('Failure')
+    expect(jevCalls).toBe(1)
+    expect(recordCalls).toBe(1)
+
+    const retry = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.500Z'))
+        return yield* executeJevExitAdviceInference(dispatches[0]!)
+      }).pipe(
+        Effect.provideService(JevExitAdviceStore, failOnceStore),
+        Effect.provideService(JevClient, client),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+    expect(retry).toMatchObject({ status: 'Ambiguous', reason: 'claim-unrecorded' })
+    expect(jevCalls).toBe(1)
+    expect(recordCalls).toBe(1)
   })
 })
