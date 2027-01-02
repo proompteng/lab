@@ -85,6 +85,7 @@ import type { AnySetupDefinition, CompiledServingPolicy, ManagementRule, SetupWo
 
 const MAX_OBSERVED_WINDOWS = 128
 const EXIT_ADVICE_READ_TIMEOUT = Duration.millis(750)
+const MAX_CROSS_POD_CLOCK_SKEW_MS = 250
 
 export interface ExitAdviceAsyncDispatchCollector {
   readonly canEnqueue: () => boolean
@@ -1588,10 +1589,58 @@ export const executeJevExitAdviceInference = (
       return null
     }
     const evaluation = rebuiltEvaluation.success
-    const expiresAtMs = Date.parse(dispatch.expiresAt)
-    const optionalCutoffMs = Date.parse(dispatch.optionalCutoffAt)
-    const safetyDeadlineMs = Date.parse(dispatch.safetyDeadlineAt)
-    const holdValidUntilMs = Date.parse(dispatch.holdValidUntil)
+    const observedMs = parseUtcMillis(evaluation.observedAt)
+    const expiresAtMs = parseUtcMillis(dispatch.expiresAt)
+    const optionalCutoffMs = parseUtcMillis(dispatch.optionalCutoffAt)
+    const safetyDeadlineMs = parseUtcMillis(dispatch.safetyDeadlineAt)
+    const holdValidUntilMs = parseUtcMillis(dispatch.holdValidUntil)
+    if (
+      observedMs === undefined ||
+      expiresAtMs === undefined ||
+      optionalCutoffMs === undefined ||
+      safetyDeadlineMs === undefined ||
+      holdValidUntilMs === undefined
+    ) {
+      return null
+    }
+    const readNonSkewedClock = Effect.gen(function* () {
+      let instant = yield* currentUtcInstant
+      let ms = parseUtcMillis(instant)
+      if (ms !== undefined && ms < observedMs) {
+        const skewMs = observedMs - ms
+        if (skewMs <= MAX_CROSS_POD_CLOCK_SKEW_MS && observedMs < expiresAtMs) {
+          yield* Effect.sleep(Duration.millis(skewMs + 1))
+          instant = yield* currentUtcInstant
+          ms = parseUtcMillis(instant)
+        }
+      }
+      if (ms === undefined || ms < observedMs || instant < evaluation.observedAt) {
+        yield* Effect.logWarning('Jev exit advice worker skipped inference due to negative cross-pod clock skew').pipe(
+          Effect.annotateLogs({
+            cycleId: dispatch.cycleId,
+            symbol: dispatch.symbol,
+            requestId: evaluation.requestId,
+            observedAt: evaluation.observedAt,
+            startedAt: instant,
+            skewMs: ms === undefined ? null : observedMs - ms,
+          }),
+        )
+        return {
+          ok: false as const,
+          completion: {
+            schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+            status: 'Fenced' as const,
+            requestId: dispatch.requestId,
+            cycleId: dispatch.cycleId,
+            authorityGenerationHash: dispatch.authorityGenerationHash,
+            symbol: dispatch.symbol,
+            reason: 'clock-skew' as const,
+            completedAt: instant,
+          },
+        }
+      }
+      return { ok: true as const, instant, ms }
+    })
     const budgetAt = (nowMs: number) =>
       !Number.isFinite(nowMs) || nowMs >= optionalCutoffMs
         ? 0
@@ -1600,13 +1649,11 @@ export const executeJevExitAdviceInference = (
             remainingHoldMs: safetyDeadlineMs - nowMs,
             brokerFreshRemainingMs: holdValidUntilMs - nowMs,
           })
-    const preClaimNow = yield* currentUtcInstant
-    const preClaimNowMs = Date.parse(preClaimNow)
-    if (
-      !Number.isFinite(preClaimNowMs) ||
-      preClaimNowMs >= optionalCutoffMs ||
-      budgetAt(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
-    ) {
+    const preClaimClock = yield* readNonSkewedClock
+    if (!preClaimClock.ok) return preClaimClock.completion
+    const preClaimNow = preClaimClock.instant
+    const preClaimNowMs = preClaimClock.ms
+    if (preClaimNowMs >= optionalCutoffMs || budgetAt(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
       return {
         schemaVersion: 'bayn.exit-advice-completion.v1' as const,
         status: 'Expired' as const,
@@ -1700,8 +1747,10 @@ export const executeJevExitAdviceInference = (
         completedAt: yield* currentUtcInstant,
       }
     }
-    const startedAt = yield* currentUtcInstant
-    const startedMs = Date.parse(startedAt)
+    const startClock = yield* readNonSkewedClock
+    if (!startClock.ok) return startClock.completion
+    const startedAt = startClock.instant
+    const startedMs = startClock.ms
     const budget = budgetAt(startedMs)
     if (budget < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
       yield* Effect.logWarning(
@@ -1795,18 +1844,62 @@ export const executeJevExitAdviceInference = (
       : undefined
     const action = decision?.action ?? 'HOLD'
     const subreason = decision?.subreason ?? null
-    yield* store.recordOutcome({
-      request: evaluation,
-      receipt,
-      resolution,
-      entryDecisionHash: dispatch.entryDecisionHash,
-      checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
-      factsHash: dispatch.factsHash,
-      policyHash: dispatch.policyHash,
-      action,
-      subreason,
-      ...(action === 'EXIT' ? { contextSnapshotId: dispatch.contextSnapshotId, facts: dispatch.facts } : {}),
-    })
+    const recordedResult = yield* store
+      .recordOutcome({
+        request: evaluation,
+        receipt,
+        resolution,
+        entryDecisionHash: dispatch.entryDecisionHash,
+        checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+        factsHash: dispatch.factsHash,
+        policyHash: dispatch.policyHash,
+        action,
+        subreason,
+        ...(action === 'EXIT' ? { contextSnapshotId: dispatch.contextSnapshotId, facts: dispatch.facts } : {}),
+      })
+      .pipe(Effect.result)
+    if (Result.isFailure(recordedResult)) {
+      const reconciled = yield* store
+        .claimExecution({
+          request: evaluation,
+          entryDecisionHash: dispatch.entryDecisionHash,
+          checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+          ...(options?.fence === undefined ? {} : { fence: options.fence }),
+          timeoutMs: Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT),
+        })
+        .pipe(Effect.result)
+      if (Result.isSuccess(reconciled) && reconciled.success.status === 'ALREADY_RECORDED') {
+        const persisted = reconciled.success.recordedOutcome
+        yield* Effect.logInfo('Jev position consultation reconciled committed concurrent outcome').pipe(
+          Effect.annotateLogs({
+            cycleId: dispatch.cycleId,
+            symbol: dispatch.symbol,
+            checkpointMinuteEndAt: dispatch.checkpointMinuteEndAt,
+            requestId: evaluation.requestId,
+            receiptHash: persisted.receiptHash,
+            action: persisted.action,
+            subreason: persisted.subreason,
+            outcomeStatus: persisted.outcomeStatus,
+            executionMode: 'async-worker',
+          }),
+        )
+        return {
+          schemaVersion: 'bayn.exit-advice-completion.v1' as const,
+          status: 'Completed' as const,
+          requestId: dispatch.requestId,
+          cycleId: dispatch.cycleId,
+          authorityGenerationHash: dispatch.authorityGenerationHash,
+          symbol: dispatch.symbol,
+          action: persisted.action,
+          subreason: persisted.subreason,
+          receiptHash: persisted.receiptHash,
+          expiresAt: dispatch.expiresAt,
+          completedAt: persisted.completedAt,
+          outcomeStatus: persisted.outcomeStatus,
+        }
+      }
+      return yield* recordedResult.failure
+    }
     const derivedOutcome = yield* Effect.fromResult(
       deriveJevExitConsultationOutcome({
         request: evaluation,

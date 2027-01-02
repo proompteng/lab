@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
-import { Effect, Result } from 'effect'
+import { Duration, Effect, Fiber, Result } from 'effect'
 import { TestClock } from 'effect/testing'
+
+import { operationalError } from '../errors'
 
 import type { ExecutionControllerState } from '../execution/controller'
 import { ExecutionControllerOutcome } from '../execution/controller-status'
@@ -492,7 +494,7 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     })
   })
 
-  test('duplicate dispatch idempotency keys deduplicate cleanly and servicePrefix namespaces both worker and wake', async () => {
+  test('duplicate dispatch idempotency keys deduplicate EXIT wakes with servicePrefix and HOLD skips wake', async () => {
     const sample = buildSampleDispatch()
     const prefixedConfig: ExecutionControllerConfig = { ...config, servicePrefix: 'sleeve-4' }
     const accepted = new Map<string, unknown>()
@@ -504,36 +506,58 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
       const k = `${delivery.service}:${delivery.method}:${delivery.idempotencyKey ?? ''}`
       if (!accepted.has(k)) accepted.set(k, delivery)
     }
-    const completion: ExitAdviceInferenceCompletion = {
+    const exitCompletion: ExitAdviceInferenceCompletion = {
       schemaVersion: 'bayn.exit-advice-completion.v1',
       status: 'Completed',
       requestId: sample.command.requestId,
       cycleId: sample.command.cycleId,
       authorityGenerationHash: sample.command.authorityGenerationHash,
       symbol: sample.command.symbol,
-      action: 'HOLD',
-      subreason: null,
+      action: 'EXIT',
+      subreason: 'FAILED_THESIS',
       receiptHash: '8'.repeat(64),
       expiresAt: sample.command.expiresAt,
       completedAt: '2026-09-04T14:47:12.000Z',
       outcomeStatus: 'RECEIVED',
     }
-    const worker = makeEvaluateHandler({ executeExitAdvice: async () => completion }, prefixedConfig)
+    const exitWorker = makeEvaluateHandler({ executeExitAdvice: async () => exitCompletion }, prefixedConfig)
     const ctx = {
       run: async <A>(_name: string, action: () => Promise<A>) => action(),
       request: () => ({ attemptCompletedSignal: new AbortController().signal }),
       genericSend: dedupSend,
     } as unknown as restate.Context
 
-    await worker(ctx, sample.command)
-    await worker(ctx, sample.command)
+    await exitWorker(ctx, sample.command)
+    await exitWorker(ctx, sample.command)
     expect(accepted.size).toBe(1)
     const wake = [...accepted.values()][0]
     expect(wake).toMatchObject({
       service: 'sleeve-4-BaynExecutionController',
       method: 'wake',
       idempotencyKey: exitAdviceCompletionWakeIdempotencyKey(2, sample.command.requestId),
+      parameter: {
+        _tag: 'ExitAdviceCompleted',
+        action: 'EXIT',
+      },
     })
+
+    // HOLD outcomes do not trigger an immediate extra controller wake tick.
+    const holdSends: unknown[] = []
+    const holdCompletion: ExitAdviceInferenceCompletion = {
+      ...exitCompletion,
+      action: 'HOLD',
+      subreason: null,
+    }
+    const holdWorker = makeEvaluateHandler({ executeExitAdvice: async () => holdCompletion }, prefixedConfig)
+    await holdWorker(
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+        genericSend: (delivery: unknown) => holdSends.push(delivery),
+      } as unknown as restate.Context,
+      sample.command,
+    )
+    expect(holdSends).toEqual([])
   })
 
   test('stale epoch and stale authority generation fence both worker execution and controller wakes safely', async () => {
@@ -683,20 +707,11 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     expect(recorded).toHaveLength(1)
     expect(recorded[0]!.action).toBe('HOLD')
     expect(recorded[0]!.receipt.outcome.status).toBe('FAILED')
-    expect(sends).toEqual([
-      expect.objectContaining({
-        service: 'BaynExecutionController',
-        method: 'wake',
-        parameter: expect.objectContaining({
-          _tag: 'ExitAdviceCompleted',
-          action: 'HOLD',
-          requestId: sample.command.requestId,
-        }),
-      }),
-    ])
+    // HOLD fallback outcomes skip waking the controller immediately.
+    expect(sends).toEqual([])
   })
 
-  test('foreign account, foreign source, malformed dispatch, and unknown claim are terminal with zero wakes', async () => {
+  test('foreign account, malformed dispatch, and unknown claim are terminal while foreign sourceRevision is ignored cleanly', async () => {
     const sample = buildSampleDispatch()
     let calls = 0
     let wakes = 0
@@ -718,12 +733,10 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     const wrongAccount = await handler(ctx, { ...sample.command, controllerKey: 'f'.repeat(64) }).catch(
       (c: unknown) => c,
     )
-    const wrongSource = await handler(ctx, { ...sample.command, sourceRevision: 'f'.repeat(40) }).catch(
-      (c: unknown) => c,
-    )
+    const wrongSource = await handler(ctx, { ...sample.command, sourceRevision: 'f'.repeat(40) })
     expect(malformed).toBeInstanceOf(restate.TerminalError)
     expect(wrongAccount).toBeInstanceOf(restate.TerminalError)
-    expect(wrongSource).toBeInstanceOf(restate.TerminalError)
+    expect(wrongSource).toBeUndefined()
     expect(calls).toBe(0)
 
     const unknownClaim = await handler(ctx, sample.command).catch((c: unknown) => c)
@@ -731,6 +744,209 @@ describe('BaynExitAdviceInference stateless Restate worker', () => {
     expect(String(unknownClaim)).toContain('durable claim')
     expect(calls).toBe(1)
     expect(wakes).toBe(0)
+  })
+
+  test('cross-pod negative clock skew waits out bounded skew (<= 250ms) and refuses large skew (> 250ms) before claim or Jev call', async () => {
+    const sample = buildSampleDispatch()
+    const observedMs = Date.parse(sample.evaluation.observedAt)
+
+    // Case 1: Bounded 120ms negative clock skew sleeps 121ms, then claims and calls Jev cleanly with startedAt >= observedAt.
+    let smallSkewClaims = 0
+    let smallSkewCalls = 0
+    const smallSkewRecorded: JevExitAdviceStoreRecordOutcomeInput[] = []
+    const smallSkewStore: JevExitAdviceStore['Service'] = {
+      readPositionHistory: () => Effect.succeed({ evaluationCount: 0, latestCheckpointMinuteEndAt: null }),
+      claimRequest: () => Effect.succeed('CLAIMED'),
+      claimExecution: () =>
+        Effect.sync(() => {
+          smallSkewClaims += 1
+          return { status: 'CLAIMED' as const }
+        }),
+      recordOutcome: (input) =>
+        Effect.sync(() => {
+          smallSkewRecorded.push(input)
+        }),
+    }
+    const smallSkewClient: JevClient['Service'] = {
+      evaluate: () =>
+        Effect.sync(() => {
+          smallSkewCalls += 1
+          return makeInferenceResponse(sample.evaluation.request, new Date(observedMs + 1).toISOString(), 'EXIT')
+        }),
+    }
+
+    const smallSkewCompletion = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(observedMs - 120)
+        const fiber = yield* Effect.forkChild(
+          executeJevExitAdviceInference(sample.stepDispatch, {
+            fence: { controllerKey, planHash, epoch: 2 },
+          }),
+        )
+        yield* TestClock.adjust(Duration.millis(121))
+        return yield* Fiber.join(fiber)
+      }).pipe(
+        Effect.provideService(JevExitAdviceStore, smallSkewStore),
+        Effect.provideService(JevClient, smallSkewClient),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+
+    expect(smallSkewClaims).toBe(1)
+    expect(smallSkewCalls).toBe(1)
+    expect(smallSkewRecorded).toHaveLength(1)
+    expect(smallSkewRecorded[0]!.receipt.startedAt).toBe(new Date(observedMs + 1).toISOString())
+    expect(smallSkewCompletion).toMatchObject({
+      status: 'Completed',
+      action: 'EXIT',
+      requestId: sample.evaluation.requestId,
+    })
+
+    // Case 2: Large 500ms negative clock skew refuses before claiming DB slot or calling Jev (0 claims, 0 HTTP calls, 0 wakes).
+    let largeSkewClaims = 0
+    let largeSkewCalls = 0
+    let largeSkewRecordCalls = 0
+    const largeSkewStore: JevExitAdviceStore['Service'] = {
+      ...smallSkewStore,
+      claimExecution: () =>
+        Effect.sync(() => {
+          largeSkewClaims += 1
+          return { status: 'CLAIMED' as const }
+        }),
+      recordOutcome: () =>
+        Effect.sync(() => {
+          largeSkewRecordCalls += 1
+        }),
+    }
+    const largeSkewClient: JevClient['Service'] = {
+      evaluate: () =>
+        Effect.sync(() => {
+          largeSkewCalls += 1
+          return makeInferenceResponse(sample.evaluation.request, sample.evaluation.observedAt, 'EXIT')
+        }),
+    }
+
+    const largeSkewSends: unknown[] = []
+    const worker = makeEvaluateHandler({
+      executeExitAdvice: (cmd) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(observedMs - 500)
+            return yield* executeJevExitAdviceInference(
+              { ...cmd, schemaVersion: 'bayn.exit-advice-step-dispatch.v1' },
+              { fence: { controllerKey: cmd.controllerKey, planHash, epoch: cmd.epoch } },
+            )
+          }).pipe(
+            Effect.provideService(JevExitAdviceStore, largeSkewStore),
+            Effect.provideService(JevClient, largeSkewClient),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+    })
+
+    await worker(
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+        genericSend: (delivery: unknown) => largeSkewSends.push(delivery),
+      } as unknown as restate.Context,
+      sample.command,
+    )
+
+    expect(largeSkewClaims).toBe(0)
+    expect(largeSkewCalls).toBe(0)
+    expect(largeSkewRecordCalls).toBe(0)
+    expect(largeSkewSends).toEqual([])
+  })
+
+  test('recordOutcome conflict recovers committed EXIT outcome and still emits ExitAdviceCompleted wake', async () => {
+    const sample = buildSampleDispatch()
+    const committedReceiptHash = '7'.repeat(64)
+    const committedCompletedAt = '2026-09-04T14:47:11.250Z'
+    let claimCalls = 0
+    let jevCalls = 0
+
+    const racingStore: JevExitAdviceStore['Service'] = {
+      readPositionHistory: () => Effect.succeed({ evaluationCount: 1, latestCheckpointMinuteEndAt: null }),
+      claimRequest: () => Effect.succeed('CLAIMED'),
+      claimExecution: () =>
+        Effect.sync(() => {
+          claimCalls += 1
+          // First call claims execution; reconciliation call after recordOutcome conflict observes committed EXIT.
+          if (claimCalls === 1) return { status: 'CLAIMED' as const }
+          return {
+            status: 'ALREADY_RECORDED' as const,
+            recordedOutcome: {
+              action: 'EXIT' as const,
+              subreason: 'FAILED_THESIS' as const,
+              receiptHash: committedReceiptHash,
+              completedAt: committedCompletedAt,
+              outcomeStatus: 'RECEIVED' as const,
+            },
+          }
+        }),
+      recordOutcome: () =>
+        Effect.fail(
+          operationalError({
+            component: 'database',
+            operation: 'jev-exit-advice',
+            message: 'Existing exit advice outcome conflicts with committed request evidence',
+          }),
+        ),
+    }
+
+    const replayClient: JevClient['Service'] = {
+      evaluate: () =>
+        Effect.sync(() => {
+          jevCalls += 1
+          return makeInferenceResponse(sample.evaluation.request, '2026-09-04T14:47:11.800Z', 'HOLD')
+        }),
+    }
+
+    const wakeSends: unknown[] = []
+    const worker = makeEvaluateHandler({
+      executeExitAdvice: (cmd) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse('2026-09-04T14:47:11.800Z'))
+            return yield* executeJevExitAdviceInference(
+              { ...cmd, schemaVersion: 'bayn.exit-advice-step-dispatch.v1' },
+              { fence: { controllerKey: cmd.controllerKey, planHash, epoch: cmd.epoch } },
+            )
+          }).pipe(
+            Effect.provideService(JevExitAdviceStore, racingStore),
+            Effect.provideService(JevClient, replayClient),
+            Effect.provide(TestClock.layer()),
+          ),
+        ),
+    })
+
+    await worker(
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+        genericSend: (delivery: unknown) => wakeSends.push(delivery),
+      } as unknown as restate.Context,
+      sample.command,
+    )
+
+    expect(jevCalls).toBe(1)
+    expect(claimCalls).toBe(2)
+    expect(wakeSends).toHaveLength(1)
+    expect(wakeSends[0]).toMatchObject({
+      service: 'BaynExecutionController',
+      method: 'wake',
+      key: controllerKey,
+      idempotencyKey: exitAdviceCompletionWakeIdempotencyKey(2, sample.command.requestId),
+      parameter: {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'ExitAdviceCompleted',
+        eventId: exitAdviceCompletedEventId(sample.command.requestId, 'EXIT', committedCompletedAt),
+        requestId: sample.command.requestId,
+        action: 'EXIT',
+        completedAt: committedCompletedAt,
+      },
+    })
   })
 
   test('Ambiguous, Duplicate, and Expired completions send zero wakes, and tampered dispatch fails closed before claim or Jev call', async () => {

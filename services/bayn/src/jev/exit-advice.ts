@@ -439,7 +439,7 @@ export const ExitAdviceInferenceCompletionSchema = Schema.Union([
     cycleId: Sha256Schema,
     authorityGenerationHash: Sha256Schema,
     symbol: SymbolSchema,
-    reason: Schema.Literals(['stale-epoch', 'stale-authority']),
+    reason: Schema.Literals(['stale-epoch', 'stale-authority', 'clock-skew']),
     completedAt: UtcInstantSchema,
   }),
   Schema.Struct({

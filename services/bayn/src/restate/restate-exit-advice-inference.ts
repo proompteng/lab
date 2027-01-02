@@ -85,12 +85,14 @@ export const makeBaynExitAdviceInference = (
           const request = Schema.decodeUnknownResult(ExitAdviceInferenceDispatchSchema, strictParseOptions)(candidate)
           if (Result.isFailure(request)) throw new restate.TerminalError('exit advice dispatch failed validation')
           const command = request.success
-          if (command.controllerKey !== config.controllerKey || command.sourceRevision !== config.sourceRevision)
+          if (command.controllerKey !== config.controllerKey)
             throw new restate.TerminalError('exit advice dispatch differs from its immutable account deployment')
+          // Restate can route an in-flight dispatch from a departing revision to the newly registered revision.
+          if (command.sourceRevision !== config.sourceRevision) return
 
           // Durable one-spend ownership is enforced atomically in PostgreSQL by store.claimExecution
-          // before any Jev HTTP call; maxRetryAttempts: 0 avoids pointless in-invocation retries after
-          // ambiguous failures, while replays of an unrecorded claim fail closed without spending twice.
+          // before any Jev HTTP call; maxRetryAttempts: 0 suppresses handler-error retries while
+          // ambiguous recordOutcome conflicts reconcile committed outcomes and unrecorded claims fail closed.
           const raw = await ctx.run(
             'execute claimed Bayn exit advice inference',
             () => runtime.executeExitAdvice(command, ctx.request().attemptCompletedSignal),
@@ -107,7 +109,7 @@ export const makeBaynExitAdviceInference = (
             throw new restate.TerminalError('exit advice completion does not match its durable claim')
           }
           const completion = decoded.success
-          if (completion.status !== 'Completed') return
+          if (completion.status !== 'Completed' || completion.action !== 'EXIT') return
           ctx.genericSend({
             service: executionServiceName('controller', config.servicePrefix),
             method: 'wake',
