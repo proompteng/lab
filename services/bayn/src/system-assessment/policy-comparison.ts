@@ -191,12 +191,67 @@ const JudgmentReceiptArtifactSchema = Schema.Struct({
   judgmentId: StrictNonEmptyStringSchema,
 })
 
+export const verifyJudgmentReceiptArtifact = (input: {
+  readonly receiptHash: string
+  readonly artifacts: ReadonlyMap<string, Uint8Array>
+  readonly expected: {
+    readonly armId: ComparisonArmId
+    readonly protocolHash: string
+    readonly requestHash: string
+    readonly responseHash?: string
+    readonly opportunityKey: string
+    readonly judgmentId: string
+  }
+}): Result.Result<
+  | { readonly status: 'MISSING' }
+  | { readonly status: 'VALID'; readonly receipt: typeof JudgmentReceiptArtifactSchema.Type },
+  SystemAssessmentError
+> =>
+  Result.gen(function* () {
+    const receiptBytes = input.artifacts.get(input.receiptHash)
+    if (receiptBytes === undefined) {
+      return { status: 'MISSING' as const }
+    }
+    if (sha256(receiptBytes) !== input.receiptHash) {
+      return yield* fail(
+        `Receipt artifact digest mismatch for judgment ${input.expected.judgmentId} in arm ${input.expected.armId}`,
+      )
+    }
+    const receiptText = new TextDecoder().decode(receiptBytes)
+    const receipt = yield* Schema.decodeUnknownResult(
+      Schema.fromJsonString(JudgmentReceiptArtifactSchema),
+      strictParseOptions,
+    )(receiptText).pipe(
+      Result.mapError(
+        (cause) =>
+          new SystemAssessmentError({
+            message: `Invalid receipt artifact for judgment ${input.expected.judgmentId} in arm ${input.expected.armId}`,
+            cause,
+          }),
+      ),
+    )
+    if (
+      receipt.armId !== input.expected.armId ||
+      receipt.protocolHash !== input.expected.protocolHash ||
+      receipt.requestHash !== input.expected.requestHash ||
+      receipt.responseHash !== input.expected.responseHash ||
+      receipt.opportunityKey !== input.expected.opportunityKey ||
+      receipt.judgmentId !== input.expected.judgmentId
+    ) {
+      return yield* fail(
+        `Wrong-arm or mismatched receipt artifact payload for judgment ${input.expected.judgmentId} in arm ${input.expected.armId}`,
+      )
+    }
+    return { status: 'VALID' as const, receipt }
+  })
+
 const JudgmentEvidenceSchema = Schema.Struct({
   judgmentId: StrictNonEmptyStringSchema,
   opportunityKey: StrictNonEmptyStringSchema,
   armId: ComparisonArmIdSchema,
   protocolHash: Sha256Schema,
   requestHash: Sha256Schema,
+  responseHash: Schema.optionalKey(Sha256Schema),
   questionsHash: Sha256Schema,
   stateHash: Sha256Schema,
   imageReferences: Schema.Array(StrictNonEmptyStringSchema),
@@ -989,42 +1044,23 @@ const evaluateArm = (
               `Wrong-arm or mismatched receipt on judgment ${judgment.judgmentId} in arm ${armReg.armId}`,
             )
           }
-          const receiptBytes = artifacts.get(judgment.receiptHash)
-          if (receiptBytes === undefined) {
+          const verifiedReceipt = yield* verifyJudgmentReceiptArtifact({
+            receiptHash: judgment.receiptHash,
+            artifacts,
+            expected: {
+              armId: armReg.armId,
+              protocolHash: armReg.policyMaterialHashes.protocolHash,
+              requestHash: judgment.requestHash,
+              ...(judgment.responseHash === undefined ? {} : { responseHash: judgment.responseHash }),
+              opportunityKey: judgment.opportunityKey,
+              judgmentId: judgment.judgmentId,
+            },
+          })
+          if (verifiedReceipt.status === 'MISSING') {
             addReason(
               'MISSING_RECEIPT',
               `Judgment ${judgment.judgmentId} references missing receipt artifact ${judgment.receiptHash}`,
             )
-          } else {
-            if (sha256(receiptBytes) !== judgment.receiptHash) {
-              return yield* fail(
-                `Receipt artifact digest mismatch for judgment ${judgment.judgmentId} in arm ${armReg.armId}`,
-              )
-            }
-            const receiptText = new TextDecoder().decode(receiptBytes)
-            const receipt = yield* Schema.decodeUnknownResult(
-              Schema.fromJsonString(JudgmentReceiptArtifactSchema),
-              strictParseOptions,
-            )(receiptText).pipe(
-              Result.mapError(
-                (cause) =>
-                  new SystemAssessmentError({
-                    message: `Invalid receipt artifact for judgment ${judgment.judgmentId} in arm ${armReg.armId}`,
-                    cause,
-                  }),
-              ),
-            )
-            if (
-              receipt.armId !== armReg.armId ||
-              receipt.protocolHash !== armReg.policyMaterialHashes.protocolHash ||
-              receipt.requestHash !== judgment.requestHash ||
-              receipt.opportunityKey !== judgment.opportunityKey ||
-              receipt.judgmentId !== judgment.judgmentId
-            ) {
-              return yield* fail(
-                `Wrong-arm or mismatched receipt artifact payload for judgment ${judgment.judgmentId} in arm ${armReg.armId}`,
-              )
-            }
           }
         } else {
           addReason('MISSING_RECEIPT', `Judgment ${judgment.judgmentId} lacks a complete matching receipt`)

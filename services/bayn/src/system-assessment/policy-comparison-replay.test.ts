@@ -5438,4 +5438,692 @@ describe('policy comparison runnable replay and public CLI', () => {
     )
     expect(withFuture.arms.control.totalNetProfitMicros).toBe(causalOnly.arms.control.totalNetProfitMicros)
   })
+
+  test('review fix (PRRT_kwDOLkRLus7LTDR-): binds supplied receipt responseHash to replayed answer across arms, timings, outcomes, and duplicates', () => {
+    const base = buildReplayFixture()
+    const sessionDate = '2026-12-29' as const
+    const protocol = candidateJevProtocolV60Document
+    const calendar = makeCalendarForDates([sessionDate])
+    const regularSession = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
+    const openMs = Date.parse(regularSession.openAt)
+    const minute = 1
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+    const makePairObsFor = (accountId: string, authorityGenerationHash: string) => {
+      const basePortfolio = xenonOpeningPortfolioAt(observedAt)
+      const brokerStateBase = {
+        ...basePortfolio.brokerState,
+        account: {
+          ...basePortfolio.brokerState.account,
+          accountId,
+          equityMicros: EQUITY_MICROS,
+          cashMicros: EQUITY_MICROS,
+          buyingPowerMicros: BP_MICROS,
+          observedAt,
+        },
+        positions: [],
+        positionsObservedAt: observedAt,
+        orders: [],
+        ordersObservedAt: observedAt,
+        unknownOrderCount: 0,
+      }
+      const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          concurrentDisjointPositions: true,
+          entryRiskBudget: {
+            sessionDrawdown: { highWaterEquityMicros: EQUITY_MICROS, maxDrawdownBpsFloor: 0, priorDenial: false },
+            dayStartEquityMicros: EQUITY_MICROS,
+            peakEquityMicros: EQUITY_MICROS,
+            maxDailyLossMicros: v8PaperLimits.maxDailyLossMicros.toString(),
+            maxDrawdownMicros: v8PaperLimits.maxDrawdownMicros.toString(),
+            lastEquityMicros: EQUITY_MICROS,
+          },
+          brokerState: {
+            ...brokerStateBase,
+            reconciliation: {
+              ...brokerStateBase.reconciliation,
+              accountId,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: observedAt,
+            },
+          },
+        }),
+      )
+      const { query: baseQuery } = nativeJevMarketInputs(JevPurpose.Entry, observedAt, protocol)
+      const query = {
+        ...baseQuery,
+        calendar,
+        sessionDate,
+        rangeStartAt: regularSession.openAt,
+        rangeEndAt: new Date(openMs + (minute + 1) * 60_000).toISOString(),
+      }
+      const perSymbol = <T>(get: (symbol: string) => T) =>
+        Object.fromEntries(query.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+      const raw = makeIntradayMomentumTestSnapshot(
+        protocol,
+        query,
+        perSymbol(() => 0),
+        100,
+        perSymbol(() => 10_000),
+      )
+      const rawBars = raw.bars.map((bar) => {
+        const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        const idx = query.candidateSymbols.indexOf(bar.symbol)
+        const rel = (idx - 8) * 0.0005
+        const close = barMinute === 0 ? Number((100 * (1 + rel)).toFixed(4)) : 100
+        const high = Math.max(100, close) + 0.05
+        const low = Math.min(100, close) - 0.05
+        return { ...bar, open: 100, close, high, low, vwap: Number(((high + low) / 2).toFixed(4)), volume: 50_000 }
+      })
+      const rawQuotes = raw.quotes.map((q) => ({
+        ...q,
+        bidPrice: 99.99,
+        askPrice: 100.01,
+        bidSize: 5_000,
+        askSize: 5_000,
+      }))
+      const rawTrades = raw.trades.map((t) => ({ ...t, price: 100 }))
+      const { snapshot } = streamingFixtureFromRaw(
+        { ...raw, bars: rawBars, quotes: rawQuotes, trades: rawTrades },
+        query,
+      )
+      const baseSession = v59SessionFixture(query.candidateSymbols, accountId, observedAt, openMs, true, false)
+      const xenonHistory = baseSession.xenonHistory.map((day, i) => ({
+        ...day,
+        symbols: perSymbol(() => ({
+          close: 100,
+          volume: 100_000,
+          rangeBps: 180,
+          ...(i === 9
+            ? { closingBars: Array.from({ length: 30 }, (_, j) => [30 - j, 100, 101, 99, 100, 1000] as const) }
+            : {}),
+        })),
+      }))
+      const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+      const observation = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: draft.identity.cycleId,
+          authorityGenerationHash,
+          portfolio,
+          protocol,
+          snapshot,
+          xenonHistory,
+          equityShortEligibility: baseSession.equityShortEligibility,
+        }),
+      )
+      const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+      const opts = Result.getOrThrow(
+        resolveXenonV59LiveSignalOptions(owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
+      )
+      const plan = Result.getOrThrow(
+        evaluateXenonPlanWithFullBasket(owned.verified, { ...opts, featureFlags: OBSERVED_FLAGS }),
+      )
+      const requestHashes = plan.featureContexts.map((ctx) => {
+        const entryInput = Result.getOrThrow(
+          xenonV59RequestFromObservation(owned.verified, ctx, {
+            companionContexts: plan.featureContexts,
+            featureFlags: OBSERVED_FLAGS,
+          }),
+        )
+        return Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(entryInput.input)).jevRequestHash
+      })
+      return { observation, plan, requestHashes }
+    }
+
+    const ctrlArm = buildArmReg(
+      'CONTROL',
+      JevResearchPolicy.Incumbent,
+      'paper-rcpt-ctrl-01',
+      protocol,
+      sha256('rcpt-srv'),
+    )
+    const treatArm = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-rcpt-treat-01', protocol)
+    const reg: PolicyComparisonRegistration = {
+      ...base.replayInput.registration,
+      calendar,
+      arms: { control: ctrlArm, treatment: treatArm },
+      comparisonRule: {
+        ...base.replayInput.registration.comparisonRule,
+        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
+      },
+    }
+    const regHash = hash(reg)
+    const ctrlBuilt = makePairObsFor(ctrlArm.accountId, ctrlArm.authorityGenerationHash)
+    const treatBuilt = makePairObsFor(treatArm.accountId, treatArm.authorityGenerationHash)
+    const decodedObs = Schema.decodeUnknownSync(JevObservationSchema)(
+      JSON.parse(JSON.stringify(ctrlBuilt.observation.payload)),
+    )
+    const admit = makeAdmittedResponse()
+    const veto = makeVetoResponse()
+    const admitHash = hash(admit)
+    const vetoHash = hash(veto)
+    const opportunityKey = 'rcpt-opp-1'
+    const putReceipt = (
+      artifacts: Map<string, Uint8Array>,
+      payload: {
+        readonly armId: ComparisonArmRegistration['armId']
+        readonly protocolHash: string
+        readonly requestHash: string
+        readonly responseHash?: string
+        readonly opportunityKey: string
+        readonly judgmentId: string
+      },
+    ) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(payload))
+      const digest = sha256(bytes)
+      artifacts.set(digest, bytes)
+      return digest
+    }
+
+    const buildWithReceipts = (options?: {
+      readonly arm?: 'CONTROL' | 'TREATMENT'
+      readonly response?: typeof admit
+      readonly receiptResponseHash?: string | null
+      readonly completedAt?: string
+      readonly executedAt?: string
+      readonly executionPriceMicros?: string
+      readonly executionPriceObservedAt?: string
+      readonly duplicateMode?: 'identical' | 'conflicting'
+    }) => {
+      const artifacts = new Map(base.artifacts)
+      const targetArm = options?.arm ?? 'CONTROL'
+      const retainedResponses: PolicyComparisonReplayInput['retainedResponses'][number][] = []
+      for (const [arm, built] of [
+        [ctrlArm, ctrlBuilt],
+        [treatArm, treatBuilt],
+      ] as const) {
+        built.plan.featureContexts.forEach((ctx, slotIndex) => {
+          const isTarget = arm.armId === targetArm && slotIndex === 0
+          const response = isTarget ? (options?.response ?? admit) : admit
+          const legOpportunityKey = `${opportunityKey}#slot-${slotIndex}`
+          const receiptResponseHash =
+            isTarget && options?.receiptResponseHash !== undefined ? options.receiptResponseHash : hash(response)
+          const receiptHash = putReceipt(artifacts, {
+            armId: arm.armId,
+            protocolHash: arm.policyMaterialHashes.protocolHash,
+            requestHash: built.requestHashes[slotIndex]!,
+            ...(receiptResponseHash === null ? {} : { responseHash: receiptResponseHash }),
+            opportunityKey: legOpportunityKey,
+            judgmentId: `${arm.armId}-${sessionDate}-${legOpportunityKey}-j`,
+          })
+          const entry: PolicyComparisonReplayInput['retainedResponses'][number] = {
+            armId: arm.armId,
+            sessionDate,
+            opportunityKey,
+            symbol: ctx.order.symbol,
+            side: ctx.order.side,
+            protocolHash: arm.policyMaterialHashes.protocolHash,
+            requestHash: built.requestHashes[slotIndex]!,
+            receiptHash,
+            response,
+            startedAt: observedAt,
+            completedAt: isTarget ? (options?.completedAt ?? observedAt) : observedAt,
+            ...(isTarget && options?.executedAt !== undefined ? { executedAt: options.executedAt } : {}),
+            ...(isTarget && options?.executionPriceMicros !== undefined
+              ? { executionPriceMicros: options.executionPriceMicros }
+              : {}),
+            ...(isTarget && options?.executionPriceObservedAt !== undefined
+              ? { executionPriceObservedAt: options.executionPriceObservedAt }
+              : {}),
+          }
+          retainedResponses.push(entry)
+          if (isTarget && options?.duplicateMode === 'identical') {
+            retainedResponses.push({ ...entry })
+          } else if (isTarget && options?.duplicateMode === 'conflicting') {
+            retainedResponses.push({ ...entry, response: veto })
+          }
+        })
+      }
+      const input: PolicyComparisonReplayInput = {
+        schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
+        registration: reg,
+        asOf: '2026-12-29T23:00:00.000Z',
+        openingCashMicros: EQUITY_MICROS,
+        incumbentServingDigestAfter: sha256('rcpt-srv'),
+        sessions: [
+          {
+            sessionDate,
+            checkpoints: [
+              {
+                opportunityKey,
+                observation: decodedObs,
+                exitPricesMicros: Object.fromEntries(protocol.candidateSymbols.map((sym) => [sym, '100500000'])),
+                exitAt: '2026-12-29T14:55:00.000Z',
+              },
+            ],
+            operatingCosts: {
+              control: makeOperatingCosts(
+                ctrlArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
+              ),
+              treatment: makeOperatingCosts(
+                treatArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
+              ),
+            },
+          },
+        ],
+        retainedResponses,
+      }
+      return { input, artifacts }
+    }
+
+    // Valid matching receipts pass across CONTROL, TREATMENT, and identical duplicate.
+    const validRun = buildWithReceipts({ duplicateMode: 'identical' })
+    const validReport = Result.getOrThrow(runPolicyComparisonReplay(validRun.input, regHash, validRun.artifacts))
+    expect(validReport.arms.control.sessions[0]?.complete).toBe(true)
+    expect(validReport.arms.control.sessions[0]?.executionCount).toBe(4)
+    expect(validReport.arms.treatment.sessions[0]?.executionCount).toBe(4)
+
+    // Mismatched responseHash fails closed for immediate entry (CONTROL & TREATMENT), delayed entry, expired PASS, and VETO.
+    const delayedAt = new Date(Date.parse(observedAt) + 2_000).toISOString()
+    const delayedQuoteAt = new Date(Date.parse(observedAt) + 1_500).toISOString()
+    const expiredAt = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs + 1_000).toISOString()
+    for (const bad of [
+      buildWithReceipts({ arm: 'CONTROL', response: admit, receiptResponseHash: vetoHash }),
+      buildWithReceipts({ arm: 'TREATMENT', response: admit, receiptResponseHash: vetoHash }),
+      buildWithReceipts({
+        arm: 'CONTROL',
+        response: admit,
+        receiptResponseHash: vetoHash,
+        completedAt: delayedAt,
+        executedAt: delayedAt,
+        executionPriceMicros: '100020000',
+        executionPriceObservedAt: delayedQuoteAt,
+      }),
+      buildWithReceipts({ arm: 'CONTROL', response: admit, receiptResponseHash: vetoHash, completedAt: expiredAt }),
+      buildWithReceipts({ arm: 'CONTROL', response: veto, receiptResponseHash: admitHash }),
+      buildWithReceipts({ arm: 'CONTROL', response: admit, receiptResponseHash: null }),
+      buildWithReceipts({ arm: 'CONTROL', duplicateMode: 'conflicting' }),
+    ]) {
+      expect(Result.isFailure(runPolicyComparisonReplay(bad.input, regHash, bad.artifacts))).toBe(true)
+    }
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LTDR7): gates basket admission on companion response availability', () => {
+    const base = buildReplayFixture()
+    const sessionDate = '2026-12-29' as const
+    const protocol = candidateJevProtocolV60Document
+    const calendar = makeCalendarForDates([sessionDate])
+    const regularSession = regularEquitySessions(calendar).find((entry) => entry.date === sessionDate)!
+    const openMs = Date.parse(regularSession.openAt)
+    const minute = 1
+    const observedAt = new Date(openMs + (minute + 1) * 60_000 + 1_000).toISOString()
+    const tPlus1s = new Date(Date.parse(observedAt) + 1_000).toISOString()
+    const tPlus5s = new Date(Date.parse(observedAt) + 5_000).toISOString()
+    const tExpired = new Date(Date.parse(observedAt) + protocol.inferenceValidityMs + 1_000).toISOString()
+    const perSymbol = <T>(get: (symbol: string) => T) =>
+      Object.fromEntries(protocol.candidateSymbols.map((symbol) => [symbol, get(symbol)]))
+
+    const makePairObs = (options: {
+      readonly minute: number
+      readonly observedAtOffsetMs?: number
+      readonly sourceOffsetBase: number
+      readonly quoteEventAt?: string
+      readonly bidPrice?: number
+      readonly askPrice?: number
+      readonly flat?: boolean
+    }) => {
+      const obsAt = new Date(
+        openMs + (options.minute + 1) * 60_000 + (options.observedAtOffsetMs ?? 1_000),
+      ).toISOString()
+      const basePortfolio = xenonOpeningPortfolioAt(obsAt)
+      const accountId = basePortfolio.brokerState.account.accountId
+      const brokerStateBase = {
+        ...basePortfolio.brokerState,
+        account: {
+          ...basePortfolio.brokerState.account,
+          equityMicros: EQUITY_MICROS,
+          cashMicros: EQUITY_MICROS,
+          buyingPowerMicros: BP_MICROS,
+          observedAt: obsAt,
+        },
+        positions: [],
+        positionsObservedAt: obsAt,
+        orders: [],
+        ordersObservedAt: obsAt,
+        unknownOrderCount: 0,
+      }
+      const stateHash = Result.getOrThrow(reconciledStateHash(brokerStateBase))
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          purpose: JevPurpose.Entry,
+          concurrentDisjointPositions: true,
+          entryRiskBudget: {
+            sessionDrawdown: { highWaterEquityMicros: EQUITY_MICROS, maxDrawdownBpsFloor: 0, priorDenial: false },
+            dayStartEquityMicros: EQUITY_MICROS,
+            peakEquityMicros: EQUITY_MICROS,
+            maxDailyLossMicros: v8PaperLimits.maxDailyLossMicros.toString(),
+            maxDrawdownMicros: v8PaperLimits.maxDrawdownMicros.toString(),
+            lastEquityMicros: EQUITY_MICROS,
+          },
+          brokerState: {
+            ...brokerStateBase,
+            reconciliation: {
+              ...brokerStateBase.reconciliation,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+              reconciledAt: obsAt,
+            },
+          },
+        }),
+      )
+      const { query: baseQuery } = nativeJevMarketInputs(JevPurpose.Entry, obsAt, protocol)
+      const query = {
+        ...baseQuery,
+        calendar,
+        sessionDate,
+        rangeStartAt: regularSession.openAt,
+        rangeEndAt: new Date(openMs + (options.minute + 1) * 60_000).toISOString(),
+      }
+      const raw = makeIntradayMomentumTestSnapshot(
+        protocol,
+        query,
+        perSymbol(() => 0),
+        100,
+        perSymbol(() => 10_000),
+      )
+      const rawBars = raw.bars.map((bar) => {
+        const barMinute = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        const idx = query.candidateSymbols.indexOf(bar.symbol)
+        const rel = options.flat === true ? 0 : (idx - 8) * 0.0005
+        const close = barMinute === 0 ? Number((100 * (1 + rel)).toFixed(4)) : 100
+        const high = Math.max(100, close) + 0.05
+        const low = Math.min(100, close) - 0.05
+        return { ...bar, open: 100, close, high, low, vwap: Number(((high + low) / 2).toFixed(4)), volume: 50_000 }
+      })
+      const rawQuotes = raw.quotes.map((q, idx) => ({
+        ...q,
+        ...(options.quoteEventAt === undefined
+          ? {}
+          : { eventAt: options.quoteEventAt, ingestedAt: options.quoteEventAt }),
+        bidPrice: options.bidPrice ?? 99.99,
+        askPrice: options.askPrice ?? 100.01,
+        bidSize: 5_000,
+        askSize: 5_000,
+        sourceOffset: String(options.sourceOffsetBase + idx + 1),
+      }))
+      const rawTrades = raw.trades.map((t) => ({ ...t, price: 100 }))
+      const { snapshot } = streamingFixtureFromRaw(
+        { ...raw, bars: rawBars, quotes: rawQuotes, trades: rawTrades },
+        query,
+      )
+      const baseSession = v59SessionFixture(query.candidateSymbols, accountId, obsAt, openMs, true, false)
+      const xenonHistory = baseSession.xenonHistory.map((day, i) => ({
+        ...day,
+        symbols: perSymbol(() => ({
+          close: 100,
+          volume: 100_000,
+          rangeBps: 180,
+          ...(i === 9
+            ? { closingBars: Array.from({ length: 30 }, (_, j) => [30 - j, 100, 101, 99, 100, 1000] as const) }
+            : {}),
+        })),
+      }))
+      const draft = nativeJevCycleDraft(protocol, calendar, accountId, 'a'.repeat(64))
+      const observation = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: draft.identity.cycleId,
+          authorityGenerationHash: 'b'.repeat(64),
+          portfolio,
+          protocol,
+          snapshot,
+          xenonHistory,
+          equityShortEligibility: baseSession.equityShortEligibility,
+        }),
+      )
+      return { observation, owned: Result.getOrThrow(ownJevObservation(observation.payload)) }
+    }
+
+    const f3Obs = makePairObs({ minute: 1, sourceOffsetBase: 10_000 })
+    const opts = Result.getOrThrow(
+      resolveXenonV59LiveSignalOptions(f3Obs.owned.verified, undefined, { featureFlags: OBSERVED_FLAGS }, 'verified'),
+    )
+    const plan = Result.getOrThrow(
+      evaluateXenonPlanWithFullBasket(f3Obs.owned.verified, { ...opts, featureFlags: OBSERVED_FLAGS }),
+    )
+    const ctrlArm = buildArmReg('CONTROL', JevResearchPolicy.Incumbent, 'paper-cb-ctrl-01', protocol, sha256('cb-srv'))
+    const treatArm = buildArmReg('TREATMENT', JevResearchPolicy.Candidate, 'paper-cb-treat-01', protocol)
+    const f3Reg: PolicyComparisonRegistration = {
+      ...base.replayInput.registration,
+      calendar,
+      arms: { control: ctrlArm, treatment: treatArm },
+      comparisonRule: {
+        ...base.replayInput.registration.comparisonRule,
+        stoppingRule: { ...base.replayInput.registration.comparisonRule.stoppingRule, minimumRegisteredSessions: 1 },
+      },
+    }
+    const f3RegHash = hash(f3Reg)
+    const decodePayload = (o: ReturnType<typeof makePairObs>) =>
+      Schema.decodeUnknownSync(JevObservationSchema)(JSON.parse(JSON.stringify(o.observation.payload)))
+    const admit = makeAdmittedResponse()
+    const veto = makeVetoResponse()
+    const exitPricesMicros = Object.fromEntries(protocol.candidateSymbols.map((sym) => [sym, '100500000']))
+
+    const buildStaggered = (options: {
+      readonly quote1s?: { readonly bid: number; readonly ask: number }
+      readonly quote5s?: { readonly bid: number; readonly ask: number }
+      readonly patchLong?: (
+        entry: PolicyComparisonReplayInput['retainedResponses'][number],
+      ) => PolicyComparisonReplayInput['retainedResponses'][number]
+      readonly patchShort?: (
+        entry: PolicyComparisonReplayInput['retainedResponses'][number],
+      ) => PolicyComparisonReplayInput['retainedResponses'][number]
+    }): PolicyComparisonReplayInput => {
+      const extraCheckpoints: PolicyComparisonReplayInput['sessions'][number]['checkpoints'][number][] = []
+      if (options.quote1s !== undefined) {
+        const q1 = makePairObs({
+          minute: 1,
+          observedAtOffsetMs: 2_000,
+          sourceOffsetBase: 20_000,
+          quoteEventAt: tPlus1s,
+          bidPrice: options.quote1s.bid,
+          askPrice: options.quote1s.ask,
+          flat: true,
+        })
+        extraCheckpoints.push({
+          opportunityKey: 'q-1s',
+          observation: decodePayload(q1),
+          exitPricesMicros: {},
+          exitAt: '2026-12-29T14:55:00.000Z',
+        })
+      }
+      if (options.quote5s !== undefined) {
+        const q5 = makePairObs({
+          minute: 1,
+          observedAtOffsetMs: 6_000,
+          sourceOffsetBase: 30_000,
+          quoteEventAt: tPlus5s,
+          bidPrice: options.quote5s.bid,
+          askPrice: options.quote5s.ask,
+          flat: true,
+        })
+        extraCheckpoints.push({
+          opportunityKey: 'q-5s',
+          observation: decodePayload(q5),
+          exitPricesMicros: {},
+          exitAt: '2026-12-29T14:55:00.000Z',
+        })
+      }
+      return {
+        schemaVersion: 'bayn.jev-policy-comparison-replay.v1',
+        registration: f3Reg,
+        asOf: '2026-12-29T23:00:00.000Z',
+        openingCashMicros: EQUITY_MICROS,
+        incumbentServingDigestAfter: sha256('cb-srv'),
+        sessions: [
+          {
+            sessionDate,
+            checkpoints: [
+              {
+                opportunityKey: 'f3-cb-opp',
+                observation: decodePayload(f3Obs),
+                exitPricesMicros,
+                exitAt: '2026-12-29T14:55:00.000Z',
+              },
+              ...extraCheckpoints,
+            ],
+            operatingCosts: {
+              control: makeOperatingCosts(
+                ctrlArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.control.coverage[0]!.sourceHash!,
+              ),
+              treatment: makeOperatingCosts(
+                treatArm.accountBindingHash,
+                sessionDate,
+                '2026-12-29T23:00:00.000Z',
+                base.replayInput.sessions[0]!.operatingCosts.treatment.coverage[0]!.sourceHash!,
+              ),
+            },
+          },
+        ],
+        retainedResponses: plan.featureContexts.map((ctx) => {
+          const baseEntry: PolicyComparisonReplayInput['retainedResponses'][number] = {
+            armId: 'CONTROL',
+            sessionDate,
+            opportunityKey: 'f3-cb-opp',
+            symbol: ctx.order.symbol,
+            side: ctx.order.side,
+            protocolHash: ctrlArm.policyMaterialHashes.protocolHash,
+            response: admit,
+            startedAt: observedAt,
+            completedAt: ctx.order.tag === 'F3_W1A_L' ? tPlus1s : tPlus5s,
+          }
+          if (ctx.order.tag === 'F3_W1A_L' && options.patchLong !== undefined) return options.patchLong(baseEntry)
+          if (ctx.order.tag === 'F3_W1A_S' && options.patchShort !== undefined) return options.patchShort(baseEntry)
+          return baseEntry
+        }),
+      }
+    }
+
+    // 1. Early long leg cannot execute explicitly at t+1s before short companion arrives at t+5s.
+    const earlyFill = buildStaggered({
+      quote1s: { bid: 99.99, ask: 100.01 },
+      quote5s: { bid: 100.09, ask: 100.11 },
+      patchLong: (e) => ({ ...e, executedAt: tPlus1s }),
+      patchShort: (e) => ({ ...e, executedAt: tPlus5s }),
+    })
+    expect(Result.isFailure(runPolicyComparisonReplay(earlyFill, f3RegHash, base.artifacts))).toBe(true)
+
+    // 2. Omitted executedAt defers both legs to t+5s: varying t+1s quote does not affect PnL; varying t+5s quote does.
+    const deferredBase = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildStaggered({ quote1s: { bid: 99.99, ask: 100.01 }, quote5s: { bid: 100.09, ask: 100.11 } }),
+        f3RegHash,
+        base.artifacts,
+      ),
+    )
+    const deferredVary1s = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildStaggered({ quote1s: { bid: 99.69, ask: 99.71 }, quote5s: { bid: 100.09, ask: 100.11 } }),
+        f3RegHash,
+        base.artifacts,
+      ),
+    )
+    const deferredVary5s = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildStaggered({ quote1s: { bid: 99.99, ask: 100.01 }, quote5s: { bid: 100.19, ask: 100.21 } }),
+        f3RegHash,
+        base.artifacts,
+      ),
+    )
+    expect(deferredBase.arms.control.sessions[0]?.complete).toBe(true)
+    expect(deferredBase.arms.control.sessions[0]?.executionCount).toBe(4)
+    expect(deferredVary1s.arms.control.totalNetProfitMicros).toBe(deferredBase.arms.control.totalNetProfitMicros)
+    expect(deferredVary5s.arms.control.totalNetProfitMicros).not.toBe(deferredBase.arms.control.totalNetProfitMicros)
+
+    // 3. Early leg at cutoff with cutoff-time executionPriceObservedAt cannot reuse it when deferred to t+5s.
+    const staleCutoffPrice = buildStaggered({
+      patchLong: (e) => ({
+        ...e,
+        completedAt: observedAt,
+        executionPriceMicros: '100010000',
+        executionPriceObservedAt: observedAt,
+      }),
+    })
+    expect(Result.isFailure(runPolicyComparisonReplay(staleCutoffPrice, f3RegHash, base.artifacts))).toBe(true)
+
+    // 4. Expired or vetoed companion produces zero trades.
+    const expiredCompanion = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildStaggered({ patchShort: (e) => ({ ...e, completedAt: tExpired }) }),
+        f3RegHash,
+        base.artifacts,
+      ),
+    )
+    const vetoedCompanion = Result.getOrThrow(
+      runPolicyComparisonReplay(
+        buildStaggered({ patchShort: (e) => ({ ...e, response: veto }) }),
+        f3RegHash,
+        base.artifacts,
+      ),
+    )
+    expect(expiredCompanion.arms.control.sessions[0]?.executionCount).toBe(0)
+    expect(vetoedCompanion.arms.control.sessions[0]?.executionCount).toBe(0)
+
+    // 5. Staggered P2 legs: leg1 arrives at t+1s and fills before $5,000 drawdown-halt fee at t+3s halts leg2 at t+5s.
+    const p2Base = singleWindowInput(base, { controlOnly: true })
+    const p2Cutoff = p2Base.sessions[0]!.checkpoints[0]!.observation.observedAt
+    const p2T1 = new Date(Date.parse(p2Cutoff) + 1_000).toISOString()
+    const p2T1Px = new Date(Date.parse(p2Cutoff) + 500).toISOString()
+    const p2T3 = new Date(Date.parse(p2Cutoff) + 3_000).toISOString()
+    const p2T5 = new Date(Date.parse(p2Cutoff) + 5_000).toISOString()
+    const p2T5Px = new Date(Date.parse(p2Cutoff) + 4_500).toISOString()
+    const p2Symbols = p2Base.retainedResponses.map((r) => r.symbol)
+    const p2Staggered: PolicyComparisonReplayInput = {
+      ...p2Base,
+      sessions: p2Base.sessions.map((session, idx) =>
+        idx !== 0
+          ? session
+          : {
+              ...session,
+              delayedFees: {
+                control: [
+                  {
+                    feeEventId: 'fee-p2-halt-midwindow',
+                    armId: 'CONTROL',
+                    accountId: base.registration.arms.control.accountId,
+                    amountMicros: '5000000000',
+                    verified: true,
+                    incurredAt: p2T3,
+                  },
+                ],
+                treatment: [],
+              },
+            },
+      ),
+      retainedResponses: p2Base.retainedResponses.map((entry) => {
+        if (entry.symbol === p2Symbols[0]) {
+          return {
+            ...entry,
+            startedAt: p2Cutoff,
+            completedAt: p2T1,
+            executionPriceMicros: '100020000',
+            executionPriceObservedAt: p2T1Px,
+          }
+        }
+        if (entry.symbol === p2Symbols[1]) {
+          return {
+            ...entry,
+            startedAt: p2Cutoff,
+            completedAt: p2T5,
+            executionPriceMicros: '100020000',
+            executionPriceObservedAt: p2T5Px,
+          }
+        }
+        return { ...entry, response: veto }
+      }),
+    }
+    const p2Report = Result.getOrThrow(runPolicyComparisonReplay(p2Staggered, base.registrationHash, base.artifacts))
+    expect(p2Report.arms.control.sessions[0]?.complete).toBe(true)
+    expect(p2Report.arms.control.sessions[0]?.executionCount).toBe(2)
+  })
 })

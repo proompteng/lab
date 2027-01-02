@@ -82,6 +82,7 @@ import {
   NoXenonProposalReason,
   PolicyComparisonRegistrationSchema,
   validatePolicyComparisonRegistration,
+  verifyJudgmentReceiptArtifact,
   type ComparisonArmEvidence,
   type ComparisonArmId,
   type ComparisonArmRegistration,
@@ -190,6 +191,42 @@ type EntryObservationPortfolio = Extract<
   { readonly purpose: JevPurpose.Entry }
 >
 
+type XenonPlanResult = Result.Result.Success<ReturnType<typeof evaluateXenonPlanWithFullBasket>>
+
+interface AdmittedBasketCandidate {
+  readonly ctx: XenonPlanResult['featureContexts'][number]
+  readonly slotIndex: number
+  readonly legOpportunityKey: string
+  readonly decisionId: string
+  readonly request: V59XenonJevRequest
+  readonly rawResponse: unknown
+  readonly requestHash: string
+  readonly responseHash: string
+  readonly responseAvailableAt: string
+  readonly explicitExecutedAt: string | undefined
+  readonly observationRefEntryMicros: bigint
+  readonly explicitRefEntryMicros: bigint | undefined
+  readonly executionPriceObservedAt: string | undefined
+  readonly exitPriceMicros: bigint | null
+}
+
+interface PendingBasketWindow {
+  readonly sessionDate: string
+  readonly checkpointKey: string
+  readonly decisionCutoffAt: string
+  readonly exitAt: string
+  readonly observation: typeof JevObservationSchema.Type
+  readonly basePortfolio: EntryObservationPortfolio
+  readonly planResult: XenonPlanResult
+  readonly adverseExcursionMicrosBySymbol: Readonly<Record<string, string>> | undefined
+  readonly admittedBySymbol: Map<string, AdmittedBasketCandidate>
+  readonly admissionTimes: string[]
+  readonly filledThisWindow: string[]
+  readonly selectedSymbols: Set<string>
+  readonly rejectedBasketSymbols: Set<string>
+  readonly deferredVirtualEntries: Map<string, { readonly trade: OpenReplayTrade; readonly cashDelta: bigint }>
+}
+
 interface PendingReplayEntry {
   readonly sessionDate: string
   readonly checkpointKey: string
@@ -214,6 +251,7 @@ interface PendingReplayEntry {
   readonly adverseExcursionMicros: string | undefined
   readonly explicitRefEntryMicros: bigint | undefined
   readonly basePortfolio: EntryObservationPortfolio
+  readonly sourceWindow?: PendingBasketWindow
 }
 
 const profitTargetCrossed = (
@@ -360,6 +398,34 @@ const responseLookupKey = (
   symbol: string,
   side: 'LONG' | 'SHORT',
 ) => `${armId}:${sessionDate}:${opportunityKey}:${symbol}:${side}`
+
+const validateExecutionPriceObservation = (input: {
+  readonly pxObsAt: string
+  readonly executedAt: string
+  readonly decisionCutoffAt: string
+  readonly maxQuoteAgeMs: number
+  readonly contextLabel: string
+}): Result.Result<void, SystemAssessmentError> => {
+  if (compareIntradayInstants(input.pxObsAt, input.executedAt) > 0) {
+    return fail(
+      `Retained response executionPriceObservedAt ${input.pxObsAt} exceeds executedAt ${input.executedAt} for ${input.contextLabel}`,
+    )
+  }
+  if (
+    compareIntradayInstants(input.executedAt, input.decisionCutoffAt) > 0 &&
+    compareIntradayInstants(input.pxObsAt, input.decisionCutoffAt) <= 0
+  ) {
+    return fail(
+      `Delayed entry at ${input.executedAt} cannot reuse stale executionPriceObservedAt ${input.pxObsAt} <= ${input.decisionCutoffAt} for ${input.contextLabel}`,
+    )
+  }
+  if (intradayAgeNanos(input.executedAt, input.pxObsAt) > millisecondsAsNanos(input.maxQuoteAgeMs)) {
+    return fail(
+      `Retained response executionPriceObservedAt ${input.pxObsAt} is stale at ${input.executedAt} for ${input.contextLabel}`,
+    )
+  }
+  return Result.void
+}
 
 const armSlotKey = (armId: ComparisonArmId): 'control' | 'treatment' | 'rankOnly' =>
   armId === 'CONTROL' ? 'control' : armId === 'TREATMENT' ? 'treatment' : 'rankOnly'
@@ -924,6 +990,7 @@ export const runPolicyComparisonReplay = (
         )
         const openTrades: OpenReplayTrade[] = []
         const pendingEntries: PendingReplayEntry[] = []
+        const pendingBasketWindows: PendingBasketWindow[] = []
         const pendingDelayedFees: (typeof DelayedFeeEvidenceSchema.Type)[] = []
         const seenDelayedFeeIds = new Set<string>()
         let cumulativeAppliedDelayedFeesMicros = 0n
@@ -1662,6 +1729,261 @@ export const runPolicyComparisonReplay = (
             return { sawUpdate, sawWithdrawn, sawStopExit }
           })
 
+        const finalizeWindowIfDrained = (
+          window: PendingBasketWindow,
+          decisions: ComparisonArmEvidence['sessions'][number]['decisions'][number][],
+        ) => {
+          if (window.admissionTimes.length > 0) return
+          for (const candidate of window.admittedBySymbol.values()) {
+            if (window.selectedSymbols.has(candidate.ctx.order.symbol)) continue
+            decisions.push({
+              decisionId: candidate.decisionId,
+              opportunityKey: candidate.legOpportunityKey,
+              armId: armReg.armId,
+              protocolHash: armReg.policyMaterialHashes.protocolHash,
+              action: 'NO_TRADE',
+            })
+          }
+          const idx = pendingBasketWindows.indexOf(window)
+          if (idx >= 0) pendingBasketWindows.splice(idx, 1)
+        }
+
+        const processBasketWindowAt = (
+          window: PendingBasketWindow,
+          admissionAt: string,
+          initialVerified: VerifiedReboundObservation | undefined,
+          calendarSession: { readonly openAt: string; readonly closeAt: string },
+          sessionQuotesBySymbol: ReadonlyMap<string, readonly IntradayQuoteRow[]>,
+          orders: ComparisonArmEvidence['sessions'][number]['orders'][number][],
+          executions: ComparisonArmEvidence['sessions'][number]['executions'][number][],
+          decisions: ComparisonArmEvidence['sessions'][number]['decisions'][number][],
+          sessionOpeningEquityMicros: bigint,
+          withdrawnOpenMark = false,
+        ) =>
+          Result.gen(function* () {
+            if (hasUnpricedPosition || withdrawnOpenMark) {
+              return { filledAny: false }
+            }
+            let filledAny = false
+            const causalLookup = (symbol: string) => {
+              if (window.rejectedBasketSymbols.has(symbol)) return undefined
+              const candidate = window.admittedBySymbol.get(symbol)
+              if (candidate === undefined) return undefined
+              if (compareIntradayInstants(candidate.responseAvailableAt, admissionAt) > 0) return undefined
+              return {
+                request: candidate.request,
+                rawResponse: candidate.rawResponse,
+                requestHash: candidate.requestHash,
+                responseHash: candidate.responseHash,
+              }
+            }
+            const maxIterations = window.planResult.featureContexts.length
+            for (let iteration = 0; iteration < maxIterations; iteration++) {
+              const virtualTrades: OpenReplayTrade[] = [...openTrades]
+              let deferredVirtualCashDelta = 0n
+              for (const deferred of window.deferredVirtualEntries.values()) {
+                virtualTrades.push(deferred.trade)
+                deferredVirtualCashDelta += deferred.cashDelta
+              }
+              let basketVerified: VerifiedReboundObservation
+              if (iteration === 0 && initialVerified !== undefined && window.deferredVirtualEntries.size === 0) {
+                basketVerified = initialVerified
+              } else {
+                const rebound = yield* rebindObservationToArm(
+                  window.observation,
+                  armReg,
+                  virtualTrades,
+                  effectiveCashMicros() + deferredVirtualCashDelta,
+                  sessionOpeningEquityMicros,
+                  cumulativePeakEquityMicros,
+                  sessionHighWaterEquityMicros,
+                  sessionMaxDrawdownBpsFloor,
+                  sessionDrawdownPriorDenial,
+                  sessionHardHaltDrawdownBps,
+                  [...sessionStoppedSidesByKey.values()],
+                )
+                basketVerified = rebound.verified
+              }
+              const capacity = entryCapacity(basketVerified, { featureFlags: OBSERVED_RANKING_FLAGS })
+              if (capacity === null) break
+              const filledThisWindowSet = new Set(window.filledThisWindow)
+              const externallyHeldSymbols = new Set(
+                openTrades.filter((trade) => !filledThisWindowSet.has(trade.symbol)).map((trade) => trade.symbol),
+              )
+              const effectivePlan =
+                externallyHeldSymbols.size === 0
+                  ? window.planResult
+                  : {
+                      ...window.planResult,
+                      featureContexts: window.planResult.featureContexts.filter(
+                        (ctx) => !externallyHeldSymbols.has(ctx.order.symbol),
+                      ),
+                    }
+              const basketResult = yield* selectFundedXenonBasket(
+                {
+                  ...basketVerified,
+                  ...(window.filledThisWindow.length > 0 ? { xenonFilledSymbols: [...window.filledThisWindow] } : {}),
+                },
+                capacity,
+                effectivePlan,
+                causalLookup,
+                { featureFlags: OBSERVED_RANKING_FLAGS },
+              ).pipe(
+                Result.mapError(
+                  (cause) =>
+                    new SystemAssessmentError({
+                      message: `Native basket selection failed for arm ${armReg.armId} on ${window.sessionDate}/${window.checkpointKey}`,
+                      cause,
+                    }),
+                ),
+              )
+              const picked = basketResult.selected[0]
+              if (picked === undefined) break
+              const candidate = window.admittedBySymbol.get(picked.symbol)
+              if (candidate === undefined || window.selectedSymbols.has(picked.symbol)) break
+
+              if (
+                candidate.explicitExecutedAt !== undefined &&
+                compareIntradayInstants(candidate.explicitExecutedAt, admissionAt) < 0
+              ) {
+                return yield* fail(
+                  `Retained response executedAt ${candidate.explicitExecutedAt} precedes causal basket admission time ${admissionAt} for arm ${armReg.armId} on ${window.sessionDate}/${window.checkpointKey}/${picked.symbol}`,
+                )
+              }
+              const effectiveExecutedAt = candidate.explicitExecutedAt ?? admissionAt
+              if (
+                intradayAgeNanos(effectiveExecutedAt, window.decisionCutoffAt) >=
+                millisecondsAsNanos(armProtocol.inferenceValidityMs)
+              ) {
+                return yield* fail(
+                  `Retained response executedAt ${effectiveExecutedAt} exceeds inference validity window for arm ${armReg.armId} on ${window.sessionDate}/${window.checkpointKey}/${picked.symbol}`,
+                )
+              }
+              if (
+                candidate.explicitExecutedAt === undefined &&
+                compareIntradayInstants(effectiveExecutedAt, candidate.responseAvailableAt) > 0 &&
+                candidate.executionPriceObservedAt !== undefined
+              ) {
+                yield* validateExecutionPriceObservation({
+                  pxObsAt: candidate.executionPriceObservedAt,
+                  executedAt: effectiveExecutedAt,
+                  decisionCutoffAt: window.decisionCutoffAt,
+                  maxQuoteAgeMs: armProtocol.maximumQuoteAgeMs,
+                  contextLabel: `arm ${armReg.armId} on ${window.sessionDate}/${window.checkpointKey}/${picked.symbol}`,
+                })
+              }
+
+              const fundedMaxShares = BigInt(picked.exitPlan.maximumQuantityAtoms) / quantityScale
+              const levels = picked.exitPlan.levels
+              const stopPriceMicros =
+                levels.stopPriceMicros !== undefined
+                  ? BigInt(levels.stopPriceMicros)
+                  : candidate.ctx.order.bracketMicros.stopPriceMicros
+              const stopLimitPriceMicros =
+                levels.stopLimitPriceMicros !== undefined
+                  ? BigInt(levels.stopLimitPriceMicros)
+                  : candidate.ctx.order.bracketMicros.stopLimitPriceMicros
+              const profitLimitPriceMicros = BigInt(levels.profitLimitPriceMicros)
+              const pendingEntry: PendingReplayEntry = {
+                sessionDate: window.sessionDate,
+                checkpointKey: window.checkpointKey,
+                slotIndex: candidate.slotIndex,
+                legOpportunityKey: candidate.legOpportunityKey,
+                decisionId: candidate.decisionId,
+                decisionCutoffAt: window.decisionCutoffAt,
+                responseAvailableAt: candidate.responseAvailableAt,
+                executedAt: effectiveExecutedAt,
+                exitAt: window.exitAt,
+                symbol: candidate.ctx.order.symbol,
+                side: candidate.ctx.order.side,
+                orderTag: candidate.ctx.order.tag,
+                maxHoldMinutes: candidate.ctx.order.maxHoldMinutes,
+                plannedNotionalMicros: candidate.ctx.order.notionalMicros,
+                fundedMaxShares,
+                observationRefEntryMicros: candidate.observationRefEntryMicros,
+                stopPriceMicros,
+                stopLimitPriceMicros,
+                profitLimitPriceMicros,
+                exitPriceMicros: candidate.exitPriceMicros,
+                adverseExcursionMicros: window.adverseExcursionMicrosBySymbol?.[candidate.ctx.order.symbol],
+                explicitRefEntryMicros: candidate.explicitRefEntryMicros,
+                basePortfolio: window.basePortfolio,
+                sourceWindow: window,
+              }
+
+              if (compareIntradayInstants(effectiveExecutedAt, admissionAt) === 0) {
+                const isImmediateAtCutoff = compareIntradayInstants(effectiveExecutedAt, window.decisionCutoffAt) === 0
+                const immediateRefEntryMicros = isImmediateAtCutoff
+                  ? (candidate.explicitRefEntryMicros ?? candidate.observationRefEntryMicros)
+                  : candidate.explicitRefEntryMicros
+                const outcome = yield* executeAdmittedEntry(
+                  { ...pendingEntry, explicitRefEntryMicros: immediateRefEntryMicros },
+                  calendarSession,
+                  sessionQuotesBySymbol,
+                  orders,
+                  executions,
+                  decisions,
+                  sessionOpeningEquityMicros,
+                  false,
+                )
+                window.selectedSymbols.add(picked.symbol)
+                if (!outcome.filled) {
+                  window.rejectedBasketSymbols.add(picked.symbol)
+                  continue
+                }
+                filledAny = true
+                window.filledThisWindow.push(picked.symbol)
+              } else {
+                pendingEntries.push(pendingEntry)
+                window.selectedSymbols.add(picked.symbol)
+                window.filledThisWindow.push(picked.symbol)
+                const virtualQtyAtoms = fundedMaxShares * quantityScale
+                const virtualNotional = yield* notionalMicros(
+                  virtualQtyAtoms,
+                  candidate.observationRefEntryMicros,
+                ).pipe(
+                  Result.mapError(
+                    (cause) =>
+                      new SystemAssessmentError({ message: 'Failed to compute virtual deferred notional', cause }),
+                  ),
+                )
+                const cashDelta = candidate.ctx.order.side === 'LONG' ? -virtualNotional : virtualNotional
+                window.deferredVirtualEntries.set(candidate.legOpportunityKey, {
+                  cashDelta,
+                  trade: {
+                    sessionDate: window.sessionDate,
+                    legOpportunityKey: candidate.legOpportunityKey,
+                    symbol: candidate.ctx.order.symbol,
+                    side: candidate.ctx.order.side,
+                    quantityAtoms: virtualQtyAtoms,
+                    entryPriceMicros: candidate.observationRefEntryMicros,
+                    entryNotionalMicros: virtualNotional,
+                    entryFeeDeltaMicros: 0n,
+                    stopPriceMicros,
+                    stopLimitPriceMicros,
+                    profitLimitPriceMicros,
+                    exitPriceMicros: candidate.exitPriceMicros,
+                    enteredAt: effectiveExecutedAt,
+                    exitAt: window.exitAt,
+                    entryOrderId: `${armReg.armId}-${window.sessionDate}-${candidate.legOpportunityKey}-v-entry`,
+                    stopOrderId: `${armReg.armId}-${window.sessionDate}-${candidate.legOpportunityKey}-v-stop`,
+                    lastKnownMarkPriceMicros: candidate.observationRefEntryMicros,
+                    lastAppliedMarkQuote: null,
+                  },
+                })
+              }
+
+              const hasRemaining = [...window.admittedBySymbol.values()].some(
+                (entry) =>
+                  !window.selectedSymbols.has(entry.ctx.order.symbol) &&
+                  !window.rejectedBasketSymbols.has(entry.ctx.order.symbol) &&
+                  compareIntradayInstants(entry.responseAvailableAt, admissionAt) <= 0,
+              )
+              if (!hasRemaining) break
+            }
+            return { filledAny }
+          })
+
         const sessionEvidences: ComparisonArmEvidence['sessions'][number][] = []
         const slotKey = armSlotKey(armReg.armId)
 
@@ -1888,6 +2210,16 @@ export const runPolicyComparisonReplay = (
                       eventTime = entry.executedAt
                     }
                   }
+                  for (const window of pendingBasketWindows) {
+                    const nextAt = window.admissionTimes[0]
+                    if (
+                      nextAt !== undefined &&
+                      compareIntradayInstants(nextAt, targetAt) <= 0 &&
+                      (eventTime === undefined || compareIntradayInstants(nextAt, eventTime) < 0)
+                    ) {
+                      eventTime = nextAt
+                    }
+                  }
                 }
                 if (eventTime === undefined) break
 
@@ -1939,7 +2271,7 @@ export const runPolicyComparisonReplay = (
                   )
                 }
 
-                // Phase 3: deferred entries executing at eventTime.
+                // Phase 3: deferred entries and causal basket admissions at eventTime.
                 const entriesAtTime = options.includePendingEntries
                   ? pendingEntries
                       .filter((entry) => entry.executedAt === eventTime)
@@ -1951,9 +2283,22 @@ export const runPolicyComparisonReplay = (
                           compareCodePoint(a.legOpportunityKey, b.legOpportunityKey),
                       )
                   : []
+                const windowsAtTime = options.includePendingEntries
+                  ? pendingBasketWindows
+                      .filter(
+                        (window) =>
+                          window.admissionTimes[0] !== undefined &&
+                          compareIntradayInstants(window.admissionTimes[0], eventTime) === 0,
+                      )
+                      .toSorted(
+                        (a, b) =>
+                          compareIntradayInstants(a.decisionCutoffAt, b.decisionCutoffAt) ||
+                          compareCodePoint(a.checkpointKey, b.checkpointKey),
+                      )
+                  : []
                 if (
                   !didExitOrFee &&
-                  entriesAtTime.length > 0 &&
+                  (entriesAtTime.length > 0 || windowsAtTime.length > 0) &&
                   markQuotes &&
                   openTrades.length > 0 &&
                   !hasUnpricedPosition
@@ -1984,6 +2329,7 @@ export const runPolicyComparisonReplay = (
                 for (const entry of entriesAtTime) {
                   const entryIdx = pendingEntries.indexOf(entry)
                   if (entryIdx >= 0) pendingEntries.splice(entryIdx, 1)
+                  entry.sourceWindow?.deferredVirtualEntries.delete(entry.legOpportunityKey)
                   const outcome = yield* executeAdmittedEntry(
                     entry,
                     calendarSession,
@@ -1994,7 +2340,29 @@ export const runPolicyComparisonReplay = (
                     sessionOpeningEquityMicros,
                     withdrawnOpenMarkAtEventTime,
                   )
+                  if (!outcome.filled && entry.sourceWindow !== undefined) {
+                    const filledIdx = entry.sourceWindow.filledThisWindow.indexOf(entry.symbol)
+                    if (filledIdx >= 0) entry.sourceWindow.filledThisWindow.splice(filledIdx, 1)
+                    entry.sourceWindow.rejectedBasketSymbols.add(entry.symbol)
+                  }
                   if (outcome.filled) filledAtEventTime = true
+                }
+                for (const window of windowsAtTime) {
+                  window.admissionTimes.shift()
+                  const res = yield* processBasketWindowAt(
+                    window,
+                    eventTime,
+                    undefined,
+                    calendarSession,
+                    sessionQuotesBySymbol,
+                    orders,
+                    executions,
+                    decisions,
+                    sessionOpeningEquityMicros,
+                    withdrawnOpenMarkAtEventTime,
+                  )
+                  if (res.filledAny) filledAtEventTime = true
+                  finalizeWindowIfDrained(window, decisions)
                 }
                 if (filledAtEventTime) {
                   pushEquityMark(
@@ -2320,28 +2688,8 @@ export const runPolicyComparisonReplay = (
             const evidenceCutoffAt = manifest.rangeEndAt <= decisionCutoffAt ? manifest.rangeEndAt : decisionCutoffAt
             let enteredAtCheckpoint = false
 
-            const lookupBySymbol = new Map<
-              string,
-              {
-                readonly request: V59XenonJevRequest
-                readonly rawResponse: unknown
-                readonly requestHash: string
-                readonly responseHash: string
-              }
-            >()
-            type AdmittedSlotCandidate = {
-              readonly ctx: (typeof planResult.featureContexts)[number]
-              readonly slotIndex: number
-              readonly legOpportunityKey: string
-              readonly decisionId: string
-              readonly responseAvailableAt: string
-              readonly effectiveExecutedAt: string
-              readonly observationRefEntryMicros: bigint
-              readonly explicitRefEntryMicros: bigint | undefined
-              readonly exitPriceMicros: bigint | null
-            }
-            const admittedBySymbol = new Map<string, AdmittedSlotCandidate>()
-            const inferenceDeadlineMs = Date.parse(decisionCutoffAt) + armProtocol.inferenceValidityMs
+            const admittedBySymbol = new Map<string, AdmittedBasketCandidate>()
+            const inferenceValidityNanos = millisecondsAsNanos(armProtocol.inferenceValidityMs)
 
             // Phase A: serialize requests, validate retained responses/receipts, emit judgments & per-leg vetoes.
             for (let slotIndex = 0; slotIndex < planResult.featureContexts.length; slotIndex++) {
@@ -2464,26 +2812,14 @@ export const runPolicyComparisonReplay = (
                   `Retained response executionPriceMicros and executionPriceObservedAt must both be provided or both omitted for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}/${ctx.order.symbol}`,
                 )
               }
-              if (
-                retainedEntry.executionPriceMicros !== undefined &&
-                retainedEntry.executionPriceObservedAt !== undefined
-              ) {
-                const pxObsAt = retainedEntry.executionPriceObservedAt
-                if (pxObsAt > effectiveExecutedAt) {
-                  return yield* fail(
-                    `Retained response executionPriceObservedAt ${pxObsAt} exceeds executedAt ${effectiveExecutedAt} for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}/${ctx.order.symbol}`,
-                  )
-                }
-                if (effectiveExecutedAt > decisionCutoffAt && pxObsAt <= decisionCutoffAt) {
-                  return yield* fail(
-                    `Delayed entry for ${ctx.order.symbol} at ${effectiveExecutedAt} cannot reuse stale executionPriceObservedAt ${pxObsAt} <= ${decisionCutoffAt}`,
-                  )
-                }
-                if (Date.parse(effectiveExecutedAt) - Date.parse(pxObsAt) > armProtocol.maximumQuoteAgeMs) {
-                  return yield* fail(
-                    `Retained response executionPriceObservedAt ${pxObsAt} is stale at ${effectiveExecutedAt} for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}/${ctx.order.symbol}`,
-                  )
-                }
+              if (retainedEntry.executionPriceObservedAt !== undefined) {
+                yield* validateExecutionPriceObservation({
+                  pxObsAt: retainedEntry.executionPriceObservedAt,
+                  executedAt: effectiveExecutedAt,
+                  decisionCutoffAt,
+                  maxQuoteAgeMs: armProtocol.maximumQuoteAgeMs,
+                  contextLabel: `arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}/${ctx.order.symbol}`,
+                })
               }
               if (retainedEntry.requestHash !== undefined && retainedEntry.requestHash !== built.jevRequestHash) {
                 return yield* fail(
@@ -2498,15 +2834,21 @@ export const runPolicyComparisonReplay = (
               )
               let receiptDigest: string
               if (retainedEntry.receiptHash !== undefined) {
-                const suppliedReceiptBytes = artifacts.get(retainedEntry.receiptHash)
-                if (suppliedReceiptBytes === undefined) {
+                const verifiedReceipt = yield* verifyJudgmentReceiptArtifact({
+                  receiptHash: retainedEntry.receiptHash,
+                  artifacts,
+                  expected: {
+                    armId: armReg.armId,
+                    protocolHash: armReg.policyMaterialHashes.protocolHash,
+                    requestHash: built.jevRequestHash,
+                    responseHash,
+                    opportunityKey: legOpportunityKey,
+                    judgmentId,
+                  },
+                })
+                if (verifiedReceipt.status === 'MISSING') {
                   return yield* fail(
                     `Missing retained receipt artifact ${retainedEntry.receiptHash} for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}/${ctx.order.symbol}`,
-                  )
-                }
-                if (sha256(suppliedReceiptBytes) !== retainedEntry.receiptHash) {
-                  return yield* fail(
-                    `Retained receipt artifact digest mismatch for ${retainedEntry.receiptHash} in arm ${armReg.armId}`,
                   )
                 }
                 receiptDigest = retainedEntry.receiptHash
@@ -2541,8 +2883,9 @@ export const runPolicyComparisonReplay = (
               })
 
               const isExpired =
-                Date.parse(responseAvailableAt) >= inferenceDeadlineMs ||
-                Date.parse(effectiveExecutedAt) >= inferenceDeadlineMs
+                intradayAgeNanos(responseAvailableAt, decisionCutoffAt) >= inferenceValidityNanos ||
+                (retainedEntry.executedAt !== undefined &&
+                  intradayAgeNanos(retainedEntry.executedAt, decisionCutoffAt) >= inferenceValidityNanos)
               if (isExpired) {
                 judgments.push({
                   judgmentId,
@@ -2550,6 +2893,7 @@ export const runPolicyComparisonReplay = (
                   armId: armReg.armId,
                   protocolHash: armReg.policyMaterialHashes.protocolHash,
                   requestHash: built.jevRequestHash,
+                  responseHash,
                   questionsHash,
                   stateHash,
                   imageReferences,
@@ -2570,13 +2914,6 @@ export const runPolicyComparisonReplay = (
                 continue
               }
 
-              lookupBySymbol.set(ctx.order.symbol, {
-                request: built.jevRequest,
-                rawResponse: retainedEntry.response,
-                requestHash: built.jevRequestHash,
-                responseHash,
-              })
-
               const filterDecision = evaluateV59XenonJevFilter({
                 admission: resolveV59XenonAdmissionMode({ protocol: armProtocol, tag: ctx.order.tag }),
                 protocol: armProtocol,
@@ -2594,6 +2931,7 @@ export const runPolicyComparisonReplay = (
                   armId: armReg.armId,
                   protocolHash: armReg.policyMaterialHashes.protocolHash,
                   requestHash: built.jevRequestHash,
+                  responseHash,
                   questionsHash,
                   stateHash,
                   imageReferences,
@@ -2620,6 +2958,7 @@ export const runPolicyComparisonReplay = (
                 armId: armReg.armId,
                 protocolHash: armReg.policyMaterialHashes.protocolHash,
                 requestHash: built.jevRequestHash,
+                responseHash,
                 questionsHash,
                 stateHash,
                 imageReferences,
@@ -2666,177 +3005,74 @@ export const runPolicyComparisonReplay = (
                 slotIndex,
                 legOpportunityKey,
                 decisionId,
+                request: built.jevRequest,
+                rawResponse: retainedEntry.response,
+                requestHash: built.jevRequestHash,
+                responseHash,
                 responseAvailableAt,
-                effectiveExecutedAt,
+                explicitExecutedAt: retainedEntry.executedAt,
                 observationRefEntryMicros,
                 explicitRefEntryMicros,
+                executionPriceObservedAt: retainedEntry.executionPriceObservedAt,
                 exitPriceMicros,
               })
             }
 
-            // Phase B: apply native post-response basket selection and funding rules before scheduling entries.
+            // Phase B: admit basket legs causally at each distinct responseAvailableAt timestamp.
             if (admittedBySymbol.size > 0) {
               const checkpointBasePortfolio = checkpoint.observation.portfolio
               if (checkpointBasePortfolio.purpose !== JevPurpose.Entry) {
                 return yield* fail(`Arm ${armReg.armId} replay observation must have purpose ENTRY`)
               }
-              const filledThisWindow: string[] = []
-              const selectedSymbols = new Set<string>()
-              const rejectedBasketSymbols = new Set<string>()
-              const virtualTrades: OpenReplayTrade[] = [...openTrades]
-              let deferredVirtualCashDelta = 0n
-              let basketVerified = verified
-              const maxIterations = planResult.featureContexts.length
-
-              for (let iteration = 0; iteration < maxIterations; iteration++) {
-                const capacity = entryCapacity(basketVerified, { featureFlags: OBSERVED_RANKING_FLAGS })
-                if (capacity === null) break
-                const basketResult = yield* selectFundedXenonBasket(
-                  {
-                    ...basketVerified,
-                    ...(filledThisWindow.length > 0 ? { xenonFilledSymbols: [...filledThisWindow] } : {}),
-                  },
-                  capacity,
-                  planResult,
-                  (symbol) => (rejectedBasketSymbols.has(symbol) ? undefined : lookupBySymbol.get(symbol)),
-                  { featureFlags: OBSERVED_RANKING_FLAGS },
-                ).pipe(
-                  Result.mapError(
-                    (cause) =>
-                      new SystemAssessmentError({
-                        message: `Native basket selection failed for arm ${armReg.armId} on ${sessionDate}/${checkpoint.opportunityKey}`,
-                        cause,
-                      }),
-                  ),
-                )
-                const picked = basketResult.selected[0]
-                if (picked === undefined) break
-                const candidate = admittedBySymbol.get(picked.symbol)
-                if (candidate === undefined || selectedSymbols.has(picked.symbol)) break
-
-                const fundedMaxShares = BigInt(picked.exitPlan.maximumQuantityAtoms) / quantityScale
-                const levels = picked.exitPlan.levels
-                const stopPriceMicros =
-                  levels.stopPriceMicros !== undefined
-                    ? BigInt(levels.stopPriceMicros)
-                    : candidate.ctx.order.bracketMicros.stopPriceMicros
-                const stopLimitPriceMicros =
-                  levels.stopLimitPriceMicros !== undefined
-                    ? BigInt(levels.stopLimitPriceMicros)
-                    : candidate.ctx.order.bracketMicros.stopLimitPriceMicros
-                const profitLimitPriceMicros = BigInt(levels.profitLimitPriceMicros)
-                const pendingEntry: PendingReplayEntry = {
-                  sessionDate,
-                  checkpointKey: checkpoint.opportunityKey,
-                  slotIndex: candidate.slotIndex,
-                  legOpportunityKey: candidate.legOpportunityKey,
-                  decisionId: candidate.decisionId,
-                  decisionCutoffAt,
-                  responseAvailableAt: candidate.responseAvailableAt,
-                  executedAt: candidate.effectiveExecutedAt,
-                  exitAt: checkpoint.exitAt,
-                  symbol: candidate.ctx.order.symbol,
-                  side: candidate.ctx.order.side,
-                  orderTag: candidate.ctx.order.tag,
-                  maxHoldMinutes: candidate.ctx.order.maxHoldMinutes,
-                  plannedNotionalMicros: candidate.ctx.order.notionalMicros,
-                  fundedMaxShares,
-                  observationRefEntryMicros: candidate.observationRefEntryMicros,
-                  stopPriceMicros,
-                  stopLimitPriceMicros,
-                  profitLimitPriceMicros,
-                  exitPriceMicros: candidate.exitPriceMicros,
-                  adverseExcursionMicros: checkpoint.adverseExcursionMicrosBySymbol?.[candidate.ctx.order.symbol],
-                  explicitRefEntryMicros: candidate.explicitRefEntryMicros,
-                  basePortfolio: checkpointBasePortfolio,
-                }
-
-                if (candidate.effectiveExecutedAt === decisionCutoffAt) {
-                  const immediateRefEntryMicros =
-                    candidate.explicitRefEntryMicros ?? candidate.observationRefEntryMicros
-                  const outcome = yield* executeAdmittedEntry(
-                    { ...pendingEntry, explicitRefEntryMicros: immediateRefEntryMicros },
-                    calendarSession,
-                    sessionQuotesBySymbol,
-                    orders,
-                    executions,
-                    decisions,
-                    sessionOpeningEquityMicros,
-                    false,
-                  )
-                  selectedSymbols.add(picked.symbol)
-                  if (!outcome.filled) {
-                    rejectedBasketSymbols.add(picked.symbol)
-                    continue
-                  }
-                  enteredAtCheckpoint = true
-                  filledThisWindow.push(picked.symbol)
-                  const realTrade = openTrades.at(-1)
-                  if (realTrade !== undefined) virtualTrades.push(realTrade)
-                } else {
-                  pendingEntries.push(pendingEntry)
-                  selectedSymbols.add(picked.symbol)
-                  filledThisWindow.push(picked.symbol)
-                  const virtualQtyAtoms = fundedMaxShares * quantityScale
-                  const virtualNotional = yield* notionalMicros(
-                    virtualQtyAtoms,
-                    candidate.observationRefEntryMicros,
-                  ).pipe(
-                    Result.mapError(
-                      (cause) =>
-                        new SystemAssessmentError({ message: 'Failed to compute virtual deferred notional', cause }),
-                    ),
-                  )
-                  deferredVirtualCashDelta += candidate.ctx.order.side === 'LONG' ? -virtualNotional : virtualNotional
-                  virtualTrades.push({
-                    sessionDate,
-                    legOpportunityKey: candidate.legOpportunityKey,
-                    symbol: candidate.ctx.order.symbol,
-                    side: candidate.ctx.order.side,
-                    quantityAtoms: virtualQtyAtoms,
-                    entryPriceMicros: candidate.observationRefEntryMicros,
-                    entryNotionalMicros: virtualNotional,
-                    entryFeeDeltaMicros: 0n,
-                    stopPriceMicros,
-                    stopLimitPriceMicros,
-                    profitLimitPriceMicros,
-                    exitPriceMicros: candidate.exitPriceMicros,
-                    enteredAt: candidate.effectiveExecutedAt,
-                    exitAt: checkpoint.exitAt,
-                    entryOrderId: `${armReg.armId}-${sessionDate}-${candidate.legOpportunityKey}-v-entry`,
-                    stopOrderId: `${armReg.armId}-${sessionDate}-${candidate.legOpportunityKey}-v-stop`,
-                    lastKnownMarkPriceMicros: candidate.observationRefEntryMicros,
-                    lastAppliedMarkQuote: null,
-                  })
-                }
-
-                const hasRemaining = [...admittedBySymbol.keys()].some((symbol) => !selectedSymbols.has(symbol))
-                if (!hasRemaining) break
-                const nextRebound = yield* rebindObservationToArm(
-                  checkpoint.observation,
-                  armReg,
-                  virtualTrades,
-                  effectiveCashMicros() + deferredVirtualCashDelta,
-                  sessionOpeningEquityMicros,
-                  cumulativePeakEquityMicros,
-                  sessionHighWaterEquityMicros,
-                  sessionMaxDrawdownBpsFloor,
-                  sessionDrawdownPriorDenial,
-                  sessionHardHaltDrawdownBps,
-                  currentSessionStoppedSides,
-                )
-                basketVerified = nextRebound.verified
-              }
-
+              const admissionTimesByNanos = new Map<bigint, string>()
               for (const candidate of admittedBySymbol.values()) {
-                if (selectedSymbols.has(candidate.ctx.order.symbol)) continue
-                decisions.push({
-                  decisionId: candidate.decisionId,
-                  opportunityKey: candidate.legOpportunityKey,
-                  armId: armReg.armId,
-                  protocolHash: armReg.policyMaterialHashes.protocolHash,
-                  action: 'NO_TRADE',
-                })
+                const nanos = intradayInstantNanos(candidate.responseAvailableAt)
+                if (!admissionTimesByNanos.has(nanos)) {
+                  admissionTimesByNanos.set(nanos, candidate.responseAvailableAt)
+                }
+              }
+              const admissionTimes = [...admissionTimesByNanos.entries()]
+                .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                .map(([, at]) => at)
+              const window: PendingBasketWindow = {
+                sessionDate,
+                checkpointKey: checkpoint.opportunityKey,
+                decisionCutoffAt,
+                exitAt: checkpoint.exitAt,
+                observation: checkpoint.observation,
+                basePortfolio: checkpointBasePortfolio,
+                planResult,
+                adverseExcursionMicrosBySymbol: checkpoint.adverseExcursionMicrosBySymbol,
+                admittedBySymbol,
+                admissionTimes,
+                filledThisWindow: [],
+                selectedSymbols: new Set<string>(),
+                rejectedBasketSymbols: new Set<string>(),
+                deferredVirtualEntries: new Map(),
+              }
+              if (
+                window.admissionTimes[0] !== undefined &&
+                compareIntradayInstants(window.admissionTimes[0], decisionCutoffAt) === 0
+              ) {
+                window.admissionTimes.shift()
+                const res = yield* processBasketWindowAt(
+                  window,
+                  decisionCutoffAt,
+                  verified,
+                  calendarSession,
+                  sessionQuotesBySymbol,
+                  orders,
+                  executions,
+                  decisions,
+                  sessionOpeningEquityMicros,
+                  false,
+                )
+                if (res.filledAny) enteredAtCheckpoint = true
+              }
+              if (window.admissionTimes.length > 0) {
+                pendingBasketWindows.push(window)
+              } else {
+                finalizeWindowIfDrained(window, decisions)
               }
             }
 

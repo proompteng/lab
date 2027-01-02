@@ -2033,4 +2033,113 @@ describe('policy comparison registration and report', () => {
     expect(report.arms.treatment.sessions[0]?.maxDrawdownMicros).toBe('12000000000')
     expect(report.arms.treatment.maxDrawdownMicros).toBe('12000000000')
   })
+
+  test('review fix (PRRT_kwDOLkRLus7LTDR-): binds receipt responseHash to judgment across arms and entry/exit outcomes', () => {
+    const putReceipt = (
+      artifacts: Map<string, Uint8Array>,
+      payload: {
+        readonly armId: ComparisonArmRegistration['armId']
+        readonly protocolHash: string
+        readonly requestHash: string
+        readonly responseHash?: string
+        readonly opportunityKey: string
+        readonly judgmentId: string
+      },
+    ): string => {
+      const bytes = new TextEncoder().encode(JSON.stringify(payload))
+      const digest = sha256(bytes)
+      artifacts.set(digest, bytes)
+      return digest
+    }
+
+    const answerHash = sha256('replayed-answer')
+    const otherAnswerHash = sha256('different-answer')
+
+    for (const armKey of ['control', 'treatment'] as const) {
+      for (const decisionOutcome of ['ENTER_LONG', 'EXIT', 'HOLD'] as const) {
+        // Matching judgment.responseHash and receipt.responseHash passes.
+        const valid = makeComparisonFixture()
+        const validEv = cloneMutable(valid.evidence)
+        const vj = validEv.arms[armKey].sessions[0]!.judgments[0]!
+        vj.decisionOutcome = decisionOutcome
+        vj.responseHash = answerHash
+        vj.receiptHash = putReceipt(valid.artifacts, {
+          armId: vj.armId,
+          protocolHash: vj.protocolHash,
+          requestHash: vj.requestHash,
+          responseHash: answerHash,
+          opportunityKey: vj.opportunityKey,
+          judgmentId: vj.judgmentId,
+        })
+        expect(Result.isSuccess(assessPolicyComparison(validEv, valid.registrationHash, valid.artifacts))).toBe(true)
+
+        // Mismatched receipt.responseHash fails closed.
+        const mismatch = makeComparisonFixture()
+        const mismatchEv = cloneMutable(mismatch.evidence)
+        const mj = mismatchEv.arms[armKey].sessions[0]!.judgments[0]!
+        mj.decisionOutcome = decisionOutcome
+        mj.responseHash = answerHash
+        mj.receiptHash = putReceipt(mismatch.artifacts, {
+          armId: mj.armId,
+          protocolHash: mj.protocolHash,
+          requestHash: mj.requestHash,
+          responseHash: otherAnswerHash,
+          opportunityKey: mj.opportunityKey,
+          judgmentId: mj.judgmentId,
+        })
+        expect(
+          Result.isFailure(assessPolicyComparison(mismatchEv, mismatch.registrationHash, mismatch.artifacts)),
+        ).toBe(true)
+      }
+    }
+
+    // Omitted receipt.responseHash when judgment.responseHash is set fails closed.
+    const omittedOnReceipt = makeComparisonFixture()
+    const orEv = cloneMutable(omittedOnReceipt.evidence)
+    const orj = orEv.arms.control.sessions[0]!.judgments[0]!
+    orj.responseHash = answerHash
+    orj.receiptHash = putReceipt(omittedOnReceipt.artifacts, {
+      armId: orj.armId,
+      protocolHash: orj.protocolHash,
+      requestHash: orj.requestHash,
+      opportunityKey: orj.opportunityKey,
+      judgmentId: orj.judgmentId,
+    })
+    expect(
+      Result.isFailure(assessPolicyComparison(orEv, omittedOnReceipt.registrationHash, omittedOnReceipt.artifacts)),
+    ).toBe(true)
+
+    // Present receipt.responseHash when judgment.responseHash is omitted fails closed.
+    const omittedOnJudgment = makeComparisonFixture()
+    const ojEv = cloneMutable(omittedOnJudgment.evidence)
+    const ojj = ojEv.arms.treatment.sessions[0]!.judgments[0]!
+    delete ojj.responseHash
+    ojj.receiptHash = putReceipt(omittedOnJudgment.artifacts, {
+      armId: ojj.armId,
+      protocolHash: ojj.protocolHash,
+      requestHash: ojj.requestHash,
+      responseHash: answerHash,
+      opportunityKey: ojj.opportunityKey,
+      judgmentId: ojj.judgmentId,
+    })
+    expect(
+      Result.isFailure(assessPolicyComparison(ojEv, omittedOnJudgment.registrationHash, omittedOnJudgment.artifacts)),
+    ).toBe(true)
+
+    // Conflicting duplicate judgments with different responseHash fail closed.
+    const dup = makeComparisonFixture()
+    const dupEv = cloneMutable(dup.evidence)
+    const dj = dupEv.arms.control.sessions[0]!.judgments[0]!
+    dj.responseHash = answerHash
+    dj.receiptHash = putReceipt(dup.artifacts, {
+      armId: dj.armId,
+      protocolHash: dj.protocolHash,
+      requestHash: dj.requestHash,
+      responseHash: answerHash,
+      opportunityKey: dj.opportunityKey,
+      judgmentId: dj.judgmentId,
+    })
+    dupEv.arms.control.sessions[0]!.judgments.push({ ...dj, responseHash: otherAnswerHash })
+    expect(Result.isFailure(assessPolicyComparison(dupEv, dup.registrationHash, dup.artifacts))).toBe(true)
+  })
 })
