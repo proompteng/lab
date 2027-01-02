@@ -149,7 +149,7 @@ ConformanceView == [operation |-> operation, closeOnly |-> closeOnly, maximum |-
   duplicate |-> duplicate, accounted |-> accounted, worker |-> worker,
   pendingA1 |-> pendingA1, pendingA2 |-> pendingA2, pendingB1 |-> pendingB1, pendingB2 |-> pendingB2,
   submitLease |-> submitLease, submitClock |-> submitClock, submitLeaseActive |-> SubmitLeaseActive,
-  canRecoverStart |-> CanRecoverStart,
+  canRecoverStart |-> CanRecoverStart, prematureRecovery |-> prematureRecovery,
   authorityAllowed |-> AuthorityAllowed, mayStart |-> MayStart, preflightValid |-> PreflightValid,
   missingA |-> MissingA, missingB |-> MissingB, exact |-> Exact,
   submitAccepted |-> Allows(phase, "SUBMIT_ACCEPTED"), submitRejected |-> Allows(phase, "SUBMIT_REJECTED"),

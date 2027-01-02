@@ -202,7 +202,24 @@ const persistSubmitDecision = (
   Match.value(decision).pipe(
     Match.tagsExhaustive({
       SubmitAccepted: ({ order, evidence, terminalOutcome }) =>
-        services.mutations.submitAccepted(started.intentId, started.requestHash, order, evidence, terminalOutcome),
+        services.mutations.submitAccepted(started.intentId, started.requestHash, order, evidence, terminalOutcome).pipe(
+          Effect.catchIf(
+            (error): error is MutationStoreError => error instanceof MutationStoreError && error.failure === 'conflict',
+            (conflict) =>
+              services.mutations
+                .latest(started.intentId, MutationOperation.Submit)
+                .pipe(
+                  Effect.flatMap((latest) =>
+                    latest !== undefined &&
+                    latest.eventType === MutationEventType.RecoveryFound &&
+                    latest.requestHash === started.requestHash &&
+                    latest.brokerOrderId === order.brokerOrderId
+                      ? Effect.succeed(latest)
+                      : Effect.fail(conflict),
+                  ),
+                ),
+          ),
+        ),
       SubmitRejected: ({ evidence }) =>
         services.mutations.submitRejected(started.intentId, started.requestHash, evidence),
       SubmitDenied: ({ denialReason }) => denyStartedSubmit(services.mutations, started, denialReason),
@@ -562,11 +579,69 @@ export const cancel = (
     broker: BrokerMutation,
   }).pipe(Effect.flatMap((services) => runCancel(services, intentId, consistencyDelayMs, expiredEntryCancellation)))
 
-const markInterruptedStart = (mutations: MutationStore['Service'], event: MutationEvent, occurredAt: string) =>
+export interface RecoverOptions {
+  /**
+   * Under restricted (`CloseOnly`) authority, allow a read-only positive broker match (`orderByClientId` -> exact
+   * `RecoveryFound`) to resolve `SUBMIT_STARTED` before the submit lease expires so filled positions can restore
+   * stop-loss protection immediately. Negative or failed lookups still defer until lease expiry without writing to
+   * PostgreSQL or clearing the lease.
+   */
+  readonly allowPositiveLeaseRecovery?: boolean
+  /** Structural option shared with `ExecutionProgram.recover`; broker-state cache handling lives in `runtime-program.ts`. */
+  readonly preserveBrokerStateCache?: boolean
+}
+
+const markInterruptedStart = (
+  mutations: MutationStore['Service'],
+  event: MutationEvent,
+  occurredAt: string,
+  requireExpiredSubmitLease = true,
+) =>
   Match.value(decideInterruptedStart(event, occurredAt)).pipe(
     Match.tagsExhaustive({
       MarkSubmitUnknown: ({ event: started, occurredAt: interruptedAt }) =>
-        mutations.submitUnknown(started.intentId, started.requestHash, interruptedAt),
+        mutations
+          .submitUnknown(
+            started.intentId,
+            started.requestHash,
+            interruptedAt,
+            undefined,
+            undefined,
+            requireExpiredSubmitLease ? { requireExpiredSubmitLease: true } : undefined,
+          )
+          .pipe(
+            Effect.catchIf(
+              (error): error is MutationStoreError =>
+                !requireExpiredSubmitLease &&
+                error instanceof MutationStoreError &&
+                error.failure === 'conflict' &&
+                error.activeSubmitLeaseExpiresAt === undefined,
+              (conflict) =>
+                mutations
+                  .latest(started.intentId, MutationOperation.Submit)
+                  .pipe(
+                    Effect.flatMap((latest) =>
+                      latest !== undefined &&
+                      latest.requestHash === started.requestHash &&
+                      (latest.eventType === MutationEventType.SubmitUnknown ||
+                        latest.eventType === MutationEventType.RecoveryFound)
+                        ? Effect.succeed(latest)
+                        : Effect.fail(conflict),
+                    ),
+                  ),
+            ),
+            Effect.mapError((error) =>
+              error instanceof MutationStoreError && error.activeSubmitLeaseExpiresAt !== undefined
+                ? new ExecutionError({
+                    operation: MutationOperation.Submit,
+                    failure: ExecutionFailure.RecoveryTooEarly,
+                    message: `broker lookup is not allowed before ${error.activeSubmitLeaseExpiresAt}`,
+                    eligibleAt: error.activeSubmitLeaseExpiresAt,
+                    cause: error,
+                  })
+                : error,
+            ),
+          ),
       MarkCancelUnknown: ({ event: started, brokerOrderId, occurredAt: interruptedAt }) =>
         mutations.cancelUnknown(started.intentId, started.requestHash, brokerOrderId, interruptedAt),
       KeepMutation: ({ event: current }) => Effect.succeed(current),
@@ -663,6 +738,7 @@ const continueRecovery = (
   stored: StoredIntent,
   operation: MutationOperation,
   event: MutationEvent,
+  options?: RecoverOptions,
 ) =>
   Effect.gen(function* () {
     const cancellation =
@@ -677,8 +753,50 @@ const continueRecovery = (
         ? yield* services.mutations.readSubmitLease(stored.intent.intentId)
         : undefined
     const currentMillis = yield* Clock.currentTimeMillis
-    const ready = yield* liftDecision(ensureRecoveryDelay(operation, event, currentMillis, activeSubmitLeaseExpiresAt))
-    const interrupted = yield* markInterruptedStart(services.mutations, ready, utcInstantFromEpochMillis(currentMillis))
+    const delayCheck = ensureRecoveryDelay(operation, event, currentMillis, activeSubmitLeaseExpiresAt)
+    if (
+      Result.isFailure(delayCheck) &&
+      delayCheck.failure._tag === 'RecoveryTooEarly' &&
+      options?.allowPositiveLeaseRecovery === true &&
+      operation === MutationOperation.Submit &&
+      event.eventType === MutationEventType.SubmitStarted &&
+      activeSubmitLeaseExpiresAt !== undefined &&
+      Result.isSuccess(ensureRecoveryDelay(operation, event, currentMillis, undefined))
+    ) {
+      const lookup = yield* services.broker.orderByClientId(stored.intent.clientOrderId).pipe(Effect.result)
+      if (Result.isFailure(lookup)) return yield* liftDecision(delayCheck)
+      const previewDecision = decideRecoverySuccess(stored.intent, operation, event, lookup.success, undefined)
+      if (previewDecision._tag !== 'RecoveryFound') return yield* liftDecision(delayCheck)
+      const interrupted = yield* markInterruptedStart(
+        services.mutations,
+        event,
+        utcInstantFromEpochMillis(currentMillis),
+        false,
+      )
+      const decision = decideRecoverySuccess(stored.intent, operation, interrupted, lookup.success, undefined)
+      if (
+        decision._tag === 'RecoveryFound' &&
+        recoveryObservationRequiresPersistence(interrupted, decision) &&
+        !recoveryPreservesBrokerObservation(operation, interrupted, decision)
+      ) {
+        yield* services.broker.projection?.withMutation(Effect.void) ?? Effect.void
+      }
+      return yield* persistRecoveryDecision(
+        services,
+        stored.intent.intentId,
+        operation,
+        interrupted.requestHash,
+        interrupted,
+        decision,
+      )
+    }
+    const ready = yield* liftDecision(delayCheck)
+    const interrupted = yield* markInterruptedStart(
+      services.mutations,
+      ready,
+      utcInstantFromEpochMillis(currentMillis),
+      true,
+    )
     const submitted =
       operation === MutationOperation.Cancel
         ? yield* services.mutations.latest(stored.intent.intentId, MutationOperation.Submit)
@@ -686,7 +804,12 @@ const continueRecovery = (
     return yield* recoverAtBroker(services, stored, operation, interrupted, submitted)
   })
 
-const runRecovery = (services: RecoveryServices, intentId: string, operation: MutationOperation) =>
+const runRecovery = (
+  services: RecoveryServices,
+  intentId: string,
+  operation: MutationOperation,
+  options?: RecoverOptions,
+) =>
   readIntent(operation, intentId).pipe(
     Effect.flatMap((stored) =>
       services.mutations.latest(intentId, operation).pipe(
@@ -695,7 +818,7 @@ const runRecovery = (services: RecoveryServices, intentId: string, operation: Mu
           Match.value(selection).pipe(
             Match.tagsExhaustive({
               RecoveryComplete: ({ event }) => Effect.succeed(event),
-              RecoveryRequired: ({ event }) => continueRecovery(services, stored, operation, event),
+              RecoveryRequired: ({ event }) => continueRecovery(services, stored, operation, event, options),
             }),
           ),
         ),
@@ -703,8 +826,8 @@ const runRecovery = (services: RecoveryServices, intentId: string, operation: Mu
     ),
   )
 
-export const recover = (intentId: string, operation: MutationOperation) =>
+export const recover = (intentId: string, operation: MutationOperation, options?: RecoverOptions) =>
   Effect.all({
     mutations: MutationStore,
     broker: BrokerRead,
-  }).pipe(Effect.flatMap((services) => runRecovery(services, intentId, operation)))
+  }).pipe(Effect.flatMap((services) => runRecovery(services, intentId, operation, options)))

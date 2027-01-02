@@ -12,6 +12,7 @@ import {
   decodeOutcomeInput,
   mutationOutcomeOperation,
   outcomeStoreOperation,
+  storeError,
 } from '../decisions'
 import { IntentState } from '../../contracts'
 import {
@@ -99,6 +100,28 @@ export const makeMutationOutcomePostgres = (
           ? yield* retainMutationOrder(sql, fence, operation, input, order)
           : { allDeduplicated: false }
       if (decision._tag === 'ReplayMutation') return decision.event
+
+      // Recovery-initiated SUBMIT_UNKNOWN must verify no unexpired in-flight submit lease exists
+      // atomically inside the same WriterFence transaction so TX 2 lease renewal and recovery
+      // cannot both succeed.
+      if (definition._tag === 'SubmitUnknown' && definition.requireExpiredSubmitLease === true) {
+        const activeLeases = yield* sql<{ readonly lease_expires_at: string }>`
+          SELECT to_char(lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lease_expires_at
+          FROM public.intent_submit_leases
+          WHERE intent_id = ${input.intentId}
+            AND lease_expires_at > ${input.occurredAt}::timestamptz
+          FOR UPDATE
+        `
+        if (activeLeases.length > 0) {
+          const leaseExpiresAt = activeLeases[0]!.lease_expires_at
+          return yield* storeError({
+            operation,
+            failure: 'conflict',
+            message: `active in-flight submit lease prevents marking submission unknown before ${leaseExpiresAt}`,
+            activeSubmitLeaseExpiresAt: leaseExpiresAt,
+          })
+        }
+      }
 
       if (decision.cancelFirst._tag === 'RequireNoDurableCancellation') {
         const cancellation = yield* events.readLatest(input.intentId, MutationOperation.Cancel)

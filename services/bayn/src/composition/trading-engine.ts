@@ -41,6 +41,8 @@ export const makeTradingEngine = (input: TradingEngineInput) =>
     const executionProgram = yield* Effect.fromResult(
       makeExecutionProgram(input.authority, {
         ...input.execution,
+        operationTimeoutMs: input.execution.operationTimeoutMs ?? input.cycle.reconciliationPassTimeoutMs,
+        allowPositiveLeaseRecovery: input.execution.allowPositiveLeaseRecovery ?? input.executionMode === 'CloseOnly',
         brokerStateCache: makeBrokerStateCache(input.cycle.accountId, input.cycle.authorityGenerationHash),
         riskPolicy,
         isCloseOnlyIntent: (intentId, knownIntent) =>

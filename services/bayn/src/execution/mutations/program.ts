@@ -113,10 +113,20 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
             denialReason,
           ),
         ),
-      submitUnknown: (intentId, requestHash, occurredAt, evidence, brokerOrderId) =>
+      submitUnknown: (intentId, requestHash, occurredAt, evidence, brokerOrderId, options) =>
         run(
           'record-submit',
-          appendOutcome({ _tag: 'SubmitUnknown' }, intentId, requestHash, occurredAt, evidence, brokerOrderId),
+          appendOutcome(
+            {
+              _tag: 'SubmitUnknown',
+              ...(options?.requireExpiredSubmitLease === true ? { requireExpiredSubmitLease: true as const } : {}),
+            },
+            intentId,
+            requestHash,
+            occurredAt,
+            evidence,
+            brokerOrderId,
+          ),
         ),
       beginCancel: (
         intentId,

@@ -181,6 +181,7 @@ ConformanceView == [
   reducesPosition |-> ReducesPosition, mayAdmitSubmit |-> MayAdmitSubmit,
   submitLease |-> submitLease, brokerOrderObserved |-> brokerOrderObserved,
   mutationDiscrepancy |-> MutationDiscrepancyEmitted,
-  orderPresenceDiscrepancy |-> OrderPresenceDiscrepancy
+  orderPresenceDiscrepancy |-> OrderPresenceDiscrepancy,
+  prematureRecovery |-> prematureRecovery
 ]
 ===============================================================================

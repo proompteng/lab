@@ -40,11 +40,12 @@ import {
   type PreparedProtectionClose,
 } from './coordinator'
 import {
-  defaultSubmitLeaseDurationMs,
+  resolveSubmitLeaseDurationMs,
   selectStoredIntent,
   submitLeaseExpiresAt,
   validateStartedSubmitRiskDecision,
 } from './coordinator-decisions'
+import { parseUtcMillis } from '../time'
 import type { Intent } from './contracts'
 import {
   BrokerAccess,
@@ -107,8 +108,12 @@ export interface ExecutionProgramDependencies {
     intentId: string,
     proofId: string,
   ) => Effect.Effect<typeof VerifiedProtectionReleaseSchema.Type | undefined, FinalSubmitAuthorizationFailure>
-  /** Durable in-flight submit lease TTL in ms; must exceed BAYN_OPERATION_TIMEOUT_MS (default 35_000). */
+  /** Broker HTTP operation timeout in ms (`BAYN_OPERATION_TIMEOUT_MS`); used to derive and validate the submit lease. */
+  readonly operationTimeoutMs?: number
+  /** Durable in-flight submit lease TTL in ms; defaults to max(35_000, operationTimeoutMs + 5_000) and must exceed operationTimeoutMs. */
   readonly submitLeaseDurationMs?: number
+  /** Under restricted (`CloseOnly`) authority, allow positive broker order matches to resolve `SUBMIT_STARTED` before lease expiry. */
+  readonly allowPositiveLeaseRecovery?: boolean
 }
 
 interface FinalExecutionCapitalAuthorization {
@@ -374,8 +379,17 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
       transmission = getNextSnapshot(submitTransmissionMachine, previous, event)
       return transmission !== previous
     }
-    const leaseDurationMs = dependencies.submitLeaseDurationMs ?? defaultSubmitLeaseDurationMs
     return Effect.gen(function* () {
+      const leaseDurationMs = yield* Effect.fromResult(
+        resolveSubmitLeaseDurationMs({
+          ...(dependencies.operationTimeoutMs === undefined
+            ? {}
+            : { operationTimeoutMs: dependencies.operationTimeoutMs }),
+          ...(dependencies.submitLeaseDurationMs === undefined
+            ? {}
+            : { submitLeaseDurationMs: dependencies.submitLeaseDurationMs }),
+        }),
+      )
       // Pure policy check before any broker or database I/O.
       const policyLimits = executionPolicyLimits(authority, intent, dependencies)
       if (Result.isFailure(policyLimits)) return yield* Effect.fail(policyLimits.failure)
@@ -452,7 +466,9 @@ export const authorizeFinalBrokerSubmit = <A, E, R>(
       // Step 4 (Unlocked, NO WriterFence, NO PG TX): pre-wire deadline + lease guard (Execution.lean:183-189)
       // immediately before dispatching idempotent POST /v2/orders.
       const preWireAt = yield* validateFinalSubmitTime(startedIntent, dependencies, closeOnly)
-      if (preWireAt >= leaseExpiresAt) {
+      const preWireMillis = parseUtcMillis(preWireAt)
+      const leaseExpiresMillis = parseUtcMillis(leaseExpiresAt)
+      if (preWireMillis === undefined || leaseExpiresMillis === undefined || preWireMillis >= leaseExpiresMillis) {
         return yield* Effect.fail({
           _tag: 'ExecutionWindowExpired' as const,
           expiresAt: leaseExpiresAt,
@@ -522,12 +538,43 @@ const scopeSubmitDeadline = (
   }
 }
 
+export type ExecutionProgramConstructionFailure =
+  | {
+      readonly _tag: 'ExecutionProgramRequiresMutationAuthority'
+      readonly brokerAccess: Exclude<BrokerAccess, BrokerAccess.Mutation>
+    }
+  | {
+      readonly _tag: 'InvalidSubmitLeaseConfiguration'
+      readonly operationTimeoutMs?: number
+      readonly submitLeaseDurationMs?: number
+    }
+
 export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies: ExecutionProgramDependencies) => {
   if (authority.brokerAccess !== BrokerAccess.Mutation) {
-    return Result.fail({
-      _tag: 'ExecutionProgramRequiresMutationAuthority' as const,
+    return Result.fail<ExecutionProgramConstructionFailure>({
+      _tag: 'ExecutionProgramRequiresMutationAuthority',
       brokerAccess: authority.brokerAccess,
     })
+  }
+  const resolvedSubmitLease = resolveSubmitLeaseDurationMs({
+    ...(dependencies.operationTimeoutMs === undefined ? {} : { operationTimeoutMs: dependencies.operationTimeoutMs }),
+    ...(dependencies.submitLeaseDurationMs === undefined
+      ? {}
+      : { submitLeaseDurationMs: dependencies.submitLeaseDurationMs }),
+  })
+  if (Result.isFailure(resolvedSubmitLease)) {
+    return Result.fail<ExecutionProgramConstructionFailure>({
+      _tag: 'InvalidSubmitLeaseConfiguration',
+      ...(dependencies.operationTimeoutMs === undefined ? {} : { operationTimeoutMs: dependencies.operationTimeoutMs }),
+      ...(dependencies.submitLeaseDurationMs === undefined
+        ? {}
+        : { submitLeaseDurationMs: dependencies.submitLeaseDurationMs }),
+    })
+  }
+  const submitLeaseDurationMs = resolvedSubmitLease.success
+  const resolvedDependencies: ExecutionProgramDependencies = {
+    ...dependencies,
+    submitLeaseDurationMs,
   }
   const mutationAuthority: MutationExecutionAuthority = authority
   const coordinatorDependencies = (
@@ -536,7 +583,7 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
     resolvedCloseOnly?: boolean,
     regularEquityCloseAt?: string,
   ): ExecutionProgramDependencies => {
-    const scoped = scopeSubmitDeadline(dependencies, submitExpiresAt)
+    const scoped = scopeSubmitDeadline(resolvedDependencies, submitExpiresAt)
     return {
       ...scoped,
       brokerMutation: makeAuthorityGuardedBrokerMutation(authority, {
@@ -569,14 +616,14 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       isCloseOnlyIntent(intentId).pipe(
         Effect.flatMap((closeOnly) =>
           provideCoordinatorDependencies(
-            submit(intentId, consistencyDelayMs, closeOnly, dependencies.submitLeaseDurationMs),
+            submit(intentId, consistencyDelayMs, closeOnly, submitLeaseDurationMs),
             coordinatorDependencies(submitExpiresAt, undefined, closeOnly, regularEquityCloseAt),
           ),
         ),
       ),
     submitProtectionClose: (prepared: PreparedProtectionClose, consistencyDelayMs: number) =>
       provideCoordinatorDependencies(
-        submitProtectionClose(prepared, consistencyDelayMs, dependencies.submitLeaseDurationMs),
+        submitProtectionClose(prepared, consistencyDelayMs, submitLeaseDurationMs),
         coordinatorDependencies(prepared.submitExpiresAt, prepared.proofId),
       ),
     ratchetProtectionStopOrder: (input: ExecuteProtectionGroupRatchetInput) => {
@@ -750,7 +797,14 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
       operation: MutationOperation,
       options?: { readonly preserveBrokerStateCache?: boolean },
     ) => {
-      const runRecover = provideCoordinatorDependencies(recover(intentId, operation), defaultCoordinatorDependencies)
+      const runRecover = provideCoordinatorDependencies(
+        recover(
+          intentId,
+          operation,
+          dependencies.allowPositiveLeaseRecovery === true ? { allowPositiveLeaseRecovery: true } : undefined,
+        ),
+        defaultCoordinatorDependencies,
+      )
       if (options?.preserveBrokerStateCache !== true) {
         return dependencies.brokerStateCache.invalidate.pipe(Effect.andThen(runRecover))
       }

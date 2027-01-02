@@ -1050,4 +1050,183 @@ describePostgres('Wave 2B Alpaca submit WriterFence release and durable submit l
       }).pipe(Effect.provideService(Clock.Clock, sessionClock)),
     )
   }, 30_000)
+
+  test('rechecks renewed submit lease atomically inside recovery WriterFence so TX 2 renewal blocks SUBMIT_UNKNOWN', async () => {
+    db = await template.clone()
+    mainRuntime = makeMainRuntime(db.url)
+
+    const sessionClock = makeRegularSessionClockService()
+    const clock = currentUtcInstant.pipe(Effect.provideService(Clock.Clock, sessionClock))
+    const brokerOrders: AlpacaOrder[] = []
+    const preflightEntered = await Effect.runPromise(Deferred.make<void>())
+    const releasePreflight = await Effect.runPromise(Deferred.make<void>())
+    const postEntered = await Effect.runPromise(Deferred.make<void>())
+    const releasePost = await Effect.runPromise(Deferred.make<void>())
+    const brokerOrderId = 'alpaca-wave2b-renewed-lease-1'
+
+    const { direct: reconcileBrokerRead, projected: brokerRead } = makeDynamicBrokerRead({
+      now: clock,
+      getOrders: () => brokerOrders,
+      onAssetBySymbol: () =>
+        Deferred.succeed(preflightEntered, undefined).pipe(Effect.andThen(Deferred.await(releasePreflight))),
+    })
+
+    await mainRuntime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const intents = yield* IntentStore
+        const mutations = yield* MutationStore
+        const { baseline, authority, intent, genHash, riskExpiresAt } = yield* seedExecutionFixture(
+          reconcileBrokerRead,
+          clock,
+          'atomic-recovery-lease',
+        )
+
+        const cache = makeBrokerStateCache(accountId, genHash)
+        yield* cache.record(baseline)
+
+        // Wrap readSubmitLease so that after recovery observes an expired initial lease outside
+        // WriterFence, TX 2 runs to completion (renewing the real PostgreSQL lease and entering
+        // POST /v2/orders) right before markInterruptedStart acquires WriterFence.
+        const readLease = mutations.readSubmitLease
+        if (readLease === undefined)
+          return yield* Effect.die(new Error('MutationStoreLive must expose readSubmitLease'))
+        const racingMutations = {
+          ...mutations,
+          readSubmitLease: (id: string) =>
+            readLease(id).pipe(
+              Effect.tap(() =>
+                Deferred.succeed(releasePreflight, undefined).pipe(Effect.andThen(Deferred.await(postEntered))),
+              ),
+            ),
+        }
+
+        const submitProgram = Result.getOrThrow(
+          makeExecutionProgram(authority, {
+            brokerStateCache: cache,
+            verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
+              verifyBrokerStateVersion(sql, accountId, version, intentId, requireCryptoEntryFeeBound),
+            brokerRead,
+            brokerMutation: {
+              submit: (submittedIntent) =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(postEntered, undefined)
+                  yield* Deferred.await(releasePost)
+                  const acceptedAt = yield* clock
+                  const request = Result.getOrThrow(orderRequestBody(submittedIntent))
+                  const requestHash = Result.getOrThrow(canonicalHashV1Result(request))
+                  const order = makeAcceptedOrder(submittedIntent, brokerOrderId, acceptedAt)
+                  brokerOrders.push(order)
+                  return {
+                    requestHash,
+                    order,
+                    evidence: {
+                      requestId: 'req-renewed-lease-submit',
+                      status: 200,
+                      contentHash: Result.getOrThrow(canonicalHashV1Result({ order })),
+                      observedAt: acceptedAt,
+                    },
+                  }
+                }),
+              cancel: () => Effect.die(new Error('unexpected cancel')),
+            },
+            intentStore: intents,
+            mutationStore: mutations,
+            writerFence: fence,
+            persistedCapitalGrants: {
+              lockForSubmit: () => Effect.die(new Error('unexpected live grant lock')),
+              read: () => Effect.die(new Error('unexpected live grant read')),
+            },
+            riskPolicy,
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              readFinalExecutionRiskContext(sql, accountId, at, undefined, committedIntentId),
+            currentUtcInstant: clock,
+          }),
+        )
+
+        const recoveryProgram = Result.getOrThrow(
+          makeExecutionProgram(authority, {
+            brokerStateCache: cache,
+            verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
+              verifyBrokerStateVersion(sql, accountId, version, intentId, requireCryptoEntryFeeBound),
+            brokerRead,
+            brokerMutation: {
+              submit: () => Effect.die(new Error('unexpected submit')),
+              cancel: () => Effect.die(new Error('unexpected cancel')),
+            },
+            intentStore: intents,
+            mutationStore: racingMutations,
+            writerFence: fence,
+            persistedCapitalGrants: {
+              lockForSubmit: () => Effect.die(new Error('unexpected live grant lock')),
+              read: () => Effect.die(new Error('unexpected live grant read')),
+            },
+            riskPolicy,
+            readFinalExecutionRiskContext: (at, committedIntentId) =>
+              readFinalExecutionRiskContext(sql, accountId, at, undefined, committedIntentId),
+            currentUtcInstant: clock,
+          }),
+        )
+
+        const submitFiber = yield* submitProgram
+          .submit(intent.intentId, 1_000, riskExpiresAt)
+          .pipe(Effect.forkChild({ startImmediately: true }))
+
+        yield* Deferred.await(preflightEntered).pipe(
+          Effect.raceFirst(
+            Fiber.join(submitFiber).pipe(
+              Effect.flatMap((unexpected) =>
+                Effect.die(new Error(`submit finished before preflight: ${JSON.stringify(unexpected)}`)),
+              ),
+            ),
+          ),
+        )
+
+        // Wait past 1_000 ms consistency delay and simulate TX 1's initial lease having expired during preflight.
+        yield* Effect.sleep('1100 millis')
+        const expiredInitialAt = new Date(Date.parse(yield* clock) - 100).toISOString()
+        yield* sql`
+            UPDATE public.intent_submit_leases
+            SET lease_expires_at = ${expiredInitialAt}::timestamptz
+            WHERE intent_id = ${intent.intentId}
+          `
+
+        // Recovery reads the expired initial lease, yields while TX 2 renews the lease and starts POST /v2/orders,
+        // then enters markInterruptedStart WriterFence -> MUST fail atomically with RecoveryTooEarly!
+        const recoverResult = yield* recoveryProgram
+          .recover(intent.intentId, MutationOperation.Submit)
+          .pipe(Effect.result)
+        expect(Result.isFailure(recoverResult)).toBe(true)
+        if (Result.isFailure(recoverResult)) {
+          expect(recoverResult.failure).toBeInstanceOf(ExecutionError)
+          expect((recoverResult.failure as ExecutionError).failure).toBe(ExecutionFailure.RecoveryTooEarly)
+          expect((recoverResult.failure as ExecutionError).eligibleAt).toBeDefined()
+        }
+
+        // TX 2's renewed lease row is still intact and ZERO SUBMIT_UNKNOWN events were written.
+        const renewedRows = yield* sql<{ readonly lease_expires_at: string }>`
+            SELECT to_char(lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lease_expires_at
+            FROM public.intent_submit_leases
+            WHERE intent_id = ${intent.intentId}
+          `
+        expect(renewedRows).toHaveLength(1)
+        expect(Date.parse(renewedRows[0]!.lease_expires_at)).toBeGreaterThan(Date.parse(yield* clock) + 30_000)
+
+        const midEvents = yield* sql<{ readonly event_type: string }>`
+            SELECT event_type FROM mutation_events WHERE intent_id = ${intent.intentId} ORDER BY sequence
+          `
+        expect(midEvents.map((row) => row.event_type)).toEqual(['SUBMIT_STARTED'])
+
+        // Release POST /v2/orders -> TX 3 commits SUBMIT_ACCEPTED normally and cleans up the renewed lease.
+        yield* Deferred.succeed(releasePost, undefined)
+        const accepted = yield* Fiber.join(submitFiber)
+        expect(accepted.eventType).toBe(MutationEventType.SubmitAccepted)
+        expect(accepted.brokerOrderId).toBe(brokerOrderId)
+        expect(
+          yield* sql`SELECT intent_id FROM public.intent_submit_leases WHERE intent_id = ${intent.intentId}`,
+        ).toEqual([])
+      }).pipe(Effect.provideService(Clock.Clock, sessionClock)),
+    )
+  }, 30_000)
 })

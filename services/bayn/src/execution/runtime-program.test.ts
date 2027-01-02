@@ -2470,4 +2470,134 @@ describe('execution with the native reconciliation cache', () => {
     expect(order).toEqual(['assetBySymbol:done', 'readProtectionSubmit'])
     expect(stalePosts).toBe(0)
   })
+
+  test('derives >= 65s submit lease from 60s operationTimeoutMs, rejects leases <= operationTimeoutMs, and compares pre-wire lease expiry numerically', async () => {
+    const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
+    const grant = liveGrantFixture(sandboxIdentity)
+    const granted = grantedCapitalAuthority(grant)
+    const authority = mutationAuthorityFixture(sandboxIdentity, granted)
+    const base = dependencies('submit-lease-timeout')
+    const grantStore = {
+      lockForSubmit: () => Effect.succeed(granted),
+      read: () => Effect.succeed(granted),
+    }
+
+    // 1. Rejects explicit submitLeaseDurationMs <= operationTimeoutMs at construction.
+    const invalidEqual = makeExecutionProgram(authority, {
+      ...base,
+      operationTimeoutMs: 60_000,
+      submitLeaseDurationMs: 60_000,
+    })
+    expect(Result.isFailure(invalidEqual)).toBe(true)
+    if (Result.isFailure(invalidEqual)) {
+      expect(invalidEqual.failure).toMatchObject({
+        _tag: 'InvalidSubmitLeaseConfiguration',
+        operationTimeoutMs: 60_000,
+        submitLeaseDurationMs: 60_000,
+      })
+    }
+    const invalidShorter = makeExecutionProgram(authority, {
+      ...base,
+      operationTimeoutMs: 60_000,
+      submitLeaseDurationMs: 35_000,
+    })
+    expect(Result.isFailure(invalidShorter)).toBe(true)
+
+    // 2. Derives 65s lease (>= operationTimeoutMs + 5s) from operationTimeoutMs: 60_000 across TX 1 and TX 2.
+    const acquiredLeases: string[] = []
+    const intent = approvedIntentFixture({
+      intentId: '4'.repeat(64),
+      riskDecisionId: '5'.repeat(64),
+      cycleId: '6'.repeat(64),
+      decisionHash: '7'.repeat(64),
+      clientOrderId: 'lease-timeout-client-1',
+    })
+    const stored: StoredIntent = {
+      intent,
+      decision: approvalFixture(intent, { decisionId: '5'.repeat(64), inputHash: '8'.repeat(64) }),
+      stateVersion: 2,
+      updatedAt: '2026-07-28T07:59:00.001Z',
+    }
+    const program = Result.getOrThrow(
+      makeExecutionProgram(authority, {
+        ...base,
+        operationTimeoutMs: 60_000,
+        brokerRead: stableBrokerRead([], brokerAccount()),
+        intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+        persistedCapitalGrants: grantStore,
+        mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+        writerFence: { check: Effect.void, transaction: (effect) => effect },
+        currentUtcInstant: Effect.succeed(observedAt),
+      }),
+    )
+    expect(program._tag).toBe('ExecutionProgram')
+
+    const tx2Exit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.void,
+        {
+          ...base,
+          operationTimeoutMs: 60_000,
+          brokerRead: stableBrokerRead([], brokerAccount()),
+          intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+          persistedCapitalGrants: grantStore,
+          mutationStore: mutationStoreFixture({
+            authorizeSubmit: () => Effect.void,
+            acquireSubmitLease: (_id, _acct, leaseExpiresAt) =>
+              Effect.sync(() => {
+                acquiredLeases.push(leaseExpiresAt)
+              }),
+          }),
+          writerFence: { check: Effect.void, transaction: (effect) => effect },
+          currentUtcInstant: Effect.succeed(observedAt),
+        },
+        undefined,
+        false,
+      ),
+    )
+    expect(Exit.isSuccess(tx2Exit)).toBe(true)
+    expect(acquiredLeases).toHaveLength(1)
+    expect(Date.parse(acquiredLeases[0]!) - Date.parse(observedAt)).toBe(65_000)
+
+    // 3. Pre-wire lease expiry check compares numeric epoch millis rather than lexical ISO strings
+    //    ('...00.000+00:00' is lexically < '...00.000Z' despite representing an equal/later instant).
+    let clockCall = 0
+    const leaseDurationMs = 1_000
+    const numericClock = Effect.sync(() => {
+      clockCall += 1
+      // Step 4 pre-wire check happens after preflightAt, grant check, validateFinalSubmitTime,
+      // readFinalExecutionRiskContext, snapshot observedAt, and transmitAt; return the exact
+      // lease expiry instant formatted with '+00:00' (which sorts lexically BEFORE 'Z').
+      if (clockCall >= 7) {
+        return new Date(Date.parse(observedAt) + leaseDurationMs).toISOString().replace('Z', '+00:00')
+      }
+      return observedAt
+    })
+    let transmitted = 0
+    const expiredPreWireExit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.sync(() => {
+          transmitted += 1
+        }),
+        {
+          ...base,
+          submitLeaseDurationMs: leaseDurationMs,
+          brokerRead: stableBrokerRead([], brokerAccount()),
+          intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+          persistedCapitalGrants: grantStore,
+          mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+          writerFence: { check: Effect.void, transaction: (effect) => effect },
+          currentUtcInstant: numericClock,
+        },
+        undefined,
+        false,
+      ),
+    )
+    expect(finalAuthorizationFailureTag(expiredPreWireExit)).toBe('ExecutionWindowExpired')
+    expect(transmitted).toBe(0)
+  })
 })

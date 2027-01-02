@@ -167,6 +167,7 @@ export class MutationStoreError extends Data.TaggedError('MutationStoreError')<{
   readonly message: string
   readonly cause?: unknown
   readonly canonicalizationFailure?: MutationCanonicalizationFailure
+  readonly activeSubmitLeaseExpiresAt?: string
 }> {}
 
 export type StartStoreOperation = Extract<MutationStoreError['operation'], 'begin-submit' | 'begin-cancel'>
@@ -230,6 +231,7 @@ export interface MutationStoreShape {
     occurredAt: string,
     evidence?: PartialMutationEvidence,
     brokerOrderId?: string,
+    options?: { readonly requireExpiredSubmitLease?: true },
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
   readonly beginCancel: (
     intentId: string,
@@ -340,7 +342,7 @@ export type MutationOutcomeDefinition =
   | { readonly _tag: 'SubmitAccepted'; readonly terminalOutcome?: TerminalOutcome }
   | { readonly _tag: 'SubmitRejected' }
   | { readonly _tag: 'SubmitDenied' }
-  | { readonly _tag: 'SubmitUnknown' }
+  | { readonly _tag: 'SubmitUnknown'; readonly requireExpiredSubmitLease?: true }
   | { readonly _tag: 'CancelAccepted' }
   | { readonly _tag: 'CancelUnknown' }
   | {

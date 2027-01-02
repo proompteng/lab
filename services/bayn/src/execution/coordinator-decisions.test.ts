@@ -28,8 +28,10 @@ import {
   cancellationIdentity,
   decideRecoverySuccess,
   decideSubmitSuccess,
+  deriveSubmitLeaseDurationMs,
   encodeOrder,
   ensureRecoveryDelay,
+  resolveSubmitLeaseDurationMs,
   submitLeaseExpiresAt,
   exactOrder,
   makeDryRunSubmit,
@@ -616,5 +618,36 @@ describe('execution coordinator decisions', () => {
       decideRecoverySuccess(acknowledged, MutationOperation.Cancel, cancel, { value: order(), evidence }, submitted)
         ._tag,
     ).not.toBe('RecoveryFound')
+  })
+
+  test('derives submit lease duration from broker operationTimeoutMs and rejects leases <= operationTimeoutMs', () => {
+    expect(deriveSubmitLeaseDurationMs(30_000)).toBe(35_000)
+    expect(deriveSubmitLeaseDurationMs(5_000)).toBe(35_000)
+    expect(deriveSubmitLeaseDurationMs(60_000)).toBe(65_000)
+
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs())).toBe(35_000)
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000 }))).toBe(65_000)
+    expect(Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 5_000 }))).toBe(35_000)
+    expect(
+      Result.getOrThrow(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 70_000 })),
+    ).toBe(70_000)
+
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 60_000 })),
+      ),
+    ).toMatchObject({ _tag: 'InvalidInstant', field: 'submit-lease-expires-at', value: 60_000 })
+    expect(
+      Option.getOrUndefined(
+        Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 60_000, submitLeaseDurationMs: 35_000 })),
+      ),
+    ).toMatchObject({ _tag: 'InvalidInstant', field: 'submit-lease-expires-at', value: 35_000 })
+    expect(
+      Option.getOrUndefined(Result.getFailure(resolveSubmitLeaseDurationMs({ operationTimeoutMs: 0 }))),
+    ).toMatchObject({
+      _tag: 'InvalidInstant',
+      field: 'submit-lease-expires-at',
+      value: 0,
+    })
   })
 })

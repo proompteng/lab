@@ -200,7 +200,46 @@ const validateCurrentTime = (
 ): Result.Result<number, ExecutionDecisionFailure> =>
   Result.map(formatInstant(operation, 'current-time', currentTimeMillis), () => currentTimeMillis)
 
-export const defaultSubmitLeaseDurationMs = 35_000
+export const defaultOperationTimeoutMs = 30_000
+export const submitLeasePersistenceHeadroomMs = 5_000
+export const defaultSubmitLeaseDurationMs = defaultOperationTimeoutMs + submitLeasePersistenceHeadroomMs
+
+export const deriveSubmitLeaseDurationMs = (operationTimeoutMs: number): number =>
+  Math.max(defaultSubmitLeaseDurationMs, operationTimeoutMs + submitLeasePersistenceHeadroomMs)
+
+export const resolveSubmitLeaseDurationMs = (options?: {
+  readonly operationTimeoutMs?: number
+  readonly submitLeaseDurationMs?: number
+}): Result.Result<number, ExecutionDecisionFailure> => {
+  const operationTimeoutMs = options?.operationTimeoutMs
+  if (operationTimeoutMs !== undefined && (!Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs <= 0)) {
+    return Result.fail({
+      _tag: 'InvalidInstant',
+      operation: MutationOperation.Submit,
+      field: 'submit-lease-expires-at',
+      value: operationTimeoutMs,
+    })
+  }
+  const configuredLeaseMs = options?.submitLeaseDurationMs
+  if (configuredLeaseMs !== undefined) {
+    if (
+      !Number.isSafeInteger(configuredLeaseMs) ||
+      configuredLeaseMs <= 0 ||
+      (operationTimeoutMs !== undefined && configuredLeaseMs <= operationTimeoutMs)
+    ) {
+      return Result.fail({
+        _tag: 'InvalidInstant',
+        operation: MutationOperation.Submit,
+        field: 'submit-lease-expires-at',
+        value: configuredLeaseMs,
+      })
+    }
+    return Result.succeed(configuredLeaseMs)
+  }
+  return Result.succeed(
+    operationTimeoutMs === undefined ? defaultSubmitLeaseDurationMs : deriveSubmitLeaseDurationMs(operationTimeoutMs),
+  )
+}
 
 export const submitLeaseExpiresAt = (
   occurredAt: string,
