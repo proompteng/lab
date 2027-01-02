@@ -8,10 +8,10 @@ import type { CycleRunnerError } from '../../cycle/runner/model'
 import { makeExecutionCycleClosure, type ExecutionCycleClosure } from '../../db/execution-cycle-closure'
 import type { DecisionConstruction } from '../../decision-construction'
 import { OperationalError } from '../../errors'
-import { IntentState, OrderStatus, ReconciliationStatus } from '../../execution/contracts'
+import { IntentState, OrderStatus, ReconciliationStatus, TerminalOutcome } from '../../execution/contracts'
 import { IntentStore } from '../../execution/intents/domain'
 import { legacyCycleClosureSchemaVersion } from '../../execution/legacy-wire'
-import { MutationStore } from '../../execution/mutations/model'
+import { MutationEventType, MutationStore } from '../../execution/mutations/model'
 import type { JevExitTarget } from '../../jev/exit'
 import type { ReconciliationPassResult } from '../../reconciler'
 import type { Policy } from '../../risk'
@@ -50,7 +50,7 @@ const terminalOrderStatuses = new Set<OrderStatus>([
   OrderStatus.Rejected,
 ])
 
-const ownedSymbolsForDocument = (document: ExecutionDecisionDocument): ReadonlySet<string> | undefined =>
+export const ownedSymbolsForDocument = (document: ExecutionDecisionDocument): ReadonlySet<string> | undefined =>
   isIntradayAlphaTarget(document.strategyDecision) ||
   (document.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7' &&
     document.strategyDecision.evidence?.observation?.protocol.maximumPositions !== undefined &&
@@ -114,6 +114,78 @@ const isTerminalCloseReconciliationReady = (
   isExecutionCycleReconciled(facts, ownedSymbols) &&
   reconciliationObservationTimes(facts).every((at) => at >= settledAt)
 
+const effectiveTerminalCloseSettledAt = (
+  document: ExecutionDecisionDocument,
+  entries: readonly {
+    readonly record: Option.Option<{
+      readonly intent: {
+        readonly intentId: string
+        readonly clientOrderId: string
+        readonly state: IntentState
+        readonly terminalOutcome?: TerminalOutcome
+      }
+      readonly updatedAt: string
+    }>
+  }[],
+  facts: ReconciliationPassResult,
+  rawSettledAt: string,
+  ownedSymbols?: ReadonlySet<string>,
+): Effect.Effect<string, CycleRunnerError, MutationStore> =>
+  Effect.gen(function* () {
+    if (!isExecutionCycleReconciled(facts, ownedSymbols)) return rawSettledAt
+    const observationTimes = reconciliationObservationTimes(facts)
+    if (observationTimes.every((at) => at >= rawSettledAt)) return rawSettledAt
+    const minObservationTime = observationTimes.reduce((earliest, at) => (at < earliest ? at : earliest))
+    const mutationStore = yield* MutationStore
+    let settledAt = document.createdAt
+    for (const { record } of entries) {
+      if (Option.isNone(record)) continue
+      const stored = record.value
+      let entrySettledAt = stored.updatedAt
+      if (stored.updatedAt > minObservationTime) {
+        const { latestSubmit, latestCancel } = yield* Effect.all({
+          latestSubmit: mutationStore.latest(stored.intent.intentId, MutationOperation.Submit),
+          latestCancel: mutationStore.latest(stored.intent.intentId, MutationOperation.Cancel),
+        }).pipe(
+          Effect.mapError((cause) =>
+            mutationRunnerError({ message: 'execution close intent recovery read failed', cause, failure: 'store' }),
+          ),
+        )
+        const matchingOrders =
+          latestSubmit?.brokerOrderId === undefined
+            ? []
+            : facts.brokerState.orders.filter(
+                (order) =>
+                  order.brokerOrderId === latestSubmit.brokerOrderId &&
+                  order.clientOrderId === stored.intent.clientOrderId &&
+                  order.intentId === stored.intent.intentId,
+              )
+        const matchedOrder = matchingOrders.length === 1 ? matchingOrders[0] : undefined
+        const verifiedReadOnlyRecovery =
+          stored.intent.state === IntentState.Terminal &&
+          stored.intent.terminalOutcome === TerminalOutcome.Filled &&
+          latestCancel === undefined &&
+          latestSubmit !== undefined &&
+          latestSubmit.operation === MutationOperation.Submit &&
+          latestSubmit.eventType === MutationEventType.RecoveryFound &&
+          latestSubmit.brokerOrderId !== undefined &&
+          stored.updatedAt === latestSubmit.occurredAt &&
+          matchedOrder !== undefined &&
+          matchedOrder.status === OrderStatus.Filled &&
+          matchedOrder.quantityAtoms !== undefined &&
+          matchedOrder.filledQuantityAtoms === matchedOrder.quantityAtoms &&
+          matchedOrder.observedAt <= facts.report.reconciliation.reconciledAt &&
+          matchedOrder.observedAt <= facts.brokerState.ordersObservedAt &&
+          matchedOrder.observedAt < latestSubmit.occurredAt
+        if (verifiedReadOnlyRecovery && matchedOrder !== undefined) {
+          entrySettledAt = matchedOrder.observedAt
+        }
+      }
+      if (entrySettledAt > settledAt) settledAt = entrySettledAt
+    }
+    return settledAt
+  })
+
 const readTerminalCloseReconciliation = <R>(
   document: ExecutionDecisionDocument,
   reconcile: Effect.Effect<ReconciliationPassResult, ReconciliationPassError, R>,
@@ -168,14 +240,34 @@ const readTerminalCloseReconciliation = <R>(
     ) {
       return { _tag: 'Unsettled' } as const
     }
-    const settledAt = entries.reduce(
+    const rawSettledAt = entries.reduce(
       (latest, { record }) =>
         Option.isSome(record) && record.value.updatedAt > latest ? record.value.updatedAt : latest,
       document.createdAt,
     )
+    let settledAt = rawSettledAt
     let refreshed = yield* Effect.result(reconcile)
-    if (Result.isSuccess(refreshed) && !isTerminalCloseReconciliationReady(refreshed.success, settledAt, ownedSymbols))
-      refreshed = yield* Effect.result(refreshReconciliation)
+    if (Result.isSuccess(refreshed)) {
+      settledAt = yield* effectiveTerminalCloseSettledAt(
+        document,
+        entries,
+        refreshed.success,
+        rawSettledAt,
+        ownedSymbols,
+      )
+      if (!isTerminalCloseReconciliationReady(refreshed.success, settledAt, ownedSymbols)) {
+        refreshed = yield* Effect.result(refreshReconciliation)
+        if (Result.isSuccess(refreshed)) {
+          settledAt = yield* effectiveTerminalCloseSettledAt(
+            document,
+            entries,
+            refreshed.success,
+            rawSettledAt,
+            ownedSymbols,
+          )
+        }
+      }
+    }
     if (Result.isFailure(refreshed)) {
       if (refreshed.failure._tag === 'BrokerReadError' && refreshed.failure.retryable)
         return {
