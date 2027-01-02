@@ -64,9 +64,14 @@ import {
   type JevRequest,
   type JevResponse,
 } from '../../contract'
+import { inspectIndexedPng } from '../../annotated-chart-renderer'
+import { validateSetupExitAdviceRequest } from '../../exit-advice'
+import { JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN, JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION } from '../../exit-advice-policy'
 import { jevMaximumHoldDueAt, jevProtectiveStopCrossed } from '../../exit'
 import { activeJevProtocolDocument, candidateJevProtocolV60OrderFlowDocument } from '../../protocol'
 import {
+  SingleStageChartLegendSchema,
+  SingleStageQuestionSchema,
   checkSingleStageStateValue,
   lintSingleStageQuestions,
   type SingleStageJaggednessLintIssue,
@@ -108,10 +113,14 @@ import {
   openingRangeBreakoutExitRule,
   openingRangeBreakoutRegistration,
   openingRangeBreakoutSetup,
+  presentOpeningRangeEntryFacts,
+  presentOpeningRangeManagementFacts,
   toOpeningRangeProposalBatches,
   type OpeningRangeBar,
   type OpeningRangeBreakoutParameters,
+  type OpeningRangeEntryFacts,
   type OpeningRangeEvaluationInput,
+  type OpeningRangeManagementFacts,
   type OpeningRangeQuote,
 } from './index'
 
@@ -816,13 +825,19 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
     const entryBuilt = entryPresented.success
     expect(isPreparedJevRequestObject(entryBuilt.request, entryBuilt.requestHash)).toBe(true)
 
+    const entryChartKey = entryBuilt.state['chart']
+    expect(typeof entryChartKey).toBe('string')
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(entryChartKey as string)).toBe(true)
     const entryIssues: SingleStageJaggednessLintIssue[] = []
     lintSingleStageQuestions(
       OPENING_RANGE_ENTRY_QUESTIONS,
       { maxQuestions: 16, boxForbiddenDetail: 'no box', choiceCompanionNouls: ORB_ENTRY_CHOICE_COMPANION_NOULS },
       entryIssues,
     )
-    checkSingleStageStateValue(entryBuilt.state, '$.state', entryIssues, new Set())
+    checkSingleStageStateValue(entryBuilt.state, '$.state', entryIssues, new Set(), {
+      path: '$.state.chart',
+      value: entryChartKey as string,
+    })
     expect(entryIssues).toEqual([])
 
     const approved = dispatchVerified(entryBuilt, makeEntryResponse(true))
@@ -907,6 +922,8 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       direction: 'LONG',
       openedAt: readyAt,
       fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
       maximumHoldExitAt: longFacts.maximumHoldExitAt,
       maximumQuoteAgeMs: 5_000,
       decisionDelaySeconds: 1,
@@ -931,14 +948,21 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
     const exitBuilt = exitPresented.success
     expect(isPreparedJevRequestObject(exitBuilt.request, exitBuilt.requestHash)).toBe(true)
 
+    const exitChartKey = exitBuilt.state['chart']
+    expect(typeof exitChartKey).toBe('string')
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(exitChartKey as string)).toBe(true)
     const exitIssues: SingleStageJaggednessLintIssue[] = []
     lintSingleStageQuestions(
       OPENING_RANGE_EXIT_QUESTIONS,
       { maxQuestions: 16, boxForbiddenDetail: 'no box', choiceCompanionNouls: ORB_EXIT_CHOICE_COMPANION_NOULS },
       exitIssues,
     )
-    checkSingleStageStateValue(exitBuilt.state, '$.state', exitIssues, new Set())
+    checkSingleStageStateValue(exitBuilt.state, '$.state', exitIssues, new Set(), {
+      path: '$.state.chart',
+      value: exitChartKey as string,
+    })
     expect(exitIssues).toEqual([])
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(exitBuilt.request, 'AAPL'))).toBe(true)
     expect(
       openingRangeBreakoutSetup.exit.interpret(dispatchVerified(exitBuilt, makeExitResponse(true)), insideLong.facts)
         .decision,
@@ -1361,5 +1385,627 @@ describe('opening-range breakout setup over generic typed Jev setup boundary', (
       }
     }
     expect(violations).toEqual([])
+  })
+
+  test('wires deterministic chart PNG, VWAP, order-flow, RVOL, and frozen-range evidence into ENTRY and MANAGE Jev requests with clean fallback when bars are missing', () => {
+    const readyAt = minuteIso(regularSession.openAt, 17, 1_000)
+    const longBars = buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: [101.25, 101.4] })
+    const longQuote: OpeningRangeQuote = {
+      symbol: 'AAPL',
+      eventAt: utcInstantFromEpochMillis(Date.parse(readyAt) - 500),
+      ingestedAt: utcInstantFromEpochMillis(Date.parse(readyAt) - 400),
+      bidPrice: 101.39,
+      askPrice: 101.41,
+      bidSize: 1000,
+      askSize: 200,
+    }
+    const longRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: longBars,
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(longRes.kind).toBe('PROPOSAL')
+    if (longRes.kind !== 'PROPOSAL') return
+    const longFacts = longRes.proposals[0]!.facts
+
+    // 1. Concrete numeric/structured evidence on ENTRY facts.
+    expect(longFacts.chartBars).toHaveLength(17)
+    expect(longFacts.visibleSessionVwap).toHaveLength(17)
+    expect(longFacts.vwapEvidence?.sessionVwap).not.toBeNull()
+    expect(longFacts.vwapEvidence?.priceVsVwapBps).toBeGreaterThan(0)
+    expect(longFacts.vwapEvidence?.side).toBe('ABOVE_VWAP')
+    expect(longFacts.vwapEvidence?.posture).toBe('FAVORABLE')
+    expect(longFacts.orderFlowEvidence?.availability).toBe('AVAILABLE')
+    expect(longFacts.orderFlowEvidence?.buyVolume).toBeGreaterThan(0)
+    expect(longFacts.orderFlowEvidence?.sellVolume).toBeGreaterThan(0)
+    expect(longFacts.orderFlowEvidence?.quoteDepthBalance).toBe('FAVORABLE_HEAVY')
+    expect(longFacts.rvolEvidence?.relativeVolumeRatio).toBe(1.5)
+    expect(longFacts.rvolEvidence?.rvolTier).toBe('ELEVATED')
+    expect(longFacts.rvolEvidence?.volumeRatioBucket).toBe('ELEVATED')
+
+    // 2. ENTRY Jev request attaches a verified 4-bit indexed PNG chart and structured semantic blocks.
+    const entryBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(longFacts))
+    const entryBuiltRepeat = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(longFacts))
+    expect(entryBuiltRepeat.requestHash).toBe(entryBuilt.requestHash)
+    expect(entryBuiltRepeat.body).toBe(entryBuilt.body)
+
+    const entryChartKey = entryBuilt.state['chart'] as string
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(entryChartKey)).toBe(true)
+    expect(entryBuilt.request.assets).toBeDefined()
+    const entryAsset = entryBuilt.request.assets?.[entryChartKey]
+    expect(entryAsset?.type).toBe('image')
+    expect(entryAsset?.format).toBe('png')
+    const entryPngBytes = Buffer.from(entryAsset!.data_base64, 'base64')
+    expect(sha256(entryPngBytes)).toBe(entryChartKey.slice('bayn_chart_image_'.length))
+    const entryPngInfo = Result.getOrThrow(inspectIndexedPng(entryPngBytes))
+    expect(entryPngInfo.width).toBe(640)
+    expect(entryPngInfo.height).toBe(384)
+    expect(entryPngInfo.bitDepth).toBe(4)
+    expect(entryPngInfo.colorType).toBe(3)
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SingleStageChartLegendSchema)(entryBuilt.state['legend']))).toBe(
+      true,
+    )
+
+    expect(entryBuilt.state['opening_range']).toEqual(
+      expect.objectContaining({
+        range_state: 'frozen_opening_range',
+        boundary_side: 'above_opening_range_high',
+        range_width_band: 'normal',
+        breakout_distance_band: 'extended_breakout',
+      }),
+    )
+    expect(entryBuilt.state['vwap']).toEqual(
+      expect.objectContaining({
+        side: 'above_vwap',
+        posture: 'favorable_vwap',
+      }),
+    )
+    expect(entryBuilt.state['order_flow']).toEqual(
+      expect.objectContaining({
+        availability: 'available',
+        quote_depth_balance: 'favorable_heavy',
+        spread_condition: 'tight_spread',
+      }),
+    )
+    expect(entryBuilt.state['rvol']).toEqual({
+      tier: 'elevated',
+      volume_bucket: 'elevated_volume',
+    })
+
+    // Cold JSON round-trip through workflow.decodeEntryFacts reproduces exact requestHash & PNG bytes.
+    const proposalEval = openingRangeBreakoutSetup.workflow!.propose({
+      sessionDate: REGULAR_DATE,
+      observedAt: readyAt,
+      rangeStartAt: regularSession.openAt,
+      rangeEndAt: minuteIso(regularSession.openAt, 17),
+      decisionDelaySeconds: 1,
+      calendar: regularCalendar,
+      bars: longBars,
+      latestQuotes: { AAPL: longQuote },
+      candidateSymbols: ['AAPL'],
+      excludedSymbols: new Set(),
+      occupiedSymbols: [],
+      shortEligibleSymbols: ['AAPL'],
+      maxConcurrentPositions: 4,
+      availableBuyingPowerMicros: '50000000000',
+      minimumOrderNotionalMicros: '1000000000',
+      equityMicros: '40000000000',
+      sessionClosedRoundTrips: [],
+      sessionIncompleteSymbols: [],
+    })
+    const proposedLeg = proposalEval.batches[0]?.legs[0]
+    expect(proposedLeg).toBeDefined()
+    const coldDecodedEntryFacts = Result.getOrThrow(
+      openingRangeBreakoutSetup.workflow!.decodeEntryFacts(JSON.parse(JSON.stringify(proposedLeg!.entryFacts))),
+    )
+    const coldEntryPresented = Result.getOrThrow(
+      openingRangeBreakoutSetup.workflow!.presentEntry(coldDecodedEntryFacts),
+    )
+    expect(coldEntryPresented.requestHash).toBe(entryBuilt.requestHash)
+    expect(coldEntryPresented.request.assets?.[entryChartKey]?.data_base64).toBe(entryAsset!.data_base64)
+
+    // 3. MANAGE checkpoint produces concrete evidence + real PNG chart + passes v2 exit-advice contract.
+    const insideAt = minuteIso(regularSession.openAt, 21, 1_000)
+    const reentryBars = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: [101.25, 101.4, 101.6, 101.7, 101.5, 100.4],
+    })
+    const reentryCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: reentryBars,
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(reentryCheckpoint.kind).toBe('CHECKPOINT')
+    if (reentryCheckpoint.kind !== 'CHECKPOINT') return
+    const manageFacts = reentryCheckpoint.facts
+    expect(manageFacts.chartBars).toHaveLength(21)
+    expect(manageFacts.vwapEvidence?.sessionVwap).not.toBeNull()
+    expect(manageFacts.vwapEvidence?.priceVsVwapBps).not.toBeNull()
+    expect(manageFacts.orderFlowEvidence?.availability).toBe('AVAILABLE')
+    expect(manageFacts.rvolEvidence?.relativeVolumeRatio).toBe(1.5)
+    expect(manageFacts.rvolEvidence?.rvolTier).toBe('ELEVATED')
+    expect(manageFacts.rangeWidthBps).toBeGreaterThan(0)
+    expect(manageFacts.reentryPenetrationBps).toBeGreaterThan(0)
+
+    const manageBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(manageFacts))
+    const manageChartKey = manageBuilt.state['chart'] as string
+    expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(manageChartKey)).toBe(true)
+    expect(manageBuilt.state['schemaVersion']).toBe(JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION)
+    const manageAsset = manageBuilt.request.assets?.[manageChartKey]
+    expect(manageAsset?.type).toBe('image')
+    expect(manageAsset?.format).toBe('png')
+    const managePngBytes = Buffer.from(manageAsset!.data_base64, 'base64')
+    expect(sha256(managePngBytes)).toBe(manageChartKey.slice('bayn_chart_image_'.length))
+    const managePngInfo = Result.getOrThrow(inspectIndexedPng(managePngBytes))
+    expect(managePngInfo.width).toBe(640)
+    expect(managePngInfo.height).toBe(384)
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(manageBuilt.request, 'AAPL'))).toBe(true)
+    expect(manageBuilt.state['vwap']).toEqual(
+      expect.objectContaining({ side: expect.not.stringMatching(/^UNAVAILABLE$/) }),
+    )
+    expect(manageBuilt.state['order_flow']).toEqual(expect.objectContaining({ availability: 'available' }))
+    expect(manageBuilt.state['rvol']).toEqual({ tier: 'elevated', volume_bucket: 'elevated_volume' })
+
+    // Cold JSON round-trip through workflow.decodeManagementFacts reproduces exact requestHash & PNG bytes.
+    const coldDecodedManageFacts = Result.getOrThrow(
+      openingRangeBreakoutSetup.workflow!.decodeManagementFacts(JSON.parse(JSON.stringify(manageFacts))),
+    )
+    const coldManagePresented = Result.getOrThrow(
+      openingRangeBreakoutSetup.workflow!.presentManagementExit(coldDecodedManageFacts),
+    )
+    expect(coldManagePresented.requestHash).toBe(manageBuilt.requestHash)
+    expect(coldManagePresented.request.assets?.[manageChartKey]?.data_base64).toBe(manageAsset!.data_base64)
+
+    // 4. Late-session (>120m) breakout cleanly truncates chart window to 120 bars while keeping cumulative session VWAP.
+    const lateSessionCloses = [...Array.from({ length: 133 }, () => 100.5), 101.25, 101.4]
+    const lateAt = minuteIso(regularSession.openAt, 150, 1_000)
+    const lateRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: lateAt,
+        bars: buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: lateSessionCloses }),
+        latestQuotes: { AAPL: freshQuote('AAPL', lateAt, 101.39, 101.41) },
+      }),
+    )
+    expect(lateRes.kind).toBe('PROPOSAL')
+    if (lateRes.kind === 'PROPOSAL') {
+      expect(lateRes.proposals[0]!.facts.chartBars).toHaveLength(120)
+      expect(lateRes.proposals[0]!.facts.visibleSessionVwap).toHaveLength(120)
+      const lateBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(lateRes.proposals[0]!.facts))
+      expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(lateBuilt.state['chart'] as string)).toBe(true)
+    }
+
+    // 5. Missing/empty bars cleanly fall back to 'UNAVAILABLE' (no assets, no legend, zero jaggedness lint issues).
+    const {
+      chartBars: _entryChartBars,
+      visibleSessionVwap: _entryVisibleVwap,
+      vwapEvidence: _entryVwapEvidence,
+      orderFlowEvidence: _entryOrderFlowEvidence,
+      rvolEvidence: _entryRvolEvidence,
+      ...baseEntryFacts
+    } = longFacts
+    const emptyBarsEntryFacts: OpeningRangeEntryFacts = {
+      ...baseEntryFacts,
+      chartBars: [],
+    }
+    const fallbackEntryBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(emptyBarsEntryFacts))
+    expect(fallbackEntryBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in fallbackEntryBuilt.state).toBe(false)
+    expect(fallbackEntryBuilt.request.assets).toBeUndefined()
+    expect(fallbackEntryBuilt.state['vwap']).toEqual({
+      side: 'UNAVAILABLE',
+      posture: 'UNAVAILABLE',
+      distance_band: 'UNAVAILABLE',
+    })
+    expect(fallbackEntryBuilt.state['order_flow']).toEqual(
+      expect.objectContaining({
+        availability: 'UNAVAILABLE',
+        bar_imbalance: 'UNAVAILABLE',
+        quote_depth_balance: 'UNAVAILABLE',
+        recent_bar_path: 'UNAVAILABLE',
+      }),
+    )
+    expect(fallbackEntryBuilt.state['rvol']).toEqual(expect.objectContaining({ tier: 'UNAVAILABLE' }))
+    const fallbackEntryIssues: SingleStageJaggednessLintIssue[] = []
+    checkSingleStageStateValue(fallbackEntryBuilt.state, '$.state', fallbackEntryIssues, new Set())
+    expect(fallbackEntryIssues).toEqual([])
+    expect(presentOpeningRangeEntryFacts(emptyBarsEntryFacts)['chart']).toBe('UNAVAILABLE')
+
+    const {
+      chartBars: _manageChartBars,
+      visibleSessionVwap: _manageVisibleVwap,
+      vwapEvidence: _manageVwapEvidence,
+      orderFlowEvidence: _manageOrderFlowEvidence,
+      rvolEvidence: _manageRvolEvidence,
+      ...baseManageFacts
+    } = manageFacts
+    const emptyBarsManageFacts: OpeningRangeManagementFacts = {
+      ...baseManageFacts,
+      chartBars: [],
+    }
+    const fallbackManageBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(emptyBarsManageFacts))
+    expect(fallbackManageBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in fallbackManageBuilt.state).toBe(false)
+    expect(fallbackManageBuilt.request.assets).toBeUndefined()
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(fallbackManageBuilt.request, 'AAPL'))).toBe(true)
+    const fallbackManageIssues: SingleStageJaggednessLintIssue[] = []
+    checkSingleStageStateValue(fallbackManageBuilt.state, '$.state', fallbackManageIssues, new Set())
+    expect(fallbackManageIssues).toEqual([])
+    expect(presentOpeningRangeManagementFacts(emptyBarsManageFacts)['chart']).toBe('UNAVAILABLE')
+
+    // Also prove SHORT breakout polarity on VWAP, order-flow, RVOL, and chart PNG.
+    const shortQuote: OpeningRangeQuote = {
+      symbol: 'NVDA',
+      eventAt: utcInstantFromEpochMillis(Date.parse(readyAt) - 500),
+      ingestedAt: utcInstantFromEpochMillis(Date.parse(readyAt) - 400),
+      bidPrice: 99.59,
+      askPrice: 99.61,
+      bidSize: 200,
+      askSize: 1000,
+    }
+    const shortRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('NVDA'),
+      buildInput({
+        observedAt: readyAt,
+        bars: buildBars({ symbol: 'NVDA', openAt: regularSession.openAt, postRangeCloses: [99.8, 99.6] }),
+        latestQuotes: { NVDA: shortQuote },
+      }),
+    )
+    expect(shortRes.kind).toBe('PROPOSAL')
+    if (shortRes.kind === 'PROPOSAL') {
+      const shortFacts = shortRes.proposals[0]!.facts
+      expect(shortFacts.vwapEvidence?.side).toBe('BELOW_VWAP')
+      expect(shortFacts.vwapEvidence?.posture).toBe('FAVORABLE')
+      expect(shortFacts.orderFlowEvidence?.quoteDepthBalance).toBe('FAVORABLE_HEAVY')
+      const shortBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(shortFacts))
+      const shortChartKey = shortBuilt.state['chart'] as string
+      expect(JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(shortChartKey)).toBe(true)
+      expect(shortBuilt.state['opening_range']).toEqual(
+        expect.objectContaining({ boundary_side: 'below_opening_range_low' }),
+      )
+      expect(shortBuilt.state['vwap']).toEqual(
+        expect.objectContaining({ side: 'below_vwap', posture: 'favorable_vwap' }),
+      )
+    }
+
+    // 6. Both ENTRY and MANAGE question sets pass SingleStageQuestionSchema + lintSingleStageQuestions,
+    //    and every added evidence field is referenced by `inspect` (zero wasted unread evidence blocks).
+    const entryQuestionIssues: SingleStageJaggednessLintIssue[] = []
+    lintSingleStageQuestions(
+      OPENING_RANGE_ENTRY_QUESTIONS,
+      { maxQuestions: 16, boxForbiddenDetail: 'no box', choiceCompanionNouls: ORB_ENTRY_CHOICE_COMPANION_NOULS },
+      entryQuestionIssues,
+    )
+    expect(entryQuestionIssues).toEqual([])
+    const entryInspected = new Set<string>()
+    for (const question of Object.values(OPENING_RANGE_ENTRY_QUESTIONS)) {
+      expect(Result.isSuccess(Schema.decodeUnknownResult(SingleStageQuestionSchema)(question))).toBe(true)
+      for (const path of question.instructions.inspect) {
+        expect(path in entryBuilt.state).toBe(true)
+        entryInspected.add(path)
+      }
+    }
+    for (const requiredEvidenceField of ['chart', 'opening_range', 'vwap', 'order_flow', 'rvol']) {
+      expect(entryInspected.has(requiredEvidenceField)).toBe(true)
+    }
+
+    const exitQuestionIssues: SingleStageJaggednessLintIssue[] = []
+    lintSingleStageQuestions(
+      OPENING_RANGE_EXIT_QUESTIONS,
+      { maxQuestions: 16, boxForbiddenDetail: 'no box', choiceCompanionNouls: ORB_EXIT_CHOICE_COMPANION_NOULS },
+      exitQuestionIssues,
+    )
+    expect(exitQuestionIssues).toEqual([])
+    const exitInspected = new Set<string>()
+    for (const question of Object.values(OPENING_RANGE_EXIT_QUESTIONS)) {
+      expect(Result.isSuccess(Schema.decodeUnknownResult(SingleStageQuestionSchema)(question))).toBe(true)
+      for (const path of question.instructions.inspect) {
+        expect(path in manageBuilt.state).toBe(true)
+        exitInspected.add(path)
+      }
+    }
+    for (const requiredEvidenceField of ['chart', 'opening_range', 'position', 'vwap', 'order_flow', 'rvol']) {
+      expect(exitInspected.has(requiredEvidenceField)).toBe(true)
+    }
+
+    // 7. Regression: omitted or wrong-side stopPriceMicros on MANAGE facts NEVER synthesizes a stop or exact-stop legend.
+    const { stopPriceMicros: _omittedStop, ...manageWithoutStop } = manageFacts
+    const omittedStopBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(manageWithoutStop))
+    expect(omittedStopBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in omittedStopBuilt.state).toBe(false)
+    expect(omittedStopBuilt.request.assets).toBeUndefined()
+    expect(omittedStopBuilt.body).not.toContain('exact protective stop')
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(omittedStopBuilt.request, 'AAPL'))).toBe(true)
+    const omittedStopIssues: SingleStageJaggednessLintIssue[] = []
+    checkSingleStageStateValue(omittedStopBuilt.state, '$.state', omittedStopIssues, new Set())
+    expect(omittedStopIssues).toEqual([])
+
+    const wrongSideStopFacts: OpeningRangeManagementFacts = {
+      ...manageFacts,
+      // LONG stop above fillPriceMicros ('101410000') is invalid and must NOT be replaced by a fabricated fallback.
+      stopPriceMicros: '103000000',
+    }
+    const wrongSideStopBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(wrongSideStopFacts))
+    expect(wrongSideStopBuilt.state['chart']).toBe('UNAVAILABLE')
+    expect('legend' in wrongSideStopBuilt.state).toBe(false)
+    expect(wrongSideStopBuilt.request.assets).toBeUndefined()
+    expect(wrongSideStopBuilt.body).not.toContain('exact protective stop')
+    expect(Result.isSuccess(validateSetupExitAdviceRequest(wrongSideStopBuilt.request, 'AAPL'))).toBe(true)
+
+    // 8. Regression: explicit future-bar lookahead (eventAt >= windowEndAt OR availableAt > observedAt)
+    //    is strictly excluded from chartBars, visibleSessionVwap, vwapEvidence, orderFlowEvidence, and rvolEvidence.
+    const futureEventBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 17),
+      ingestedAt: minuteIso(regularSession.openAt, 18, 200),
+      availableAt: minuteIso(regularSession.openAt, 17, 500),
+      channel: 'bars',
+      final: true,
+      open: 150.0,
+      high: 160.0,
+      low: 149.0,
+      close: 159.0,
+      volume: 9_000_000,
+      sourceOffset: '9001',
+    }
+    const futureAvailableRevision: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 16),
+      ingestedAt: minuteIso(regularSession.openAt, 17, 5_000),
+      availableAt: minuteIso(regularSession.openAt, 17, 5_000),
+      channel: 'updatedBars',
+      final: true,
+      open: 101.25,
+      high: 120.0,
+      low: 90.0,
+      close: 118.0,
+      volume: 8_000_000,
+      sourceOffset: '9002',
+    }
+    const withLookaheadRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: [...longBars, futureEventBar, futureAvailableRevision],
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(withLookaheadRes.kind).toBe('PROPOSAL')
+    if (withLookaheadRes.kind === 'PROPOSAL') {
+      const lookaheadFacts = withLookaheadRes.proposals[0]!.facts
+      expect(lookaheadFacts.chartBars).toEqual(longFacts.chartBars)
+      expect(lookaheadFacts.visibleSessionVwap).toEqual(longFacts.visibleSessionVwap)
+      expect(lookaheadFacts.vwapEvidence).toEqual(longFacts.vwapEvidence)
+      expect(lookaheadFacts.orderFlowEvidence).toEqual(longFacts.orderFlowEvidence)
+      expect(lookaheadFacts.rvolEvidence).toEqual(longFacts.rvolEvidence)
+    }
+
+    // 9. Regression: zero-volume bars suppress unweighted VWAP chart fallback (chart: 'UNAVAILABLE', no PNG/legend)
+    //    and emit UNAVAILABLE for VWAP and RVOL (both tier and volume_bucket).
+    const zeroVolOrBars = longBars.map((bar, idx) => (idx < 15 ? { ...bar, volume: 0 } : bar))
+    const zeroVolOrRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: zeroVolOrBars,
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(zeroVolOrRes.kind).toBe('PROPOSAL')
+    if (zeroVolOrRes.kind === 'PROPOSAL') {
+      const zeroVolOrFacts = zeroVolOrRes.proposals[0]!.facts
+      expect(zeroVolOrFacts.visibleSessionVwap).toBeUndefined()
+      expect(zeroVolOrFacts.rvolEvidence?.rvolTier).toBe('UNAVAILABLE')
+      expect(zeroVolOrFacts.rvolEvidence?.relativeVolumeRatio).toBeNull()
+      const zeroVolOrBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(zeroVolOrFacts))
+      expect(zeroVolOrBuilt.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in zeroVolOrBuilt.state).toBe(false)
+      expect(zeroVolOrBuilt.request.assets).toBeUndefined()
+      expect(zeroVolOrBuilt.body).not.toContain('intraday session VWAP')
+      expect(zeroVolOrBuilt.state['rvol']).toEqual({
+        tier: 'UNAVAILABLE',
+        volume_bucket: 'UNAVAILABLE',
+      })
+    }
+
+    const allZeroVolEntryBars = longBars.map((bar) => ({ ...bar, volume: 0 }))
+    const allZeroVolEntryRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: readyAt,
+        bars: allZeroVolEntryBars,
+        latestQuotes: { AAPL: longQuote },
+      }),
+    )
+    expect(allZeroVolEntryRes.kind).toBe('PROPOSAL')
+    if (allZeroVolEntryRes.kind === 'PROPOSAL') {
+      const allZeroEntryFacts = allZeroVolEntryRes.proposals[0]!.facts
+      expect(allZeroEntryFacts.chartBars).toHaveLength(17)
+      expect(allZeroEntryFacts.visibleSessionVwap).toBeUndefined()
+      expect(allZeroEntryFacts.vwapEvidence?.sessionVwap).toBeNull()
+      expect(allZeroEntryFacts.vwapEvidence?.posture).toBe('UNAVAILABLE')
+      const allZeroEntryBuilt = Result.getOrThrow(openingRangeBreakoutSetup.entry.present(allZeroEntryFacts))
+      expect(allZeroEntryBuilt.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in allZeroEntryBuilt.state).toBe(false)
+      expect(allZeroEntryBuilt.request.assets).toBeUndefined()
+      expect(allZeroEntryBuilt.body).not.toContain('intraday session VWAP')
+      expect(allZeroEntryBuilt.state['vwap']).toEqual({
+        side: 'UNAVAILABLE',
+        posture: 'UNAVAILABLE',
+        distance_band: 'UNAVAILABLE',
+      })
+      expect(allZeroEntryBuilt.state['rvol']).toEqual({
+        tier: 'UNAVAILABLE',
+        volume_bucket: 'UNAVAILABLE',
+      })
+      const allZeroEntryIssues: SingleStageJaggednessLintIssue[] = []
+      checkSingleStageStateValue(allZeroEntryBuilt.state, '$.state', allZeroEntryIssues, new Set())
+      expect(allZeroEntryIssues).toEqual([])
+    }
+
+    const allZeroVolManageCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: longFacts.maximumHoldExitAt,
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: insideAt,
+      calendar: regularCalendar,
+      bars: reentryBars.map((bar) => ({ ...bar, volume: 0 })),
+      quote: freshQuote('AAPL', insideAt, 100.39, 100.41),
+    })
+    expect(allZeroVolManageCheckpoint.kind).toBe('CHECKPOINT')
+    if (allZeroVolManageCheckpoint.kind === 'CHECKPOINT') {
+      expect(allZeroVolManageCheckpoint.facts.visibleSessionVwap).toBeUndefined()
+      expect(allZeroVolManageCheckpoint.facts.vwapEvidence?.sessionVwap).toBeNull()
+      const allZeroManageBuilt = Result.getOrThrow(
+        openingRangeBreakoutSetup.exit.present(allZeroVolManageCheckpoint.facts),
+      )
+      expect(allZeroManageBuilt.state['chart']).toBe('UNAVAILABLE')
+      expect('legend' in allZeroManageBuilt.state).toBe(false)
+      expect(allZeroManageBuilt.request.assets).toBeUndefined()
+      expect(allZeroManageBuilt.body).not.toContain('intraday session VWAP')
+      expect(allZeroManageBuilt.state['vwap']).toEqual({
+        side: 'UNAVAILABLE',
+        posture: 'UNAVAILABLE',
+        distance_band: 'UNAVAILABLE',
+      })
+      expect(allZeroManageBuilt.state['rvol']).toEqual({
+        tier: 'UNAVAILABLE',
+        volume_bucket: 'UNAVAILABLE',
+      })
+      expect(Result.isSuccess(validateSetupExitAdviceRequest(allZeroManageBuilt.request, 'AAPL'))).toBe(true)
+      const allZeroManageIssues: SingleStageJaggednessLintIssue[] = []
+      checkSingleStageStateValue(allZeroManageBuilt.state, '$.state', allZeroManageIssues, new Set())
+      expect(allZeroManageIssues).toEqual([])
+    }
+
+    // 10. Regression: malformed OHLC bar (high < close) and non-minute-aligned bar are excluded
+    //     from BOTH chartBars and cumulative sessionVwap (preventing candle/VWAP divergence).
+    const cleanBarsWithGap = buildBars({
+      symbol: 'AAPL',
+      openAt: regularSession.openAt,
+      postRangeCloses: [100.5, 101.25, 101.4],
+      skipMinutes: [15],
+    })
+    const evalAt18 = minuteIso(regularSession.openAt, 18, 1_000)
+    const cleanGapRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: evalAt18,
+        bars: cleanBarsWithGap,
+        latestQuotes: { AAPL: freshQuote('AAPL', evalAt18, 101.39, 101.41) },
+      }),
+    )
+    expect(cleanGapRes.kind).toBe('PROPOSAL')
+    const corruptOhlcBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 15),
+      ingestedAt: minuteIso(regularSession.openAt, 16, 200),
+      availableAt: minuteIso(regularSession.openAt, 16, 200),
+      channel: 'bars',
+      final: true,
+      open: 100.5,
+      high: 100.6, // malformed: high < close
+      low: 100.4,
+      close: 199.0,
+      volume: 5_000_000,
+      sourceOffset: '9003',
+    }
+    const misalignedBar: OpeningRangeBar = {
+      symbol: 'AAPL',
+      eventAt: minuteIso(regularSession.openAt, 15, 30_000),
+      ingestedAt: minuteIso(regularSession.openAt, 16, 30_200),
+      availableAt: minuteIso(regularSession.openAt, 16, 30_200),
+      channel: 'bars',
+      final: true,
+      open: 180.0,
+      high: 181.0,
+      low: 179.0,
+      close: 180.5,
+      volume: 5_000_000,
+      sourceOffset: '9004',
+    }
+    const withCorruptRes = evaluateOpeningRangeBreakout(
+      openingRangeBreakoutSetup.ref,
+      singleSymbolParams('AAPL'),
+      buildInput({
+        observedAt: evalAt18,
+        bars: [...cleanBarsWithGap, corruptOhlcBar, misalignedBar],
+        latestQuotes: { AAPL: freshQuote('AAPL', evalAt18, 101.39, 101.41) },
+      }),
+    )
+    expect(withCorruptRes.kind).toBe('PROPOSAL')
+    if (cleanGapRes.kind === 'PROPOSAL' && withCorruptRes.kind === 'PROPOSAL') {
+      expect(withCorruptRes.proposals[0]!.facts.chartBars).toEqual(cleanGapRes.proposals[0]!.facts.chartBars)
+      expect(withCorruptRes.proposals[0]!.facts.visibleSessionVwap).toEqual(
+        cleanGapRes.proposals[0]!.facts.visibleSessionVwap,
+      )
+      expect(withCorruptRes.proposals[0]!.facts.vwapEvidence).toEqual(cleanGapRes.proposals[0]!.facts.vwapEvidence)
+    }
+
+    // 11. Regression: decodeEntryFacts / decodeManagementFacts rejects non-empty visibleSessionVwap when chartBars is omitted,
+    //     and late-session MANAGE (>135m) uses accurate checkpoint lookback legend wording.
+    const serializedEntryWithoutBars = JSON.parse(JSON.stringify(proposedLeg!.entryFacts)) as Record<string, unknown>
+    delete serializedEntryWithoutBars['chartBars']
+    expect(Result.isFailure(openingRangeBreakoutSetup.workflow!.decodeEntryFacts(serializedEntryWithoutBars))).toBe(
+      true,
+    )
+
+    const serializedManageWithoutBars = JSON.parse(JSON.stringify(manageFacts)) as Record<string, unknown>
+    delete serializedManageWithoutBars['chartBars']
+    expect(
+      Result.isFailure(openingRangeBreakoutSetup.workflow!.decodeManagementFacts(serializedManageWithoutBars)),
+    ).toBe(true)
+
+    const lateManageAt = minuteIso(regularSession.openAt, 155, 1_000)
+    const lateManageCloses = [...Array.from({ length: 139 }, () => 101.4), 100.5]
+    const lateManageCheckpoint = evaluateFrozenRangeReentryCheckpoint({
+      frozenRange: longFacts.frozenRange,
+      direction: 'LONG',
+      openedAt: readyAt,
+      fillPriceMicros: '101410000',
+      stopPriceMicros: longFacts.bracketMicros.stopPriceMicros.toString(),
+      stopDistanceBps: longFacts.bracketMicros.stopDistanceBps,
+      maximumHoldExitAt: minuteIso(regularSession.openAt, 200),
+      maximumQuoteAgeMs: 5_000,
+      decisionDelaySeconds: 1,
+      observedAt: lateManageAt,
+      calendar: regularCalendar,
+      bars: buildBars({ symbol: 'AAPL', openAt: regularSession.openAt, postRangeCloses: lateManageCloses }),
+      quote: freshQuote('AAPL', lateManageAt, 100.49, 100.51),
+    })
+    expect(lateManageCheckpoint.kind).toBe('CHECKPOINT')
+    if (lateManageCheckpoint.kind === 'CHECKPOINT') {
+      const lateManageBuilt = Result.getOrThrow(openingRangeBreakoutSetup.exit.present(lateManageCheckpoint.facts))
+      const lateManageLegend = lateManageBuilt.state['legend'] as Record<string, string>
+      expect(lateManageLegend['blue_shaded_band']).toContain('latest checkpoint lookback candle span')
+      expect(lateManageLegend['blue_shaded_band']).not.toContain('recent breakout confirmation')
+    }
   })
 })

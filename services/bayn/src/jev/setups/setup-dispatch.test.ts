@@ -802,6 +802,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
           'orb_evidence_identifiable',
           'orb_false_breakout_risk',
         ])
+        const entryWireState = approveRun.capturedWire[0]!['state'] as Record<string, unknown>
+        const entryWireAssets = approveRun.capturedWire[0]!['assets'] as Record<string, Record<string, unknown>>
+        expect(typeof entryWireState['chart']).toBe('string')
+        expect(entryWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
+        expect(entryWireAssets?.[entryWireState['chart'] as string]?.['format']).toBe('png')
+        expect(entryWireState['vwap']).toBeDefined()
+        expect(entryWireState['order_flow']).toBeDefined()
+        expect(entryWireState['rvol']).toBeDefined()
+        expect(entryWireState['opening_range']).toBeDefined()
 
         const decisionEvidence = Result.getOrThrow(
           prepareJevDecisionEvidence(batch, approveRun.evaluated.result!, batch.plan.observedAt),
@@ -1005,6 +1014,15 @@ describe('installed strategy setup dispatch via the shared incumbent public work
           'orb_range_failure_confirmed',
           'orb_reentry_posture',
         ])
+        const manageWireState = holdHttp.captured[0]!['state'] as Record<string, unknown>
+        const manageWireAssets = holdHttp.captured[0]!['assets'] as Record<string, Record<string, unknown>>
+        expect(typeof manageWireState['chart']).toBe('string')
+        expect(manageWireState['chart']).toMatch(/^bayn_chart_image_[0-9a-f]{64}$/)
+        expect(manageWireAssets?.[manageWireState['chart'] as string]?.['format']).toBe('png')
+        expect(manageWireState['vwap']).toBeDefined()
+        expect(manageWireState['order_flow']).toBeDefined()
+        expect(manageWireState['rvol']).toBeDefined()
+        expect(manageWireState['opening_range']).toBeDefined()
         expect(holdStore.recorded[0]?.action).toBe('HOLD')
 
         // Inside frozen range: Jev EXIT produces a real JevExitTarget reproducible cold via decideJevExit.
