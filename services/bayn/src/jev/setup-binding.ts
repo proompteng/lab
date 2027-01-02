@@ -3,7 +3,7 @@ import { Result, Schema } from 'effect'
 import type { RecordedEntryFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema, UtcInstantSchema } from '../schemas'
-import { XENON_ORDER_TAGS, type XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
+import type { XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { JevContractError } from './contract'
 import {
   incumbentJevServingPolicy,
@@ -11,13 +11,14 @@ import {
   lookupSetupByTag,
   requireSetupByTag,
 } from './serving-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 export const JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION = 'bayn.jev-setup-proposal-binding.v1' as const
 
 export const JevSetupProposalBindingSchema = Schema.Struct({
   schemaVersion: Schema.Literal(JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION),
   setupId: StrictNonEmptyStringSchema,
-  setupFamily: Schema.Literals(['OPENING_DIRECTIONAL', 'OPENING_PAIR', 'ROLLING']),
+  setupFamily: StrictNonEmptyStringSchema,
   setupVersion: StrictNonEmptyStringSchema,
   setupVersionHash: Sha256Schema,
   builderRevision: Sha256Schema,
@@ -34,11 +35,16 @@ export const JevSetupProposalBindingSchema = Schema.Struct({
   recordedFlagsHash: Sha256Schema,
   symbol: SymbolSchema,
   side: Schema.Literals(['LONG', 'SHORT']),
-  groupTag: Schema.Literals(XENON_ORDER_TAGS),
+  groupTag: StrictNonEmptyStringSchema,
   requestId: Schema.optionalKey(Sha256Schema),
   batchId: Schema.optionalKey(Sha256Schema),
 })
 export type JevSetupProposalBinding = typeof JevSetupProposalBindingSchema.Type
+
+export const servingPolicyHashForCompiledPolicy = (policy: CompiledServingPolicy<AnySetupDefinition>): string =>
+  policy.policyVersionHash === incumbentXenonPolicyDescriptor.policyVersionHash
+    ? incumbentJevServingPolicy.policyHash
+    : policy.policyVersionHash
 
 export const hashRecordedEntryFlags = (flags: RecordedEntryFeatureFlags | undefined): string =>
   Result.getOrThrow(canonicalHashV1Result(flags ?? null))
@@ -72,7 +78,7 @@ export const hashXenonSetupProposal = (input: XenonProposalHashInput): Result.Re
 export interface XenonCompanionMember {
   readonly symbol: string
   readonly side: 'LONG' | 'SHORT'
-  readonly tag: XenonOrderTag
+  readonly tag: string
   readonly originatingMinute: number
 }
 
@@ -99,35 +105,33 @@ export const hashXenonCompanionSet = (
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Unable to hash setup companion set', cause })))
 }
 
-const toIncumbentSetupFamily = (family: string): 'OPENING_DIRECTIONAL' | 'OPENING_PAIR' | 'ROLLING' => {
-  if (family === 'OPENING_DIRECTIONAL' || family === 'OPENING_PAIR' || family === 'ROLLING') return family
-  throw new Error(`Unsupported incumbent serving setup family: ${family}`)
-}
-
-export const makeJevSetupProposalBinding = (input: {
-  readonly protocolHash: string
-  readonly authorityGenerationHash: string
-  readonly observationHash: string
-  readonly availableAt: string
-  readonly expiresAt: string
-  readonly proposalHash: string
-  readonly companionSetHash: string
-  readonly questionSetHash: string
-  readonly recordedFlagsHash: string
-  readonly symbol: string
-  readonly side: 'LONG' | 'SHORT'
-  readonly groupTag: XenonOrderTag
-}): JevSetupProposalBinding => {
-  const setup = requireSetupByTag(incumbentXenonPolicyDescriptor, input.groupTag)
+export const makeJevSetupProposalBinding = (
+  input: {
+    readonly protocolHash: string
+    readonly authorityGenerationHash: string
+    readonly observationHash: string
+    readonly availableAt: string
+    readonly expiresAt: string
+    readonly proposalHash: string
+    readonly companionSetHash: string
+    readonly questionSetHash: string
+    readonly recordedFlagsHash: string
+    readonly symbol: string
+    readonly side: 'LONG' | 'SHORT'
+    readonly groupTag: string
+  },
+  policy: CompiledServingPolicy<AnySetupDefinition> = incumbentXenonPolicyDescriptor,
+): JevSetupProposalBinding => {
+  const setup = requireSetupByTag(policy, input.groupTag)
   return Object.freeze({
     schemaVersion: JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION,
     setupId: setup.ref.setupId,
-    setupFamily: toIncumbentSetupFamily(setup.ref.family),
+    setupFamily: setup.ref.family,
     setupVersion: setup.ref.version,
     setupVersionHash: setup.ref.versionHash,
     builderRevision: setup.ref.behaviorHash,
-    compiledServingPolicyHash: incumbentXenonPolicyDescriptor.policyVersionHash,
-    servingPolicyHash: incumbentJevServingPolicy.policyHash,
+    compiledServingPolicyHash: policy.policyVersionHash,
+    servingPolicyHash: servingPolicyHashForCompiledPolicy(policy),
     protocolHash: input.protocolHash,
     authorityGenerationHash: input.authorityGenerationHash,
     observationHash: input.observationHash,
@@ -167,7 +171,7 @@ export interface SetupProposalExpectation {
   readonly recordedFlagsHash?: string
   readonly symbol?: string
   readonly side?: 'LONG' | 'SHORT'
-  readonly groupTag?: XenonOrderTag
+  readonly groupTag?: string
   readonly requestId?: string | null
   readonly batchId?: string | null
 }
@@ -175,12 +179,13 @@ export interface SetupProposalExpectation {
 export const verifyJevSetupProposalBinding = (
   binding: JevSetupProposalBinding | undefined,
   expected: SetupProposalExpectation,
+  policy: CompiledServingPolicy<AnySetupDefinition> = incumbentXenonPolicyDescriptor,
 ): Result.Result<JevSetupProposalBinding, JevContractError> => {
   if (binding === undefined) {
     return Result.fail(new JevContractError({ message: 'Missing required setup proposal binding' }))
   }
   const tag = expected.groupTag ?? binding.groupTag
-  const resolved = lookupSetupByTag(incumbentXenonPolicyDescriptor, tag)
+  const resolved = lookupSetupByTag(policy, tag)
   if (Result.isFailure(resolved)) {
     return Result.fail(
       new JevContractError({
@@ -197,9 +202,8 @@ export const verifyJevSetupProposalBinding = (
     binding.setupVersion !== ref.version ||
     binding.setupVersionHash !== ref.versionHash ||
     binding.builderRevision !== ref.behaviorHash ||
-    binding.compiledServingPolicyHash !==
-      (expected.compiledServingPolicyHash ?? incumbentXenonPolicyDescriptor.policyVersionHash) ||
-    binding.servingPolicyHash !== (expected.servingPolicyHash ?? incumbentJevServingPolicy.policyHash)
+    binding.compiledServingPolicyHash !== (expected.compiledServingPolicyHash ?? policy.policyVersionHash) ||
+    binding.servingPolicyHash !== (expected.servingPolicyHash ?? servingPolicyHashForCompiledPolicy(policy))
   ) {
     return Result.fail(new JevContractError({ message: 'Setup proposal binding differs from active serving policy' }))
   }

@@ -331,12 +331,13 @@ export const runEarlyRuntimeScenario = (ctx: RuntimeScenarioContext) =>
       const readAuthority = runtime.store.authorityGeneration.readAuthorityState
       if (readAuthority === undefined) throw new Error('Missing replay authority reader')
       for (let attempt = 0; attempt < 20; attempt++) {
-        yield* runtime.advance
+        const advanced = yield* runtime.advance
         const authority = yield* readAuthority
+        expect(authority.effective).toBe(Authority.Execution)
         if (
           shared.expiredStartedSubmit &&
-          authority.generationHash !== runtime.authorityGenerationHash &&
-          authority.effective === Authority.Execution
+          ((advanced.result?.outcome === 'RECOVERED' && advanced.result.action === 'BLOCKED') ||
+            (advanced.result?.outcome === 'ALREADY_TERMINAL' && advanced.result.cycle.state === 'BLOCKED'))
         )
           break
         yield* advanceMarketTo((yield* Clock.currentTimeMillis) + 1000)
@@ -380,7 +381,7 @@ export const runEarlyRuntimeScenario = (ctx: RuntimeScenarioContext) =>
         effective: Authority.Execution,
         kill: KillState.Clear,
       })
-      expect(recovered.generationHash).not.toBe(runtime.authorityGenerationHash)
+      expect(recovered.generationHash).toBe(runtime.authorityGenerationHash)
       expect((yield* runtime.reconcile).report.reconciliation.status).toBe(ReconciliationStatus.Exact)
       const restarted = yield* createRuntime.pipe(Effect.provideService(JevClient, timing?.clients.jev ?? provider))
       expect(restarted.authorityGenerationHash).toBe(recovered.generationHash)

@@ -2,6 +2,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
 
 import { ExecutionBuildSchema, type ExecutionBuild } from '../../build'
+import type { ProtectionReleasePolicyOptions } from '../../db/protection-release'
 import { MutationOperation } from '../../broker/alpaca-mutations/model'
 import { operationalError } from '../../errors'
 import { strictParseOptions } from '../../schemas'
@@ -18,12 +19,15 @@ import { makeMutationOutcomePostgres } from './postgres/outcome'
 import { makeMutationStartPostgres } from './postgres/start'
 import { WriterFence, WriterFenceError } from '../writer-fence'
 
-const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
+const buildPostgresMutationStore = (
+  executionBuild?: ExecutionBuild,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
+) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const fence = yield* WriterFence
     const events = makeMutationEventPostgres(sql)
-    const start = makeMutationStartPostgres(sql, fence, events, executionBuild)
+    const start = makeMutationStartPostgres(sql, fence, events, executionBuild, protectionReleaseOptions)
     const outcome = makeMutationOutcomePostgres(sql, fence, events, executionBuild)
 
     const run = <A, E, R>(
@@ -42,6 +46,18 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
 
     return {
       authorizeSubmit: (intentId, closeOnly) => run('begin-submit', start.authorizeSubmit(intentId, closeOnly)),
+      acquireSubmitLease: (intentId, accountId, leaseExpiresAt) =>
+        run('begin-submit', start.acquireSubmitLease(intentId, accountId, leaseExpiresAt)),
+      readSubmitLease: (intentId) =>
+        start
+          .readSubmitLease(intentId)
+          .pipe(
+            Effect.mapError((cause) =>
+              cause instanceof MutationStoreError
+                ? cause
+                : storeError({ operation: 'read', failure: 'query', message: 'mutation read failed', cause }),
+            ),
+          ),
       beginSubmit: (
         intentId,
         requestHash,
@@ -49,6 +65,7 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
         occurredAt,
         closeOnly,
         protectionClose?: ProtectionCloseCommit,
+        submitLeaseExpiresAt?: string,
       ) =>
         run(
           'begin-submit',
@@ -62,6 +79,7 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
             closeOnly,
             undefined,
             protectionClose,
+            submitLeaseExpiresAt,
           ),
         ),
       submitAccepted: (intentId, requestHash, order, evidence, terminalOutcome) =>
@@ -99,10 +117,20 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
             denialReason,
           ),
         ),
-      submitUnknown: (intentId, requestHash, occurredAt, evidence, brokerOrderId) =>
+      submitUnknown: (intentId, requestHash, occurredAt, evidence, brokerOrderId, options) =>
         run(
           'record-submit',
-          appendOutcome({ _tag: 'SubmitUnknown' }, intentId, requestHash, occurredAt, evidence, brokerOrderId),
+          appendOutcome(
+            {
+              _tag: 'SubmitUnknown',
+              ...(options?.requireExpiredSubmitLease === true ? { requireExpiredSubmitLease: true as const } : {}),
+            },
+            intentId,
+            requestHash,
+            occurredAt,
+            evidence,
+            brokerOrderId,
+          ),
         ),
       beginCancel: (
         intentId,
@@ -174,9 +202,15 @@ const buildPostgresMutationStore = (executionBuild?: ExecutionBuild) =>
     } satisfies MutationStoreShape
   })
 
-export const makePostgresMutationStore = buildPostgresMutationStore()
+export const makePostgresMutationStoreWithOptions = (protectionReleaseOptions?: ProtectionReleasePolicyOptions) =>
+  buildPostgresMutationStore(undefined, protectionReleaseOptions)
 
-export const makeNativePostgresMutationStore = (executionBuild: ExecutionBuild) =>
+export const makePostgresMutationStore = makePostgresMutationStoreWithOptions()
+
+export const makeNativePostgresMutationStore = (
+  executionBuild: ExecutionBuild,
+  protectionReleaseOptions?: ProtectionReleasePolicyOptions,
+) =>
   Schema.decodeUnknownEffect(
     ExecutionBuildSchema,
     strictParseOptions,
@@ -189,7 +223,7 @@ export const makeNativePostgresMutationStore = (executionBuild: ExecutionBuild) 
         cause,
       }),
     ),
-    Effect.flatMap(buildPostgresMutationStore),
+    Effect.flatMap((build) => buildPostgresMutationStore(build, protectionReleaseOptions)),
   )
 
 export const MutationStoreLive = Layer.effect(MutationStore, makePostgresMutationStore)

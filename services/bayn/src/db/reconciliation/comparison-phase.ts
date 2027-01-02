@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
 
+import { IntentState } from '../../execution/contracts'
 import { compareOpeningCash } from '../../reconciliation/algebra'
 import {
   isSha256,
@@ -11,6 +12,7 @@ import {
 import {
   Sha256Schema as Sha256,
   StrictNonEmptyStringSchema as NonEmptyString,
+  UtcInstantSchema as UtcInstant,
   UtcOrderTimestampSchema,
   strictParseOptions,
 } from '../../schemas'
@@ -43,8 +45,14 @@ const ProjectedPositionRow = Schema.Struct({
   cost_basis_micros: Schema.String,
 })
 
+const ActiveSubmitLeaseRow = Schema.Struct({
+  intent_id: Sha256,
+  lease_expires_at: UtcInstant,
+})
+
 const decodeDurableFills = Schema.decodeUnknownEffect(Schema.Array(DurableFillRow), strictParseOptions)
 const decodeProjectedPositions = Schema.decodeUnknownEffect(Schema.Array(ProjectedPositionRow), strictParseOptions)
+const decodeActiveSubmitLeases = Schema.decodeUnknownEffect(Schema.Array(ActiveSubmitLeaseRow), strictParseOptions)
 
 const tryDecodeDurableFillRow = (row: Record<string, unknown>): DurableFillDecodedRow | null => {
   if (Object.keys(row).length !== 6) return null
@@ -198,6 +206,32 @@ export const makeComparisonPhaseReader = (
         }
 
         const openingCash = openingCashFromFingerprints(fingerprints) ?? (yield* readOpeningCash(sql, accountId))
+        const hasInFlightSubmit = accounting.intents.some((intent) => intent.state === IntentState.IoStarted)
+        const intents = hasInFlightSubmit
+          ? yield* sql<Record<string, unknown>>`
+              SELECT
+                intent_id,
+                to_char(lease_expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lease_expires_at
+              FROM public.intent_submit_leases
+              WHERE account_id = ${accountId}
+                AND lease_expires_at > ${snapshot.reconciledAt}::timestamptz
+            `.pipe(
+              Effect.flatMap(decodeActiveSubmitLeases),
+              Effect.map((leaseRows) => {
+                if (leaseRows.length === 0) return accounting.intents
+                const leaseByIntentId = new Map(leaseRows.map((row) => [row.intent_id, row.lease_expires_at] as const))
+                return Object.freeze(
+                  accounting.intents.map((intent) => {
+                    const leaseExpiresAt =
+                      intent.state === IntentState.IoStarted ? leaseByIntentId.get(intent.intentId) : undefined
+                    return leaseExpiresAt === undefined
+                      ? intent
+                      : Object.freeze({ ...intent, submitLeaseExpiresAt: leaseExpiresAt })
+                  }),
+                )
+              }),
+            )
+          : accounting.intents
         return yield* fromDecision(
           'reconcile',
           compareOpeningCash({
@@ -214,7 +248,7 @@ export const makeComparisonPhaseReader = (
             receipts: accounting.receipts,
             ledgerExact: accounting.ledgerExact,
             snapshot,
-            intents: accounting.intents,
+            intents,
             durableFills,
             projectedPositions,
           }),

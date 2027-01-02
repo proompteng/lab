@@ -44,7 +44,11 @@ import {
   type ObservedMarketValue,
 } from './projection'
 import type { HistorySequence } from './ring-buffer'
-import { technicalFeatureMatchesBars, type TechnicalMarketFeature } from '../features/technical-contract'
+import {
+  isTechnicalFeatureV4,
+  technicalFeatureMatchesBars,
+  type TechnicalMarketFeature,
+} from '../features/technical-contract'
 import { technicalReceiptAvailableAt } from './technical-projection'
 import { taSignalsSnapshotEvidence } from './ta-signals-projection'
 import { webullSnapshotEvidence } from './webull-projection'
@@ -455,7 +459,9 @@ export const selectStreamingInputs = (state: LiveReadableProjection, query: Intr
             candidate.topic !== technicalTopic ||
             !technicalReceiptAvailableAt(state, candidate, observedAtMs) ||
             candidate.value.material.sessionDate !== request.sessionDate ||
-            candidate.value.material.windowStartMs > rangeStartMs ||
+            (isTechnicalFeatureV4(candidate.value)
+              ? candidate.value.material.windowStartMs !== rangeStartMs
+              : candidate.value.material.windowStartMs > rangeStartMs) ||
             candidate.value.material.windowEndMs !== rangeEndMs
           )
             continue

@@ -3,6 +3,7 @@ import {
   candidateJevProtocolV59Document,
   activeJevProtocolDocument,
   candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
   defaultJevProtocolDocument,
   jevBehaviorHash,
   jevBehaviorHashForProtocol,
@@ -63,7 +64,11 @@ import { validateResearchCapitalGrantProof } from '../execution/capital-grant-al
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { MarketSourcesSchema } from '../market-data/streaming/raw-events'
 import { JevResearchPolicy } from '../jev/acceptance'
-import { nativeReplayPolicyIdentity } from './native-policy'
+import {
+  nativeReplayPolicyIdentity,
+  nativeReplayStrategyIdentity,
+  nativeReplayStrategyManifestForProtocols,
+} from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
 import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 import {
@@ -1797,4 +1802,50 @@ test('v60 backtest and reproduceRegisteredJevBacktest bind V8 strictly and prese
       ),
     ),
   ).toBe(true)
+})
+
+test('nativeReplayStrategyIdentity resolves distinct Jev protocols from an explicit compiled manifest', () => {
+  const v60 = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV60Document }),
+  )
+  const v60OrderFlow = Result.getOrThrow(
+    makeResearchStrategyBinding({
+      engine: ResearchStrategyEngine.Jev,
+      parameters: candidateJevProtocolV60OrderFlowDocument,
+    }),
+  )
+  const v61 = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: activeJevProtocolDocument }),
+  )
+  const v59 = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV59Document }),
+  )
+  const manifest = Result.getOrThrow(
+    nativeReplayStrategyManifestForProtocols([
+      candidateJevProtocolV60Document,
+      candidateJevProtocolV60OrderFlowDocument,
+      activeJevProtocolDocument,
+    ]),
+  )
+  const idV60 = Result.getOrThrow(nativeReplayStrategyIdentity(JevResearchPolicy.Incumbent, v60, manifest))
+  const idOrderFlow = Result.getOrThrow(
+    nativeReplayStrategyIdentity(JevResearchPolicy.Candidate, v60OrderFlow, manifest),
+  )
+  const idV61 = Result.getOrThrow(nativeReplayStrategyIdentity(JevResearchPolicy.Candidate, v61, manifest))
+  expect(idV60.protocolHash).toBe(v60.protocolHash)
+  expect(idOrderFlow.protocolHash).toBe(v60OrderFlow.protocolHash)
+  expect(idV61.protocolHash).toBe(v61.protocolHash)
+  expect(new Set([idV60.protocolHash, idOrderFlow.protocolHash, idV61.protocolHash]).size).toBe(3)
+  expect(idV61.strategy.behaviorHash).toBe(jevBehaviorHashForProtocol(activeJevProtocolDocument))
+  expect(idV60.strategy.behaviorHash).toBe(jevBehaviorHash)
+  // An omitted protocol with the same Jev engine fails closed instead of falling back.
+  expect(Result.isFailure(nativeReplayStrategyIdentity(JevResearchPolicy.Candidate, v59, manifest))).toBe(true)
+  // Duplicate protocols in manifest fail closed.
+  expect(
+    Result.isFailure(
+      nativeReplayStrategyManifestForProtocols([candidateJevProtocolV60Document, candidateJevProtocolV60Document]),
+    ),
+  ).toBe(true)
+  // Empty protocol list fails closed.
+  expect(Result.isFailure(nativeReplayStrategyManifestForProtocols([]))).toBe(true)
 })

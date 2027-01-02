@@ -6,9 +6,11 @@ import { Clock, ConfigProvider, Effect, Fiber, Queue, Redacted, Result } from 'e
 import { TestClock } from 'effect/testing'
 
 import { restateServicePrefixConfig } from './execution-service-names'
-import { acquireRestateHttp2Server } from './restate-http2-server'
+import { acquireRestateHttp2Server, acquireStartupReadinessHttpServer } from './restate-http2-server'
 import {
+  createStartupReadinessProbeServer,
   makeMarketChangePublisher,
+  makeNativeStartupReadinessGate,
   makeRestateExecutionEndpointHandler,
   marketHintDeferredMaxPaceMs,
   marketHintPacingDelayMs,
@@ -682,6 +684,122 @@ describe('native Restate execution server', () => {
     )
   })
 
+  test('serves HTTP/1.1 /startup-ready and /livez JSON with shared readiness latch and 503 shutdown transition', async () => {
+    let warm = false
+    let failReads = false
+    let shutdownCalls = 0
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const gate = makeNativeStartupReadinessGate(async () => {
+            if (failReads) throw new Error('projection unavailable')
+            return warm
+          })
+          const probeServer = createStartupReadinessProbeServer(gate)
+          const h2Server = createHttp2Server(
+            withNativeStartupReadiness(
+              (_request, response) => response.writeHead(200).end(),
+              async () => warm,
+              gate,
+            ),
+          )
+          yield* acquireRestateHttp2Server(h2Server, 0)
+          yield* acquireStartupReadinessHttpServer(probeServer, 0, {
+            host: '127.0.0.1',
+            onShutdown: () => {
+              shutdownCalls += 1
+              gate.markShuttingDown()
+            },
+          })
+          const probeAddr = probeServer.address()
+          const h2Addr = h2Server.address()
+          if (probeAddr === null || typeof probeAddr === 'string' || h2Addr === null || typeof h2Addr === 'string') {
+            throw new Error('No test TCP listener')
+          }
+          const h2Client = yield* Effect.acquireRelease(
+            Effect.promise(() => connectSession(`http://127.0.0.1:${h2Addr.port}`)),
+            (client) => Effect.sync(() => client.close()),
+          )
+          const baseUrl = `http://127.0.0.1:${probeAddr.port}`
+
+          const probe = async (path: string, method = 'GET') => {
+            const response = await fetch(`${baseUrl}${path}`, { method })
+            return {
+              status: response.status,
+              contentType: response.headers.get('content-type'),
+              cacheControl: response.headers.get('cache-control'),
+              body: (await response.json()) as Record<string, unknown>,
+            }
+          }
+
+          // Before warm: /startup-ready returns 503 JSON, /livez returns 200 JSON, unknown paths 404, POST 405.
+          expect(yield* Effect.promise(() => probe('/startup-ready'))).toEqual({
+            status: 503,
+            contentType: 'application/json; charset=utf-8',
+            cacheControl: 'no-store',
+            body: { ready: false },
+          })
+          expect(yield* Effect.promise(() => probe('/livez'))).toMatchObject({
+            status: 200,
+            body: { live: true },
+          })
+          expect(yield* Effect.promise(() => probe('/unknown'))).toMatchObject({
+            status: 404,
+            body: { error: 'not_found' },
+          })
+          expect(yield* Effect.promise(() => probe('/startup-ready', 'POST'))).toMatchObject({
+            status: 405,
+            body: { error: 'method_not_allowed' },
+          })
+
+          // Readiness read rejection fails closed with 503 JSON.
+          failReads = true
+          expect(yield* Effect.promise(() => probe('/startup-ready'))).toMatchObject({
+            status: 503,
+            body: { ready: false },
+          })
+          failReads = false
+
+          // Becoming warm latches readiness across both HTTP/1.1 and HTTP/2 and survives transient source recovery.
+          warm = true
+          expect(yield* Effect.promise(() => probe('/startup-ready'))).toMatchObject({
+            status: 200,
+            body: { ready: true },
+          })
+          warm = false
+          expect(yield* Effect.promise(() => probe('/startup-ready'))).toMatchObject({
+            status: 200,
+            body: { ready: true },
+          })
+          expect(yield* Effect.promise(() => readUnsignedDiscoveryStatus(h2Client, '/startup-ready'))).toBe(200)
+
+          // Shutdown flips both HTTP/1.1 and HTTP/2 /startup-ready (and /livez) to 503 immediately.
+          gate.markShuttingDown()
+          expect(yield* Effect.promise(() => probe('/startup-ready'))).toMatchObject({
+            status: 503,
+            body: { ready: false, shuttingDown: true },
+          })
+          expect(yield* Effect.promise(() => probe('/livez'))).toMatchObject({
+            status: 503,
+            body: { live: false, shuttingDown: true },
+          })
+          expect(yield* Effect.promise(() => readUnsignedDiscoveryStatus(h2Client, '/startup-ready'))).toBe(503)
+        }),
+      ),
+    )
+    expect(shutdownCalls).toBe(1)
+  })
+
+  test('in-flight readiness read cannot latch ready once shutdown begins', async () => {
+    const release = Promise.withResolvers<boolean>()
+    const gate = makeNativeStartupReadinessGate(() => release.promise)
+    const pending = gate.check()
+    gate.markShuttingDown()
+    release.resolve(true)
+    expect(await pending).toEqual({ ready: false, shuttingDown: true })
+    expect(await gate.check()).toEqual({ ready: false, shuttingDown: true })
+  })
+
   test('discovers separate execution, observation and projection owners with seven-day receipts', async () => {
     const makeHandler = (prefix?: string) =>
       makeRestateExecutionEndpointHandler(
@@ -812,6 +930,12 @@ describe('native Restate execution server', () => {
       idempotencyRetention: 7 * 24 * 60 * 60_000,
       journalRetention: 0,
     })
+    expect(services[0]?.handlers?.find(({ name }) => name === 'tick')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[0]?.handlers?.find(({ name }) => name === 'wake')).toMatchObject({
       ty: 'EXCLUSIVE',
       ingressPrivate: true,
@@ -850,6 +974,18 @@ describe('native Restate execution server', () => {
       journalRetention: 0,
     })
     expect(services[4]?.handlers?.find(({ name }) => name === 'watch')).toMatchObject({ ingressPrivate: true })
+    expect(services[1]?.handlers?.find(({ name }) => name === 'notify')).toMatchObject({
+      ty: 'SHARED',
+      ingressPrivate: false,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
+    expect(services[1]?.handlers?.find(({ name }) => name === 'reconcile')).toMatchObject({
+      ty: 'EXCLUSIVE',
+      ingressPrivate: true,
+      idempotencyRetention: 7 * 24 * 60 * 60_000,
+      journalRetention: 0,
+    })
     expect(services[1]?.handlers?.find(({ name }) => name === 'refresh')).toMatchObject({
       ty: 'EXCLUSIVE',
       ingressPrivate: true,
@@ -899,12 +1035,14 @@ describe('native Restate execution server', () => {
 
     expect(configured).toMatchObject({
       port: 9080,
+      probePort: 9081,
       requestIdentityKeys: requestIdentityKey,
     })
     expect(Object.keys(configured).sort()).toEqual([
       'activationToken',
       'ingressOrigin',
       'port',
+      'probePort',
       'requestIdentityKeys',
       'servicePrefix',
     ])

@@ -4,9 +4,14 @@ import { PgClient } from '@effect/sql-pg'
 import * as PgConnection from '@effect/sql-pg/PgConnection'
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Queue, Schedule, Schema } from 'effect'
 import { Statement } from 'effect/sql'
+import type { SqlError } from 'effect/sql/SqlError'
 
 import type { LoadedRuntimeConfig } from './config/model'
-import { PostgresClientLive } from './db/postgres-client'
+import {
+  activeSharedExecutionPostgresPools,
+  PostgresClientLive,
+  type SharedExecutionPostgresPools,
+} from './db/postgres-client'
 import { postgresMigrations } from './db/postgres-migrations'
 import {
   buildInferenceExpensePlan,
@@ -121,10 +126,14 @@ export const inferenceExpenseLoop = <E, R>(
     }
   })
 
-export const listenInferenceExpenses = <E, R>(
+export const listenInferenceExpenseChannels = <E1, R1, E2 = never, R2 = never>(
   postgres: PgClient.PgClientConfig,
-  channel: string,
-  pass: Effect.Effect<ExpenseContinuation | undefined, E, R>,
+  subscriptions:
+    | readonly [{ readonly channel: string; readonly pass: Effect.Effect<ExpenseContinuation | undefined, E1, R1> }]
+    | readonly [
+        { readonly channel: string; readonly pass: Effect.Effect<ExpenseContinuation | undefined, E1, R1> },
+        { readonly channel: string; readonly pass: Effect.Effect<ExpenseContinuation | undefined, E2, R2> },
+      ],
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -132,20 +141,36 @@ export const listenInferenceExpenses = <E, R>(
         return yield* new InferenceCostError({ message: 'Inference expense listener requires a PostgreSQL deadline' })
       const connection = yield* PgConnection.make(postgres)
       const pinned = yield* connection.pin
-      // Registration completes only after LISTEN ACK, before the first durable drain.
-      const notifications = yield* pinned.listen(channel)
-      const changed = yield* Queue.dropping<void>(1)
-      const receive = Queue.take(notifications).pipe(Effect.andThen(Queue.offer(changed, undefined)), Effect.forever)
-      // LISTEN pins this session. The pinned API keeps this exact socket alive without a transaction or work query.
+      // Registration completes only after every LISTEN ACK, before the first durable drain.
+      const loops: Effect.Effect<never, E1 | E2, R1 | R2>[] = []
+      const receivers: Effect.Effect<never, SqlError>[] = []
+      for (const subscription of subscriptions) {
+        const notifications = yield* pinned.listen(subscription.channel)
+        const changed = yield* Queue.dropping<void>(1)
+        receivers.push(Queue.take(notifications).pipe(Effect.andThen(Queue.offer(changed, undefined)), Effect.forever))
+        loops.push(inferenceExpenseLoop<E1 | E2, R1 | R2>(changed, subscription.pass))
+      }
+      // LISTEN pins one shared session across channels. The pinned API keeps this exact socket alive without a transaction.
       const keepAlive = Effect.sleep(Duration.toMillis(postgres.connectTimeout) / 2).pipe(
         Effect.andThen(pinned.query('SELECT 1')),
         Effect.forever,
       )
-      return yield* inferenceExpenseLoop(changed, pass).pipe(
-        Effect.raceFirst(receive.pipe(Effect.raceFirst(keepAlive))),
-      )
+      let combined: Effect.Effect<never, E1 | E2 | InferenceCostError | SqlError, R1 | R2> = keepAlive
+      for (const receiver of receivers) {
+        combined = combined.pipe(Effect.raceFirst(receiver))
+      }
+      for (const loop of loops) {
+        combined = combined.pipe(Effect.raceFirst(loop))
+      }
+      return yield* combined
     }),
   )
+
+export const listenInferenceExpenses = <E, R>(
+  postgres: PgClient.PgClientConfig,
+  channel: string,
+  pass: Effect.Effect<ExpenseContinuation | undefined, E, R>,
+) => listenInferenceExpenseChannels(postgres, [{ channel, pass }])
 
 const OwnershipRows = Schema.Tuple([Schema.Struct({ acquired: Schema.Boolean })])
 
@@ -204,7 +229,10 @@ export const withInferenceExpenseOwner = <A, E, R>(
     )
   })
 
-export const startInferenceExpenseProjection = (config: LoadedRuntimeConfig) =>
+export const startInferenceExpenseProjection = (
+  config: LoadedRuntimeConfig,
+  sharedPools?: SharedExecutionPostgresPools,
+) =>
   Effect.gen(function* () {
     if (config.tigerBeetle.ledger === inferenceExpenseLedger)
       return yield* new InferenceCostError({
@@ -212,47 +240,53 @@ export const startInferenceExpenseProjection = (config: LoadedRuntimeConfig) =>
       })
     const owned = Effect.scoped(
       Effect.gen(function* () {
-        const postgres = yield* Effect.gen(function* () {
-          const sql = yield* PgClient.PgClient
-          yield* postgresMigrations
-          return sql.config
-        }).pipe(
-          // Close the bootstrap pool before the two independent projection sessions start.
-          // @effect-diagnostics-next-line strictEffectProvide:off -- migration startup owns its configured PostgreSQL pool
-          Effect.provide(
-            PostgresClientLive(
-              { operationTimeoutMs: config.operationTimeoutMs, postgres: config.postgres },
-              { maxConnections: 2, applicationName: 'bayn-inference-expenses' },
-            ),
-          ),
-        )
+        const resolvedPools = sharedPools ?? activeSharedExecutionPostgresPools(config)
+        const postgres =
+          resolvedPools !== undefined
+            ? yield* postgresMigrations.pipe(
+                Effect.provideContext(resolvedPools.rwContext),
+                Effect.as(resolvedPools.rw.config),
+              )
+            : yield* Effect.gen(function* () {
+                const sql = yield* PgClient.PgClient
+                yield* postgresMigrations
+                return sql.config
+              }).pipe(
+                // Close the bootstrap pool before the shared listener session starts.
+                // @effect-diagnostics-next-line strictEffectProvide:off -- migration startup owns its configured PostgreSQL pool
+                Effect.provide(
+                  PostgresClientLive(
+                    { operationTimeoutMs: config.operationTimeoutMs, postgres: config.postgres },
+                    { maxConnections: 2, applicationName: 'bayn-inference-expenses' },
+                  ),
+                ),
+              )
         const client = yield* makeTigerBeetleRequestClient(config)
         // Keep the settlement hint outside each pass's store and physical PostgreSQL
         // session. It is only a fairness hint; committed batch results remain the
         // authority and a process restart may safely reset this cursor.
         const settlementCursor = makeJevTerminalBatchSettlementCursor(config.alpaca.expectedAccountId)
-        const research = listenInferenceExpenses(
-          postgres,
-          'bayn_inference_expense_research',
-          withInferenceExpenseOwner(postgres, 'research', (sql) => {
-            const store = makeResearchStore(sql)
-            return projectResearchExpenses(store, client).pipe(Effect.andThen(store.continuation))
-          }),
-        ).pipe(Effect.tapError(logExpenseFailure), Effect.retry({ schedule: expenseRecoverySchedule }))
-        const account = listenInferenceExpenses(
-          postgres,
-          'bayn_inference_expense_account',
-          withInferenceExpenseOwner(postgres, `account:${config.alpaca.expectedAccountId}`, (sql) => {
-            const store = makeInferenceExpenseStore(sql, config.alpaca.expectedAccountId, undefined, settlementCursor)
-            return Effect.gen(function* () {
-              const summary = yield* runInferenceExpensePass(store, client)
-              if (summary.failedBatchCount > 0)
-                return yield* new InferenceCostError({ message: 'Terminal batch expense settlement remains pending' })
-              return yield* store.continuation
-            })
-          }),
-        ).pipe(Effect.tapError(logExpenseFailure), Effect.retry({ schedule: expenseRecoverySchedule }))
-        return yield* account.pipe(Effect.raceFirst(research))
+        return yield* listenInferenceExpenseChannels(postgres, [
+          {
+            channel: 'bayn_inference_expense_research',
+            pass: withInferenceExpenseOwner(postgres, 'research', (sql) => {
+              const store = makeResearchStore(sql)
+              return projectResearchExpenses(store, client).pipe(Effect.andThen(store.continuation))
+            }),
+          },
+          {
+            channel: 'bayn_inference_expense_account',
+            pass: withInferenceExpenseOwner(postgres, `account:${config.alpaca.expectedAccountId}`, (sql) => {
+              const store = makeInferenceExpenseStore(sql, config.alpaca.expectedAccountId, undefined, settlementCursor)
+              return Effect.gen(function* () {
+                const summary = yield* runInferenceExpensePass(store, client)
+                if (summary.failedBatchCount > 0)
+                  return yield* new InferenceCostError({ message: 'Terminal batch expense settlement remains pending' })
+                return yield* store.continuation
+              })
+            }),
+          },
+        ])
       }),
     ).pipe(
       // @effect-diagnostics-next-line strictEffectProvide:off -- independent background accounting owns its platform resources

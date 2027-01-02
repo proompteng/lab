@@ -2,6 +2,7 @@ import { BigDecimal, Option, Result, Schema } from 'effect'
 
 import {
   decodeTechnicalMarketFeature,
+  isTechnicalFeatureV4,
   technicalFeatureMatchesBars,
   TechnicalReadiness,
   type TechnicalMarketFeature,
@@ -563,8 +564,9 @@ export const extractObservedBenchmarkTechnicalEvidence = (
   if (Result.isFailure(lastClose) || lastClose.success <= 0n) return unavailable()
   const expectedMinutes = Number((rangeEndNanos - openNanos) / barDurationNanos)
   const spyHasGaps = orderedSpyBars.length !== expectedMinutes
+  const allowCarriedForwardVwap = isTechnicalFeatureV4(verified)
   const vwapSession = verified.material.values.vwapSessionPriceMicros
-  if (!spyHasGaps && vwapSession.status === TechnicalReadiness.Ready) {
+  if ((!spyHasGaps || allowCarriedForwardVwap) && vwapSession.status === TechnicalReadiness.Ready) {
     if (vwapSession.value === null || !/^[1-9][0-9]*$/.test(vwapSession.value)) return unavailable()
     return {
       schemaVersion: XENON_BENCHMARK_TECHNICAL_EVIDENCE_SCHEMA_VERSION,
@@ -585,7 +587,7 @@ export const extractObservedBenchmarkTechnicalEvidence = (
     availability: 'RECORDED',
     lastCloseMicros: lastClose.success.toString(),
     vwapSessionPriceMicros: null,
-    vwapSessionStatus: spyHasGaps ? TechnicalReadiness.Gap : vwapSession.status,
+    vwapSessionStatus: spyHasGaps && !allowCarriedForwardVwap ? TechnicalReadiness.Gap : vwapSession.status,
   }
 }
 

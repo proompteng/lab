@@ -5,7 +5,7 @@ import { Effect, Redacted, Result, Schema } from 'effect'
 
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import { SignedBrokerNotificationSchema, verifyBrokerNotification } from '../broker/notifications'
-import { type BrokerSourceProjectionReceipt, BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
+import { type BrokerSourceProjectionAttempt, BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { settleCompletedBrokerObservationPoll } from '../composition/broker-observation-runtime'
 import {
@@ -177,7 +177,7 @@ const harness = (
   const projectorHandlers = (
     projector as unknown as {
       object: {
-        project: (ctx: ObjectContext, input: unknown) => Promise<BrokerSourceProjectionReceipt>
+        project: (ctx: ObjectContext, input: unknown) => Promise<BrokerSourceProjectionAttempt>
       }
     }
   ).object
@@ -564,7 +564,7 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.deliveries).toEqual([])
   })
   test.each(['CanonicallyCovered', 'Projected'] as const)(
-    'an early child dispatches independent recovery and resolves as %s',
+    'an early child dispatches independent recovery and resolves as %s via non-blocking delayed self-requeue',
     async (outcome) => {
       let calls = 0
       const h = harness({
@@ -578,10 +578,6 @@ describe('event-driven Restate broker observation owner', () => {
                 observedAt: new Date(initialNow).toISOString(),
                 deadlineAt: new Date(initialNow + config.operationTimeoutMs).toISOString(),
               }
-            expect(h.timers()[0]).toMatchObject({
-              method: 'reconcile',
-              idempotencyKey: `broker-source-reconcile:${eventId}`,
-            })
             return outcome === 'CanonicallyCovered'
               ? { _tag: outcome, eventId, observedAt: new Date(initialNow).toISOString() }
               : {
@@ -594,8 +590,28 @@ describe('event-driven Restate broker observation owner', () => {
           isNotificationCovered: async () => true,
         },
       })
-      expect(await h.projectorHandlers.project(h.context, receipt)).toMatchObject({ _tag: outcome })
-      expect(h.sleeps).toEqual([1000])
+      const first = await h.projectorHandlers.project(h.context, receipt)
+      expect(first).toMatchObject({ _tag: 'AwaitingProtection', eventId: receipt.eventId })
+      expect(h.sleeps).toEqual([])
+      expect(h.timers()[0]).toMatchObject({
+        method: 'reconcile',
+        idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
+      })
+      const requeue = h.projections()[0]
+      expect(requeue).toMatchObject({
+        service: 'BaynBrokerSourceProjector',
+        method: 'project',
+        delay: { milliseconds: 1_000 },
+        idempotencyKey: `broker-source-project-protection:${receipt.eventId}:1`,
+        parameter: {
+          eventId: receipt.eventId,
+          protectionWaitAttempt: 1,
+          protectionWaitDeadlineMs: initialNow + config.operationTimeoutMs,
+        },
+      })
+      h.advance(1_000)
+      expect(await h.projectorHandlers.project(h.context, requeue!.parameter)).toMatchObject({ _tag: outcome })
+      expect(h.sleeps).toEqual([])
       expect(h.calls().polls).toBe(0)
       expect(h.deliveries.filter((delivery) => delivery.method === 'wake')).toHaveLength(
         outcome === 'Projected' ? 1 : 0,
@@ -625,44 +641,81 @@ describe('event-driven Restate broker observation owner', () => {
         },
       },
     })
-    expect(await h.projectorHandlers.project(h.context, receipt)).toMatchObject({
+    let result = await h.projectorHandlers.project(h.context, receipt)
+    const delays: number[] = []
+    while (result._tag === 'AwaitingProtection') {
+      const next = h.deliveries.filter((d) => d.method === 'project').at(-1)
+      expect(next).toBeDefined()
+      delays.push(next!.delay?.milliseconds ?? 0)
+      h.advance(next!.delay?.milliseconds ?? 0)
+      result = await h.projectorHandlers.project(h.context, next!.parameter)
+    }
+    expect(result).toMatchObject({
       _tag: 'ReconcileRequired',
       reason: BrokerStreamReconciliationReason.MissingIntent,
     })
-    expect(h.sleeps).toEqual([1000, 1000])
+    expect(h.sleeps).toEqual([])
+    expect(delays).toEqual([1000, 1000])
     expect(permissions).toEqual([true, true, false])
-    expect(h.deliveries.every((delivery) => delivery.method === 'reconcile')).toBe(true)
+    expect(
+      h.deliveries
+        .filter((delivery) => delivery.method !== 'project')
+        .every((delivery) => delivery.method === 'reconcile'),
+    ).toBe(true)
   })
   test('replayed protection recovery reuses each journaled attempt and preserves delivery identity', async () => {
-    const runResults = new Map<string, unknown>()
+    const initialRunResults = new Map<string, unknown>()
+    const retryRunResults = new Map<string, unknown>()
     let calls = 0
     const initial = harness({
-      runResults,
+      runResults: initialRunResults,
       runtime: {
         project: async (_signal, eventId) => {
           calls++
-          return calls === 1
-            ? {
-                _tag: 'AwaitingProtection',
-                eventId,
-                observedAt: new Date(initialNow).toISOString(),
-                deadlineAt: new Date(initialNow + 30000).toISOString(),
-              }
-            : { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() }
+          return {
+            _tag: 'AwaitingProtection',
+            eventId,
+            observedAt: new Date(initialNow).toISOString(),
+            deadlineAt: new Date(initialNow + 30000).toISOString(),
+          }
         },
       },
     })
-    const expected = await initial.projectorHandlers.project(initial.context, receipt)
-    const replay = harness({
-      runResults,
+    const expectedFirst = await initial.projectorHandlers.project(initial.context, receipt)
+    const replayFirst = harness({
+      runResults: initialRunResults,
       runtime: {
         project: async () => {
           throw new Error('must reuse journaled projection')
         },
       },
     })
-    expect(await replay.projectorHandlers.project(replay.context, receipt)).toEqual(expected)
-    expect(replay.deliveries).toEqual(initial.deliveries)
+    expect(await replayFirst.projectorHandlers.project(replayFirst.context, receipt)).toEqual(expectedFirst)
+    expect(replayFirst.deliveries).toEqual(initial.deliveries)
+
+    const requeue = initial.deliveries.find((d) => d.method === 'project')!
+    const retry = harness({
+      runResults: retryRunResults,
+      runtime: {
+        project: async (_signal, eventId) => {
+          calls++
+          return { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() }
+        },
+      },
+    })
+    retry.advance(1_000)
+    const expectedRetry = await retry.projectorHandlers.project(retry.context, requeue.parameter)
+    const replayRetry = harness({
+      runResults: retryRunResults,
+      runtime: {
+        project: async () => {
+          throw new Error('must reuse journaled projection')
+        },
+      },
+    })
+    replayRetry.advance(1_000)
+    expect(await replayRetry.projectorHandlers.project(replayRetry.context, requeue.parameter)).toEqual(expectedRetry)
+    expect(replayRetry.deliveries).toEqual(retry.deliveries)
     expect(calls).toBe(2)
   })
   test('a database failure during protection recovery cannot publish a projection or execution wake', async () => {
@@ -680,16 +733,55 @@ describe('event-driven Restate broker observation owner', () => {
         },
       },
     })
-    const failure = await h.projectorHandlers.project(h.context, receipt).then(
+    await h.projectorHandlers.project(h.context, receipt)
+    const requeue = h.deliveries.find((d) => d.method === 'project')!
+    h.advance(1_000)
+    const failure = await h.projectorHandlers.project(h.context, requeue.parameter).then(
       () => undefined,
       (cause: unknown) => cause,
     )
     expect(failure).toMatchObject({ message: 'database unavailable' })
-    expect(h.deliveries.map((delivery) => delivery.method)).toEqual(['reconcile'])
+    expect(h.deliveries.filter((delivery) => delivery.method !== 'project').map((delivery) => delivery.method)).toEqual(
+      ['reconcile'],
+    )
     expect(h.runOptions.get('resolve broker protection binding 1')).toEqual({
       initialRetryInterval: 50,
       maxRetryInterval: 1000,
     })
+  })
+  test('AwaitingProtection releases the exclusive projector lock so another symbol projects immediately without waiting 30s', async () => {
+    const otherReceipt = { eventId: 'b'.repeat(64) }
+    const h = harness({
+      runtime: {
+        project: async (_signal, eventId) =>
+          eventId === receipt.eventId
+            ? {
+                _tag: 'AwaitingProtection',
+                eventId,
+                observedAt: new Date(initialNow).toISOString(),
+                deadlineAt: new Date(initialNow + 30_000).toISOString(),
+              }
+            : {
+                _tag: 'Projected',
+                eventId,
+                observedAt: new Date(initialNow).toISOString(),
+                orderEventId: 'e'.repeat(64),
+              },
+        isNotificationCovered: async () => true,
+      },
+    })
+    const deferred = await h.projectorHandlers.project(h.context, receipt)
+    expect(deferred._tag).toBe('AwaitingProtection')
+    expect(h.sleeps).toEqual([])
+    const immediate = await h.projectorHandlers.project(h.context, otherReceipt)
+    expect(immediate._tag).toBe('Projected')
+    expect(h.deliveries).toContainEqual(
+      expect.objectContaining({
+        service: 'BaynExecutionController',
+        method: 'wake',
+        idempotencyKey: `broker-source-wake:${otherReceipt.eventId}`,
+      }),
+    )
   })
   test('an early zero-fill held protection child dispatches reconciliation immediately without sleeping or waking execution', async () => {
     const h = harness({
@@ -934,7 +1026,21 @@ describe('event-driven Restate broker observation owner', () => {
         },
       },
     })
-    const failure = await h.projectorHandlers.project(h.context, receipt).catch((cause: unknown) => cause)
+    let failure: unknown
+    let nextParam: unknown = receipt
+    for (let step = 0; step <= brokerProtectionWaitMaximumAttempts(shortTimeoutMs) + 2; step += 1) {
+      try {
+        const res = await h.projectorHandlers.project(h.context, nextParam)
+        if (res._tag !== 'AwaitingProtection') break
+        const requeue = h.deliveries.filter((d) => d.method === 'project').at(-1)
+        if (requeue === undefined) break
+        h.advance(requeue.delay?.milliseconds ?? 0)
+        nextParam = requeue.parameter
+      } catch (cause) {
+        failure = cause
+        break
+      }
+    }
     expect(failure).toBeInstanceOf(TerminalError)
     expect(calls).toBeLessThanOrEqual(brokerProtectionWaitMaximumAttempts(shortTimeoutMs) + 1)
   })
@@ -1687,17 +1793,13 @@ describe('event-driven Restate broker observation owner', () => {
             : { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() },
       },
     })
-    const origSleep = h.context.sleep.bind(h.context)
-    let activatedDuringSleep = false
-    h.context.sleep = (async (duration: { milliseconds: number }) => {
-      if (!activatedDuringSleep) {
-        activatedDuringSleep = true
-        await h.handlers.activate(h.context, { sourceRevision })
-        await h.handlers.reconcile(h.context, h.timers().find((delivery) => delivery.method === 'reconcile')!.parameter)
-      }
-      return origSleep(duration)
-    }) as typeof h.context.sleep
-    expect(await h.projectorHandlers.project(h.context, receipt)).toEqual({
+    const first = await h.projectorHandlers.project(h.context, receipt)
+    expect(first._tag).toBe('AwaitingProtection')
+    await h.handlers.activate(h.context, { sourceRevision })
+    await h.handlers.reconcile(h.context, h.timers().find((delivery) => delivery.method === 'reconcile')!.parameter)
+    const requeue = h.projections()[0]!
+    h.advance(requeue.delay?.milliseconds ?? 0)
+    expect(await h.projectorHandlers.project(h.context, requeue.parameter)).toEqual({
       _tag: 'CanonicallyCovered',
       eventId: receipt.eventId,
       observedAt: new Date(initialNow).toISOString(),
@@ -2498,5 +2600,65 @@ describe('event-driven Restate broker observation owner', () => {
     await handoff.handlers.activate(handoff.context, { sourceRevision: replacement })
     expect(handoff.durable.get('consecutive-unavailable-polls')).toBe(1)
     expect(handoff.timers().at(-1)?.delay?.milliseconds).toBe(1_000)
+  })
+
+  test('failed capture polls preserve lastSnapshotHash and post-mutation refresh schedules directly at consistency deadline', async () => {
+    const hash = 'c'.repeat(64)
+    const observedAt = new Date(initialNow).toISOString()
+    for (const tag of ['QuotaWait', 'Unavailable', 'Invalidated'] as const) {
+      const h = harness({
+        state: active({ captureScheduled: true, lastSnapshotHash: hash, lastObservedAt: observedAt }),
+        runtime: {
+          poll: async () => pollResult({ _tag: tag, nextPollNotBeforeMs: initialNow + 1_000 }),
+        },
+      })
+      await h.handlers.capture(h.context, tick(active()))
+      expect(h.state()).toMatchObject({
+        captureScheduled: true,
+        lastSnapshotHash: hash,
+        lastObservedAt: observedAt,
+      })
+    }
+
+    // Post-mutation refresh with consistencyNotBeforeMs schedules capture directly at T+1000ms instead of bouncing at T+100ms.
+    const fresh = harness({ state: active({ nextCaptureNotBeforeMs: 0 }) })
+    await fresh.handlers.refresh(fresh.context, {
+      sourceRevision,
+      consistencyNotBeforeMs: initialNow + 1_000,
+    })
+    expect(fresh.state()?.nextCaptureNotBeforeMs).toBe(initialNow + 1_000)
+    expect(fresh.timers()).toEqual([
+      expect.objectContaining({
+        method: 'capture',
+        delay: { milliseconds: 1_000 },
+      }),
+    ])
+
+    // Late refresh uses only the remaining consistency window and never renews it.
+    const late = harness({ state: active({ nextCaptureNotBeforeMs: 0 }) })
+    late.advance(250)
+    await late.handlers.refresh(late.context, {
+      sourceRevision,
+      consistencyNotBeforeMs: initialNow + 1_000,
+    })
+    expect(late.timers()).toEqual([
+      expect.objectContaining({
+        method: 'capture',
+        delay: { milliseconds: 750 },
+      }),
+    ])
+
+    // Excessively future consistencyNotBeforeMs is clamped to mutationConsistencyDelayMs (1000ms).
+    const clamped = harness({ state: active({ nextCaptureNotBeforeMs: 0 }) })
+    await clamped.handlers.refresh(clamped.context, {
+      sourceRevision,
+      consistencyNotBeforeMs: initialNow + 30_000,
+    })
+    expect(clamped.timers()).toEqual([
+      expect.objectContaining({
+        method: 'capture',
+        delay: { milliseconds: 1_000 },
+      }),
+    ])
   })
 })

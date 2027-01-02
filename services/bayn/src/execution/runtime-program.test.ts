@@ -28,12 +28,7 @@ import {
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
-import {
-  BrokerMutationError,
-  MutationFailure,
-  MutationOperation,
-  invalidRequest,
-} from '../broker/alpaca-mutations/model'
+import { BrokerMutationError, MutationOperation, invalidRequest } from '../broker/alpaca-mutations/model'
 import { canonicalHashV1Result } from '../hash'
 import { ReplayBrokerFailure } from '../intraday-replay/broker'
 import { makeReplayInferenceTiming } from '../intraday-replay/inference-timing'
@@ -49,7 +44,6 @@ import {
 } from './authority'
 import {
   IntentState,
-  MutationOutcome,
   OrderSide,
   OrderType,
   RiskOutcome,
@@ -1439,7 +1433,7 @@ describe('same-code execution program composition', () => {
     )
 
     expect(finalAuthorizationFailureTag(exit)).toBe('BrokerPositionSnapshotChanged')
-    expect(trace).toEqual(['lock', 'positions', 'orders', 'positions', 'orders', 'account'])
+    expect(trace).toEqual(['positions', 'orders', 'positions', 'orders', 'account'])
     expect(posts).toBe(0)
   })
 
@@ -1506,11 +1500,11 @@ describe('same-code execution program composition', () => {
     )
 
     expect(exit._tag).toBe('Success')
-    expect(trace).toEqual(['lock', 'positions', 'orders', 'positions', 'orders', 'account'])
+    expect(trace).toEqual(['positions', 'orders', 'positions', 'orders', 'account', 'lock'])
     expect(posts).toBe(1)
   })
 
-  test('a post-transmit fence failure is unknown only for that run, not a later pre-transmit failure', async () => {
+  test('a pre-transmit TX 2 fence failure never dispatches to the broker and never synthesizes unknownOutcome', async () => {
     const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
     const authority = mutationAuthorityFixture(sandboxIdentity, grantedCapitalAuthority(authorityGenerationHash))
     const intentId = '7'.repeat(64)
@@ -1537,15 +1531,15 @@ describe('same-code execution program composition', () => {
     const commitFailure = new WriterFenceError({
       failure: 'unavailable',
       operation: 'transaction',
-      message: 'injected commit acknowledgement loss',
+      message: 'injected TX 2 commit acknowledgement loss',
     })
     const testDependencies: ExecutionProgramDependencies = {
-      ...dependencies('post-transmit'),
+      ...dependencies('pre-transmit-tx2-fence-failure'),
       intentStore: {
         protectionForCycle: () => Effect.succeed([]),
         beginProtectionCancel: () => Effect.die(new Error('unexpected protection cancellation')),
         recordProtectionCancelAccepted: () => Effect.die(new Error('unexpected protection cancellation acceptance')),
-        commit: () => Effect.die(new Error('post-transmit proof must not commit an intent')),
+        commit: () => Effect.die(new Error('pre-transmit proof must not commit an intent')),
         read: () => Effect.succeed(Option.some(stored)),
       },
       mutationStore: {
@@ -1553,10 +1547,7 @@ describe('same-code execution program composition', () => {
       } as unknown as ExecutionProgramDependencies['mutationStore'],
       writerFence: {
         check: Effect.void,
-        transaction: (effect) =>
-          Effect.suspend(() =>
-            posts === 0 ? effect.pipe(Effect.andThen(Effect.fail(commitFailure))) : Effect.fail(commitFailure),
-          ),
+        transaction: (effect) => effect.pipe(Effect.andThen(Effect.fail(commitFailure))),
       },
       currentUtcInstant: Effect.succeed(observedAt),
     }
@@ -1569,20 +1560,87 @@ describe('same-code execution program composition', () => {
       }),
       testDependencies,
     ).pipe(Effect.flip)
-    const [failure, preflightFailure] = await Effect.runPromise(
+    const [firstFailure, secondFailure] = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(observedAt))
         return yield* Effect.all([authorize, authorize])
       }).pipe(Effect.provide(TestClock.layer())),
     )
 
-    expect(posts).toBe(1)
-    expect(failure).toBeInstanceOf(BrokerMutationError)
-    expect(failure).toMatchObject({
-      failure: MutationFailure.Unknown,
-      outcome: MutationOutcome.Unknown,
-    })
-    expect(preflightFailure).toBe(commitFailure)
+    expect(posts).toBe(0)
+    expect(firstFailure).toBe(commitFailure)
+    expect(secondFailure).toBe(commitFailure)
+  })
+
+  test('guards pre-wire submission deadline and submit lease expiry after TX 2 releases WriterFence', async () => {
+    const fixture = finalLiveFixture()
+    const sandboxAuthority = mutationAuthorityFixture(
+      identity(BrokerEnvironment.Sandbox),
+      grantedCapitalAuthority(authorityGenerationHash),
+    )
+    const leases: Array<{ readonly intentId: string; readonly accountId: string; readonly leaseExpiresAt: string }> = []
+    let posts = 0
+    let fenceDepth = 0
+    let preWireFenceDepth: number | undefined
+    let callCount = 0
+    const leaseDurationMs = 35_000
+    const afterLeaseExpiry = new Date(Date.parse(observedAt) + leaseDurationMs).toISOString()
+
+    const exit = await Effect.runPromiseExit(
+      authorizeFinalBrokerSubmit(
+        sandboxAuthority,
+        fixture.intent,
+        Effect.sync(() => {
+          preWireFenceDepth = fenceDepth
+          posts += 1
+        }),
+        {
+          ...dependencies('pre-wire-lease-guard'),
+          submitLeaseDurationMs: leaseDurationMs,
+          intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(fixture.stored)) }),
+          mutationStore: mutationStoreFixture({
+            authorizeSubmit: () => Effect.void,
+            acquireSubmitLease: (intentId, accountId, leaseExpiresAt) =>
+              Effect.sync(() => {
+                expect(fenceDepth).toBe(1)
+                leases.push({ intentId, accountId, leaseExpiresAt })
+              }),
+          }),
+          writerFence: {
+            check: Effect.void,
+            transaction: (effect) =>
+              Effect.acquireUseRelease(
+                Effect.sync(() => {
+                  fenceDepth += 1
+                }),
+                () => effect,
+                () =>
+                  Effect.sync(() => {
+                    fenceDepth -= 1
+                  }),
+              ),
+          },
+          currentUtcInstant: Effect.sync(() => {
+            callCount += 1
+            // Advance past lease expiry right at Step 4 pre-wire check (after TX 2 committed the lease).
+            return leases.length > 0 ? afterLeaseExpiry : observedAt
+          }),
+        },
+      ),
+    )
+
+    expect(finalAuthorizationFailureTag(exit)).toBe('ExecutionWindowExpired')
+    expect(leases).toEqual([
+      {
+        intentId: fixture.intent.intentId,
+        accountId: fixture.intent.accountId,
+        leaseExpiresAt: afterLeaseExpiry,
+      },
+    ])
+    expect(posts).toBe(0)
+    expect(preWireFenceDepth).toBeUndefined()
+    expect(fenceDepth).toBe(0)
+    expect(callCount).toBeGreaterThanOrEqual(4)
   })
 })
 
@@ -1637,7 +1695,7 @@ for (const delay of ['writer fence', 'broker read', 'restart'] as const) {
     )
     expect(finalAuthorizationFailureTag(exit)).toBe('ExpiredRiskDecision')
     expect(posts).toBe(0)
-    expect(brokerReads).toBe(delay === 'broker read' ? 1 : 0)
+    expect(brokerReads).toBe(delay === 'restart' ? 0 : 1)
   })
 }
 
@@ -1800,52 +1858,49 @@ describe('execution with the native reconciliation cache', () => {
     return { fixture, cache, deps }
   }
   test.each(['rollback', 'defect', 'interruption'] as const)(
-    'preserves compound submit failure with %s before and after transmission',
+    'preserves compound TX 2 submit failure with %s before transmission',
     async (cleanup) => {
-      for (const afterTransmission of [false, true]) {
-        const { fixture, cache, deps } = setup()
-        await Effect.runPromise(cache.record(nativeBrokerStateFixture(cachedBrokerStateFixture(brokerAccount()))))
-        const denied = invalidRequest({ operation: MutationOperation.Submit, message: 'injected submit denial' })
-        const rollback = new WriterFenceError({
-          operation: 'transaction',
-          failure: 'unavailable',
-          message: 'injected rollback failure',
-        })
-        const cleanupCause =
-          cleanup === 'rollback'
-            ? Cause.fail(rollback)
-            : cleanup === 'defect'
-              ? Cause.die(new Error('injected rollback defect'))
-              : Cause.interrupt()
-        let posts = 0
-        const exit = await Effect.runPromiseExit(
-          authorizeCachedFinalBrokerSubmit(
-            fixture.authority,
-            fixture.intent,
-            Effect.sync(() => {
-              posts += 1
-            }).pipe(Effect.andThen(Effect.fail(denied))),
-            {
-              ...deps,
-              currentUtcInstant: afterTransmission ? deps.currentUtcInstant : Effect.fail(denied),
-              writerFence: {
-                check: Effect.void,
-                transaction: (effect) =>
-                  effect.pipe(Effect.catchCause((cause) => Effect.failCause(Cause.combine(cause, cleanupCause)))),
-              },
+      const { fixture, cache, deps } = setup()
+      await Effect.runPromise(cache.record(nativeBrokerStateFixture(cachedBrokerStateFixture(brokerAccount()))))
+      const denied = invalidRequest({ operation: MutationOperation.Submit, message: 'injected submit denial' })
+      const rollback = new WriterFenceError({
+        operation: 'transaction',
+        failure: 'unavailable',
+        message: 'injected rollback failure',
+      })
+      const cleanupCause =
+        cleanup === 'rollback'
+          ? Cause.fail(rollback)
+          : cleanup === 'defect'
+            ? Cause.die(new Error('injected rollback defect'))
+            : Cause.interrupt()
+      let posts = 0
+      const exit = await Effect.runPromiseExit(
+        authorizeCachedFinalBrokerSubmit(
+          fixture.authority,
+          fixture.intent,
+          Effect.sync(() => {
+            posts += 1
+          }),
+          {
+            ...deps,
+            mutationStore: {
+              ...deps.mutationStore,
+              authorizeSubmit: () => Effect.fail(denied as unknown as MutationStoreError),
             },
-          ),
-        )
-        expect(posts).toBe(afterTransmission ? 1 : 0)
-        if (Exit.isSuccess(exit)) throw new Error('compound submit failure must propagate')
-        expect(exit.cause.reasons).toHaveLength(2)
-        expect(exit.cause.reasons[0]).toMatchObject({ _tag: 'Fail', error: denied })
-        if (cleanup === 'rollback' && afterTransmission) {
-          expect(exit.cause.reasons[1]).toMatchObject({ _tag: 'Fail', error: { failure: MutationFailure.Unknown } })
-        } else {
-          expect(exit.cause.reasons[1]).toEqual(cleanupCause.reasons[0])
-        }
-      }
+            writerFence: {
+              check: Effect.void,
+              transaction: (effect) =>
+                effect.pipe(Effect.catchCause((cause) => Effect.failCause(Cause.combine(cause, cleanupCause)))),
+            },
+          },
+        ),
+      )
+      expect(posts).toBe(0)
+      if (Exit.isSuccess(exit)) throw new Error('compound submit failure must propagate')
+      expect(exit.cause.reasons).toHaveLength(2)
+      expect(exit.cause.reasons[0]).toMatchObject({ _tag: 'Fail', error: denied })
+      expect(exit.cause.reasons[1]).toEqual(cleanupCause.reasons[0])
     },
   )
   test.each([false, true])('checks the fee tier at the final transport clock: reset crossed %s', async (crossReset) => {
@@ -2113,23 +2168,38 @@ describe('execution with the native reconciliation cache', () => {
     expect(cancelled).toBe(true)
     expect(posts).toBe(0)
   })
-  test('overlaps broker confirmation and final risk-context read concurrently inside the writer fence', async () => {
+  test('runs broker confirmation and POST outside WriterFence while keeping risk context and lease acquisition inside TX 2', async () => {
     const { fixture, cache, deps } = setup()
     await Effect.runPromise(cache.record(nativeBrokerStateFixture(cachedBrokerStateFixture(brokerAccount()))))
     let posts = 0
+    let fenceHeld = false
+    const observedFenceState: Array<readonly [string, boolean]> = []
     await Effect.runPromise(
       Effect.gen(function* () {
-        const brokerEntered = yield* Deferred.make<void>()
-        const riskEntered = yield* Deferred.make<void>()
         const baseProjection = submissionProjectionFixture(deps.brokerRead).projection!
         const exit = yield* authorizeCachedFinalBrokerSubmit(
           fixture.authority,
           fixture.intent,
           Effect.sync(() => {
+            observedFenceState.push(['transmit', fenceHeld])
             posts += 1
           }),
           {
             ...deps,
+            writerFence: {
+              check: Effect.void,
+              transaction: (effect) =>
+                Effect.acquireUseRelease(
+                  Effect.sync(() => {
+                    fenceHeld = true
+                  }),
+                  () => effect,
+                  () =>
+                    Effect.sync(() => {
+                      fenceHeld = false
+                    }),
+                ),
+            },
             brokerRead: {
               ...deps.brokerRead,
               projection: {
@@ -2137,26 +2207,42 @@ describe('execution with the native reconciliation cache', () => {
                 fresh: {
                   ...baseProjection.fresh,
                   assetBySymbol: (symbol, purpose) =>
-                    Deferred.succeed(brokerEntered, undefined).pipe(
-                      Effect.andThen(Deferred.await(riskEntered)),
-                      Effect.andThen(baseProjection.fresh.assetBySymbol(symbol, purpose)),
-                    ),
+                    Effect.sync(() => {
+                      observedFenceState.push(['assetBySymbol', fenceHeld])
+                    }).pipe(Effect.andThen(baseProjection.fresh.assetBySymbol(symbol, purpose))),
                 },
               },
             },
             readFinalExecutionRiskContext: (at, committedIntentId) =>
-              Deferred.succeed(riskEntered, undefined).pipe(
-                Effect.andThen(Deferred.await(brokerEntered)),
-                Effect.andThen(deps.readFinalExecutionRiskContext(at, committedIntentId)),
-              ),
+              Effect.sync(() => {
+                observedFenceState.push(['readFinalExecutionRiskContext', fenceHeld])
+              }).pipe(Effect.andThen(deps.readFinalExecutionRiskContext(at, committedIntentId))),
+            mutationStore: {
+              ...deps.mutationStore,
+              authorizeSubmit: () =>
+                Effect.sync(() => {
+                  observedFenceState.push(['authorizeSubmit', fenceHeld])
+                }),
+              acquireSubmitLease: () =>
+                Effect.sync(() => {
+                  observedFenceState.push(['acquireSubmitLease', fenceHeld])
+                }),
+            },
           },
         ).pipe(Effect.timeout('2 seconds'), Effect.exit)
         expect(Exit.isSuccess(exit)).toBe(true)
       }),
     )
     expect(posts).toBe(1)
+    expect(observedFenceState).toEqual([
+      ['assetBySymbol', false],
+      ['authorizeSubmit', true],
+      ['readFinalExecutionRiskContext', true],
+      ['acquireSubmitLease', true],
+      ['transmit', false],
+    ])
   })
-  test('overlaps fresh ExecutionAuthorization asset lookup with protection-close DB reads and preserves disconnect/stale rejection', async () => {
+  test('runs fresh ExecutionAuthorization asset lookup outside WriterFence and keeps protection-close DB reads, disconnect and stale rejection intact', async () => {
     const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
     const grant = liveGrantFixture(sandboxIdentity)
     const granted = grantedCapitalAuthority(grant)
@@ -2235,21 +2321,36 @@ describe('execution with the native reconciliation cache', () => {
     }
     const baseProjection = submissionProjectionFixture(baseDeps.brokerRead).projection!
 
-    // 1. Fresh ExecutionAuthorization asset lookup overlaps concurrently with readFinalExecutionRiskContext + readProtectionSubmit.
+    // 1. Fresh ExecutionAuthorization asset lookup runs unlocked BEFORE TX 2 DB reads and transmit runs unlocked AFTER TX 2.
     let posts = 0
+    let fenceHeld = false
     const seenPurposes: (AssetReadPurpose | undefined)[] = []
+    const fenceTrace: Array<readonly [string, boolean]> = []
     await Effect.runPromise(
       Effect.gen(function* () {
-        const assetEntered = yield* Deferred.make<void>()
-        const dbEntered = yield* Deferred.make<void>()
         const exit = yield* authorizeCachedFinalBrokerSubmit(
           authority,
           intent,
           Effect.sync(() => {
+            fenceTrace.push(['transmit', fenceHeld])
             posts += 1
           }),
           {
             ...baseDeps,
+            writerFence: {
+              check: Effect.void,
+              transaction: (effect) =>
+                Effect.acquireUseRelease(
+                  Effect.sync(() => {
+                    fenceHeld = true
+                  }),
+                  () => effect,
+                  () =>
+                    Effect.sync(() => {
+                      fenceHeld = false
+                    }),
+                ),
+            },
             brokerRead: {
               ...baseDeps.brokerRead,
               assetBySymbol: () => Effect.die(new Error('must use projection.fresh.assetBySymbol')),
@@ -2259,19 +2360,21 @@ describe('execution with the native reconciliation cache', () => {
                   ...baseProjection.fresh,
                   assetBySymbol: (symbol, purpose) => {
                     seenPurposes.push(purpose)
-                    return Deferred.succeed(assetEntered, undefined).pipe(
-                      Effect.andThen(Deferred.await(dbEntered)),
-                      Effect.andThen(baseProjection.fresh.assetBySymbol(symbol, purpose)),
-                    )
+                    fenceTrace.push(['assetBySymbol', fenceHeld])
+                    return baseProjection.fresh.assetBySymbol(symbol, purpose)
                   },
                 },
               },
             },
             readFinalExecutionRiskContext: (at, committedIntentId) =>
-              Deferred.succeed(dbEntered, undefined).pipe(
-                Effect.andThen(Deferred.await(assetEntered)),
-                Effect.andThen(baseDeps.readFinalExecutionRiskContext(at, committedIntentId)),
-              ),
+              Effect.sync(() => {
+                fenceTrace.push(['readFinalExecutionRiskContext', fenceHeld])
+              }).pipe(Effect.andThen(baseDeps.readFinalExecutionRiskContext(at, committedIntentId))),
+            readProtectionSubmit: () =>
+              Effect.sync(() => {
+                fenceTrace.push(['readProtectionSubmit', fenceHeld])
+                return proof
+              }),
           },
           proofId,
           true,
@@ -2281,6 +2384,12 @@ describe('execution with the native reconciliation cache', () => {
     )
     expect(posts).toBe(1)
     expect(seenPurposes).toEqual([AssetReadPurpose.ExecutionAuthorization])
+    expect(fenceTrace).toEqual([
+      ['assetBySymbol', false],
+      ['readFinalExecutionRiskContext', true],
+      ['readProtectionSubmit', true],
+      ['transmit', false],
+    ])
 
     // 2. Broker disconnect on fresh assetBySymbol still rejects before transmit.
     const disconnected = new BrokerReadError({
@@ -2360,5 +2469,177 @@ describe('execution with the native reconciliation cache', () => {
     expect(finalAuthorizationFailureTag(staleExit)).toBe('BrokerStateStale')
     expect(order).toEqual(['assetBySymbol:done', 'readProtectionSubmit'])
     expect(stalePosts).toBe(0)
+  })
+
+  test('derives >= 65s submit lease from 60s operationTimeoutMs, rejects leases <= operationTimeoutMs, and compares pre-wire lease expiry numerically', async () => {
+    const sandboxIdentity = identity(BrokerEnvironment.Sandbox)
+    const grant = liveGrantFixture(sandboxIdentity)
+    const granted = grantedCapitalAuthority(grant)
+    const authority = mutationAuthorityFixture(sandboxIdentity, granted)
+    const base = dependencies('submit-lease-timeout')
+    const grantStore = {
+      lockForSubmit: () => Effect.succeed(granted),
+      read: () => Effect.succeed(granted),
+    }
+
+    // 1. Rejects explicit submitLeaseDurationMs <= operationTimeoutMs at construction.
+    const invalidEqual = makeExecutionProgram(authority, {
+      ...base,
+      operationTimeoutMs: 60_000,
+      submitLeaseDurationMs: 60_000,
+    })
+    expect(Result.isFailure(invalidEqual)).toBe(true)
+    if (Result.isFailure(invalidEqual)) {
+      expect(invalidEqual.failure).toMatchObject({
+        _tag: 'InvalidSubmitLeaseConfiguration',
+        operationTimeoutMs: 60_000,
+        submitLeaseDurationMs: 60_000,
+      })
+    }
+    const invalidShorter = makeExecutionProgram(authority, {
+      ...base,
+      operationTimeoutMs: 60_000,
+      submitLeaseDurationMs: 35_000,
+    })
+    expect(Result.isFailure(invalidShorter)).toBe(true)
+
+    // 2. Derives 65s lease (>= operationTimeoutMs + 5s) from operationTimeoutMs: 60_000 across TX 1 and TX 2.
+    const acquiredLeases: string[] = []
+    const intent = approvedIntentFixture({
+      intentId: '4'.repeat(64),
+      riskDecisionId: '5'.repeat(64),
+      cycleId: '6'.repeat(64),
+      decisionHash: '7'.repeat(64),
+      clientOrderId: 'lease-timeout-client-1',
+    })
+    const stored: StoredIntent = {
+      intent,
+      decision: approvalFixture(intent, { decisionId: '5'.repeat(64), inputHash: '8'.repeat(64) }),
+      stateVersion: 2,
+      updatedAt: '2026-07-28T07:59:00.001Z',
+    }
+    const program = Result.getOrThrow(
+      makeExecutionProgram(authority, {
+        ...base,
+        operationTimeoutMs: 60_000,
+        brokerRead: stableBrokerRead([], brokerAccount()),
+        intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+        persistedCapitalGrants: grantStore,
+        mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+        writerFence: { check: Effect.void, transaction: (effect) => effect },
+        currentUtcInstant: Effect.succeed(observedAt),
+      }),
+    )
+    expect(program._tag).toBe('ExecutionProgram')
+
+    const tx2Exit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.void,
+        {
+          ...base,
+          operationTimeoutMs: 60_000,
+          brokerRead: stableBrokerRead([], brokerAccount()),
+          intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+          persistedCapitalGrants: grantStore,
+          mutationStore: mutationStoreFixture({
+            authorizeSubmit: () => Effect.void,
+            acquireSubmitLease: (_id, _acct, leaseExpiresAt) =>
+              Effect.sync(() => {
+                acquiredLeases.push(leaseExpiresAt)
+              }),
+          }),
+          writerFence: { check: Effect.void, transaction: (effect) => effect },
+          currentUtcInstant: Effect.succeed(observedAt),
+        },
+        undefined,
+        false,
+      ),
+    )
+    expect(Exit.isSuccess(tx2Exit)).toBe(true)
+    expect(acquiredLeases).toHaveLength(1)
+    expect(Date.parse(acquiredLeases[0]!) - Date.parse(observedAt)).toBe(65_000)
+
+    // 3. Pre-wire lease expiry check compares numeric epoch millis rather than lexical ISO strings
+    //    ('...00.000+00:00' is lexically < '...00.000Z' despite representing an equal/later instant).
+    let clockCall = 0
+    const leaseDurationMs = 1_000
+    const numericClock = Effect.sync(() => {
+      clockCall += 1
+      // Step 4 pre-wire check happens after preflightAt, grant check, validateFinalSubmitTime,
+      // readFinalExecutionRiskContext, snapshot observedAt, and transmitAt; return the exact
+      // lease expiry instant formatted with '+00:00' (which sorts lexically BEFORE 'Z').
+      if (clockCall >= 7) {
+        return new Date(Date.parse(observedAt) + leaseDurationMs).toISOString().replace('Z', '+00:00')
+      }
+      return observedAt
+    })
+    let transmitted = 0
+    const expiredPreWireExit = await Effect.runPromiseExit(
+      authorizeCachedFinalBrokerSubmit(
+        authority,
+        intent,
+        Effect.sync(() => {
+          transmitted += 1
+        }),
+        {
+          ...base,
+          submitLeaseDurationMs: leaseDurationMs,
+          brokerRead: stableBrokerRead([], brokerAccount()),
+          intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+          persistedCapitalGrants: grantStore,
+          mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+          writerFence: { check: Effect.void, transaction: (effect) => effect },
+          currentUtcInstant: numericClock,
+        },
+        undefined,
+        false,
+      ),
+    )
+    expect(finalAuthorizationFailureTag(expiredPreWireExit)).toBe('ExecutionWindowExpired')
+    expect(transmitted).toBe(0)
+
+    // 4. Pre-wire guard requires remaining lease time > operationTimeoutMs:
+    //    with a 35s lease and 30s operationTimeoutMs, a 6s delay after TX 2 leaves 29s <= 30s
+    //    and fails closed before transmit, while a 1s delay leaves 34s > 30s and dispatches cleanly.
+    const runPreWireDelay = async (delayAfterTx2Ms: number) => {
+      let calls = 0
+      let dispatches = 0
+      const delayedClock = Effect.sync(() => {
+        calls += 1
+        return calls >= 7 ? new Date(Date.parse(observedAt) + delayAfterTx2Ms).toISOString() : observedAt
+      })
+      const exit = await Effect.runPromiseExit(
+        authorizeCachedFinalBrokerSubmit(
+          authority,
+          intent,
+          Effect.sync(() => {
+            dispatches += 1
+          }),
+          {
+            ...base,
+            operationTimeoutMs: 30_000,
+            brokerRead: stableBrokerRead([], brokerAccount()),
+            intentStore: intentStoreFixture({ read: () => Effect.succeed(Option.some(stored)) }),
+            persistedCapitalGrants: grantStore,
+            mutationStore: mutationStoreFixture({ authorizeSubmit: () => Effect.void }),
+            writerFence: { check: Effect.void, transaction: (effect) => effect },
+            currentUtcInstant: delayedClock,
+          },
+          undefined,
+          false,
+        ),
+      )
+      return { exit, dispatches }
+    }
+
+    const sixSecondDelay = await runPreWireDelay(6_000)
+    expect(finalAuthorizationFailureTag(sixSecondDelay.exit)).toBe('ExecutionWindowExpired')
+    expect(sixSecondDelay.dispatches).toBe(0)
+
+    const oneSecondDelay = await runPreWireDelay(1_000)
+    expect(Exit.isSuccess(oneSecondDelay.exit)).toBe(true)
+    expect(oneSecondDelay.dispatches).toBe(1)
   })
 })

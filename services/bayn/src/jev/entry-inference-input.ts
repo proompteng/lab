@@ -11,6 +11,9 @@ import {
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { validateInstalledSetupCandidateEntryInput } from './setup-candidate'
+import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { validateV59XenonEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -137,7 +140,10 @@ export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: 
   )
 }
 
-const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
+const verifyEntryInferenceBindings = (
+  value: EntryInferenceMaterial,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
   Result.gen(function* () {
     const task = value.numericalState['task']
     if (
@@ -154,7 +160,11 @@ const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
     if (usesXenonJevSystemOneFilter(value.protocol)) {
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
-      yield* validateV59XenonEntryInput(value)
+      if (value.numericalState['setupCandidate'] !== undefined) {
+        yield* validateInstalledSetupCandidateEntryInput(value, servingPolicy)
+      } else {
+        yield* validateV59XenonEntryInput(value, servingPolicy)
+      }
     } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
@@ -271,12 +281,17 @@ export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'bo
 // Authenticate prepared values at runtime so callers cannot forge skipped input verification.
 const preparedEntryInferenceInputFlag = createInternalFlag('bayn.jev.preparedEntryInferenceInput')
 const preparedEntryInferenceSourceFlag = createInternalFlag('bayn.jev.preparedEntryInferenceSource')
-const preparedEntryInferenceByInputSlot = createInternalSlot<PreparedEntryInferenceInput>(
-  'bayn.jev.preparedEntryInferenceByInput',
-)
+const preparedEntryInferenceByInputSlot = createInternalSlot<{
+  readonly prepared: PreparedEntryInferenceInput
+  readonly policyVersionHash: string
+}>('bayn.jev.preparedEntryInferenceByInput')
+const preparedEntryInferencePolicyHashSlot = createInternalSlot<string>('bayn.jev.preparedEntryInferencePolicyHash')
 
 export const isPreparedEntryInferenceInput = (value: unknown): value is PreparedEntryInferenceInput =>
   preparedEntryInferenceInputFlag.has(value)
+
+export const preparedEntryInferencePolicyHash = (value: unknown): string | undefined =>
+  preparedEntryInferencePolicyHashSlot.get(value)
 
 export const isPreparedEntryInferenceSource = (value: unknown): value is PreparedEntryInferenceSource =>
   preparedEntryInferenceSourceFlag.has(value)
@@ -295,10 +310,22 @@ export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInp
 
 const decodeEntryInferenceInput = Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)
 
-export const prepareEntryInferenceInput = (input: unknown) => {
+export const prepareEntryInferenceInput = (
+  input: unknown,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) => {
+  const servingPolicy = options?.servingPolicy
+  const expectedPolicyHash = (servingPolicy ?? incumbentXenonPolicyDescriptor).policyVersionHash
   if (isFrozenEvidence(input)) {
     const existing = preparedEntryInferenceByInputSlot.get(input)
-    if (isPreparedEntryInferenceInput(existing) && existing.input === input) return Result.succeed(existing)
+    if (
+      existing !== undefined &&
+      isPreparedEntryInferenceInput(existing.prepared) &&
+      existing.prepared.input === input &&
+      existing.policyVersionHash === expectedPolicyHash
+    ) {
+      return Result.succeed(existing.prepared)
+    }
   }
   return Result.gen(function* () {
     const value = yield* decodeEntryInferenceInput(input)
@@ -318,10 +345,11 @@ export const prepareEntryInferenceInput = (input: unknown) => {
     }
     // Verify the detached graph once: the renderer can reuse this exact immutable input
     // at dispatch. No prepared capability is minted until every binding has passed.
-    preparedEntryInferenceByInputSlot.attach(detached, sealed)
+    preparedEntryInferenceByInputSlot.attach(detached, { prepared: sealed, policyVersionHash: expectedPolicyHash })
     const frozenDetached = freezeEvidence(detached)
     attachVerifiedFrozenCanonicalBytes(frozenDetached, Buffer.from(prepared.body, 'utf8'), prepared.requestHash)
-    yield* verifyEntryInferenceBindings(frozenDetached)
+    yield* verifyEntryInferenceBindings(frozenDetached, servingPolicy)
+    preparedEntryInferencePolicyHashSlot.attach(sealed, expectedPolicyHash)
     preparedEntryInferenceInputFlag.mark(sealed)
     preparedEntryInferenceSourceFlag.mark(sealed)
     return freezeEvidence(sealed)

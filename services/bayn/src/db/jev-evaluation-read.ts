@@ -14,6 +14,8 @@ import {
 } from '../jev/evidence'
 import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
 import { decodeJevResolution, type JevEvaluationEvidence, type JevResolution } from '../jev/resolution'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import { Sha256Schema, strictParseOptions } from '../schemas'
 import { withObservedStage } from '../telemetry'
 
@@ -131,14 +133,27 @@ export const setVerifiedObservationTuple = (
   if (scope?.batchId !== undefined) batchObservationCacheFor(sql).set(scope.batchId, entry.contentHash)
 }
 
+const requestTupleKey = (requestId: string, servingPolicy?: CompiledServingPolicy<AnySetupDefinition>): string =>
+  `${(servingPolicy ?? incumbentXenonPolicyDescriptor).policyVersionHash}:${requestId}`
+
 export const getVerifiedRequestTuple = (
   sql: PgClient.PgClient,
   requestId: string,
-): VerifiedEvaluationRequestTuple | undefined => requestTupleCacheFor(sql).get(requestId)
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): VerifiedEvaluationRequestTuple | undefined =>
+  requestTupleCacheFor(sql).get(requestTupleKey(requestId, servingPolicy))
 
-export const setVerifiedRequestTuple = (sql: PgClient.PgClient, entry: VerifiedEvaluationRequestTuple): void => {
-  if (!isPreparedJevEvaluationRequestObject(entry.request) || entry.request.requestId !== entry.requestId) return
-  requestTupleCacheFor(sql).set(entry.requestId, entry)
+export const setVerifiedRequestTuple = (
+  sql: PgClient.PgClient,
+  entry: VerifiedEvaluationRequestTuple,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): void => {
+  if (
+    !isPreparedJevEvaluationRequestObject(entry.request, servingPolicy) ||
+    entry.request.requestId !== entry.requestId
+  )
+    return
+  requestTupleCacheFor(sql).set(requestTupleKey(entry.requestId, servingPolicy), entry)
 }
 
 const SealedObservationRow = Schema.Struct({
@@ -160,6 +175,7 @@ export interface ReadJevEvaluationEvidenceOptions {
   readonly expectedByRequestId?: ReadonlyMap<string, VerifiedJevEvaluationExpectation>
   readonly verifiedObservationSeals?: ReadonlyMap<string, string>
   readonly onObservationSealVerified?: (contentHash: string, pgSha256Hex: string) => void
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }
 
 const jevEvaluationReadError = (cause: unknown) =>
@@ -382,7 +398,7 @@ export const readJevEvaluationEvidence = (
       ) {
         request = expected.request
       } else {
-        request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request))
+        request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request, options?.servingPolicy))
         if (request.requestId !== row.request_id)
           return yield* jevEvaluationReadError('Stored Jev request identity differs')
       }
@@ -406,7 +422,9 @@ export const readJevEvaluationEvidence = (
         receipt = expected.receipt
       } else {
         receipt =
-          row.receipt === null ? null : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt))
+          row.receipt === null
+            ? null
+            : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt, options?.servingPolicy))
       }
       if (receipt?.outcome.status === JevOutcome.Completed) {
         // Receipt decoding already reproduces its entire handoff. Require the independent stored
@@ -427,6 +445,7 @@ export const readJevEvaluationEvidence = (
               input: request.request,
               observedAt: request.observedAt,
               expiresAt: request.expiresAt,
+              ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
             },
             row.handoff,
           ),

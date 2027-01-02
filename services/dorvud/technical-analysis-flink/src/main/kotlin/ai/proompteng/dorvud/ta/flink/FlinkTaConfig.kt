@@ -192,7 +192,7 @@ data class FlinkTaConfig(
   }
 }
 
-internal const val DEFAULT_WATERMARK_IDLE_TIMEOUT_MS: Long = 30_000
+internal const val DEFAULT_WATERMARK_IDLE_TIMEOUT_MS: Long = 5_000
 
 internal fun normalizeWatermarkIdleTimeoutMs(value: Long): Long = value.coerceAtLeast(1_000)
 

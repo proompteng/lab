@@ -11,7 +11,10 @@ import io.ktor.server.response.respondText
 import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
@@ -467,6 +470,128 @@ class VerifiedBrokerActivityFeedTest {
         assertEquals(0, activityRequests.get())
         assertEquals(0, durableCalls.get())
       } finally {
+        client.close()
+        server.stop(0, 1000)
+      }
+    }
+
+  @Test
+  fun `decouples SSE reading from slow Restate posts and coalesces back-to-back heartbeats while keeping onReady and cursor invariants`() =
+    runBlocking {
+      val event1Id = "01KH7JBG000000000000000003"
+      val event2Id = "01KH7JBG000000000000000004"
+      val raw1 =
+        """{"activity_type":"TRD","event_id":"$event1Id","ref_id":"$refId","account_id":"$accountId","executed_at":"2026-11-21T16:00:00.123456789Z","price":"100.25","qty":"1","details":{"order_id":"$orderId","cum_qty":"1","leaves_qty":"0","symbol":"AAPL","side":"buy","execution_type":"fill","order_status":"filled"}}"""
+      val raw2 =
+        """{"activity_type":"TRD","event_id":"$event2Id","ref_id":"00000000-0000-4000-8000-000000000005","account_id":"$accountId","executed_at":"2026-11-21T16:00:00.223456789Z","price":"100.50","qty":"1","details":{"order_id":"$orderId","cum_qty":"2","leaves_qty":"0","symbol":"AAPL","side":"buy","execution_type":"fill","order_status":"filled"}}"""
+
+      val firstPublishBlocked = CompletableDeferred<Unit>()
+      val releaseFirstPublish = CompletableDeferred<Unit>()
+      val allFramesWritten = CompletableDeferred<Unit>()
+      val heartbeatDelivered = CompletableDeferred<Unit>()
+      val deliveredEvents = ConcurrentLinkedQueue<String>()
+      val deliveredHeartbeats = ConcurrentLinkedQueue<BrokerActivityMessage.Heartbeat>()
+      val readiness = AtomicInteger()
+      val tick = AtomicInteger()
+
+      val server =
+        embeddedServer(CIO, port = 0) {
+          routing {
+            get("/v2/account") {
+              call.respondText(
+                """{"id":"$accountId","created_at":"2026-07-22T16:32:23.149747Z"}""",
+                ContentType.Application.Json,
+              )
+            }
+            get("/v2beta1/events/activities") {
+              call.response.header("x-request-id", "async-live-request")
+              call.respondTextWriter(ContentType.parse("text/event-stream")) {
+                write(": welcome to the Alpaca events\n\n")
+                write("data: $raw1\n\n")
+                flush()
+                firstPublishBlocked.await()
+                // While Restate is blocked on event 1, the SSE reader keeps reading event 2 and 3 rapid heartbeats.
+                write("data: $raw2\n\n")
+                write(": heartbeat\n\n")
+                write(": heartbeat\n\n")
+                write(": heartbeat\n\n")
+                flush()
+                allFramesWritten.complete(Unit)
+                awaitCancellation()
+              }
+            }
+          }
+        }.start(wait = false)
+
+      val port = server.resolvedConnectors().single().port
+      val client = HttpClient(ClientCIO) { install(HttpTimeout) }
+      val protocolJson = Json { classDiscriminator = "_tag" }
+      val connection =
+        BrokerFeedConnection(
+          accountId = accountId,
+          keyId = "test-key",
+          secretKey = "test-secret",
+          sourceRevision = "a".repeat(40),
+          accountUrl = "http://127.0.0.1:$port/v2/account",
+          streamUrl = "ws://127.0.0.1:$port/unused",
+          activityUrl = "http://127.0.0.1:$port/v2beta1/events/activities",
+        )
+      var durableCursor: String? = sourceEventId
+      val receipt = {
+        BrokerActivityCursorReceipt(
+          durableCursor,
+          true,
+          ACTIVITY_HISTORY_REPLAY_FROM_ID,
+          sourceEventId,
+          "f".repeat(64),
+          true,
+          connection.sourceRevision,
+        )
+      }
+      val baseTime = Instant.parse("2026-11-21T16:00:01Z")
+      val feed =
+        VerifiedBrokerActivityFeed(
+          connection,
+          client,
+          cursor = { receipt() },
+          publish = { _, _, signed ->
+            val event = protocolJson.decodeFromString<BrokerActivityMessage>(signed.message) as BrokerActivityMessage.Event
+            if (event.sourceEventId == event1Id) {
+              firstPublishBlocked.complete(Unit)
+              releaseFirstPublish.await()
+            }
+            deliveredEvents += event.sourceEventId
+            durableCursor = event.sourceEventId
+            receipt()
+          },
+          completeCatchup = { _, _, _ -> error("unexpected catchup") },
+          heartbeat = { _, _, signed ->
+            val hb = protocolJson.decodeFromString<BrokerActivityMessage>(signed.message) as BrokerActivityMessage.Heartbeat
+            deliveredHeartbeats += hb
+            val out = receipt()
+            heartbeatDelivered.complete(Unit)
+            out
+          },
+          now = { baseTime.plusSeconds(tick.incrementAndGet().toLong()) },
+          onReady = { readiness.incrementAndGet() },
+        )
+
+      val job = launch { feed.collect() }
+      try {
+        withTimeout(5_000) {
+          allFramesWritten.await()
+          // Wait briefly so the SSE reader has enqueued event2 and coalesced the 3 back-to-back heartbeats.
+          while (tick.get() < 7) kotlinx.coroutines.delay(5)
+          releaseFirstPublish.complete(Unit)
+          heartbeatDelivered.await()
+        }
+        assertEquals(listOf(event1Id, event2Id), deliveredEvents.toList())
+        // Back-to-back heartbeats coalesced to one fresh heartbeat covering the post-event2 durable cursor!
+        assertEquals(1, deliveredHeartbeats.size)
+        assertEquals(event2Id, deliveredHeartbeats.single().cursor)
+        assertEquals(1, readiness.get())
+      } finally {
+        job.cancelAndJoin()
         client.close()
         server.stop(0, 1000)
       }

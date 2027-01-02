@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../../strategy/xenon-intraday-core/signals'
-import type { JevRequest } from '../contract'
+import { JevContractError, type JevRequest } from '../contract'
 import {
   buildJevExitAdviceRequest,
   evaluateJevExitAdviceResponse,
@@ -28,8 +28,16 @@ import {
   rollingAdmissionModeFor,
   rollingSetupSpec,
 } from './incumbent-policy'
-import { compileServingPolicy, lookupSetupByTag } from './registry'
-import type { JevRule, ManagementRule, SetupDefinition, SetupProtocolIdentity } from './types'
+import { compileServingPolicy, lookupSetupById, lookupSetupByTag } from './registry'
+import type {
+  AnySetupDefinition,
+  CompiledServingPolicy,
+  JevRule,
+  ManagementRule,
+  SetupDefinition,
+  SetupProtocolIdentity,
+  SetupWorkflowAdapter,
+} from './types'
 
 export type { XenonEntryInterpretFacts, XenonEntryJevRule, XenonEntryPresentInput }
 
@@ -96,18 +104,21 @@ export const defaultExitAdviceJevRule: ExitAdviceJevRule = Object.freeze(exitAdv
 
 export const openingDirectionalSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...openingDirectionalSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(openingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
 
 export const openingPairSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...openingPairSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(openingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
 
 export const rollingSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...rollingSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(rollingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
@@ -126,28 +137,79 @@ export const incumbentXenonServingPolicy = compileServingPolicy(
   },
 )
 
-export interface ExitControlsForPosition {
-  readonly management: ManagementRule
-  readonly exit: ExitAdviceJevRule
-}
+export type ExitControlsForPosition =
+  | {
+      readonly kind: 'INCUMBENT'
+      readonly management: ManagementRule
+      readonly exit: ExitAdviceJevRule
+    }
+  | {
+      readonly kind: 'WORKFLOW'
+      readonly management: ManagementRule
+      readonly setup: AnySetupDefinition
+      readonly workflow: SetupWorkflowAdapter<unknown, unknown>
+    }
 
 const defaultExitControls: ExitControlsForPosition = Object.freeze({
+  kind: 'INCUMBENT',
   management: defaultExitAdviceManagementRule,
   exit: defaultExitAdviceJevRule,
 })
 
 /**
- * Resolves the owning ManagementRule and ExitAdviceJevRule strictly from a position's funded exit-plan source.
- * - For Xenon positions (`tag` present on `levels.source`), rejects unknown tags instead of silently falling back.
- * - For non-Xenon legacy/chart Jev positions (no `tag`), returns the explicit default exit-advice controls.
+ * Resolves the owning exit/management controls strictly from a position's funded exit-plan source
+ * against the caller's compiled `policy` (defaulting to `incumbentXenonServingPolicy`).
+ * - For `SETUP_POLICY` positions, requires the owning setup id, version hash, tag, and workflow adapter in `policy`.
+ * - For tagged incumbent positions (`tag` present on `levels.source`), rejects unknown or removed tags in `policy`.
+ * - For non-tagged legacy/chart Jev positions (no `tag`), returns the explicit default exit-advice controls.
  */
-export const resolveExitControlsForExitPlanSource = (source: unknown): ExitControlsForPosition => {
-  if (typeof source === 'object' && source !== null && 'tag' in source) {
-    const tag = (source as { readonly tag?: unknown }).tag
-    if (typeof tag === 'string') {
-      const resolved = lookupSetupByTag(incumbentXenonServingPolicy, tag)
-      if (Result.isFailure(resolved)) throw resolved.failure
-      return { management: resolved.success.management, exit: resolved.success.exit }
+export const resolveExitControlsForExitPlanSource = (
+  source: unknown,
+  policy: CompiledServingPolicy<AnySetupDefinition> = incumbentXenonServingPolicy,
+): ExitControlsForPosition => {
+  if (typeof source === 'object' && source !== null) {
+    if ('setup' in source && (source as { readonly setup?: unknown }).setup === 'SETUP_POLICY') {
+      const candidate = source as {
+        readonly setupId?: unknown
+        readonly setupVersionHash?: unknown
+        readonly tag?: unknown
+      }
+      if (
+        typeof candidate.setupId !== 'string' ||
+        typeof candidate.setupVersionHash !== 'string' ||
+        typeof candidate.tag !== 'string'
+      ) {
+        throw new JevContractError({ message: 'Setup policy exit plan source is missing required identity fields' })
+      }
+      const resolved = lookupSetupById(policy, candidate.setupId)
+      if (
+        Result.isFailure(resolved) ||
+        resolved.success.workflow === undefined ||
+        resolved.success.ref.versionHash !== candidate.setupVersionHash ||
+        resolved.success.tags?.includes(candidate.tag) !== true
+      ) {
+        throw new JevContractError({
+          message: `Setup ${candidate.setupId} is not registered with matching version in active serving policy`,
+        })
+      }
+      return {
+        kind: 'WORKFLOW',
+        management: resolved.success.management,
+        setup: resolved.success,
+        workflow: resolved.success.workflow,
+      }
+    }
+    if ('tag' in source) {
+      const tag = (source as { readonly tag?: unknown }).tag
+      if (typeof tag === 'string') {
+        const resolved = lookupSetupByTag(policy, tag)
+        if (Result.isFailure(resolved)) throw resolved.failure
+        const exitRule = resolved.success.exit as ExitAdviceJevRule
+        if (typeof exitRule.present !== 'function' || typeof exitRule.interpret !== 'function') {
+          throw new JevContractError({ message: `Setup for tag ${tag} does not expose an incumbent exit rule` })
+        }
+        return { kind: 'INCUMBENT', management: resolved.success.management, exit: exitRule }
+      }
     }
   }
   return defaultExitControls

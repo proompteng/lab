@@ -8,7 +8,7 @@ import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { loadIntradaySnapshot } from './intraday-market-data'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { isIntradayAlphaTarget, isBrokerManagedAlphaTarget, isProtectedEntryTarget } from '../strategy/runtime-decision'
-import { Effect, Option, Schema } from 'effect'
+import { Cause, Context, Effect, Exit, Option, Result, Schema } from 'effect'
 import { JevProtectionExitOriginSchema } from '../cycle/runner/pass-observation'
 
 import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
@@ -66,6 +66,7 @@ import {
   JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
 } from '../jev/exit-advice'
+import { JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS } from '../jev/exit-advice-policy'
 import type { JevPositionHold } from '../jev/hold'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
@@ -319,6 +320,200 @@ type ProtectionAdvance =
   | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
   | PostMutationReconciliation
 
+export const MAX_CONCURRENT_PROTECTION_RELEASES = 8
+export const MAX_PASS_OPTIONAL_EXIT_CONSULTATION_BUDGET_MS = 12_000
+
+export const computePassOptionalExitConsultationCutoffMs = (
+  input: Pick<ObserveAutonomousCycleInput, 'reconciliationIntervalMs' | 'reconciliationPassTimeoutMs'>,
+  passStartedAtMs: number,
+): number => {
+  const passTimeoutBudgetMs = Math.min(input.reconciliationPassTimeoutMs, input.reconciliationIntervalMs)
+  const windowMs = Math.min(
+    MAX_PASS_OPTIONAL_EXIT_CONSULTATION_BUDGET_MS,
+    Math.max(0, Math.floor(passTimeoutBudgetMs / 2)),
+  )
+  return passStartedAtMs + windowMs
+}
+
+const CurrentPassOptionalExitConsultationCutoffMs = Context.Reference<number | undefined>(
+  '@proompteng/bayn/observe-composition/position-protection-interpreter/CurrentPassOptionalExitConsultationCutoffMs',
+  { defaultValue: () => undefined },
+)
+
+export const withPassOptionalExitConsultationCutoff = <A, E, R>(
+  cutoffMs: number,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => Effect.provideService(effect, CurrentPassOptionalExitConsultationCutoffMs, cutoffMs)
+
+export type ProtectionCancelDispatchOutcome =
+  | PostMutationReconciliation
+  | { readonly _tag: 'Step'; readonly step: PreparedMutationCycleStep }
+
+export interface DeferredProtectionCancel {
+  readonly cycle: AutonomousCycle
+  readonly symbol: string
+  readonly observedAt: string
+  readonly dispatch: Effect.Effect<ProtectionCancelDispatchOutcome, CycleRunnerError>
+}
+
+export interface ProtectionCancelBatchCollector {
+  readonly enqueue: (entry: DeferredProtectionCancel) => boolean
+  readonly hasPending: () => boolean
+  readonly count: () => number
+  readonly markCycleDeferred: () => void
+  readonly resetCycleDeferred: () => void
+  readonly wasCycleDeferred: () => boolean
+}
+
+const CurrentProtectionCancelBatchCollector = Context.Reference<ProtectionCancelBatchCollector | undefined>(
+  '@proompteng/bayn/observe-composition/position-protection-interpreter/CurrentProtectionCancelBatchCollector',
+  { defaultValue: () => undefined },
+)
+
+export const hasPendingProtectionCancelBatch: Effect.Effect<boolean> = Effect.gen(function* () {
+  const collector = yield* CurrentProtectionCancelBatchCollector
+  return collector?.hasPending() === true
+})
+
+export const deferIfPendingProtectionCancelBatch: Effect.Effect<boolean> = Effect.gen(function* () {
+  const collector = yield* CurrentProtectionCancelBatchCollector
+  if (collector?.hasPending() !== true) return false
+  collector.markCycleDeferred()
+  return true
+})
+
+export const makeProtectionCancelBatchCollector = (): {
+  readonly collector: ProtectionCancelBatchCollector
+  readonly entries: () => readonly DeferredProtectionCancel[]
+} => {
+  const queued: DeferredProtectionCancel[] = []
+  const queuedSymbols = new Set<string>()
+  let deferredInCycle = false
+  return {
+    collector: {
+      enqueue: (entry) => {
+        deferredInCycle = true
+        if (queuedSymbols.has(entry.symbol)) return false
+        queuedSymbols.add(entry.symbol)
+        queued.push(entry)
+        return true
+      },
+      hasPending: () => queued.length > 0,
+      count: () => queued.length,
+      markCycleDeferred: () => {
+        deferredInCycle = true
+      },
+      resetCycleDeferred: () => {
+        deferredInCycle = false
+      },
+      wasCycleDeferred: () => deferredInCycle,
+    },
+    entries: () => queued,
+  }
+}
+
+export const withProtectionCancelBatchCollector = <A, E, R>(
+  collector: ProtectionCancelBatchCollector,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => Effect.provideService(effect, CurrentProtectionCancelBatchCollector, collector)
+
+export const dispatchProtectionCancelBatch = (
+  entries: readonly DeferredProtectionCancel[],
+): Effect.Effect<ProtectionCancelDispatchOutcome, CycleRunnerError> => {
+  const first = entries[0]
+  if (first === undefined) {
+    return Effect.die(new Error('dispatchProtectionCancelBatch requires at least one entry'))
+  }
+  if (entries.length === 1) {
+    return first.dispatch
+  }
+  return Effect.gen(function* () {
+    const outcomes = yield* Effect.forEach(
+      entries,
+      (entry) =>
+        entry.dispatch.pipe(
+          Effect.exit,
+          Effect.map((exit) => ({ entry, exit })),
+        ),
+      { concurrency: Math.min(entries.length, MAX_CONCURRENT_PROTECTION_RELEASES) },
+    )
+    const freshReleases: PostMutationReconciliation[] = []
+    const waits: Extract<PreparedMutationCycleStep, { readonly _tag: 'Wait' }>[] = []
+    const failures: { readonly entry: DeferredProtectionCancel; readonly error: CycleRunnerError }[] = []
+    const unexpectedCauses: {
+      readonly entry: DeferredProtectionCancel
+      readonly cause: Cause.Cause<CycleRunnerError>
+    }[] = []
+    for (const { entry, exit } of outcomes) {
+      if (Exit.isFailure(exit)) {
+        const typedError = Cause.findError(exit.cause)
+        if (Result.isSuccess(typedError) && !Cause.hasDies(exit.cause) && !Cause.hasInterrupts(exit.cause)) {
+          failures.push({ entry, error: typedError.success })
+        } else {
+          unexpectedCauses.push({ entry, cause: exit.cause })
+        }
+        continue
+      }
+      if (exit.value._tag === 'PostMutationReconciliation') {
+        freshReleases.push(exit.value)
+      } else if (exit.value.step._tag === 'Wait') {
+        waits.push(exit.value.step)
+      }
+    }
+    if (freshReleases.length > 0) {
+      for (const { entry, error } of failures) {
+        yield* Effect.logWarning(
+          'Sibling protection cancellation failed while concurrent releases succeeded; reconciling fresh releases first',
+        ).pipe(
+          Effect.annotateLogs({
+            cycleId: entry.cycle.identity.cycleId,
+            symbol: entry.symbol,
+            failure: error.failure,
+            message: error.message,
+          }),
+        )
+      }
+      for (const { entry, cause } of unexpectedCauses) {
+        yield* Effect.logWarning(
+          'Sibling protection cancellation exited unexpectedly while concurrent releases succeeded; reconciling fresh releases first',
+        ).pipe(
+          Effect.annotateLogs({
+            cycleId: entry.cycle.identity.cycleId,
+            symbol: entry.symbol,
+            cause: Cause.pretty(cause),
+          }),
+        )
+      }
+      const primary = freshReleases[0]!
+      if (freshReleases.length === 1) {
+        return primary
+      }
+      // Multiple distinct symbols released in one pass: omit single-cycle fast-probe fields so
+      // broker observations reconcile all released brackets together in one capture.
+      const { protectionReleaseCycleId: _cycleId, protectionExitOrigin: _origin, ...sharedReconciliation } = primary
+      return sharedReconciliation
+    }
+    const firstFailure = failures[0]
+    if (firstFailure !== undefined) {
+      return yield* firstFailure.error
+    }
+    const firstUnexpected = unexpectedCauses[0]
+    if (firstUnexpected !== undefined) {
+      return yield* Effect.failCause(firstUnexpected.cause)
+    }
+    const publicationWait = waits.find((item) => item.waitReason === 'PROTECTION_PUBLICATION_PENDING')
+    if (publicationWait !== undefined) {
+      return { _tag: 'Step', step: publicationWait } as const
+    }
+    const firstWait = waits[0]
+    return {
+      _tag: 'Step',
+      step:
+        firstWait ?? ({ _tag: 'Wait', observedAt: first.observedAt, waitReason: 'PROTECTION_CANCEL_PENDING' } as const),
+    } as const
+  })
+}
+
 const maximumHoldWakeAt = (details: {
   readonly maximumHoldDueAt?: string
   readonly maximumHoldExitAt?: string
@@ -520,7 +715,9 @@ export const advancePositionProtection = (request: {
         ...(submitExpiresAt === undefined ? {} : { submitExpiresAt }),
       } as PreparedMutationCycleStep,
     })
-    const wait = (reason: CycleWaitReason): ProtectionAdvance => ({
+    const wait = (
+      reason: CycleWaitReason,
+    ): { readonly _tag: 'Step'; readonly step: Extract<PreparedMutationCycleStep, { readonly _tag: 'Wait' }> } => ({
       _tag: 'Step',
       step: { _tag: 'Wait', observedAt, waitReason: reason },
     })
@@ -1534,7 +1731,7 @@ export const advancePositionProtection = (request: {
     const dispatchProtectionCancel = (
       cancel: Extract<CoordinatorAction, { _tag: 'CancelProtection' }>,
       cancelObservedAt: string,
-    ) =>
+    ): Effect.Effect<ProtectionCancelDispatchOutcome, CycleRunnerError> =>
       Effect.gen(function* () {
         if (capability._tag === 'RecoveryOnly') return wait('PROTECTION_CANCEL_PENDING')
         const advanced = yield* capability.executionProgram
@@ -1571,17 +1768,36 @@ export const advancePositionProtection = (request: {
         }
         if (advanced._tag === 'Accepted') return wait('PROTECTION_PUBLICATION_PENDING')
         return wait('PROTECTION_CANCEL_PENDING')
-      })
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause instanceof CycleRunnerError
+            ? cause
+            : mutationRunnerError({ message: 'Strategy protection could not advance', cause, failure: 'operational' }),
+        ),
+      )
 
+    const collector = yield* CurrentProtectionCancelBatchCollector
     const resolution = coordinateMultiSymbolProtection(envelopes)
     if (resolution._tag === 'Selected') {
       const winner = resolution.winner
       switch (winner._tag) {
         case 'Execute':
+          if (collector?.hasPending() === true) {
+            collector.markCycleDeferred()
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
           return execute(winner.intentId, winner.action, winner.submitExpiresAt)
         case 'Step':
+          if (collector?.hasPending() === true && winner.step._tag !== 'Wait') {
+            collector.markCycleDeferred()
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
           return { _tag: 'Step', step: winner.step } as const
         case 'Liquidate':
+          if (collector?.hasPending() === true) {
+            collector.markCycleDeferred()
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
           return {
             _tag: 'Ready',
             ...(winner.exitTarget === undefined ? {} : { exitTarget: winner.exitTarget }),
@@ -1590,9 +1806,48 @@ export const advancePositionProtection = (request: {
               ? { liquidationRequired: true as const }
               : {}),
           } as const
-        case 'CancelProtection':
-          return yield* dispatchProtectionCancel(winner, observedAt)
+        case 'CancelProtection': {
+          if (winner.reanchor && collector?.hasPending() === true) {
+            collector.markCycleDeferred()
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
+          const winningPriority =
+            resolution.state === 'CancelWorkingSelected' ? 'CANCEL_WORKING' : 'ARM_OR_CANCEL_PROTECTION'
+          const cancels: Extract<CoordinatorAction, { _tag: 'CancelProtection' }>[] = [winner]
+          if (!winner.reanchor) {
+            const seenSymbols = new Set<string>([winner.order.symbol])
+            for (const envelope of envelopes) {
+              if (
+                envelope.priority !== winningPriority ||
+                envelope.payload._tag !== 'CancelProtection' ||
+                envelope.payload.reanchor ||
+                seenSymbols.has(envelope.payload.order.symbol)
+              ) {
+                continue
+              }
+              seenSymbols.add(envelope.payload.order.symbol)
+              cancels.push(envelope.payload)
+            }
+          }
+          const deferredEntries: readonly DeferredProtectionCancel[] = cancels.map((cancel) => ({
+            cycle,
+            symbol: cancel.order.symbol,
+            observedAt,
+            dispatch: dispatchProtectionCancel(cancel, observedAt),
+          }))
+          if (collector !== undefined && !winner.reanchor) {
+            for (const entry of deferredEntries) {
+              collector.enqueue(entry)
+            }
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
+          return yield* dispatchProtectionCancelBatch(deferredEntries)
+        }
         case 'Arm': {
+          if (collector?.hasPending() === true) {
+            collector.markCycleDeferred()
+            return wait('PROTECTION_CANCEL_PENDING')
+          }
           const { symbol, plan, prices, short, exitSide, fillAnchored, method, quantityAtoms, resolvedAdaptiveStop } =
             winner
           const targetIndex = document.targetPlan?.intentTargets.findIndex((item) => item.symbol === symbol) ?? -1
@@ -1728,9 +1983,11 @@ export const advancePositionProtection = (request: {
           return execute(intent.intentId, 'SUBMIT', request.closeExpiresAt)
         }
         case 'Wait': {
+          const deferOptionalConsultations = collector?.hasPending() === true
           const marketData = input.intradayMarketData
           const calendar = document.executionSession?.calendar
           if (
+            !deferOptionalConsultations &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
             capability._tag === 'Mutation' &&
             marketData !== undefined &&
@@ -1766,9 +2023,17 @@ export const advancePositionProtection = (request: {
             cycleBeforeMs,
             Date.parse(maximumHoldWakeAt(mergedDetails) ?? request.closeExpiresAt),
           )
-          const sharedOptionalCutoffMs = earliestHoldDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
+          const inheritedOptionalCutoffMs = yield* CurrentPassOptionalExitConsultationCutoffMs
+          const passOptionalCutoffMs =
+            inheritedOptionalCutoffMs ?? computePassOptionalExitConsultationCutoffMs(input, Date.parse(observedAt))
+          const effectivePassDeadlineMs = Math.min(
+            earliestHoldDeadlineMs,
+            passOptionalCutoffMs + JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+          )
+          const sharedOptionalCutoffMs = effectivePassDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS
           const recoveryHorizonMs = JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS - (protocol.inferenceValidityMs ?? 0)
           if (
+            !deferOptionalConsultations &&
             cycleBeforeMs - Date.parse(observedAt) >= recoveryHorizonMs &&
             Date.parse(observedAt) < sharedOptionalCutoffMs &&
             winner.details.waitReason === 'JEV_POSITION_HELD' &&
@@ -1806,7 +2071,7 @@ export const advancePositionProtection = (request: {
               marketData,
               beforeMs: candidate.beforeMs,
               loadContextSnapshot: loadSharedExitAdviceContext,
-              passDeadlineMs: earliestHoldDeadlineMs,
+              passDeadlineMs: effectivePassDeadlineMs,
               ...(candidate.protectionCancelTarget === undefined
                 ? {}
                 : { protectionCancelTarget: candidate.protectionCancelTarget }),
@@ -1819,7 +2084,8 @@ export const advancePositionProtection = (request: {
               if (candidateNowMs >= sharedOptionalCutoffMs) break
               if (
                 prepared.mode === 'CONSULT' &&
-                prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+                (prepared.input.beforeMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
+                  sharedOptionalCutoffMs - candidateNowMs < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS)
               ) {
                 continue
               }
@@ -1890,9 +2156,17 @@ export const advancePositionProtection = (request: {
       state.unknownOrderCount !== 0
     ) {
       if (request.closeDue && request.committedClosure !== undefined) {
+        if (collector?.hasPending() === true) {
+          collector.markCycleDeferred()
+          return wait('PROTECTION_CANCEL_PENDING')
+        }
         return { _tag: 'Ready' } as const
       }
       return wait('PROTECTION_AWAITING_RECONCILIATION')
+    }
+    if (collector?.hasPending() === true) {
+      collector.markCycleDeferred()
+      return wait('PROTECTION_CANCEL_PENDING')
     }
     return { _tag: 'Step', step: { _tag: 'Complete', observedAt } } as const
   }).pipe(

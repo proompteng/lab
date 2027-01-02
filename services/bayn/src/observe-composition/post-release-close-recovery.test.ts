@@ -49,6 +49,7 @@ import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
 import { decideJevExit, JevExitReason, jevMaximumHoldDueAt } from '../jev/exit'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPositionStore, JevPurpose } from '../jev/portfolio'
+import type { JevStrategyExitPlanSchema } from '../jev/strategy-exit-plan'
 import {
   IntradaySnapshotPurpose,
   type IntradayMarketDataService,
@@ -1851,6 +1852,11 @@ describe('sibling deadline safety (managedExitHoldDueAt)', () => {
     fills: readonly { readonly symbol: string; readonly occurredAt: string }[],
     symbolHoldingMinutes: Readonly<Record<string, number>>,
     defaultHoldingMinutes = 30,
+    source: typeof JevStrategyExitPlanSchema.Type.source = {
+      setup: 'XENON_V2D',
+      tag: 'P2_MID_SEMI',
+      targetBasis: 'PROTECTIVE_BRACKET',
+    },
   ) =>
     ({
       purpose: JevPurpose.Manage,
@@ -1860,7 +1866,7 @@ describe('sibling deadline safety (managedExitHoldDueAt)', () => {
         plans: Object.fromEntries(
           Object.entries(symbolHoldingMinutes).map(([symbol, maximumHoldingMinutes]) => [
             symbol,
-            { levels: { maximumHoldingMinutes } },
+            { levels: { maximumHoldingMinutes, source } },
           ]),
         ),
       },
@@ -1880,6 +1886,19 @@ describe('sibling deadline safety (managedExitHoldDueAt)', () => {
   test('returns undefined when only an unrelated sibling fill exists so it cannot authorize an early close', () => {
     const portfolio = makePortfolio([{ symbol: 'IWM', occurredAt: '2026-12-30T17:00:00.000Z' }], { IWM: 15, MSFT: 30 })
     expect(managedExitHoldDueAt(portfolio, ['MSFT'])).toBeUndefined()
+  })
+
+  test('uses the earlier setup flatten deadline even when the first target fill arrives late', () => {
+    const sessionFlattenAt = '2026-12-30T20:45:00.000Z'
+    const portfolio = makePortfolio([{ symbol: 'MSFT', occurredAt: '2026-12-30T20:29:00.000Z' }], { MSFT: 30 }, 30, {
+      setup: 'SETUP_POLICY',
+      setupId: 'opening-range-breakout',
+      setupVersionHash: 'a'.repeat(64),
+      tag: 'breakout',
+      targetBasis: 'PROTECTIVE_BRACKET',
+      state: { sessionFlattenAt },
+    })
+    expect(managedExitHoldDueAt(portfolio, ['MSFT'])).toBe(sessionFlattenAt)
   })
 
   test('picks the earliest matching fill when multiple partial fills are unsorted', () => {

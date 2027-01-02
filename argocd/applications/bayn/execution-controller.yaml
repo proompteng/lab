@@ -59,7 +59,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: execution-controller
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:29daa186cf7c6c9a1fff8d2053054fe619d7aa999913124ed3d991bb4622b11a
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:1475466dec9780c2ad0476a165d6bcaacb165126a34cc19ffb767dd4a5bcb529
           imagePullPolicy: IfNotPresent
           command:
             - node
@@ -68,6 +68,9 @@ spec:
             - name: restate
               containerPort: 9080
               protocol: TCP
+            - name: probe
+              containerPort: 9081
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: bayn-valkey-connection
@@ -75,7 +78,7 @@ spec:
             - name: BAYN_REPORTING_ALLOWED
               value: "false"
             - name: BAYN_CODE_REVISION
-              value: 9a4234795caff6bc472d700e30f98016f9f69d71
+              value: d2b898a13512d24db15d5091062d54c4fca41aa3
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -84,7 +87,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:29daa186cf7c6c9a1fff8d2053054fe619d7aa999913124ed3d991bb4622b11a
+              value: sha256:1475466dec9780c2ad0476a165d6bcaacb165126a34cc19ffb767dd4a5bcb529
             # Bind the replacement to the exact immutable execution generation
             # currently owned by the active controller. The deployment stays
             # read-only; only the sealed, validated research mandate can
@@ -104,7 +107,7 @@ spec:
                   key: capital-activation-request
                   optional: true
             - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
-              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:29daa186cf7c6c9a1fff8d2053054fe619d7aa999913124ed3d991bb4622b11a\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"9a4234795caff6bc472d700e30f98016f9f69d71\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:4073a8eb38817a3c011d44b0fe2dc9fa3cd4109c07b7fecfcfb128a1582e2cd0\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"f7cbc760114adafec16d8acad388047c5d11ea37\"\n  },\n  \"requestHash\": \"8ddfa71e4ddf9e61e2a9441dc68ef70deb25c479487fd97a73201cbfaddf0179\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
+              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:1475466dec9780c2ad0476a165d6bcaacb165126a34cc19ffb767dd4a5bcb529\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"d2b898a13512d24db15d5091062d54c4fca41aa3\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:4073a8eb38817a3c011d44b0fe2dc9fa3cd4109c07b7fecfcfb128a1582e2cd0\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"f7cbc760114adafec16d8acad388047c5d11ea37\"\n  },\n  \"requestHash\": \"8ddfa71e4ddf9e61e2a9441dc68ef70deb25c479487fd97a73201cbfaddf0179\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT
@@ -184,6 +187,8 @@ spec:
               value: http://restate.restate.svc.cluster.local:8080
             - name: PORT
               value: "9080"
+            - name: PROBE_PORT
+              value: "9081"
             - name: NODE_ENV
               value: production
             # Three isolates share 3 GiB: 3 * (640 + 3 * 16) MiB leaves 1,008 MiB for native memory.
@@ -240,20 +245,9 @@ spec:
             periodSeconds: 2
             failureThreshold: 600
           readinessProbe:
-            exec:
-              command:
-                - node
-                - -e
-                - |
-                  const session = require('node:http2').connect('http://127.0.0.1:9080');
-                  const fail = () => { session.destroy(); process.exitCode = 1; };
-                  session.on('error', fail);
-                  const request = session.request({ ':method': 'GET', ':path': '/startup-ready' });
-                  request.on('response', headers => { process.exitCode = headers[':status'] === 200 ? 0 : 1; });
-                  request.on('error', fail);
-                  request.on('end', () => session.close());
-                  request.resume(); request.end();
-                  session.setTimeout(1000, fail);
+            httpGet:
+              path: /startup-ready
+              port: 9081
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 2

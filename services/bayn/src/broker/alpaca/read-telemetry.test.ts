@@ -380,7 +380,7 @@ describe('Alpaca read transport telemetry', () => {
         yield* TestClock.adjust(6_050)
         const result = yield* Fiber.join(pending)
         expect(result.value).toHaveLength(1)
-        expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 1_200)
+        expect(yield* budget.nextPollNotBeforeMs).toBe(startedAt + 600)
 
         const metrics = yield* PrometheusMetrics.format()
         expect(

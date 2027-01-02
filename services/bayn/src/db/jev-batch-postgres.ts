@@ -29,12 +29,15 @@ import {
   retainJevBatchPreparation,
   type JevBatchAdmissionOptions,
   type JevBatchEvidence,
+  type JevBatchStorePolicyOptions,
 } from '../jev/batch-evaluation'
 import { prewarmNativeChartEvidenceBatch } from '../jev/chart-evidence'
 import { usesXenonJevSystemOneFilter } from '../jev/protocol-features'
 import { prewarmV59XenonChartBatch } from '../jev/v59-xenon-candidate-request'
 import { decodeJevEvaluationReceipt, decodeJevEvaluationRequest } from '../jev/evidence'
 import { jevInferenceWorkChannel } from '../jev/inference-work'
+import { incumbentXenonPolicyDescriptor } from '../jev/setups/incumbent-policy'
+import type { AnySetupDefinition, CompiledServingPolicy } from '../jev/setups/types'
 import {
   decodeJevResolution,
   makeJevResolution,
@@ -187,177 +190,206 @@ export const jevTerminalBatchSettlementLimit = 64
  */
 const jevTerminalBatchSettlementScanPages = 4
 
-export const makeJevBatchStore = Effect.gen(function* () {
-  const sql = yield* PgClient.PgClient
-  let lastAdmitted: PreparedJevBatch | undefined
-  // Pure byte-seal + MVCC tuple caches keyed by immutable batchId / contentHash. Every read
-  // falls back to live SHA-256 and full decode whenever a tuple version changes or misses.
-  const verifiedPlans = createBoundedLruMap<
-    string,
-    { readonly plan: JevBatchPlan; readonly pgSha256: string; readonly tupleVersion: string }
-  >(8)
-  const verifiedObservationSeals = createBoundedLruMap<string, string>(8)
-  const attachPreparation = (evidence: JevBatchEvidence) =>
-    lastAdmitted === undefined ? evidence : retainJevBatchPreparation(evidence, lastAdmitted)
-  const persistError = (cause: unknown) =>
-    operationalError({
-      component: 'database',
-      operation: 'jev-batch',
-      message: 'Jev batch evidence could not be durably verified',
-      cause,
-    })
-  const requireAutocommit = Effect.gen(function* () {
-    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
-      return yield* persistError('Jev batches must commit independently before inference or decision use')
-  })
-
-  const read = (input: string) =>
-    Effect.gen(function* () {
-      const batchId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
-      const cachedPlan = verifiedPlans.get(batchId)
-      const knownPlanDigest = cachedPlan?.pgSha256 ?? null
-      const knownPlanTupleVersion = cachedPlan?.tupleVersion ?? null
-      const rows = yield* Schema.decodeUnknownEffect(
-        Schema.Array(StoredRow),
-        strictParseOptions,
-      )(
-        yield* sql`
-        WITH digested AS MATERIALIZED (
-          SELECT plan.batch_id, plan.payload,
-            (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
-            CASE
-              WHEN ${knownPlanDigest}::text IS NOT NULL
-                AND ${knownPlanTupleVersion}::text IS NOT NULL
-                AND (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) = ${knownPlanTupleVersion}::text
-              THEN ${knownPlanDigest}::text
-              WHEN plan.inserted_xid IS NOT NULL
-                AND plan.xmin <> '2'::xid
-                AND plan.xmin = plan.inserted_xid::xid
-                AND plan.payload_sha256 IS NOT NULL
-              THEN encode(plan.payload_sha256, 'hex')
-              ELSE encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex')
-            END AS pg_sha256
-          FROM jev_batch_plans AS plan
-          WHERE plan.batch_id = ${batchId}
-        )
-        SELECT
-          CASE
-            WHEN ${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text
-            THEN NULL
-            ELSE plan.payload
-          END AS plan,
-          plan.pg_sha256 AS plan_pg_sha256,
-          plan.plan_tuple_version,
-          (${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text) AS plan_matches,
-          result.payload AS result
-        FROM digested AS plan
-        LEFT JOIN jev_batch_results AS result USING (batch_id)
-      `,
-      )
-      const row = rows[0]
-      if (row === undefined) return null
-      let plan: JevBatchPlan
-      if (
-        row.plan_matches &&
-        row.plan === null &&
-        cachedPlan !== undefined &&
-        cachedPlan.pgSha256 === row.plan_pg_sha256
-      ) {
-        plan = cachedPlan.plan
-        if (cachedPlan.tupleVersion !== row.plan_tuple_version) {
-          verifiedPlans.set(batchId, {
-            plan,
-            pgSha256: row.plan_pg_sha256,
-            tupleVersion: row.plan_tuple_version,
-          })
-        }
-      } else {
-        if (row.plan === null) return yield* persistError('Stored Jev batch plan payload is missing')
-        plan = yield* Effect.fromResult(decodeJevBatchPlan(row.plan))
-        if (plan.batchId !== batchId) return yield* persistError('Stored Jev batch identity differs')
-        if (isFrozenEvidence(plan)) {
-          verifiedPlans.set(batchId, {
-            plan,
-            pgSha256: row.plan_pg_sha256,
-            tupleVersion: row.plan_tuple_version,
-          })
-        }
+export const makeJevBatchStoreWithOptions = (storeOptions?: JevBatchStorePolicyOptions) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    let lastAdmitted: PreparedJevBatch | undefined
+    // Pure byte-seal + MVCC tuple caches keyed by immutable batchId / contentHash. Every read
+    // falls back to live SHA-256 and full decode whenever a tuple version changes or misses.
+    const verifiedPlans = createBoundedLruMap<
+      string,
+      {
+        readonly plan: JevBatchPlan
+        readonly pgSha256: string
+        readonly tupleVersion: string
+        readonly policyVersionHash: string
       }
-      if (row.result === null) return attachPreparation({ plan, result: null })
-      const result = yield* Effect.fromResult(decodeJevBatchResult(plan, row.result))
-      const plannedByRequestId = new Map(
-        plan.candidates.flatMap((candidate) =>
-          candidate.status === JevCandidatePlanStatus.Requested
-            ? [[candidate.request.requestId, candidate.request] as const]
-            : [],
-        ),
-      )
-      const expectedByRequestId = new Map<string, VerifiedJevEvaluationExpectation>()
-      for (const candidate of result.candidates) {
-        if (candidate.status !== JevCandidateResultStatus.Resolved) continue
-        const request = plannedByRequestId.get(candidate.requestId)
-        if (request !== undefined) {
-          expectedByRequestId.set(candidate.requestId, {
-            request,
-            receipt: candidate.receipt,
-            resolution: candidate.resolution,
-          })
-        }
-      }
-      const cachedObservationDigest = verifiedObservationSeals.get(plan.observationHash)
-      const singleObservationSeal =
-        cachedObservationDigest === undefined ? undefined : new Map([[plan.observationHash, cachedObservationDigest]])
-      const { evidence: evidenceByRequestId } = yield* readJevEvaluationEvidence(
-        sql,
-        result.candidates.flatMap((candidate) =>
-          candidate.status === JevCandidateResultStatus.Excluded ? [] : [candidate.requestId],
-        ),
-        {
-          expectedByRequestId,
-          ...(singleObservationSeal === undefined ? {} : { verifiedObservationSeals: singleObservationSeal }),
-          onObservationSealVerified: (contentHash, pgSha256Hex) => {
-            verifiedObservationSeals.set(contentHash, pgSha256Hex)
-          },
-        },
-      )
-      for (const candidate of result.candidates) {
-        if (candidate.status === JevCandidateResultStatus.Excluded) continue
-        const evidence = evidenceByRequestId.get(candidate.requestId) ?? null
-        if (candidate.status === JevCandidateResultStatus.Unattempted) {
-          if (evidence !== null) return yield* persistError('A sealed unattempted candidate has a request claim')
-        } else if (
-          evidence?.resolution?.resolutionHash !== candidate.resolution.resolutionHash ||
-          (candidate.receipt !== null && evidence.receipt?.receiptHash !== candidate.receipt.receiptHash)
-        )
-          return yield* persistError('Jev batch differs from its independently committed candidate evidence')
-      }
-      return attachPreparation({ plan, result })
-    }).pipe(Effect.mapError(persistError))
-
-  const begin = (batch: PreparedJevBatch, options?: JevBatchAdmissionOptions) =>
-    Effect.gen(function* () {
-      yield* requireAutocommit
-      if (!isPreparedJevBatch(batch)) return yield* persistError('Jev admission requires a prepared batch')
-      const { plan, source } = batch
-      yield* Effect.annotateCurrentSpan({
-        'bayn.jev.batch_id': plan.batchId,
-        'bayn.cycle.id': plan.cycleId,
-        'bayn.jev.observed_at': plan.observedAt,
-        'bayn.jev.expires_at': plan.expiresAt,
+    >(8)
+    const verifiedObservationSeals = createBoundedLruMap<string, string>(8)
+    const attachPreparation = (evidence: JevBatchEvidence) =>
+      lastAdmitted === undefined ? evidence : retainJevBatchPreparation(evidence, lastAdmitted)
+    const persistError = (cause: unknown) =>
+      operationalError({
+        component: 'database',
+        operation: 'jev-batch',
+        message: 'Jev batch evidence could not be durably verified',
+        cause,
       })
-      const cachedObservationTuple = getVerifiedObservationTuple(sql, plan.observationHash)
-      const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
-      const [precheck] = yield* Schema.decodeUnknownEffect(
-        Schema.Tuple([
-          Schema.Struct({
-            observation_payload: Schema.NullOr(Schema.Unknown),
-            observation_tuple_matches: Schema.Boolean,
-            batch_exists: Schema.Boolean,
-          }),
-        ]),
-        strictParseOptions,
-      )(
-        yield* sql`SELECT
+    const resolveStorePolicy = (callPolicy?: CompiledServingPolicy<AnySetupDefinition>) => {
+      const storePolicy = storeOptions?.servingPolicy
+      if (
+        storePolicy !== undefined &&
+        callPolicy !== undefined &&
+        storePolicy.policyVersionHash !== callPolicy.policyVersionHash
+      ) {
+        return Effect.fail(persistError('Jev batch servingPolicy conflicts with store servingPolicy'))
+      }
+      return Effect.succeed(callPolicy ?? storePolicy)
+    }
+    const policyHashOf = (policy?: CompiledServingPolicy<AnySetupDefinition>) =>
+      (policy ?? incumbentXenonPolicyDescriptor).policyVersionHash
+    const requireAutocommit = Effect.gen(function* () {
+      if (Option.isSome(yield* Effect.serviceOption(sql.transactionService)))
+        return yield* persistError('Jev batches must commit independently before inference or decision use')
+    })
+
+    const read = (input: string, readOptions?: JevBatchStorePolicyOptions) =>
+      Effect.gen(function* () {
+        const effectivePolicy = yield* resolveStorePolicy(readOptions?.servingPolicy)
+        const expectedPolicyHash = policyHashOf(effectivePolicy)
+        const batchId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
+        const cachedPlan = verifiedPlans.get(batchId)
+        const usableCachedPlan =
+          cachedPlan !== undefined && cachedPlan.policyVersionHash === expectedPolicyHash ? cachedPlan : undefined
+        const knownPlanDigest = usableCachedPlan?.pgSha256 ?? null
+        const knownPlanTupleVersion = usableCachedPlan?.tupleVersion ?? null
+        const rows = yield* Schema.decodeUnknownEffect(
+          Schema.Array(StoredRow),
+          strictParseOptions,
+        )(
+          yield* sql`
+          WITH digested AS MATERIALIZED (
+            SELECT plan.batch_id, plan.payload,
+              (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) AS plan_tuple_version,
+              CASE
+                WHEN ${knownPlanDigest}::text IS NOT NULL
+                  AND ${knownPlanTupleVersion}::text IS NOT NULL
+                  AND (plan.tableoid::text || ':' || pg_relation_filenode(plan.tableoid)::text || ':' || plan.ctid::text || ':' || plan.xmin::text || ':' || plan.cmin::text) = ${knownPlanTupleVersion}::text
+                THEN ${knownPlanDigest}::text
+                WHEN plan.inserted_xid IS NOT NULL
+                  AND plan.xmin <> '2'::xid
+                  AND plan.xmin = plan.inserted_xid::xid
+                  AND plan.payload_sha256 IS NOT NULL
+                THEN encode(plan.payload_sha256, 'hex')
+                ELSE encode(sha256(convert_to(plan.payload::text, 'UTF8')), 'hex')
+              END AS pg_sha256
+            FROM jev_batch_plans AS plan
+            WHERE plan.batch_id = ${batchId}
+          )
+          SELECT
+            CASE
+              WHEN ${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text
+              THEN NULL
+              ELSE plan.payload
+            END AS plan,
+            plan.pg_sha256 AS plan_pg_sha256,
+            plan.plan_tuple_version,
+            (${knownPlanDigest}::text IS NOT NULL AND plan.pg_sha256 = ${knownPlanDigest}::text) AS plan_matches,
+            result.payload AS result
+          FROM digested AS plan
+          LEFT JOIN jev_batch_results AS result USING (batch_id)
+        `,
+        )
+        const row = rows[0]
+        if (row === undefined) return null
+        let plan: JevBatchPlan
+        if (
+          row.plan_matches &&
+          row.plan === null &&
+          usableCachedPlan !== undefined &&
+          usableCachedPlan.pgSha256 === row.plan_pg_sha256
+        ) {
+          plan = usableCachedPlan.plan
+          if (usableCachedPlan.tupleVersion !== row.plan_tuple_version) {
+            verifiedPlans.set(batchId, {
+              plan,
+              pgSha256: row.plan_pg_sha256,
+              tupleVersion: row.plan_tuple_version,
+              policyVersionHash: expectedPolicyHash,
+            })
+          }
+        } else {
+          if (row.plan === null) return yield* persistError('Stored Jev batch plan payload is missing')
+          plan = yield* Effect.fromResult(decodeJevBatchPlan(row.plan, effectivePolicy))
+          if (plan.batchId !== batchId) return yield* persistError('Stored Jev batch identity differs')
+          if (isFrozenEvidence(plan)) {
+            verifiedPlans.set(batchId, {
+              plan,
+              pgSha256: row.plan_pg_sha256,
+              tupleVersion: row.plan_tuple_version,
+              policyVersionHash: expectedPolicyHash,
+            })
+          }
+        }
+        if (row.result === null) return attachPreparation({ plan, result: null })
+        const result = yield* Effect.fromResult(decodeJevBatchResult(plan, row.result, effectivePolicy))
+        const plannedByRequestId = new Map(
+          plan.candidates.flatMap((candidate) =>
+            candidate.status === JevCandidatePlanStatus.Requested
+              ? [[candidate.request.requestId, candidate.request] as const]
+              : [],
+          ),
+        )
+        const expectedByRequestId = new Map<string, VerifiedJevEvaluationExpectation>()
+        for (const candidate of result.candidates) {
+          if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+          const request = plannedByRequestId.get(candidate.requestId)
+          if (request !== undefined) {
+            expectedByRequestId.set(candidate.requestId, {
+              request,
+              receipt: candidate.receipt,
+              resolution: candidate.resolution,
+            })
+          }
+        }
+        const cachedObservationDigest = verifiedObservationSeals.get(plan.observationHash)
+        const singleObservationSeal =
+          cachedObservationDigest === undefined ? undefined : new Map([[plan.observationHash, cachedObservationDigest]])
+        const { evidence: evidenceByRequestId } = yield* readJevEvaluationEvidence(
+          sql,
+          result.candidates.flatMap((candidate) =>
+            candidate.status === JevCandidateResultStatus.Excluded ? [] : [candidate.requestId],
+          ),
+          {
+            expectedByRequestId,
+            ...(singleObservationSeal === undefined ? {} : { verifiedObservationSeals: singleObservationSeal }),
+            onObservationSealVerified: (contentHash, pgSha256Hex) => {
+              verifiedObservationSeals.set(contentHash, pgSha256Hex)
+            },
+            ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
+          },
+        )
+        for (const candidate of result.candidates) {
+          if (candidate.status === JevCandidateResultStatus.Excluded) continue
+          const evidence = evidenceByRequestId.get(candidate.requestId) ?? null
+          if (candidate.status === JevCandidateResultStatus.Unattempted) {
+            if (evidence !== null) return yield* persistError('A sealed unattempted candidate has a request claim')
+          } else if (
+            evidence?.resolution?.resolutionHash !== candidate.resolution.resolutionHash ||
+            (candidate.receipt !== null && evidence.receipt?.receiptHash !== candidate.receipt.receiptHash)
+          )
+            return yield* persistError('Jev batch differs from its independently committed candidate evidence')
+        }
+        return attachPreparation({ plan, result })
+      }).pipe(Effect.mapError(persistError))
+
+    const begin = (batch: PreparedJevBatch, options?: JevBatchAdmissionOptions) =>
+      Effect.gen(function* () {
+        yield* requireAutocommit
+        const effectivePolicy = yield* resolveStorePolicy(options?.servingPolicy)
+        const policyOptions: JevBatchStorePolicyOptions | undefined =
+          effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+        if (!isPreparedJevBatch(batch)) return yield* persistError('Jev admission requires a prepared batch')
+        const { plan, source } = batch
+        yield* Effect.annotateCurrentSpan({
+          'bayn.jev.batch_id': plan.batchId,
+          'bayn.cycle.id': plan.cycleId,
+          'bayn.jev.observed_at': plan.observedAt,
+          'bayn.jev.expires_at': plan.expiresAt,
+        })
+        const cachedObservationTuple = getVerifiedObservationTuple(sql, plan.observationHash)
+        const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
+        const [precheck] = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([
+            Schema.Struct({
+              observation_payload: Schema.NullOr(Schema.Unknown),
+              observation_tuple_matches: Schema.Boolean,
+              batch_exists: Schema.Boolean,
+            }),
+          ]),
+          strictParseOptions,
+        )(
+          yield* sql`SELECT
           (
             SELECT CASE
               WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
@@ -378,97 +410,104 @@ export const makeJevBatchStore = Effect.gen(function* () {
             false
           ) AS observation_tuple_matches,
           EXISTS (SELECT 1 FROM jev_batch_plans WHERE batch_id = ${plan.batchId}) AS batch_exists`,
-      )
-      if (
-        !precheck.observation_tuple_matches &&
-        precheck.observation_payload !== null &&
-        (yield* Effect.fromResult(canonicalHashV1Result(precheck.observation_payload))) !== source.verified.contentHash
-      )
-        return yield* persistError('Jev batch observation bytes differ from their stored hash')
-      if (precheck.batch_exists) {
-        const existing = yield* read(plan.batchId)
-        if (existing !== null) {
-          yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'recorded')
-          lastAdmitted = batch
-          return { ...existing, dispatches: [] }
-        }
-      }
-      const checkWindow = Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis
-        const checkedAt = utcInstantFromEpochMillis(now)
-        yield* Effect.annotateCurrentSpan({
-          'bayn.jev.admission.checked_at': checkedAt,
-          'bayn.jev.admission.lag_ms': now - Date.parse(plan.observedAt),
-        })
-        if (now < Date.parse(plan.observedAt))
-          return yield* persistError('Jev batch clock regressed before observation')
-        const expiresAt = Math.min(
-          Date.parse(plan.expiresAt),
-          options?.admissionDeadlineAt ?? Date.parse(plan.expiresAt),
         )
-        if (now >= expiresAt) {
-          yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'expired')
-          return yield* new JevBatchExpired({
-            batchId: plan.batchId,
-            cycleId: plan.cycleId,
-            observedAt: plan.observedAt,
-            expiresAt: utcInstantFromEpochMillis(expiresAt),
-            checkedAt,
-          })
-        }
-        return checkedAt
-      })
-      yield* checkWindow
-      const deferProviderDispatch = options?.deferProviderDispatch === true
-      const candidateRequests = plan.candidates.flatMap((candidate) =>
-        candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
-      )
-      if (candidateRequests.length > 0) {
-        const v59Inputs = []
-        const legacySources = []
-        for (const request of candidateRequests) {
-          if (usesXenonJevSystemOneFilter(request.request.protocol)) {
-            if (!deferProviderDispatch) v59Inputs.push(request.request)
-          } else {
-            legacySources.push(request.request.chartSource)
+        if (
+          !precheck.observation_tuple_matches &&
+          precheck.observation_payload !== null &&
+          (yield* Effect.fromResult(canonicalHashV1Result(precheck.observation_payload))) !==
+            source.verified.contentHash
+        )
+          return yield* persistError('Jev batch observation bytes differ from their stored hash')
+        if (precheck.batch_exists) {
+          const existing = yield* read(plan.batchId, policyOptions)
+          if (existing !== null) {
+            yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'recorded')
+            lastAdmitted = batch
+            return { ...existing, dispatches: [] }
           }
         }
-        if (v59Inputs.length > 0) yield* prewarmV59XenonChartBatch(v59Inputs)
-        if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
-      }
-      let committedObservationPgSha256: string | undefined
-      let committedObservationTupleVersion: string | undefined
-      let committedPlanTupleVersion: string | undefined
-      let committedPlanPgSha256: string | undefined
-      let committedRequestTuples: readonly VerifiedEvaluationRequestTuple[] = []
-      const tx = yield* sql.withTransaction(
-        Effect.gen(function* () {
-          yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
-          const checkedAt = yield* checkWindow
-          yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'new')
-          const requests = plan.candidates.flatMap((candidate) =>
-            candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+        const checkWindow = Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis
+          const checkedAt = utcInstantFromEpochMillis(now)
+          yield* Effect.annotateCurrentSpan({
+            'bayn.jev.admission.checked_at': checkedAt,
+            'bayn.jev.admission.lag_ms': now - Date.parse(plan.observedAt),
+          })
+          if (now < Date.parse(plan.observedAt))
+            return yield* persistError('Jev batch clock regressed before observation')
+          const expiresAt = Math.min(
+            Date.parse(plan.expiresAt),
+            options?.admissionDeadlineAt ?? Date.parse(plan.expiresAt),
           )
-          if (!Arr.isArrayNonEmpty(requests)) {
-            const result = yield* Effect.fromResult(
-              makeJevBatchResult(plan, {
-                schemaVersion: 'bayn.jev-batch-result.v1',
-                batchId: plan.batchId,
-                completedAt: checkedAt,
-                candidates: plan.candidates.map(({ symbol }) => ({
-                  symbol,
-                  status: JevCandidateResultStatus.Excluded,
-                })),
-              }),
+          if (now >= expiresAt) {
+            yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'expired')
+            return yield* new JevBatchExpired({
+              batchId: plan.batchId,
+              cycleId: plan.cycleId,
+              observedAt: plan.observedAt,
+              expiresAt: utcInstantFromEpochMillis(expiresAt),
+              checkedAt,
+            })
+          }
+          return checkedAt
+        })
+        yield* checkWindow
+        const deferProviderDispatch = options?.deferProviderDispatch === true
+        const candidateRequests = plan.candidates.flatMap((candidate) =>
+          candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
+        )
+        if (candidateRequests.length > 0) {
+          const v59Inputs = []
+          const legacySources = []
+          for (const request of candidateRequests) {
+            if (usesXenonJevSystemOneFilter(request.request.protocol)) {
+              if (!deferProviderDispatch && request.request.numericalState['setupCandidate'] === undefined) {
+                v59Inputs.push(request.request)
+              }
+            } else {
+              legacySources.push(request.request.chartSource)
+            }
+          }
+          if (v59Inputs.length > 0) yield* prewarmV59XenonChartBatch(v59Inputs)
+          if (legacySources.length > 0) yield* prewarmNativeChartEvidenceBatch(legacySources)
+        }
+        let committedObservationPgSha256: string | undefined
+        let committedObservationTupleVersion: string | undefined
+        let committedPlanTupleVersion: string | undefined
+        let committedPlanPgSha256: string | undefined
+        let committedRequestTuples: readonly VerifiedEvaluationRequestTuple[] = []
+        const tx = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* recordReproducedJevObservation(sql, source.verified, plan.schemaVersion)
+            const checkedAt = yield* checkWindow
+            yield* Effect.annotateCurrentSpan('bayn.jev.admission.status', 'new')
+            const requests = plan.candidates.flatMap((candidate) =>
+              candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request] : [],
             )
-            // With no inference claims to wait for, admission can commit the plan and
-            // final result together. RETURNING keeps a racing retry from rewriting an
-            // existing plan or result, including unfinished plans from older workers.
-            const inserted = yield* Schema.decodeUnknownEffect(
-              InsertedBatchIds,
-              strictParseOptions,
-            )(
-              yield* sql`
+            if (!Arr.isArrayNonEmpty(requests)) {
+              const result = yield* Effect.fromResult(
+                makeJevBatchResult(
+                  plan,
+                  {
+                    schemaVersion: 'bayn.jev-batch-result.v1',
+                    batchId: plan.batchId,
+                    completedAt: checkedAt,
+                    candidates: plan.candidates.map(({ symbol }) => ({
+                      symbol,
+                      status: JevCandidateResultStatus.Excluded,
+                    })),
+                  },
+                  effectivePolicy,
+                ),
+              )
+              // With no inference claims to wait for, admission can commit the plan and
+              // final result together. RETURNING keeps a racing retry from rewriting an
+              // existing plan or result, including unfinished plans from older workers.
+              const inserted = yield* Schema.decodeUnknownEffect(
+                InsertedBatchIds,
+                strictParseOptions,
+              )(
+                yield* sql`
           WITH admitted AS (
             INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
             VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})
@@ -479,108 +518,120 @@ export const makeJevBatchStore = Effect.gen(function* () {
           SELECT admitted.batch_id, ${result.resultHash}, ${sql.json(result)} FROM admitted
           RETURNING batch_id
         `,
-            )
-            const wasInserted = inserted.length === 1 && inserted[0]?.batch_id === plan.batchId
-            if (inserted.length > 0 && !wasInserted)
-              return yield* persistError('Admitted Jev batch result identity differs')
-            return { inserted: wasInserted, result: wasInserted ? result : null, dispatches: [] }
-          } else {
-            const inserted = yield* Schema.decodeUnknownEffect(
-              InsertedBatchIds,
-              strictParseOptions,
-            )(
-              yield* sql`
+              )
+              const wasInserted = inserted.length === 1 && inserted[0]?.batch_id === plan.batchId
+              if (inserted.length > 0 && !wasInserted)
+                return yield* persistError('Admitted Jev batch result identity differs')
+              return { inserted: wasInserted, result: wasInserted ? result : null, dispatches: [] }
+            } else {
+              const inserted = yield* Schema.decodeUnknownEffect(
+                InsertedBatchIds,
+                strictParseOptions,
+              )(
+                yield* sql`
         INSERT INTO jev_batch_plans (batch_id, cycle_id, authority_generation_hash, observation_hash, payload)
         VALUES (${plan.batchId}, ${plan.cycleId}, ${plan.authorityGenerationHash}, ${plan.observationHash}, ${sql.json(plan)})
         ON CONFLICT DO NOTHING RETURNING batch_id
       `,
-            )
-            if (inserted.length === 0) return { inserted: false, result: null, dispatches: [] }
-            if (inserted.length !== 1 || inserted[0]?.batch_id !== plan.batchId)
-              return yield* persistError('Admitted Jev batch plan identity differs')
-            const insertedRequests = yield* Schema.decodeUnknownEffect(
-              InsertedRequestTuples,
-              strictParseOptions,
-            )(
-              yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
-                Arr.map(requests, (request) => ({
-                  request_id: request.requestId,
-                  cycle_id: request.cycleId,
-                  authority_generation_hash: request.authorityGenerationHash,
-                  payload: sql.json(request),
-                })),
-              )}
+              )
+              if (inserted.length === 0) return { inserted: false, result: null, dispatches: [] }
+              if (inserted.length !== 1 || inserted[0]?.batch_id !== plan.batchId)
+                return yield* persistError('Admitted Jev batch plan identity differs')
+              const insertedRequests = yield* Schema.decodeUnknownEffect(
+                InsertedRequestTuples,
+                strictParseOptions,
+              )(
+                yield* sql`INSERT INTO jev_evaluation_requests ${sql.insert(
+                  Arr.map(requests, (request) => ({
+                    request_id: request.requestId,
+                    cycle_id: request.cycleId,
+                    authority_generation_hash: request.authorityGenerationHash,
+                    payload: sql.json(request),
+                  })),
+                )}
               RETURNING request_id,
                 (tableoid::text || ':' || pg_relation_filenode(tableoid)::text || ':' || ctid::text || ':' || xmin::text || ':' || cmin::text) AS tuple_version,
                 to_regclass('pg_temp.jev_evaluation_requests') IS NULL AS public_table`,
-            )
-            if (insertedRequests.length === requests.length) {
-              const requestById = new Map(requests.map((request) => [request.requestId, request]))
-              committedRequestTuples = insertedRequests.flatMap((row) => {
-                if (!row.public_table) return []
-                const request = requestById.get(row.request_id)
-                return request === undefined
-                  ? []
-                  : [{ requestId: row.request_id, tupleVersion: row.tuple_version, request }]
-              })
-            }
-            const dispatches: JevDispatch[] = []
-            const deferredDispatches: {
-              readonly requestId: string
-              readonly claimedAt: string
-              readonly visualClaim: JevDispatch['visualClaim']
-            }[] = []
-            const initialVisualClaims = []
-            for (const request of requests) {
-              if (deferProviderDispatch && usesXenonJevSystemOneFilter(request.request.protocol)) {
-                deferredDispatches.push(
-                  yield* Effect.fromResult(verifyDeferredXenonDispatch({ request, claimedAt: checkedAt })),
-                )
-                continue
-              }
-              const dispatch = yield* Effect.fromResult(makeJevDispatch({ request, claimedAt: checkedAt }))
-              if (dispatch.visualClaim !== null) {
-                initialVisualClaims.push({ request, claim: dispatch.visualClaim })
-              }
-              if (deferProviderDispatch) {
-                deferredDispatches.push({
-                  requestId: dispatch.request.requestId,
-                  claimedAt: dispatch.claimedAt,
-                  visualClaim: dispatch.visualClaim,
-                })
-              } else {
-                dispatches.push(dispatch)
-              }
-            }
-            if (initialVisualClaims.length > 0) {
-              // This transaction inserted the requests. Their checkpoints are empty and
-              // no other transaction can create dependent rows before this commit.
-              const admitted = yield* recordInitialEntryVisualClaims(sql, initialVisualClaims)
-              if (!admitted.dispatchAllowed)
-                return yield* persistError('Initial visual claim could not be admitted with its request')
-            }
-            if (options?.deferProviderDispatch === true) {
-              const reference = options.sourceReference
-              const manifest = reference.manifest
-              if (
-                manifest.snapshotId !== plan.snapshotId ||
-                (yield* Effect.fromResult(canonicalHashV1Result(manifest))) !==
-                  (yield* Effect.fromResult(canonicalHashV1Result(source.verified.snapshot.manifest)))
               )
-                return yield* persistError('Deferred inference source differs from its verified live reference')
-              const [admittedWork] = yield* Schema.decodeUnknownEffect(
-                Schema.Tuple([
-                  Schema.Struct({
-                    notified: Schema.Unknown,
-                    observation_pg_sha256: Sha256Schema,
-                    observation_tuple_version: Schema.String,
-                    plan_tuple_version: Schema.String,
-                    plan_pg_sha256: Sha256Schema,
+              if (insertedRequests.length === requests.length) {
+                const requestById = new Map(requests.map((request) => [request.requestId, request]))
+                committedRequestTuples = insertedRequests.flatMap((row) => {
+                  if (!row.public_table) return []
+                  const request = requestById.get(row.request_id)
+                  return request === undefined
+                    ? []
+                    : [{ requestId: row.request_id, tupleVersion: row.tuple_version, request }]
+                })
+              }
+              const dispatches: JevDispatch[] = []
+              const deferredDispatches: {
+                readonly requestId: string
+                readonly claimedAt: string
+                readonly visualClaim: JevDispatch['visualClaim']
+              }[] = []
+              const initialVisualClaims = []
+              for (const request of requests) {
+                if (deferProviderDispatch && usesXenonJevSystemOneFilter(request.request.protocol)) {
+                  deferredDispatches.push(
+                    yield* Effect.fromResult(
+                      verifyDeferredXenonDispatch({
+                        request,
+                        claimedAt: checkedAt,
+                        ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
+                      }),
+                    ),
+                  )
+                  continue
+                }
+                const dispatch = yield* Effect.fromResult(
+                  makeJevDispatch({
+                    request,
+                    claimedAt: checkedAt,
+                    ...(effectivePolicy === undefined ? {} : { servingPolicy: effectivePolicy }),
                   }),
-                ]),
-                strictParseOptions,
-              )(
-                yield* sql`WITH admitted AS (
+                )
+                if (dispatch.visualClaim !== null) {
+                  initialVisualClaims.push({ request, claim: dispatch.visualClaim })
+                }
+                if (deferProviderDispatch) {
+                  deferredDispatches.push({
+                    requestId: dispatch.request.requestId,
+                    claimedAt: dispatch.claimedAt,
+                    visualClaim: dispatch.visualClaim,
+                  })
+                } else {
+                  dispatches.push(dispatch)
+                }
+              }
+              if (initialVisualClaims.length > 0) {
+                // This transaction inserted the requests. Their checkpoints are empty and
+                // no other transaction can create dependent rows before this commit.
+                const admitted = yield* recordInitialEntryVisualClaims(sql, initialVisualClaims, effectivePolicy)
+                if (!admitted.dispatchAllowed)
+                  return yield* persistError('Initial visual claim could not be admitted with its request')
+              }
+              if (options?.deferProviderDispatch === true) {
+                const reference = options.sourceReference
+                const manifest = reference.manifest
+                if (
+                  manifest.snapshotId !== plan.snapshotId ||
+                  (yield* Effect.fromResult(canonicalHashV1Result(manifest))) !==
+                    (yield* Effect.fromResult(canonicalHashV1Result(source.verified.snapshot.manifest)))
+                )
+                  return yield* persistError('Deferred inference source differs from its verified live reference')
+                const [admittedWork] = yield* Schema.decodeUnknownEffect(
+                  Schema.Tuple([
+                    Schema.Struct({
+                      notified: Schema.Unknown,
+                      observation_pg_sha256: Sha256Schema,
+                      observation_tuple_version: Schema.String,
+                      plan_tuple_version: Schema.String,
+                      plan_pg_sha256: Sha256Schema,
+                    }),
+                  ]),
+                  strictParseOptions,
+                )(
+                  yield* sql`WITH admitted AS (
                   INSERT INTO jev_inference_work (batch_id, dispatches, admission_deadline_at)
                   VALUES (${plan.batchId}, ${sql.json(deferredDispatches)}, ${options.admissionDeadlineAt === undefined ? null : utcInstantFromEpochMillis(options.admissionDeadlineAt)}::timestamptz)
                   RETURNING batch_id, source_sha256
@@ -603,76 +654,77 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 FROM admitted
                 JOIN jev_batch_plans AS plan USING (batch_id)
                 JOIN intraday_candidate_observations AS observation ON observation.content_hash = plan.observation_hash`,
-              )
-              committedObservationPgSha256 = admittedWork.observation_pg_sha256
-              committedObservationTupleVersion = admittedWork.observation_tuple_version
-              committedPlanTupleVersion = admittedWork.plan_tuple_version
-              committedPlanPgSha256 = admittedWork.plan_pg_sha256
-              return { inserted: true, result: null, dispatches: null }
+                )
+                committedObservationPgSha256 = admittedWork.observation_pg_sha256
+                committedObservationTupleVersion = admittedWork.observation_tuple_version
+                committedPlanTupleVersion = admittedWork.plan_tuple_version
+                committedPlanPgSha256 = admittedWork.plan_pg_sha256
+                return { inserted: true, result: null, dispatches: null }
+              }
+              return { inserted: true, result: null, dispatches }
             }
-            return { inserted: true, result: null, dispatches }
-          }
-        }),
-      )
-      for (const entry of committedRequestTuples) {
-        setVerifiedRequestTuple(sql, entry)
-      }
-      if (committedObservationPgSha256 !== undefined) {
-        verifiedObservationSeals.set(plan.observationHash, committedObservationPgSha256)
-        if (committedObservationTupleVersion !== undefined) {
-          const manifest = source.verified.snapshot.manifest
-          const bindings =
-            manifest.candidateSymbols === undefined || manifest.candidateExclusions === undefined
-              ? undefined
-              : (() => {
-                  const excludedSymbols = new Set(manifest.candidateExclusions.map((excluded) => excluded.symbol))
-                  return {
-                    authorityGenerationHash: source.verified.authorityGenerationHash,
-                    observedAt: source.verified.observedAt,
-                    manifestObservedAt: manifest.observedAt,
-                    manifestSnapshotId: manifest.snapshotId,
-                    eligibleSymbols: manifest.candidateSymbols.filter((symbol) => !excludedSymbols.has(symbol)),
-                  }
-                })()
-          setVerifiedObservationTuple(
-            sql,
-            {
-              contentHash: plan.observationHash,
-              tupleVersion: committedObservationTupleVersion,
-              pgSha256: committedObservationPgSha256,
-              ...(bindings === undefined ? {} : { bindings }),
-            },
-            { cycleId: plan.cycleId, batchId: plan.batchId },
-          )
+          }),
+        )
+        for (const entry of committedRequestTuples) {
+          setVerifiedRequestTuple(sql, entry, effectivePolicy)
         }
-      }
-      if (committedPlanTupleVersion !== undefined && committedPlanPgSha256 !== undefined && isFrozenEvidence(plan)) {
-        verifiedPlans.set(plan.batchId, {
-          plan,
-          pgSha256: committedPlanPgSha256,
-          tupleVersion: committedPlanTupleVersion,
-        })
-      }
-      if (tx.inserted) {
+        if (committedObservationPgSha256 !== undefined) {
+          verifiedObservationSeals.set(plan.observationHash, committedObservationPgSha256)
+          if (committedObservationTupleVersion !== undefined) {
+            const manifest = source.verified.snapshot.manifest
+            const bindings =
+              manifest.candidateSymbols === undefined || manifest.candidateExclusions === undefined
+                ? undefined
+                : (() => {
+                    const excludedSymbols = new Set(manifest.candidateExclusions.map((excluded) => excluded.symbol))
+                    return {
+                      authorityGenerationHash: source.verified.authorityGenerationHash,
+                      observedAt: source.verified.observedAt,
+                      manifestObservedAt: manifest.observedAt,
+                      manifestSnapshotId: manifest.snapshotId,
+                      eligibleSymbols: manifest.candidateSymbols.filter((symbol) => !excludedSymbols.has(symbol)),
+                    }
+                  })()
+            setVerifiedObservationTuple(
+              sql,
+              {
+                contentHash: plan.observationHash,
+                tupleVersion: committedObservationTupleVersion,
+                pgSha256: committedObservationPgSha256,
+                ...(bindings === undefined ? {} : { bindings }),
+              },
+              { cycleId: plan.cycleId, batchId: plan.batchId },
+            )
+          }
+        }
+        if (committedPlanTupleVersion !== undefined && committedPlanPgSha256 !== undefined && isFrozenEvidence(plan)) {
+          verifiedPlans.set(plan.batchId, {
+            plan,
+            pgSha256: committedPlanPgSha256,
+            tupleVersion: committedPlanTupleVersion,
+            policyVersionHash: policyHashOf(effectivePolicy),
+          })
+        }
+        if (tx.inserted) {
+          lastAdmitted = batch
+          return { ...attachPreparation({ plan, result: tx.result }), dispatches: tx.dispatches }
+        }
+        const saved = yield* read(plan.batchId, policyOptions)
+        if (saved === null) return yield* persistError('Committed Jev batch plan is missing')
         lastAdmitted = batch
-        return { ...attachPreparation({ plan, result: tx.result }), dispatches: tx.dispatches }
-      }
-      const saved = yield* read(plan.batchId)
-      if (saved === null) return yield* persistError('Committed Jev batch plan is missing')
-      lastAdmitted = batch
-      return { ...saved, dispatches: tx.dispatches }
-    }).pipe(
-      Effect.mapError((cause) => (cause instanceof JevBatchExpired ? cause : persistError(cause))),
-      withObservedStage('bayn.jev.batch-admission', { dependency: 'postgresql' }),
-    )
+        return { ...saved, dispatches: tx.dispatches }
+      }).pipe(
+        Effect.mapError((cause) => (cause instanceof JevBatchExpired ? cause : persistError(cause))),
+        withObservedStage('bayn.jev.batch-admission', { dependency: 'postgresql' }),
+      )
 
-  const recordResult = (plan: JevBatchPlan, result: JevBatchResult) =>
-    Effect.gen(function* () {
-      const rows = yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ matches: Schema.Literal(true) })),
-        strictParseOptions,
-      )(
-        yield* sql`WITH submitted AS (
+    const recordResult = (plan: JevBatchPlan, result: JevBatchResult, policyOptions?: JevBatchStorePolicyOptions) =>
+      Effect.gen(function* () {
+        const rows = yield* Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ matches: Schema.Literal(true) })),
+          strictParseOptions,
+        )(
+          yield* sql`WITH submitted AS (
           SELECT ${plan.batchId}::text AS batch_id, ${result.resultHash}::text AS result_hash,
             ${sql.json(result)}::jsonb AS payload
         ), inserted AS (
@@ -683,90 +735,97 @@ export const makeJevBatchStore = Effect.gen(function* () {
         SELECT inserted.batch_id=submitted.batch_id AND inserted.result_hash=submitted.result_hash
           AND inserted.payload=submitted.payload AS matches
         FROM inserted CROSS JOIN submitted`,
-      )
-      if (rows.length === 1) return { plan, result } satisfies JevBatchEvidence
-      const saved = yield* read(plan.batchId)
-      if (saved === null || saved.result === null)
-        return yield* persistError('A competing Jev batch result did not commit')
-      return saved
-    })
-
-  const finish = (input: string) =>
-    Effect.gen(function* () {
-      yield* requireAutocommit
-      const batchId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
-      // An all-excluded admission or normal cohort completion may have committed the
-      // final batch atomically. Its immutable result needs no new durability wait.
-      const committed = yield* read(batchId)
-      if (committed !== null && committed.result !== null) return committed
-      if (committed !== null) {
-        const requests = committed.plan.candidates.flatMap((candidate) =>
-          candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request.requestId] : [],
         )
-        const { evidence, observationHashes } = yield* readJevEvaluationEvidence(sql, requests)
-        const candidates: JevBatchResult['candidates'][number][] = []
-        for (const candidate of committed.plan.candidates) {
-          if (candidate.status === JevCandidatePlanStatus.Excluded) {
-            candidates.push({ symbol: candidate.symbol, status: JevCandidateResultStatus.Excluded })
-            continue
-          }
-          const recorded = evidence.get(candidate.request.requestId)
-          if (recorded === undefined || recorded.resolution === null) break
-          candidates.push({
-            symbol: candidate.symbol,
-            status: JevCandidateResultStatus.Resolved,
-            requestId: candidate.request.requestId,
-            receipt: recorded.receipt,
-            resolution: recorded.resolution,
-          })
-        }
-        if (requests.length > 0 && candidates.length === committed.plan.candidates.length) {
-          if (!observationHashes.includes(committed.plan.observationHash))
-            return yield* persistError('Jev batch observation is not among its verified candidate sources')
-          // Do not append a second whole-cohort validation to the final receipt's
-          // synchronous chunk while competing finalizers still await socket I/O.
-          yield* Effect.yieldNow
-          const now = yield* Clock.currentTimeMillis
-          if (now < Date.parse(committed.plan.observedAt))
-            return yield* persistError('Jev batch clock regressed before observation')
-          const result = yield* Effect.fromResult(
-            makeJevBatchResult(committed.plan, {
-              schemaVersion: 'bayn.jev-batch-result.v1',
-              batchId,
-              completedAt: utcInstantFromEpochMillis(now),
-              candidates,
-            }),
+        if (rows.length === 1) return { plan, result } satisfies JevBatchEvidence
+        const saved = yield* read(plan.batchId, policyOptions)
+        if (saved === null || saved.result === null)
+          return yield* persistError('A competing Jev batch result did not commit')
+        return saved
+      })
+
+    const finish = (input: string, finishOptions?: JevBatchStorePolicyOptions) =>
+      Effect.gen(function* () {
+        yield* requireAutocommit
+        const effectivePolicy = yield* resolveStorePolicy(finishOptions?.servingPolicy)
+        const policyOptions: JevBatchStorePolicyOptions | undefined =
+          effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+        const batchId = yield* Schema.decodeUnknownEffect(Sha256Schema, strictParseOptions)(input)
+        // An all-excluded admission or normal cohort completion may have committed the
+        // final batch atomically. Its immutable result needs no new durability wait.
+        const committed = yield* read(batchId, policyOptions)
+        if (committed !== null && committed.result !== null) return committed
+        if (committed !== null) {
+          const requests = committed.plan.candidates.flatMap((candidate) =>
+            candidate.status === JevCandidatePlanStatus.Requested ? [candidate.request.requestId] : [],
           )
-          // The plan, observation, requests and resolutions are already committed
-          // immutable evidence. Only unresolved claims require recovery locks.
-          return yield* recordResult(committed.plan, result)
+          const { evidence, observationHashes } = yield* readJevEvaluationEvidence(sql, requests, policyOptions)
+          const candidates: JevBatchResult['candidates'][number][] = []
+          for (const candidate of committed.plan.candidates) {
+            if (candidate.status === JevCandidatePlanStatus.Excluded) {
+              candidates.push({ symbol: candidate.symbol, status: JevCandidateResultStatus.Excluded })
+              continue
+            }
+            const recorded = evidence.get(candidate.request.requestId)
+            if (recorded === undefined || recorded.resolution === null) break
+            candidates.push({
+              symbol: candidate.symbol,
+              status: JevCandidateResultStatus.Resolved,
+              requestId: candidate.request.requestId,
+              receipt: recorded.receipt,
+              resolution: recorded.resolution,
+            })
+          }
+          if (requests.length > 0 && candidates.length === committed.plan.candidates.length) {
+            if (!observationHashes.includes(committed.plan.observationHash))
+              return yield* persistError('Jev batch observation is not among its verified candidate sources')
+            // Do not append a second whole-cohort validation to the final receipt's
+            // synchronous chunk while competing finalizers still await socket I/O.
+            yield* Effect.yieldNow
+            const now = yield* Clock.currentTimeMillis
+            if (now < Date.parse(committed.plan.observedAt))
+              return yield* persistError('Jev batch clock regressed before observation')
+            const result = yield* Effect.fromResult(
+              makeJevBatchResult(
+                committed.plan,
+                {
+                  schemaVersion: 'bayn.jev-batch-result.v1',
+                  batchId,
+                  completedAt: utcInstantFromEpochMillis(now),
+                  candidates,
+                },
+                effectivePolicy,
+              ),
+            )
+            // The plan, observation, requests and resolutions are already committed
+            // immutable evidence. Only unresolved claims require recovery locks.
+            return yield* recordResult(committed.plan, result, policyOptions)
+          }
         }
-      }
-      return yield* sql.withTransaction(
-        Effect.gen(function* () {
-          yield* Schema.decodeUnknownEffect(
-            OneBatch,
-            strictParseOptions,
-          )(
-            yield* sql`
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* Schema.decodeUnknownEffect(
+              OneBatch,
+              strictParseOptions,
+            )(
+              yield* sql`
           SELECT batch_id FROM jev_batch_plans WHERE batch_id = ${batchId} FOR NO KEY UPDATE
         `,
-          )
-          const saved = yield* read(batchId)
-          if (saved === null) return yield* persistError('Jev batch plan is missing during finalization')
-          if (saved.result !== null) return saved
-          const cachedObservationTuple = getVerifiedObservationTuple(sql, saved.plan.observationHash)
-          const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
-          const [observationCheck] = yield* Schema.decodeUnknownEffect(
-            Schema.Tuple([
-              Schema.Struct({
-                payload: Schema.NullOr(Schema.Unknown),
-                tuple_matches: Schema.Boolean,
-              }),
-            ]),
-            strictParseOptions,
-          )(
-            yield* sql`SELECT
+            )
+            const saved = yield* read(batchId, policyOptions)
+            if (saved === null) return yield* persistError('Jev batch plan is missing during finalization')
+            if (saved.result !== null) return saved
+            const cachedObservationTuple = getVerifiedObservationTuple(sql, saved.plan.observationHash)
+            const pinnedObservationTupleVersion = cachedObservationTuple?.tupleVersion ?? null
+            const [observationCheck] = yield* Schema.decodeUnknownEffect(
+              Schema.Tuple([
+                Schema.Struct({
+                  payload: Schema.NullOr(Schema.Unknown),
+                  tuple_matches: Schema.Boolean,
+                }),
+              ]),
+              strictParseOptions,
+            )(
+              yield* sql`SELECT
               CASE
                 WHEN ${pinnedObservationTupleVersion}::text IS NOT NULL
                   AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text
@@ -777,31 +836,31 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 AND (observation.tableoid::text || ':' || pg_relation_filenode(observation.tableoid)::text || ':' || observation.ctid::text || ':' || observation.xmin::text || ':' || observation.cmin::text) = ${pinnedObservationTupleVersion}::text) AS tuple_matches
             FROM intraday_candidate_observations AS observation
             WHERE observation.content_hash = ${saved.plan.observationHash}`,
-          )
-          if (
-            !observationCheck.tuple_matches &&
-            (yield* Effect.fromResult(canonicalHashV1Result(observationCheck.payload))) !== saved.plan.observationHash
-          )
-            return yield* persistError('Jev batch observation bytes differ from their stored hash')
-          const requested = saved.plan.candidates.flatMap((candidate) =>
-            candidate.status === JevCandidatePlanStatus.Requested
-              ? [{ requestId: candidate.request.requestId, symbol: candidate.symbol }]
-              : [],
-          )
-          const requestIds = requested.map((candidate) => candidate.requestId)
-          if (requested.length > 0) {
-            const rows = yield* Schema.decodeUnknownEffect(
-              Schema.Array(
-                Schema.Struct({
-                  content_hash: Sha256Schema,
-                  payload: Schema.NullOr(Schema.Unknown),
-                  tuple_matches: Schema.Boolean,
-                  matching_symbols: Schema.Array(SymbolSchema),
-                }),
-              ),
-              strictParseOptions,
-            )(
-              yield* sql`
+            )
+            if (
+              !observationCheck.tuple_matches &&
+              (yield* Effect.fromResult(canonicalHashV1Result(observationCheck.payload))) !== saved.plan.observationHash
+            )
+              return yield* persistError('Jev batch observation bytes differ from their stored hash')
+            const requested = saved.plan.candidates.flatMap((candidate) =>
+              candidate.status === JevCandidatePlanStatus.Requested
+                ? [{ requestId: candidate.request.requestId, symbol: candidate.symbol }]
+                : [],
+            )
+            const requestIds = requested.map((candidate) => candidate.requestId)
+            if (requested.length > 0) {
+              const rows = yield* Schema.decodeUnknownEffect(
+                Schema.Array(
+                  Schema.Struct({
+                    content_hash: Sha256Schema,
+                    payload: Schema.NullOr(Schema.Unknown),
+                    tuple_matches: Schema.Boolean,
+                    matching_symbols: Schema.Array(SymbolSchema),
+                  }),
+                ),
+                strictParseOptions,
+              )(
+                yield* sql`
                 SELECT observation.content_hash,
                   CASE
                     WHEN observation.content_hash = ${saved.plan.observationHash}
@@ -830,33 +889,33 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestObservedAt)} = ${saved.plan.observedAt}
                   AND ${jsonbText('observation.payload', ObservationPayloadPaths.manifestSnapshotId)} = ${saved.plan.snapshotId}
               `,
-            )
-            const matched = new Set<string>()
-            for (const row of rows) {
-              if (row.matching_symbols.length === 0) continue
-              if (
-                !row.tuple_matches &&
-                (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash
               )
-                return yield* persistError('Jev candidate observation content differs from its committed identity')
-              for (const symbol of row.matching_symbols) matched.add(symbol)
+              const matched = new Set<string>()
+              for (const row of rows) {
+                if (row.matching_symbols.length === 0) continue
+                if (
+                  !row.tuple_matches &&
+                  (yield* Effect.fromResult(canonicalHashV1Result(row.payload))) !== row.content_hash
+                )
+                  return yield* persistError('Jev candidate observation content differs from its committed identity')
+                for (const symbol of row.matching_symbols) matched.add(symbol)
+              }
+              if (requested.some((candidate) => !matched.has(candidate.symbol)))
+                return yield* persistError('Jev batch request has no matching persisted candidate observation')
             }
-            if (requested.some((candidate) => !matched.has(candidate.symbol)))
-              return yield* persistError('Jev batch request has no matching persisted candidate observation')
-          }
-          const rows =
-            requestIds.length === 0
-              ? []
-              : yield* Effect.gen(function* () {
-                  yield* sql`
+            const rows =
+              requestIds.length === 0
+                ? []
+                : yield* Effect.gen(function* () {
+                    yield* sql`
                     SELECT request_id FROM jev_evaluation_requests
                     WHERE request_id IN ${sql.in(requestIds)} FOR UPDATE
                   `
-                  return yield* Schema.decodeUnknownEffect(
-                    Schema.Array(StoredEvaluationRow),
-                    strictParseOptions,
-                  )(
-                    yield* sql`
+                    return yield* Schema.decodeUnknownEffect(
+                      Schema.Array(StoredEvaluationRow),
+                      strictParseOptions,
+                    )(
+                      yield* sql`
                     SELECT request.request_id, request.payload AS request, receipt.payload AS receipt,
                       resolution.payload AS resolution
                     FROM jev_evaluation_requests AS request
@@ -864,94 +923,101 @@ export const makeJevBatchStore = Effect.gen(function* () {
                     LEFT JOIN jev_evaluation_resolutions AS resolution USING (request_id)
                     WHERE request.request_id IN ${sql.in(requestIds)}
                   `,
-                  )
-                })
-          const evidenceByRequestId = new Map<string, JevEvaluationEvidence>()
-          for (const row of rows) {
-            const request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request))
-            if (request.requestId !== row.request_id) return yield* persistError('Stored Jev request identity differs')
-            const receipt =
-              row.receipt === null ? null : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt))
-            const resolution =
-              row.resolution === null
-                ? null
-                : yield* Effect.fromResult(decodeJevResolution(request, receipt, row.resolution))
-            if (receipt !== null && resolution === null)
-              return yield* persistError('A Jev receipt has no committed resolution')
-            evidenceByRequestId.set(request.requestId, { request, receipt, resolution })
-          }
-          const pending = []
-          for (const planned of saved.plan.candidates) {
-            if (planned.status === JevCandidatePlanStatus.Excluded) continue
-            const evidence = evidenceByRequestId.get(planned.request.requestId) ?? null
-            pending.push({ planned, evidence })
-          }
-          const now = yield* Clock.currentTimeMillis
-          if (now < Date.parse(saved.plan.observedAt))
-            return yield* persistError('Jev batch clock regressed before observation')
-          const expired = now >= Date.parse(saved.plan.expiresAt)
-          if (!expired && pending.some(({ evidence }) => evidence?.resolution == null)) return saved
-          const completedAt = utcInstantFromEpochMillis(now)
-          const candidates: JevBatchResult['candidates'][number][] = []
-          for (const planned of saved.plan.candidates) {
-            if (planned.status === JevCandidatePlanStatus.Excluded) {
-              candidates.push({ symbol: planned.symbol, status: JevCandidateResultStatus.Excluded })
-              continue
+                    )
+                  })
+            const evidenceByRequestId = new Map<string, JevEvaluationEvidence>()
+            for (const row of rows) {
+              const request = yield* Effect.fromResult(decodeJevEvaluationRequest(row.request, effectivePolicy))
+              if (request.requestId !== row.request_id)
+                return yield* persistError('Stored Jev request identity differs')
+              const receipt =
+                row.receipt === null
+                  ? null
+                  : yield* Effect.fromResult(decodeJevEvaluationReceipt(request, row.receipt, effectivePolicy))
+              const resolution =
+                row.resolution === null
+                  ? null
+                  : yield* Effect.fromResult(decodeJevResolution(request, receipt, row.resolution))
+              if (receipt !== null && resolution === null)
+                return yield* persistError('A Jev receipt has no committed resolution')
+              evidenceByRequestId.set(request.requestId, { request, receipt, resolution })
             }
-            const found = pending.find((entry) => entry.planned.symbol === planned.symbol)
-            if (found === undefined) return yield* persistError('Jev finalization lost a planned candidate')
-            if (found.evidence === null) {
+            const pending = []
+            for (const planned of saved.plan.candidates) {
+              if (planned.status === JevCandidatePlanStatus.Excluded) continue
+              const evidence = evidenceByRequestId.get(planned.request.requestId) ?? null
+              pending.push({ planned, evidence })
+            }
+            const now = yield* Clock.currentTimeMillis
+            if (now < Date.parse(saved.plan.observedAt))
+              return yield* persistError('Jev batch clock regressed before observation')
+            const expired = now >= Date.parse(saved.plan.expiresAt)
+            if (!expired && pending.some(({ evidence }) => evidence?.resolution == null)) return saved
+            const completedAt = utcInstantFromEpochMillis(now)
+            const candidates: JevBatchResult['candidates'][number][] = []
+            for (const planned of saved.plan.candidates) {
+              if (planned.status === JevCandidatePlanStatus.Excluded) {
+                candidates.push({ symbol: planned.symbol, status: JevCandidateResultStatus.Excluded })
+                continue
+              }
+              const found = pending.find((entry) => entry.planned.symbol === planned.symbol)
+              if (found === undefined) return yield* persistError('Jev finalization lost a planned candidate')
+              if (found.evidence === null) {
+                candidates.push({
+                  symbol: planned.symbol,
+                  status: JevCandidateResultStatus.Unattempted,
+                  requestId: planned.request.requestId,
+                })
+                continue
+              }
+              let resolution = found.evidence.resolution
+              if (resolution === null) {
+                resolution = yield* Effect.fromResult(
+                  makeJevResolution(planned.request, found.evidence.receipt, {
+                    schemaVersion: 'bayn.jev-evaluation-resolution.v1',
+                    requestId: planned.request.requestId,
+                    status: JevResolutionStatus.Abandoned,
+                    abandonedAt: completedAt,
+                  }),
+                )
+                yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+              VALUES (${resolution.requestId}, ${resolution.resolutionHash}, ${sql.json(resolution)})`
+              }
               candidates.push({
                 symbol: planned.symbol,
-                status: JevCandidateResultStatus.Unattempted,
+                status: JevCandidateResultStatus.Resolved,
                 requestId: planned.request.requestId,
+                receipt: found.evidence.receipt,
+                resolution,
               })
-              continue
             }
-            let resolution = found.evidence.resolution
-            if (resolution === null) {
-              resolution = yield* Effect.fromResult(
-                makeJevResolution(planned.request, found.evidence.receipt, {
-                  schemaVersion: 'bayn.jev-evaluation-resolution.v1',
-                  requestId: planned.request.requestId,
-                  status: JevResolutionStatus.Abandoned,
-                  abandonedAt: completedAt,
-                }),
-              )
-              yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
-              VALUES (${resolution.requestId}, ${resolution.resolutionHash}, ${sql.json(resolution)})`
-            }
-            candidates.push({
-              symbol: planned.symbol,
-              status: JevCandidateResultStatus.Resolved,
-              requestId: planned.request.requestId,
-              receipt: found.evidence.receipt,
-              resolution,
-            })
-          }
-          const result = yield* Effect.fromResult(
-            makeJevBatchResult(saved.plan, {
-              schemaVersion: 'bayn.jev-batch-result.v1',
-              batchId,
-              completedAt,
-              candidates,
-            }),
-          )
-          return yield* recordResult(saved.plan, result)
-        }),
-      )
-    }).pipe(Effect.mapError(persistError))
+            const result = yield* Effect.fromResult(
+              makeJevBatchResult(
+                saved.plan,
+                {
+                  schemaVersion: 'bayn.jev-batch-result.v1',
+                  batchId,
+                  completedAt,
+                  candidates,
+                },
+                effectivePolicy,
+              ),
+            )
+            return yield* recordResult(saved.plan, result, policyOptions)
+          }),
+        )
+      }).pipe(Effect.mapError(persistError))
 
-  const pending = (cycleId: string, authorityGenerationHash?: string) =>
-    Effect.gen(function* () {
-      yield* Schema.decodeUnknownEffect(Sha256Schema)(cycleId)
-      if (authorityGenerationHash !== undefined)
-        yield* Schema.decodeUnknownEffect(Sha256Schema)(authorityGenerationHash)
-      const rows = yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ batch_id: Sha256Schema })),
-        strictParseOptions,
-      )(
-        yield* sql`
+    const pending = (cycleId: string, authorityGenerationHash?: string) =>
+      Effect.gen(function* () {
+        yield* Schema.decodeUnknownEffect(Sha256Schema)(cycleId)
+        if (authorityGenerationHash !== undefined)
+          yield* Schema.decodeUnknownEffect(Sha256Schema)(authorityGenerationHash)
+        const rows = yield* Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ batch_id: Sha256Schema })),
+          strictParseOptions,
+        )(
+          yield* sql`
           SELECT plan.batch_id FROM jev_batch_plans AS plan
           LEFT JOIN jev_batch_results AS result USING (batch_id)
           WHERE plan.cycle_id = ${cycleId}
@@ -959,61 +1025,69 @@ export const makeJevBatchStore = Effect.gen(function* () {
             AND result.batch_id IS NULL
           ORDER BY ${jsonbText('plan.payload', InferenceWorkPayloadPaths.observedAt)}, plan.batch_id COLLATE "C"
         `,
-      )
-      return rows.map((row) => row.batch_id)
-    }).pipe(Effect.mapError(persistError))
-
-  const complete = (sourcePlan: JevBatchPlan, observation: unknown, sourceResult: JevBatchResult) =>
-    Effect.gen(function* () {
-      yield* requireAutocommit
-      const source = readClaimedJevSource(observation)
-      if (source !== undefined && source.plan !== sourcePlan)
-        return yield* persistError('Completed batch claim differs from its admitted plan')
-      const { plan, result, entries } = yield* Effect.gen(function* () {
-        const plan = source?.plan ?? (yield* Effect.fromResult(decodeJevBatchPlan(sourcePlan)))
-        const result =
-          source !== undefined && isVerifiedJevCompletion(plan, sourceResult)
-            ? sourceResult
-            : yield* Effect.fromResult(decodeJevBatchResult(plan, sourceResult))
-        if (
-          source === undefined &&
-          (yield* Effect.fromResult(canonicalHashV1Result(observation))) !== plan.observationHash
         )
-          return yield* persistError('Completed batch observation differs from its admitted source')
-        const entries = []
-        for (const [index, candidate] of result.candidates.entries()) {
-          if (candidate.status === JevCandidateResultStatus.Excluded) continue
-          const planned = plan.candidates[index]
+        return rows.map((row) => row.batch_id)
+      }).pipe(Effect.mapError(persistError))
+
+    const complete = (
+      sourcePlan: JevBatchPlan,
+      observation: unknown,
+      sourceResult: JevBatchResult,
+      completeOptions?: JevBatchStorePolicyOptions,
+    ) =>
+      Effect.gen(function* () {
+        yield* requireAutocommit
+        const effectivePolicy = yield* resolveStorePolicy(completeOptions?.servingPolicy)
+        const policyOptions: JevBatchStorePolicyOptions | undefined =
+          effectivePolicy === undefined ? undefined : { servingPolicy: effectivePolicy }
+        const source = readClaimedJevSource(observation)
+        if (source !== undefined && source.plan !== sourcePlan)
+          return yield* persistError('Completed batch claim differs from its admitted plan')
+        const { plan, result, entries } = yield* Effect.gen(function* () {
+          const plan = source?.plan ?? (yield* Effect.fromResult(decodeJevBatchPlan(sourcePlan, effectivePolicy)))
+          const result =
+            source !== undefined && isVerifiedJevCompletion(plan, sourceResult)
+              ? sourceResult
+              : yield* Effect.fromResult(decodeJevBatchResult(plan, sourceResult, effectivePolicy))
           if (
-            planned?.status !== JevCandidatePlanStatus.Requested ||
-            candidate.status !== JevCandidateResultStatus.Resolved ||
-            candidate.receipt === null ||
-            candidate.resolution.status !== JevResolutionStatus.Recorded
+            source === undefined &&
+            (yield* Effect.fromResult(canonicalHashV1Result(observation))) !== plan.observationHash
           )
-            return yield* persistError('Normal batch completion requires every committed candidate result')
-          entries.push({ request: planned.request, receipt: candidate.receipt, resolution: candidate.resolution })
-        }
-        return { plan, result, entries }
-      }).pipe(
-        withObservedStage('bayn.jev.batch-completion.phase', {
-          operation: 'validation',
-          diagnosticOnly: true,
-        }),
-      )
-      return yield* sql.withTransaction(
-        Effect.gen(function* () {
-          // Take the batch lock before its request locks, as the independent receipt writer does.
-          // When claim() pinned both MVCC tuple versions and verified observation bindings, skip
-          // detoasting/re-hashing unmodified tuples; any tuple mismatch falls back to the full SQL check.
-          const pins = source?.pins
-          const verifyLock = Effect.gen(function* () {
-            if (source !== undefined && pins !== undefined && pins.observationBindingsVerified) {
-              const expectedRequests = entries.map((entry) => ({ payload: entry.request }))
-              const [fast] = yield* Schema.decodeUnknownEffect(
-                Schema.Tuple([Schema.Struct({ tuple_matched: Schema.Boolean, matches: Schema.Boolean })]),
-                strictParseOptions,
-              )(
-                yield* sql`WITH locked_plan AS MATERIALIZED (
+            return yield* persistError('Completed batch observation differs from its admitted source')
+          const entries = []
+          for (const [index, candidate] of result.candidates.entries()) {
+            if (candidate.status === JevCandidateResultStatus.Excluded) continue
+            const planned = plan.candidates[index]
+            if (
+              planned?.status !== JevCandidatePlanStatus.Requested ||
+              candidate.status !== JevCandidateResultStatus.Resolved ||
+              candidate.receipt === null ||
+              candidate.resolution.status !== JevResolutionStatus.Recorded
+            )
+              return yield* persistError('Normal batch completion requires every committed candidate result')
+            entries.push({ request: planned.request, receipt: candidate.receipt, resolution: candidate.resolution })
+          }
+          return { plan, result, entries }
+        }).pipe(
+          withObservedStage('bayn.jev.batch-completion.phase', {
+            operation: 'validation',
+            diagnosticOnly: true,
+          }),
+        )
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Take the batch lock before its request locks, as the independent receipt writer does.
+            // When claim() pinned both MVCC tuple versions and verified observation bindings, skip
+            // detoasting/re-hashing unmodified tuples; any tuple mismatch falls back to the full SQL check.
+            const pins = source?.pins
+            const verifyLock = Effect.gen(function* () {
+              if (source !== undefined && pins !== undefined && pins.observationBindingsVerified) {
+                const expectedRequests = entries.map((entry) => ({ payload: entry.request }))
+                const [fast] = yield* Schema.decodeUnknownEffect(
+                  Schema.Tuple([Schema.Struct({ tuple_matched: Schema.Boolean, matches: Schema.Boolean })]),
+                  strictParseOptions,
+                )(
+                  yield* sql`WITH locked_plan AS MATERIALIZED (
                   SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash
                   FROM jev_batch_plans plan
                   JOIN intraday_candidate_observations observation ON observation.content_hash=plan.observation_hash
@@ -1059,13 +1133,13 @@ export const makeJevBatchStore = Effect.gen(function* () {
                     LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)
                     WHERE resolution.request_id IS NULL
                   ) AS matches`,
-              )
-              if (fast.tuple_matched) {
-                if (!fast.matches) return yield* persistError('Claimed batch request locks failed verification')
-                return
+                )
+                if (fast.tuple_matched) {
+                  if (!fast.matches) return yield* persistError('Claimed batch request locks failed verification')
+                  return
+                }
               }
-            }
-            yield* sql`WITH locked_plan AS MATERIALIZED (
+              yield* sql`WITH locked_plan AS MATERIALIZED (
               SELECT plan.batch_id, plan.cycle_id, plan.authority_generation_hash, plan.payload,
                 source.manifest
               FROM jev_batch_plans plan
@@ -1123,42 +1197,42 @@ export const makeJevBatchStore = Effect.gen(function* () {
                 LEFT JOIN jev_evaluation_resolutions resolution USING (request_id)
                 WHERE resolution.request_id IS NULL
               ) AS matches`.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)))
-          })
-          yield* verifyLock.pipe(
-            withObservedStage('bayn.jev.batch-completion.phase', {
-              dependency: 'postgresql',
-              operation: 'lock',
-              diagnosticOnly: true,
-            }),
-          )
-          if (Arr.isArrayNonEmpty(entries)) {
-            const [completion] = yield* insertJevEvaluationCompletion(sql, entries, plan, result).pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(CompletionWriteRow, strictParseOptions)),
+            })
+            yield* verifyLock.pipe(
               withObservedStage('bayn.jev.batch-completion.phase', {
                 dependency: 'postgresql',
-                operation: 'receipts',
+                operation: 'lock',
                 diagnosticOnly: true,
               }),
             )
-            if (completion.all_fresh) {
-              if (completion.result_inserted) return { plan, result } satisfies JevBatchEvidence
-              return yield* Effect.gen(function* () {
-                const saved = yield* read(plan.batchId)
-                if (saved === null || saved.result === null)
-                  return yield* persistError('A competing Jev batch result did not commit')
-                return saved
-              }).pipe(
+            if (Arr.isArrayNonEmpty(entries)) {
+              const [completion] = yield* insertJevEvaluationCompletion(sql, entries, plan, result).pipe(
+                Effect.flatMap(Schema.decodeUnknownEffect(CompletionWriteRow, strictParseOptions)),
                 withObservedStage('bayn.jev.batch-completion.phase', {
                   dependency: 'postgresql',
-                  operation: 'result',
+                  operation: 'receipts',
                   diagnosticOnly: true,
                 }),
               )
-            }
-            // The receipt insert trigger checks the independent committed handoff.
-            // Conflicting receipts and prior abandonment cannot seal a fresh batch.
-            // Any conflict falls back to full evidence verification before recording the batch result.
-            yield* sql`SELECT NOT EXISTS (
+              if (completion.all_fresh) {
+                if (completion.result_inserted) return { plan, result } satisfies JevBatchEvidence
+                return yield* Effect.gen(function* () {
+                  const saved = yield* read(plan.batchId, policyOptions)
+                  if (saved === null || saved.result === null)
+                    return yield* persistError('A competing Jev batch result did not commit')
+                  return saved
+                }).pipe(
+                  withObservedStage('bayn.jev.batch-completion.phase', {
+                    dependency: 'postgresql',
+                    operation: 'result',
+                    diagnosticOnly: true,
+                  }),
+                )
+              }
+              // The receipt insert trigger checks the independent committed handoff.
+              // Conflicting receipts and prior abandonment cannot seal a fresh batch.
+              // Any conflict falls back to full evidence verification before recording the batch result.
+              yield* sql`SELECT NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(${sql.json(result.candidates)}::jsonb) candidate
               LEFT JOIN jev_evaluation_receipts receipt ON receipt.request_id=candidate->>'requestId'
               LEFT JOIN jev_evaluation_resolutions resolution ON resolution.request_id=candidate->>'requestId'
@@ -1168,27 +1242,32 @@ export const makeJevBatchStore = Effect.gen(function* () {
                   OR receipt.receipt_hash IS DISTINCT FROM candidate#>>'{receipt,receiptHash}'
                   OR resolution.resolution_hash IS DISTINCT FROM candidate#>>'{resolution,resolutionHash}')
             ) AS matches`.pipe(
-              Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)),
+                Effect.flatMap(Schema.decodeUnknownEffect(Matches, strictParseOptions)),
+                withObservedStage('bayn.jev.batch-completion.phase', {
+                  dependency: 'postgresql',
+                  operation: 'evidence',
+                  diagnosticOnly: true,
+                }),
+              )
+            }
+            return yield* recordResult(plan, result, policyOptions).pipe(
               withObservedStage('bayn.jev.batch-completion.phase', {
                 dependency: 'postgresql',
-                operation: 'evidence',
+                operation: 'result',
                 diagnosticOnly: true,
               }),
             )
-          }
-          return yield* recordResult(plan, result).pipe(
-            withObservedStage('bayn.jev.batch-completion.phase', {
-              dependency: 'postgresql',
-              operation: 'result',
-              diagnosticOnly: true,
-            }),
-          )
-        }),
+          }),
+        )
+      }).pipe(
+        Effect.mapError(persistError),
+        withObservedStage('bayn.jev.batch-completion', { dependency: 'postgresql' }),
       )
-    }).pipe(Effect.mapError(persistError), withObservedStage('bayn.jev.batch-completion', { dependency: 'postgresql' }))
 
-  return { read, pending, begin, finish, complete } satisfies typeof JevBatchStore.Service
-})
+    return { read, pending, begin, finish, complete } satisfies typeof JevBatchStore.Service
+  })
+
+export const makeJevBatchStore = makeJevBatchStoreWithOptions()
 
 export const JevBatchStoreLive = Layer.effect(JevBatchStore, makeJevBatchStore)
 

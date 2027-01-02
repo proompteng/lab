@@ -7,6 +7,7 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertNull
 
 class WebullCaptureTest {
   @Test
@@ -59,5 +60,97 @@ class WebullCaptureTest {
     assertFails { decodeWebullCapture(encodeWebullCapture(capture.copy(payloadSha256 = "0".repeat(64)))) }
     assertFails { capture.copy(provider = "alpaca").validate() }
     assertFails { capture.copy(source = WebullSource.Http("/trading/orders/place", emptyList())).validate() }
+  }
+
+  @Test
+  fun `peekWebullMqttSymbol extracts symbols from malformed payloads and fails closed on corrupt framing`() {
+    fun message(write: CodedOutputStream.() -> Unit): ByteArray {
+      val bytes = ByteArrayOutputStream()
+      CodedOutputStream.newInstance(bytes).apply(write).flush()
+      return bytes.toByteArray()
+    }
+
+    fun mqtt(
+      topic: String,
+      bytes: ByteArray,
+    ) = webullCapture(WebullSource.Mqtt(UUID.randomUUID().toString(), topic), bytes)
+
+    val basicAapl =
+      message {
+        writeString(1, "AAPL")
+        writeString(2, "123")
+        writeString(3, "1793610298520")
+      }
+    val basicZzzz =
+      message {
+        writeString(1, "ZZZZ")
+        writeString(2, "456")
+        writeString(3, "1793610298520")
+      }
+    val malformedTickAapl =
+      mqtt(
+        "tick",
+        message {
+          writeByteArray(1, basicAapl)
+          writeString(3, "not-a-decimal")
+          writeString(4, "10")
+        },
+      )
+    val malformedQuoteZzzz =
+      mqtt(
+        "quote",
+        message {
+          writeByteArray(1, basicZzzz)
+          writeByteArray(
+            2,
+            message {
+              writeString(1, "bad")
+              writeString(2, "1")
+            },
+          )
+        },
+      )
+    assertFails { inspectWebullCapture(malformedTickAapl) }
+    assertFails { inspectWebullCapture(malformedQuoteZzzz) }
+    assertEquals("AAPL", peekWebullMqttSymbol(malformedTickAapl))
+    assertEquals("ZZZZ", peekWebullMqttSymbol(malformedQuoteZzzz))
+
+    val repeatedBasic =
+      mqtt(
+        "tick",
+        message {
+          writeByteArray(1, basicAapl)
+          writeByteArray(1, basicZzzz)
+        },
+      )
+    assertNull(peekWebullMqttSymbol(repeatedBasic))
+
+    val truncatedTail = mqtt("tick", message { writeByteArray(1, basicAapl) } + byteArrayOf(0x12, 0x05, 0x01))
+    assertNull(peekWebullMqttSymbol(truncatedTail))
+
+    val invalidUtf8Symbol =
+      mqtt(
+        "tick",
+        message {
+          writeByteArray(
+            1,
+            message {
+              writeByteArray(1, byteArrayOf(0xc3.toByte(), 0x28))
+            },
+          )
+        },
+      )
+    assertNull(peekWebullMqttSymbol(invalidUtf8Symbol))
+
+    val oversized =
+      mqtt(
+        "tick",
+        message {
+          writeByteArray(1, basicAapl)
+          writeByteArray(2, ByteArray(MAX_WEBULL_MQTT_PEEK_BASE64_LENGTH))
+        },
+      )
+    assertNull(peekWebullMqttSymbol(oversized))
+    assertNull(peekWebullMqttSymbol(mqtt("notice", """{"msg":"hi"}""".toByteArray())))
   }
 }

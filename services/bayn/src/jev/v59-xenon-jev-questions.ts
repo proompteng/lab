@@ -70,6 +70,7 @@ export {
   V59XenonQuestionSchema,
   XenonQuestionSetVersionSchema,
   buildV59XenonJevRequest,
+  buildV59XenonQuestions,
   buildV60XenonQuestions,
   buildV60OrderFlowXenonQuestions,
   decodeV59JevResponse,

@@ -1,6 +1,13 @@
 import { Result } from 'effect'
+import { isStrictNonEmptyString } from '../../schemas'
 import { marketFeatureClockSkewAllowanceMs } from '../features/contract'
-import { decodeTechnicalMarketFeature, type TechnicalMarketFeature } from '../features/technical-contract'
+import {
+  decodeTechnicalMarketFeature,
+  isTechnicalFeatureV4,
+  technicalFeatureInputCount,
+  technicalFeatureRevisionTuple,
+  type TechnicalMarketFeature,
+} from '../features/technical-contract'
 import { utf8KafkaRecordSha256, type KafkaMarketRecord, type StreamingUniverse } from './raw-events'
 import type { LiveReadableProjection, ObservedFeature, StreamingProjection } from './projection'
 import {
@@ -20,6 +27,18 @@ export interface TechnicalInputRejection {
   readonly partition: number
   readonly offset: string
   readonly reason: string
+  readonly symbol?: string
+}
+
+const isPlainRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const extractTechnicalRejectionSymbol = (raw: unknown): string | undefined => {
+  if (!isPlainRecord(raw)) return undefined
+  const material = raw['material']
+  if (!isPlainRecord(material)) return undefined
+  const symbol = material['symbol']
+  return typeof symbol === 'string' && isStrictNonEmptyString(symbol) ? symbol : undefined
 }
 
 const maxTechnicalRevisionsPerWindow = 4
@@ -34,7 +53,37 @@ const compareTechnicalInputRevision = (left: TechnicalInput, right: TechnicalInp
   left.sourcePartition - right.sourcePartition ||
   compareBigInt(BigInt(left.sourceOffset), BigInt(right.sourceOffset))
 
+const compareTechnicalRevisionTuple = (
+  left: readonly [bigint, bigint, bigint],
+  right: readonly [bigint, bigint, bigint],
+): number => compareBigInt(left[0], right[0]) || compareBigInt(left[1], right[1]) || compareBigInt(left[2], right[2])
+
+const compareTechnicalFeatureRevisions = (left: TechnicalMarketFeature, right: TechnicalMarketFeature): number => {
+  const leftTuple = technicalFeatureRevisionTuple(left)
+  const rightTuple = technicalFeatureRevisionTuple(right)
+  if (leftTuple === null || rightTuple === null) return 0
+  return compareTechnicalRevisionTuple(leftTuple, rightTuple)
+}
+
 const technicalInputsDominate = (dominant: TechnicalMarketFeature, dominated: TechnicalMarketFeature): boolean => {
+  if (isTechnicalFeatureV4(dominant) || isTechnicalFeatureV4(dominated)) {
+    const leftLast = dominant.material.inputs.at(-1)
+    const rightLast = dominated.material.inputs.at(-1)
+    if (leftLast === undefined || rightLast === undefined || leftLast.eventTimeNanos !== rightLast.eventTimeNanos)
+      return false
+    const leftCount = technicalFeatureInputCount(dominant)
+    const rightCount = technicalFeatureInputCount(dominated)
+    if (leftCount < rightCount) return false
+    const latestCmp = compareTechnicalInputRevision(leftLast, rightLast)
+    if (latestCmp < 0) return false
+    if (leftCount > rightCount) return true
+    const leftRev = technicalFeatureRevisionTuple(dominant)
+    const rightRev = technicalFeatureRevisionTuple(dominated)
+    if (leftRev === null || rightRev === null) return latestCmp > 0
+    const revCmp = compareTechnicalRevisionTuple(leftRev, rightRev)
+    if (revCmp < 0) return false
+    return latestCmp > 0 || revCmp > 0
+  }
   const left = dominant.material.inputs
   const right = dominated.material.inputs
   if (left.length < right.length) return false
@@ -76,7 +125,8 @@ const retainTechnicalFeatures = (
   const sorted = entries.toSorted(
     (left, right) =>
       right.value.material.windowEndMs - left.value.material.windowEndMs ||
-      right.value.material.inputs.length - left.value.material.inputs.length ||
+      technicalFeatureInputCount(right.value) - technicalFeatureInputCount(left.value) ||
+      compareTechnicalFeatureRevisions(right.value, left.value) ||
       right.sequence - left.sequence,
   )
   const perWindow = new Map<string, number>()
@@ -104,23 +154,31 @@ export const technicalReceiptAvailableAt = (
   >,
   candidate: ObservedFeature<TechnicalMarketFeature>,
   observedAtMs: number,
-) =>
-  candidate.topic === state.technicalTopic &&
-  candidate.availableAtMs <= observedAtMs &&
-  (state.technicalRejectionsDiscardedThrough === null ||
-    compareObservation(candidate, state.technicalRejectionsDiscardedThrough) > 0) &&
-  !(state.technicalFeatures.get(candidate.value.material.symbol) ?? []).some(
-    (other) => other.availableAtMs <= observedAtMs && supersedesTechnicalFeature(other, candidate),
-  ) &&
-  !state.technicalRejections.some(
-    (rejection) => rejection.availableAtMs <= observedAtMs && rejection.sequence >= candidate.sequence,
+) => {
+  const symbol = candidate.value.material.symbol
+  return (
+    candidate.topic === state.technicalTopic &&
+    candidate.availableAtMs <= observedAtMs &&
+    (state.technicalRejectionsDiscardedThrough === null ||
+      compareObservation(candidate, state.technicalRejectionsDiscardedThrough) > 0) &&
+    !(state.technicalFeatures.get(symbol) ?? []).some(
+      (other) => other.availableAtMs <= observedAtMs && supersedesTechnicalFeature(other, candidate),
+    ) &&
+    !state.technicalRejections.some(
+      (rejection) =>
+        rejection.availableAtMs <= observedAtMs &&
+        rejection.sequence >= candidate.sequence &&
+        (rejection.symbol === undefined || rejection.symbol === symbol),
+    )
   )
+}
 
 const rejectTechnical = (
   state: StreamingProjection,
   record: KafkaMarketRecord,
   availableAtMs: number,
   reason: string,
+  symbol?: string,
 ): StreamingProjection => {
   const rejections = [
     ...state.technicalRejections,
@@ -131,6 +189,7 @@ const rejectTechnical = (
       partition: record.partition,
       offset: record.offset,
       reason,
+      ...(symbol === undefined ? {} : { symbol }),
     },
   ]
   const discarded = rejections.length > 256 ? rejections[rejections.length - 257] : undefined
@@ -178,7 +237,13 @@ export const incorporateTechnicalRecord = (
           value.topic === record.topic && value.partition === record.partition && value.offset === record.offset,
       )
     return retained !== undefined && retained.recordHash !== hash
-      ? rejectTechnical(previous, record, availableAtMs, 'conflicting-immutable-technical-record')
+      ? rejectTechnical(
+          previous,
+          record,
+          availableAtMs,
+          'conflicting-immutable-technical-record',
+          retained.value.material.symbol,
+        )
       : previous
   }
   const state: StreamingProjection = {
@@ -190,10 +255,17 @@ export const incorporateTechnicalRecord = (
     technicalTopic: record.topic,
     offsets: new Map(previous.offsets).set(key, record.offset),
   }
-  const parsed = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' }).pipe(
-    Result.flatMap(decodeTechnicalMarketFeature),
-  )
-  if (Result.isFailure(parsed)) return rejectTechnical(state, record, availableAtMs, 'invalid-technical-feature')
+  const rawDocument = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' })
+  if (Result.isFailure(rawDocument)) return rejectTechnical(state, record, availableAtMs, 'invalid-technical-feature')
+  const parsed = decodeTechnicalMarketFeature(rawDocument.success)
+  if (Result.isFailure(parsed))
+    return rejectTechnical(
+      state,
+      record,
+      availableAtMs,
+      'invalid-technical-feature',
+      extractTechnicalRejectionSymbol(rawDocument.success),
+    )
   const feature = parsed.success,
     material = feature.material
   if (
@@ -206,7 +278,7 @@ export const incorporateTechnicalRecord = (
       (!Number.isSafeInteger(record.timestampMs) ||
         Math.abs(record.timestampMs - feature.computedAtMs) > marketFeatureClockSkewAllowanceMs))
   )
-    return rejectTechnical(state, record, availableAtMs, 'technical-identity-or-availability')
+    return rejectTechnical(state, record, availableAtMs, 'technical-identity-or-availability', material.symbol)
   const retained = state.technicalFeatures.get(material.symbol) ?? []
   // Keep the first observed availability of a semantic value across at-least-once delivery.
   if (
@@ -259,7 +331,7 @@ export const incorporateTechnicalRecordMutable = (
   availableAtMs: number,
   recordedAtMs = availableAtMs,
 ): LiveIncorporationResult => {
-  const rejectWith = (reason: string, sequenceChanged: boolean): LiveIncorporationResult => {
+  const rejectWith = (reason: string, sequenceChanged: boolean, symbol?: string): LiveIncorporationResult => {
     host.setTechnicalFeatureArrival(null)
     host.appendTechnicalRejection(
       {
@@ -269,6 +341,7 @@ export const incorporateTechnicalRecordMutable = (
         partition: record.partition,
         offset: record.offset,
         reason,
+        ...(symbol === undefined ? {} : { symbol }),
       },
       compareObservation,
     )
@@ -301,15 +374,16 @@ export const incorporateTechnicalRecordMutable = (
       if (retained !== undefined) break
     }
     return retained !== undefined && retained.recordHash !== hash
-      ? rejectWith('conflicting-immutable-technical-record', false)
+      ? rejectWith('conflicting-immutable-technical-record', false, retained.value.material.symbol)
       : LIVE_IGNORED_UNCHANGED
   }
   const sequence = host.advanceSequenceAndOffset(key, record.offset, universe)
   host.setTechnicalTopic(record.topic)
-  const parsed = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' }).pipe(
-    Result.flatMap(decodeTechnicalMarketFeature),
-  )
-  if (Result.isFailure(parsed)) return rejectWith('invalid-technical-feature', true)
+  const rawDocument = Result.try({ try: (): unknown => JSON.parse(record.value), catch: () => 'invalid-json' })
+  if (Result.isFailure(rawDocument)) return rejectWith('invalid-technical-feature', true)
+  const parsed = decodeTechnicalMarketFeature(rawDocument.success)
+  if (Result.isFailure(parsed))
+    return rejectWith('invalid-technical-feature', true, extractTechnicalRejectionSymbol(rawDocument.success))
   const feature = parsed.success
   const material = feature.material
   if (
@@ -322,7 +396,7 @@ export const incorporateTechnicalRecordMutable = (
       (!Number.isSafeInteger(record.timestampMs) ||
         Math.abs(record.timestampMs - feature.computedAtMs) > marketFeatureClockSkewAllowanceMs))
   )
-    return rejectWith('technical-identity-or-availability', true)
+    return rejectWith('technical-identity-or-availability', true, material.symbol)
   const retained = host.getTechnicalFeatures(material.symbol) ?? []
   if (
     retained.some(

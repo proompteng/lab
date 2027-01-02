@@ -535,9 +535,14 @@ const buildV59Questions = (side: XenonDirection, reverseChoice: boolean): Record
   if (issues.length > 0) {
     throw new Error(`Static v59 question template failed jaggedness lint: ${issues.map((i) => i.code).join(', ')}`)
   }
-  memoizedV59Questions.set(key, built)
-  return built
+  const frozen = freezeDeep(built)
+  memoizedV59Questions.set(key, frozen)
+  return frozen
 }
+
+/** Returns a frozen, jaggedness-linted V59 Xenon System One question map for the given direction. */
+export const buildV59XenonQuestions = (side: XenonDirection, reverseChoice = false): Record<string, V59XenonQuestion> =>
+  buildV59Questions(side, reverseChoice)
 
 const buildV60QuestionsUncached = (
   side: XenonDirection,

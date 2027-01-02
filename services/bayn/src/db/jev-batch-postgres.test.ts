@@ -29,8 +29,16 @@ import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-
 import { makeScaleFixture, OBSERVED_TRIPLE_RISK_FLAGS } from '../jev/xenon-risk.test-support'
 import { streamingSnapshotReference } from '../market-data/streaming/reference'
 import { utcInstantFromEpochMillis } from '../time'
+import { activeJevProtocolDocument } from '../jev/protocol'
+import { incumbentXenonServingPolicy } from '../jev/setups/incumbent'
+import {
+  compileResearchOpeningRangePolicy,
+  createOpeningRangeBreakoutSetup,
+} from '../jev/setups/opening-range-breakout/registration'
+import { makeObservedEntryFixture } from '../jev/xenon-observed.test-support'
 import {
   makeJevBatchStore,
+  makeJevBatchStoreWithOptions,
   makeJevTerminalBatchSettlementCursor,
   settleExpiredTerminalJevBatches,
 } from './jev-batch-postgres'
@@ -1386,4 +1394,148 @@ test('deferred V60 Xenon prepareJevTradingSignalBatch + begin(..., { deferProvid
     deflateSyncSpy.mockRestore()
     deflateSpy.mockRestore()
   }
+})
+
+test('makeJevBatchStoreWithOptions preserves servingPolicy across deferred/direct begin, cold read, and rejects mismatches', async () => {
+  const baseOrb = createOpeningRangeBreakoutSetup({
+    candidateSymbols: ['AAPL', 'MSFT'],
+    protectiveStopBps: 120,
+    profitTargetBps: 240,
+  })
+  const orbPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: baseOrb })
+  const fixture = makeObservedEntryFixture({
+    minute: 16,
+    protocolDocument: activeJevProtocolDocument as unknown as Exclude<
+      NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['protocolDocument'],
+      undefined
+    >,
+    shortAllowed: true,
+    closeAtMinute: (symbol, t) =>
+      t <= 14 ? (t % 2 === 0 ? 100.05 : 99.95) : symbol === 'AAPL' ? 100.8 + (t - 15) * 0.1 : 100.0,
+    transformBar: (bar, t) =>
+      t <= 14
+        ? { ...bar, open: 100, high: 100.2, low: 99.8, close: t % 2 === 0 ? 100.05 : 99.95, volume: 10_000, vwap: 100 }
+        : bar.symbol === 'AAPL'
+          ? (() => {
+              const close = 100.8 + (t - 15) * 0.1
+              const open = close - 0.15
+              return { ...bar, open, high: close + 0.05, low: open - 0.05, close, volume: 25_000, vwap: close }
+            })()
+          : { ...bar, open: 100, high: 100.1, low: 99.9, close: 100, volume: 8_000, vwap: 100 },
+    transformQuote: (q, c) => ({ ...q, bidPrice: c - 0.01, askPrice: c + 0.01, bidSize: 500, askSize: 500 }),
+  })
+  const expiresAt = utcInstantFromEpochMillis(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs)
+  const prepared = Result.getOrThrow(
+    prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, { servingPolicy: orbPolicy }),
+  )
+  const coldPlanJson = JSON.parse(JSON.stringify(prepared.plan))
+  const sourceReference = streamingSnapshotReference(fixture.snapshot)
+  const observed = Date.parse(prepared.plan.observedAt)
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* makePostgresFixture({
+          acquirer: Effect.die('ORB batch store test must not connect to PostgreSQL'),
+          compiler: PgClient.makeCompiler(undefined, false),
+          spanAttributes: [],
+        })
+        const sql = new Proxy(client, {
+          apply(target, receiver, args) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
+            if (typeof statement?.compile !== 'function') return statement
+            const [query] = statement.compile()
+            if (query.includes('AS observation_payload') && query.includes('AS batch_exists')) {
+              return Effect.succeed([
+                { observation_payload: null, observation_tuple_matches: false, batch_exists: false },
+              ])
+            }
+            if (query.includes('AS matches')) return Effect.succeed([{ matches: true }])
+            if (query.includes('INSERT INTO intraday_candidate_observations')) {
+              return Effect.succeed([{ content_hash: prepared.plan.observationHash }])
+            }
+            if (query.includes('INSERT INTO jev_batch_plans')) {
+              return Effect.succeed([{ batch_id: prepared.plan.batchId }])
+            }
+            if (query.includes('INSERT INTO jev_evaluation_requests')) return Effect.succeed([])
+            if (query.includes('INSERT INTO') && query.includes('streaming_snapshot_references')) {
+              return Effect.succeed([{ snapshot_id: prepared.plan.snapshotId }])
+            }
+            if (query.includes('INSERT INTO jev_inference_work')) {
+              return Effect.succeed([
+                {
+                  notified: null,
+                  observation_pg_sha256: 'a'.repeat(64),
+                  observation_tuple_version: '1:1:(0,1):1:0',
+                  plan_tuple_version: '2:2:(0,1):1:0',
+                  plan_pg_sha256: 'b'.repeat(64),
+                },
+              ])
+            }
+            if (query.includes('FROM jev_batch_plans AS plan')) {
+              return Effect.succeed([
+                {
+                  plan: coldPlanJson,
+                  plan_pg_sha256: 'c'.repeat(64),
+                  plan_tuple_version: '3:3:(0,1):1:0',
+                  plan_matches: false,
+                  result: null,
+                },
+              ])
+            }
+            throw new Error(`Unexpected ORB batch store query: ${query}`)
+          },
+          get(target, property, receiver) {
+            if (property === 'withTransaction') return <A, E, R>(effect: Effect.Effect<A, E, R>) => effect
+            if (property === 'json') return (value: unknown) => client`${JSON.stringify(value)}::jsonb`
+            return Reflect.get(target, property, receiver)
+          },
+        })
+        yield* TestClock.setTime(observed)
+        const orbStore = yield* makeJevBatchStoreWithOptions({ servingPolicy: orbPolicy }).pipe(
+          Effect.provideService(PgClient.PgClient, sql),
+        )
+        // 1. Deferred begin verifies deferred Xenon/setup dispatch with orbPolicy.
+        const deferred = yield* orbStore.begin(prepared, { deferProviderDispatch: true, sourceReference })
+        expect(deferred.dispatches).toBeNull()
+        expect(deferred.plan.batchId).toBe(prepared.plan.batchId)
+        expect(deferred.plan.questionSetHash).toBe(prepared.plan.questionSetHash)
+
+        // 2. Direct begin creates a verified dispatch with orbPolicy.
+        const direct = yield* orbStore.begin(prepared)
+        expect(direct.dispatches).toHaveLength(1)
+        expect(direct.plan.batchId).toBe(prepared.plan.batchId)
+
+        // 3. Cold read from a fresh store instance (empty verifiedPlans cache) reproduces the ORB plan.
+        const coldOrbStore = yield* makeJevBatchStoreWithOptions({ servingPolicy: orbPolicy }).pipe(
+          Effect.provideService(PgClient.PgClient, sql),
+        )
+        const reread = yield* coldOrbStore.read(prepared.plan.batchId)
+        expect(reread?.plan.batchId).toBe(prepared.plan.batchId)
+        expect(reread?.plan.questionSetHash).toBe(prepared.plan.questionSetHash)
+
+        // 4. Conflicting policy overrides fail closed on read and begin.
+        expect(
+          Result.isFailure(
+            yield* Effect.result(orbStore.read(prepared.plan.batchId, { servingPolicy: incumbentXenonServingPolicy })),
+          ),
+        ).toBe(true)
+        expect(
+          Result.isFailure(
+            yield* Effect.result(orbStore.begin(prepared, { servingPolicy: incumbentXenonServingPolicy })),
+          ),
+        ).toBe(true)
+
+        // 5. Default incumbent store fails closed on ORB begin and cold read.
+        const defaultStore = yield* makeJevBatchStore.pipe(Effect.provideService(PgClient.PgClient, sql))
+        expect(Result.isFailure(yield* Effect.result(defaultStore.begin(prepared)))).toBe(true)
+        expect(Result.isFailure(yield* Effect.result(defaultStore.read(prepared.plan.batchId)))).toBe(true)
+      }),
+    ).pipe(
+      Effect.provide(entryInferenceFixtureLayer),
+      Effect.provide(TestClock.layer()),
+      Effect.provide(Reactivity.layer),
+      Effect.provide(Logger.layer([])),
+    ),
+  )
 })

@@ -32,6 +32,7 @@ import {
   validateBoundMutationDocument,
   type MutationIntentInput,
 } from './mutation-intent-interpreter'
+import { MutationRecoveryBackoffHints } from './recovery-driver/deadlines'
 
 export const terminalOrder = (status: OrderStatus) =>
   [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected, OrderStatus.Replaced].includes(
@@ -291,8 +292,14 @@ export const resumeResidualClose = (request: {
       return wait
     const intentId = intent.intentId
     if (pending._tag === 'Recover') {
-      if (!mutationRecoveryIsDue(pending.event, observedAt))
+      const reconciledTerminalOrder = order !== undefined && terminalOrder(order.status)
+      if (!reconciledTerminalOrder && !mutationRecoveryIsDue(pending.event, observedAt)) {
+        const dueAtMs = Date.parse(pending.event.occurredAt) + pending.event.consistencyDelayMs
+        if (Number.isSafeInteger(dueAtMs)) {
+          ;(yield* MutationRecoveryBackoffHints)?.recordDueAtMs(dueAtMs)
+        }
         return { _tag: 'Wait', observedAt, waitReason: 'MUTATION_RECOVERY_BACKOFF' } as const
+      }
       return {
         _tag: 'Execute',
         observedAt,

@@ -54,6 +54,7 @@ import {
   documentWorkingCloseCancelDueAt,
   executionSubmitExpiresAt,
   expiredExecutionPlanTerminalReason,
+  isPreTransmitExpiryDenial,
   mutationIntentReconciliationDelayMs,
   type PreparedMutationCycleStep,
 } from '../mutation-decisions'
@@ -70,7 +71,11 @@ import {
   mutationRunnerError,
   restrictMutationAuthority,
 } from '../mutation-interpreter'
-import { advancePositionProtection } from '../position-protection-interpreter'
+import {
+  advancePositionProtection,
+  deferIfPendingProtectionCancelBatch,
+  hasPendingProtectionCancelBatch,
+} from '../position-protection-interpreter'
 import {
   ensureExecutionCycleClosure,
   entryExecutionCycleIntentEvidence,
@@ -122,6 +127,7 @@ export interface PrepareNextMutationIntentInput {
   readonly allowSubmit?: boolean
   readonly allowCancel?: boolean
   readonly drainOpenOrders?: boolean
+  readonly skipAuthorityRestriction?: boolean
   readonly confirmedReconciledTerminalIntentIds?: ReadonlyMap<string, string>
 }
 
@@ -140,7 +146,7 @@ export const prepareNextMutationIntent = (
     {
       now: currentUtcInstant,
       readFacts: readMutationPreparationFacts,
-      restrictAuthority: restrictMutationAuthority,
+      restrictAuthority: request.skipAuthorityRestriction === true ? () => Effect.void : restrictMutationAuthority,
     },
     request.allowCancel ?? true,
     request.confirmedReconciledTerminalIntentIds,
@@ -208,10 +214,17 @@ export const executePreparedMutationCycleStep = (
       protectionClose !== undefined &&
       executed.settlement.outcome === 'denied' &&
       executed.denialReason === SubmissionDenialReason.BrokerStateStale
+    const zeroExposurePreTransmitExpiry =
+      !closeOnly &&
+      step.action === 'SUBMIT' &&
+      step.zeroExposureEntry === true &&
+      executed.settlement.outcome === 'denied' &&
+      isPreTransmitExpiryDenial(executed.denialReason)
     if (
       executed.operation === MutationOperation.Submit &&
       executed.settlement.outcome !== 'accepted' &&
-      !staleScopedClose
+      !staleScopedClose &&
+      !zeroExposurePreTransmitExpiry
     ) {
       yield* restrictMutationAuthority(
         executionCycleRestrictionSubject,
@@ -482,6 +495,15 @@ export const executeBoundExecutionCycle = (
     let activeCloseDocument: ExecutionDecisionDocument | undefined
     let activeSubmitCutoffAt = entrySubmissionCutoffAt
     const confirmedReconciledTerminalIntentIds = new Map<string, string>()
+    const cancelBatchPending = yield* hasPendingProtectionCancelBatch
+    const deferIfCancelBatchPending = Effect.gen(function* () {
+      if (!(yield* deferIfPendingProtectionCancelBatch)) return undefined
+      return {
+        _tag: 'Wait' as const,
+        observedAt: yield* currentUtcInstant,
+        waitReason: 'PROTECTION_CANCEL_PENDING' as const,
+      }
+    })
     let phase = stepBoundCyclePhase(startBoundCyclePhase(), {
       type: 'START',
       closeDue,
@@ -501,9 +523,10 @@ export const executeBoundExecutionCycle = (
         cycle,
         document,
         reconcile,
-        allowCancel: capability._tag !== 'RecoveryOnly',
+        allowCancel: !cancelBatchPending && capability._tag !== 'RecoveryOnly',
         allowSubmit: false,
-        drainOpenOrders: capability._tag !== 'RecoveryOnly',
+        drainOpenOrders: !cancelBatchPending && capability._tag !== 'RecoveryOnly',
+        skipAuthorityRestriction: cancelBatchPending,
       })
       phase = stepBoundCyclePhase(phase, {
         type: 'ENTRY_DRAIN_RESULT',
@@ -511,8 +534,14 @@ export const executeBoundExecutionCycle = (
           entryDrain._tag === 'Execute' ? 'Execute' : entryDrain._tag === 'Complete' ? 'Complete' : 'WaitOrBlock',
       })
       if (entryDrain._tag === 'Execute') {
+        const deferred = yield* deferIfCancelBatchPending
+        if (deferred !== undefined) return deferred
         step = entryDrain
       } else if (entryDrain._tag !== 'Complete') {
+        if (entryDrain._tag === 'Block') {
+          const deferred = yield* deferIfCancelBatchPending
+          if (deferred !== undefined) return deferred
+        }
         return entryDrain
       }
     }
@@ -521,6 +550,8 @@ export const executeBoundExecutionCycle = (
       let closeDocument: ExecutionDecisionDocument | undefined
       let closeReconciliation: ReconciliationPassResult | undefined
       if (phase.matches('ClosureReplanning')) {
+        const deferred = yield* deferIfCancelBatchPending
+        if (deferred !== undefined) return deferred
         const ongoing = yield* ensureExecutionCycleClosure({
           input: closureInput,
           preparation,
@@ -593,6 +624,8 @@ export const executeBoundExecutionCycle = (
           }
         }
         if (phase.matches('ClosurePlanning') || phase.matches('ClosureReplanning')) {
+          const deferred = yield* deferIfCancelBatchPending
+          if (deferred !== undefined) return deferred
           const closure = yield* ensureExecutionCycleClosure({
             input: closureInput,
             preparation,
@@ -646,12 +679,14 @@ export const executeBoundExecutionCycle = (
         activeCloseDocument = closeDocument
         activeSubmitCutoffAt = closeOnly ? boundCloseWindow.submitCutoffAt : entrySubmissionCutoffAt
         const submissionObservedAt = yield* currentUtcInstant
-        const allowSubmit = executionMutationSubmissionAllowed({
-          capability: capability._tag,
-          phase: closeOnly ? 'CLOSE' : 'ENTRY',
-          submissionCutoffAt: activeSubmitCutoffAt,
-          observedAt: submissionObservedAt,
-        })
+        const allowSubmit =
+          !cancelBatchPending &&
+          executionMutationSubmissionAllowed({
+            capability: capability._tag,
+            phase: closeOnly ? 'CLOSE' : 'ENTRY',
+            submissionCutoffAt: activeSubmitCutoffAt,
+            observedAt: submissionObservedAt,
+          })
         const nextStep = yield* prepareNextMutationIntent({
           input: phaseInput,
           preparation,
@@ -660,7 +695,8 @@ export const executeBoundExecutionCycle = (
           document: activeDocument,
           reconcile: phaseReconcile,
           allowSubmit,
-          allowCancel: capability._tag !== 'RecoveryOnly',
+          allowCancel: !cancelBatchPending && capability._tag !== 'RecoveryOnly',
+          skipAuthorityRestriction: cancelBatchPending,
           confirmedReconciledTerminalIntentIds,
         })
         step =
@@ -679,6 +715,8 @@ export const executeBoundExecutionCycle = (
     ) =>
       executePreparedMutationCycleStep(cycle, preparedStep, capability, stepCloseOnly, undefined, regularEquityCloseAt)
     if (step._tag === 'Execute') {
+      const deferred = yield* deferIfCancelBatchPending
+      if (deferred !== undefined) return deferred
       if (!fullFillContinuationAllowed) {
         return yield* executeStep(step, closeOnly)
       }
@@ -767,7 +805,13 @@ export const executeBoundExecutionCycle = (
         })
       }
     }
-    if (step._tag !== 'Complete') return step
+    if (step._tag !== 'Complete') {
+      if (step._tag === 'Block') {
+        const deferred = yield* deferIfCancelBatchPending
+        if (deferred !== undefined) return deferred
+      }
+      return step
+    }
     const entryCutoffAt = closeWindow.startAt
     const terminalFacts = yield* reconcile.pipe(
       Effect.mapError((cause) => reconciliationRunnerError(cause, 'entry execution terminal reconciliation failed')),
@@ -781,6 +825,8 @@ export const executeBoundExecutionCycle = (
     }
     const entryIntentEvidence = yield* entryExecutionCycleIntentEvidence(document, terminalFacts.brokerState.orders)
     if (entryIntentEvidence === 'MISSING') {
+      const deferred = yield* deferIfCancelBatchPending
+      if (deferred !== undefined) return deferred
       return { _tag: 'Block', reason: CycleTerminalReason.MissedSubmission, observedAt: step.observedAt }
     }
     const terminalObservedAt = yield* currentUtcInstant
@@ -892,10 +938,14 @@ export const executeBoundExecutionCycle = (
         if (protection._tag === 'PostMutationReconciliation') return protection
         if (protection._tag === 'Step') {
           if (protection.step._tag !== 'Execute') return protection.step
+          const deferred = yield* deferIfCancelBatchPending
+          if (deferred !== undefined) return deferred
           return yield* executeStep({ ...protection.step, observedAt: yield* currentUtcInstant }, true)
         }
         if (phase.matches('ReturnHeld'))
           return { _tag: 'Wait', observedAt: yield* currentUtcInstant, waitReason: 'JEV_POSITION_HELD' }
+        const deferredBeforeClosure = yield* deferIfCancelBatchPending
+        if (deferredBeforeClosure !== undefined) return deferredBeforeClosure
         const closure = yield* ensureExecutionCycleClosure({
           input: closureInput,
           preparation,
@@ -954,9 +1004,15 @@ export const executeBoundExecutionCycle = (
           return withWorkingCloseDeadline(closeStep, closure.document, allowSubmit, boundCloseWindow.submitCutoffAt)
         return yield* executeStep({ ...closeStep, observedAt: yield* currentUtcInstant }, true)
       }
-      case 'Block':
+      case 'Block': {
+        const deferred = yield* deferIfCancelBatchPending
+        if (deferred !== undefined) return deferred
         return { _tag: 'Block', reason: CycleTerminalReason.Risk, observedAt: step.observedAt }
-      case 'Complete':
+      }
+      case 'Complete': {
+        const deferred = yield* deferIfCancelBatchPending
+        if (deferred !== undefined) return deferred
         return step
+      }
     }
   })

@@ -113,7 +113,7 @@ metadata:
   labels:
     strimzi.io/cluster: kafka
 spec:
-  partitions: 1
+  partitions: 6
   replicas: 3
   config:
     compression.type: lz4

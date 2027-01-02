@@ -206,6 +206,21 @@ const faults = [
     violation: 'Invariant NoDuplicatePosting is violated.',
   },
   {
+    model: 'MutationLedger',
+    name: 'premature-submit-start-recovery',
+    before:
+      'CanRecoverStart == IF operation = "SUBMIT" /\\ phase = "SUBMIT_STARTED" THEN submitClock >= 1 /\\ ~SubmitLeaseActive ELSE TRUE',
+    after: 'CanRecoverStart == IF operation = "SUBMIT" /\\ phase = "SUBMIT_STARTED" THEN submitClock >= 1 ELSE TRUE',
+    violation: 'Invariant NoPrematureStartRecovery is violated.',
+  },
+  {
+    model: 'MutationLedger',
+    name: 'leaked-submit-lease-after-outcome',
+    before: '           /\\ submitLease\' = IF operation = "SUBMIT" THEN "NONE" ELSE submitLease',
+    after: "           /\\ submitLease' = submitLease",
+    violation: 'Invariant SubmitLeaseMatchesStarted is violated.',
+  },
+  {
     model: 'PositionExitLiveness',
     name: 'unsuppressed-expired-close-wake',
     before: "  /\\ marketWakeSuppressed' = TRUE",
@@ -262,6 +277,20 @@ const faults = [
     after:
       '  /\\ brokerPhase = "SUBMIT_UNKNOWN"\n  /\\ brokerPhase\' = "FILLED"\n  /\\ position\' = position + SignedDelta\n  /\\ reconcileRequired\' = FALSE',
     violation: 'Invariant UnreconciledFillRequiresReconciliation is violated.',
+  },
+  {
+    model: 'BrokerExecutionRaces',
+    name: 'false-kill-during-active-submit-lease',
+    before: '  (brokerPhase = "SUBMIT_STARTED" /\\ submitLease # "ACTIVE") \\/ brokerPhase = "SUBMIT_UNKNOWN"',
+    after: '  brokerPhase = "SUBMIT_STARTED" \\/ brokerPhase = "SUBMIT_UNKNOWN"',
+    violation: 'Invariant NoFalseKillDuringActiveSubmitLease is violated.',
+  },
+  {
+    model: 'BrokerExecutionRaces',
+    name: 'premature-recovery-during-active-submit-lease',
+    before: '  /\\ brokerPhase = "SUBMIT_STARTED"\n  /\\ submitLease = "EXPIRED"',
+    after: '  /\\ brokerPhase = "SUBMIT_STARTED"\n  /\\ submitLease \\in {"ACTIVE", "EXPIRED"}',
+    violation: 'Invariant NoPrematureRecoveryDuringActiveLease is violated.',
   },
   {
     model: 'SelfImprovementGate',
@@ -448,7 +477,7 @@ const productionFaults = [
   {
     name: 'unsuppressed-close-window-expiry',
     file: 'src/execution/controller.ts',
-    before: "    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
+    before: "    (observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
     after: '    (false ||\n',
     test: 'position exit liveness throttles unavailable close data and suppresses expired close-window wakes',
   },
@@ -471,6 +500,22 @@ const productionFaults = [
     file: 'src/execution/protection-close-basis.ts',
     before: '      : intent.side === OrderSide.Buy && quantity <= -inventory)',
     after: '      : quantity <= -inventory)',
+    test: 'broker execution races enforce signed position reduction on both long and short close orders',
+  },
+  {
+    name: 'ignore-submit-lease-in-recovery-delay',
+    file: 'src/execution/coordinator-decisions.ts',
+    before:
+      '        const eligibleMillis =\n          leaseEligibleMillis !== undefined && leaseEligibleMillis > consistencyEligibleMillis\n            ? leaseEligibleMillis\n            : consistencyEligibleMillis',
+    after: '        const eligibleMillis = consistencyEligibleMillis',
+    test: 'mutation authority, immutable start replay and every reachable outcome agree with production',
+  },
+  {
+    name: 'ignore-submit-lease-in-reconciliation-comparison',
+    file: 'src/reconciliation/broker-order-comparison.ts',
+    before:
+      '  return reconciledAtMs !== undefined && leaseExpiresAtMs !== undefined && reconciledAtMs < leaseExpiresAtMs',
+    after: '  return false',
     test: 'broker execution races enforce signed position reduction on both long and short close orders',
   },
   {

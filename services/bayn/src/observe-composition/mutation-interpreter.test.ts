@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
 import { MutationOperation } from '../broker/alpaca-mutations/model'
+import { ExecutionError, ExecutionFailure } from '../execution/coordinator'
 import {
   MutationEventType,
   MutationStore,
@@ -143,4 +144,43 @@ test('fresh cancellation uncertainty cannot use the lookup-only recovery fallbac
     }).pipe(Effect.provideService(MutationStore, store(undefined)), Effect.flip),
   )
   expect(isUnresolvedMutationRecovery(failure, accepted.intentId, 'RECOVER_CANCEL')).toBe(false)
+})
+
+test('RECOVER_SUBMIT on SUBMIT_STARTED defers cleanly on RecoveryTooEarly without failing or restricting authority', async () => {
+  const started: MutationEvent = {
+    ...accepted,
+    sequence: 1,
+    operation: MutationOperation.Submit,
+    eventType: MutationEventType.SubmitStarted,
+  }
+  const tooEarly = new ExecutionError({
+    operation: MutationOperation.Submit,
+    failure: ExecutionFailure.RecoveryTooEarly,
+    message: 'broker lookup is not allowed before 2026-11-06T15:15:05.000Z',
+    eligibleAt: '2026-11-06T15:15:05.000Z',
+  })
+  const deferred = await Effect.runPromise(
+    executeMutationIntentWithExecutor({
+      executor: { recover: () => Effect.fail(tooEarly) },
+      intentId: started.intentId,
+      action: 'RECOVER_SUBMIT',
+    }).pipe(Effect.provideService(MutationStore, store(started))),
+  )
+  expect(deferred).toEqual({
+    settlement: { _tag: 'Settled', outcome: 'accepted' },
+    consistencyDelayMs: started.consistencyDelayMs,
+    operation: MutationOperation.Submit,
+    mutationAdvanced: false,
+  })
+
+  // Other recovery errors (or RecoveryTooEarly on SUBMIT_UNKNOWN) still fail closed.
+  const unknownSubmit: MutationEvent = { ...started, sequence: 2, eventType: MutationEventType.SubmitUnknown }
+  const failedOnUnknown = await Effect.runPromise(
+    executeMutationIntentWithExecutor({
+      executor: { recover: () => Effect.fail(tooEarly) },
+      intentId: unknownSubmit.intentId,
+      action: 'RECOVER_SUBMIT',
+    }).pipe(Effect.provideService(MutationStore, store(unknownSubmit)), Effect.flip),
+  )
+  expect(failedOnUnknown.failure).toBe('operational')
 })

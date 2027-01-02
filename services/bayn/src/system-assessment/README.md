@@ -303,6 +303,60 @@ confidence calculation uses the existing attempt budget and registered bounds ac
 `RESEARCH_ONLY` and cannot be admitted as a PAPER qualification registration. This command opens no broker,
 inference provider or database connection.
 
+### Offline exact Jev policy comparison
+
+`bayn-system-assessment --system-compare-policies` compares isolated `CONTROL`, `TREATMENT`, and optional
+`RANK_ONLY` policy arms registered under `bayn.jev-policy-comparison-registration.v1`. Every arm binds its exact
+`bayn.research-strategy-binding.v1`, compiled policy material hashes, build, frozen model, isolated account,
+authority generation, approved account-neutral risk policy, tariff schedule, and cost attribution rule. Arms are
+never selected by engine name, role, or current global default.
+
+Each comparison isolates a single factor:
+
+- `SELECTION_ALTERNATIVE`: replaces only the lowest-priority unpinned core leg with the next eligible same-cluster,
+  same-side candidate passing clock, input, economics, borrow, liquidity, risk, companion, and occupancy checks,
+  preserving slots, question policy, and maximum paid requests per opportunity.
+- `EVIDENCE_OPENING_RANGE`: classifies the last close as `INSIDE`, `ABOVE`, or `BELOW` the first 15 completed
+  regular-session minutes available by the decision cutoff (`NOT_APPLICABLE_EARLY_ENTRY` before minute 15;
+  `UNAVAILABLE` when any opening bar is missing, unfinalized, or corrected after the cutoff).
+- `EXIT_MANAGEMENT`: evaluates exit consultations separately from entry selection, rejects replaying malformed HTTP
+  requests as controls, requires matching mandatory exits, reports giveback avoided and gains missed, and stops
+  economic claims at any divergent-holding pricing gap.
+- `PLUMBING_IDENTICAL_ARM`: verifies wiring only and returns `PLUMBING_ONLY`.
+
+```sh
+node services/bayn/dist/system-assessment-command.js \
+  --system-compare-policies /private/comparison-evidence.json \
+  --registration-sha256 "$PREOPEN_REGISTRATION_SHA256" \
+  --packet-sha256 "$VERIFIED_EVIDENCE_PACKET_SHA256" > /private/comparison-report.json
+```
+
+The command accepts either a pre-derived `bayn.jev-policy-comparison-evidence.v1` packet or a runnable
+`bayn.jev-policy-comparison-replay.v1` packet. In replay mode, each arm runs independently on its own isolated
+`ReplayLedger`, schedules entries, exits, and incurred delayed fees in strict chronological order (with short
+collateral reserved and no future exit profit reused across overlapping checkpoints or basket legs), rebuilds
+checkpoint holdings and protective stop orders exclusively from the isolated arm ledger (stripping source-account
+positions, orders, and fill metadata), executes `evaluateXenonPlanWithFullBasket` (wiring `selectRollingSlotAlternative`
+for `SELECTION_ALTERNATIVE` treatments), serializes real V59/V60 Jev requests, verifies retained response model and
+causal availability/execution timing (`startedAt`, optional `completedAt` and `executedAt`, and fresh causal executable
+price evidence strictly after `decisionCutoffAt` when deferred), evaluates `evaluateV59XenonJevFilter`, and derives
+the comparison evidence from the replay results. Every checkpoint and intermediate causal quote records equity marks
+on retained inventory even when no entry executes, while withdrawn or missing quotes and unpriced exits emit
+`MISSING_MARK` / `ABSENT_PRICE` without fabricating prices. Same-clock events execute exits and fees before deferred
+entries so freed symbols and capital are available causally.
+
+The evaluator reconciles every arm's adjusted equity marks across sessions against realized P&L, unrealized inventory
+changes, execution fees, delayed fees (deducted once on the accounting path and reflected at `incurredAt` on the equity
+path), and external funding or passive yield flows, and verifies referenced artifact SHA-256 digests directly. The
+command runs offline (no broker, provider, Docker, or database connections), freezes
+`comparisonRule.maxPaidRequestsPerOpportunity` across all arms, enforces `riskPolicy.allowedSymbols` (allowing
+close-only reductions only with explicit `openingPositions` evidence), derives `selectionFunnel.changedDecisionCount`
+from matched arm outcomes, rejects wrong-arm receipts, conflicting duplicates, lookahead timestamps, and
+serving-digest mutations, deducts verified execution and delayed fees alongside allocated operating costs, and emits
+`bayn.jev-policy-comparison-report.v1` with `scope: "RESEARCH_ONLY"`. Incomplete evidence, missing marks, unverified
+fees, unknown costs, unchanged non-plumbing treatments, or out-of-support observations yield `INCONCLUSIVE` with
+`KEEP_INCUMBENT`.
+
 ### Native engine replay and timing
 
 New economic registrations bind `bayn.qualification-runtime.v3`, the explicit candidate strategy, and latency stress

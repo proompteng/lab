@@ -1615,7 +1615,7 @@ export class LiveStreamingProjection {
       webull: {
         ...compact.webull,
         mqtt: new Map(compact.webull.mqtt),
-        recentRecordHashes: this.webull.materializeRecentRecordHashes(),
+        recentRecordHashes: compact.webull.recentRecordHashes,
       },
     }
   }

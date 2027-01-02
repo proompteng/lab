@@ -44,6 +44,7 @@ import {
 import { advanceExecutionOnce, TransientExecutionFailure, type AdvanceExecutionCommand } from '../execution/advance'
 import {
   decodeExecutionAdvanceStepResult,
+  summarizeExecutionAdvanceObservation,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerState,
 } from '../execution/controller'
@@ -277,8 +278,8 @@ export const bindRecoveryFirstCycleDriver = (
         if (Option.isSome(batches)) {
           const store = batches.value
           observedContext = Context.add(observedContext, JevBatchStore, {
-            read: (batchId) =>
-              observe(store.read(batchId), (batch) => (batch === null ? null : batch.plan.observationHash)),
+            read: (batchId, options) =>
+              observe(store.read(batchId, options), (batch) => (batch === null ? null : batch.plan.observationHash)),
             pending: (cycleId, generation) => observe(store.pending(cycleId, generation), () => null),
             begin: (batch, options) =>
               observe(
@@ -299,9 +300,10 @@ export const bindRecoveryFirstCycleDriver = (
                 }),
                 (batch) => batch.plan.observationHash,
               ),
-            finish: (batchId) => observe(store.finish(batchId), (batch) => batch.plan.observationHash),
-            complete: (plan, observation, result) =>
-              observe(store.complete(plan, observation, result), (batch) => batch.plan.observationHash),
+            finish: (batchId, options) =>
+              observe(store.finish(batchId, options), (batch) => batch.plan.observationHash),
+            complete: (plan, observation, result, options) =>
+              observe(store.complete(plan, observation, result, options), (batch) => batch.plan.observationHash),
           })
         } else complete = false
         const advanced = yield* Effect.provideContext(driver.advance, observedContext)
@@ -442,7 +444,9 @@ const replayProjectedAdvance = (
   return Result.mapError(
     decodeExecutionAdvanceStepResult({
       completedAt: status.completedAt,
-      ...(status.lastPass === undefined ? {} : { observation: status.lastPass }),
+      ...(status.lastPass === undefined
+        ? {}
+        : { observationSummary: summarizeExecutionAdvanceObservation(status.lastPass) }),
       outcome: {
         _tag: status.lastOutcome,
         receiptHash: status.lastReceiptHash,
@@ -507,7 +511,7 @@ const advanceAndProject = (
       'step',
       ({ completedAt, outcome }): ExecutionAdvanceStepResult => ({
         completedAt,
-        observation: outcome.observation,
+        observationSummary: summarizeExecutionAdvanceObservation(outcome.observation),
         outcome: {
           _tag: controllerOutcome(outcome._tag),
           receiptHash: outcome.receiptHash,

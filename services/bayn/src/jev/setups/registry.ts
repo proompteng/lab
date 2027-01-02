@@ -167,9 +167,12 @@ export const compileServingPolicyResult = <TSetup extends AnySetupDefinition = A
       Result.mapError((cause) => new JevContractError({ message: 'Unable to hash serving policy', cause })),
     )
 
+    const workflowSetups = Object.freeze(setups.filter((setup) => setup.workflow !== undefined))
     const compiledPolicy: CompiledServingPolicy<TSetup> = {
       policyVersionHash,
       setups: Object.freeze([...setups]),
+      workflowSetups,
+      hasWorkflowSetups: workflowSetups.length > 0,
       setupById,
       setupByTag,
       symbols,

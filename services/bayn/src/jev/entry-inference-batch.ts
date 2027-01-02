@@ -218,21 +218,22 @@ const handoff = (
   terminal: Extract<StagedTerminalReceipt, { readonly schemaVersion: 'bayn.staged-terminal-receipt.v1' }> | null,
 ) =>
   Effect.gen(function* () {
-    if (work.xenonPrepared !== null) {
+    const singleStagePrepared = work.xenonPrepared ?? work.installedSetupPrepared
+    if (singleStagePrepared !== null) {
       const material = {
         schemaVersion: 'bayn.entry-handoff.v6' as const,
         requestId: work.claim.requestId,
         inputHash: work.prepared.requestHash,
-        visualRequestHash: work.xenonPrepared.chartHash,
+        visualRequestHash: singleStagePrepared.chartHash,
         recordedAt: utcInstantFromEpochMillis(yield* Clock.currentTimeMillis),
         disposition: {
           status: 'READY' as const,
-          jevRequest: work.xenonPrepared.jevRequest,
-          jevRequestHash: work.xenonPrepared.jevRequestHash,
+          jevRequest: singleStagePrepared.jevRequest,
+          jevRequestHash: singleStagePrepared.jevRequestHash,
         },
       }
       const sealed = { ...material, handoffHash: yield* Effect.fromResult(canonicalHashV1Result(material)) }
-      return authenticateXenonV59EntryHandoff(work.claim, work.prepared.requestHash, sealed)
+      return authenticateXenonV59EntryHandoff(work.claim, work.prepared.requestHash, sealed, work.claim.servingPolicy)
     }
     let disposition: CurrentEntryHandoff['disposition']
     if (terminal === null) disposition = { status: 'SOURCE_INFEASIBLE' }
@@ -240,7 +241,7 @@ const handoff = (
       disposition = { status: 'VISUAL_FAILED', failure: terminal.outcome.failure }
     else {
       const derived = deriveEntryHandoffDisposition(
-        { input: work.prepared.input, chart: work.chart, visualRequest: work.visualRequest! },
+        { input: work.prepared.input, chart: work.chart!, visualRequest: work.visualRequest! },
         terminal.outcome.inference,
       )
       disposition = Result.isSuccess(derived)
@@ -447,6 +448,7 @@ export const evaluateClaimedEntryInferences = (
               inputHash: entry.prepared.requestHash,
             },
             completed,
+            entry.claim.servingPolicy,
           )
         }),
       )
@@ -488,13 +490,17 @@ export const evaluateClaimedEntryInferences = (
                       message: 'Retained completion disappeared',
                     })
                   const receipt = yield* Effect.fromResult(
-                    makeJevEvaluationReceipt(entry.request, {
-                      schemaVersion: 'bayn.jev-evaluation-receipt.v3',
-                      requestId: entry.request.requestId,
-                      startedAt: entry.claim.claimedAt,
-                      completedAt: completion.completedAt,
-                      outcome: { status: JevOutcome.Completed, completion },
-                    }),
+                    makeJevEvaluationReceipt(
+                      entry.request,
+                      {
+                        schemaVersion: 'bayn.jev-evaluation-receipt.v3',
+                        requestId: entry.request.requestId,
+                        startedAt: entry.claim.claimedAt,
+                        completedAt: completion.completedAt,
+                        outcome: { status: JevOutcome.Completed, completion },
+                      },
+                      entry.claim.servingPolicy,
+                    ),
                   )
                   return { request: entry.request, receipt }
                 }),
