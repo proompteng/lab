@@ -52,7 +52,6 @@ import { incumbentXenonServingPolicy } from './setups/incumbent'
 import {
   boundAdmittedSetupGroups,
   lookupSetupByTag,
-  requireSetupByTag,
   resolveSetupGroupConflicts,
 } from './setups/registry'
 import { compileSetupSchedule } from './setups/schedule'
@@ -2458,6 +2457,47 @@ const batchFromObservation = (
       | undefined
     let workflowOriginatingMinutesBySymbol: Map<string, number> | undefined
 
+    const groupIncumbentFeatureContexts = (
+      featureContexts: readonly XenonCandidateFeatureContext[],
+      policy: CompiledServingPolicy<AnySetupDefinition>,
+      onlySetupIds?: ReadonlySet<string>,
+    ) => {
+      const grouped = new Map<string, ProposalLeg[]>()
+      const metaByGroup = new Map<
+        string,
+        { readonly setup: AnySetupDefinition; readonly requiresCompletePair: boolean }
+      >()
+      const contextsBySymbol = new Map<string, XenonCandidateFeatureContext>()
+      for (const ctx of featureContexts) {
+        const setupResult = lookupSetupByTag(policy, ctx.order.tag)
+        if (Result.isFailure(setupResult)) continue
+        const setup = setupResult.success
+        if (onlySetupIds !== undefined && !onlySetupIds.has(setup.ref.setupId)) continue
+        contextsBySymbol.set(ctx.order.symbol, ctx)
+        const groupKey = setup.requiresCompletePair ? setup.ref.setupId : `${setup.ref.setupId}:${ctx.order.symbol}`
+        const existing = grouped.get(groupKey)
+        const proposalLeg: ProposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
+        if (existing === undefined) {
+          grouped.set(groupKey, [proposalLeg])
+          metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
+        } else {
+          existing.push(proposalLeg)
+        }
+      }
+      const groups: ProposalBatch<ProposalLeg>[] = [...grouped.entries()].map(([groupKey, legs]) => {
+        const meta = metaByGroup.get(groupKey)!
+        return {
+          kind: 'PROPOSAL',
+          setupRef: meta.setup.ref,
+          groupKey,
+          priority: meta.setup.priority,
+          requiresCompletePair: meta.requiresCompletePair,
+          legs,
+        }
+      })
+      return { groups, contextsBySymbol }
+    }
+
     if (useInstalledWorkflowDispatch) {
       const regularSession = isContinuousMarket(manifest.calendar)
         ? undefined
@@ -2505,41 +2545,10 @@ const batchFromObservation = (
               }
       workflowSessionReentry = reentryHistory
       const dueWorkflowSetups = activePolicy.workflowSetups.filter((setup) => dueSetupIds.has(setup.ref.setupId))
-      const incumbentGroups: ProposalBatch<ProposalLeg>[] = []
-      const incumbentCtxBySymbol = new Map<string, XenonCandidateFeatureContext>()
-      if (evaluatedXenonPlan !== undefined) {
-        const grouped = new Map<string, ProposalLeg[]>()
-        const metaByGroup = new Map<
-          string,
-          { readonly setup: AnySetupDefinition; readonly requiresCompletePair: boolean }
-        >()
-        for (const ctx of evaluatedXenonPlan.featureContexts) {
-          const setupResult = lookupSetupByTag(activePolicy, ctx.order.tag)
-          if (Result.isFailure(setupResult) || !dueSetupIds.has(setupResult.success.ref.setupId)) continue
-          const setup = setupResult.success
-          incumbentCtxBySymbol.set(ctx.order.symbol, ctx)
-          const groupKey = setup.requiresCompletePair ? setup.ref.setupId : `${setup.ref.setupId}:${ctx.order.symbol}`
-          const existing = grouped.get(groupKey)
-          const proposalLeg: ProposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
-          if (existing === undefined) {
-            grouped.set(groupKey, [proposalLeg])
-            metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
-          } else {
-            existing.push(proposalLeg)
-          }
-        }
-        for (const [groupKey, legs] of grouped.entries()) {
-          const meta = metaByGroup.get(groupKey)!
-          incumbentGroups.push({
-            kind: 'PROPOSAL',
-            setupRef: meta.setup.ref,
-            groupKey,
-            priority: meta.setup.priority,
-            requiresCompletePair: meta.requiresCompletePair,
-            legs,
-          })
-        }
-      }
+      const { groups: incumbentGroups, contextsBySymbol: incumbentCtxBySymbol } =
+        evaluatedXenonPlan === undefined
+          ? { groups: [] as ProposalBatch<ProposalLeg>[], contextsBySymbol: new Map<string, XenonCandidateFeatureContext>() }
+          : groupIncumbentFeatureContexts(evaluatedXenonPlan.featureContexts, activePolicy, dueSetupIds)
       const workflowGroups: ProposalBatch<DispatchedSetupProposalLeg>[] = []
       const workflowSetupByGroupKey = new Map<string, AnySetupDefinition>()
       if (dueWorkflowSetups.length > 0) {
@@ -2596,41 +2605,10 @@ const batchFromObservation = (
           ? undefined
           : (() => {
               // Bound admitted setup groups before sealing requests while preserving incumbent basket order.
-              const grouped = new Map<string, ProposalBatch['legs'][number][]>()
-              const metaByGroup = new Map<
-                string,
-                {
-                  readonly setup: ReturnType<
-                    typeof requireSetupByTag<(typeof incumbentXenonServingPolicy)['setups'][number]>
-                  >
-                  readonly requiresCompletePair: boolean
-                }
-              >()
-              for (const ctx of evaluatedXenonPlan.featureContexts) {
-                const setup = requireSetupByTag(incumbentXenonServingPolicy, ctx.order.tag)
-                const groupKey = setup.requiresCompletePair
-                  ? setup.ref.setupId
-                  : `${setup.ref.setupId}:${ctx.order.symbol}`
-                const existing = grouped.get(groupKey)
-                const proposalLeg = { setupRef: setup.ref, symbol: ctx.order.symbol, side: ctx.order.side }
-                if (existing === undefined) {
-                  grouped.set(groupKey, [proposalLeg])
-                  metaByGroup.set(groupKey, { setup, requiresCompletePair: setup.requiresCompletePair })
-                } else {
-                  existing.push(proposalLeg)
-                }
-              }
-              const proposalGroups: ProposalBatch[] = [...grouped.entries()].map(([groupKey, legs]) => {
-                const meta = metaByGroup.get(groupKey)!
-                return {
-                  kind: 'PROPOSAL',
-                  setupRef: meta.setup.ref,
-                  groupKey,
-                  priority: meta.setup.priority,
-                  requiresCompletePair: meta.requiresCompletePair,
-                  legs,
-                }
-              })
+              const { groups: proposalGroups } = groupIncumbentFeatureContexts(
+                evaluatedXenonPlan.featureContexts,
+                incumbentXenonServingPolicy,
+              )
               const bounded = boundAdmittedSetupGroups(proposalGroups, incumbentXenonServingPolicy)
               const admittedSymbols = new Set<string>()
               for (const group of bounded.admitted) {

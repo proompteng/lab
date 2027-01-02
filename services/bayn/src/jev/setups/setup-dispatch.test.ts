@@ -64,7 +64,6 @@ import {
   type CompiledServingPolicy,
 } from './index'
 import {
-  OPENING_RANGE_BREAKOUT_FAMILY,
   OPENING_RANGE_BREAKOUT_SETUP_ID,
   compileResearchOpeningRangePolicy,
   createOpeningRangeBreakoutSetup,
@@ -730,12 +729,11 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         const exitPlan = entryTarget.exitPolicy.plans[breakingSymbol]!
         expect(exitPlan).toBeDefined()
         expect(isShortExitPlan(exitPlan)).toBe(direction === 'SHORT')
-        expect(exitPlan.levels.source.setup).toBe('INSTALLED_SETUP')
-        if (exitPlan.levels.source.setup === 'INSTALLED_SETUP') {
+        expect(exitPlan.levels.source.setup).toBe('SETUP_POLICY')
+        if (exitPlan.levels.source.setup === 'SETUP_POLICY') {
           expect(exitPlan.levels.source.setupId).toBe(OPENING_RANGE_BREAKOUT_SETUP_ID)
-          expect(exitPlan.levels.source.setupFamily).toBe(OPENING_RANGE_BREAKOUT_FAMILY)
-          expect(exitPlan.levels.source.policyVersionHash).toBe(servingPolicy.policyVersionHash)
-          expect(exitPlan.levels.source.meta?.['frozenRange']).toBeDefined()
+          expect(exitPlan.levels.source.setupVersionHash).toBe(orbSetup.ref.versionHash)
+          expect(exitPlan.levels.source.state?.['frozenRange']).toBeDefined()
         }
         if (protocolCase.expectsBinding) {
           const setupCandidate =
@@ -1192,5 +1190,82 @@ describe('installed strategy setup dispatch via the shared incumbent public work
     }
     // Keep default setup identity asserted.
     expect(openingRangeBreakoutSetup.ref.setupId).toBe(OPENING_RANGE_BREAKOUT_SETUP_ID)
+  })
+
+  test('incumbent setup fails closed with zero I/O in shared management caller when omitted from servingPolicy', async () => {
+    const protocol = Result.getOrThrow(decodeJevProtocol(activeJevProtocolDocument))
+    const fillAt = xenonTestSession.at(46, 2_000)
+    const observedAt = xenonTestSession.at(55, 1_000)
+    const native = nativeJevFixture(JevPurpose.Manage, fillAt, 'incumbent-removal-test', activeJevProtocolDocument)
+    if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+    const symbol = native.portfolio.entryFills[0]!.symbol
+    const basePlan = native.portfolio.exitPolicy.plans[symbol]!
+    const entryPlan: FundedEntryExitPlan = {
+      ...basePlan,
+      levels: {
+        ...basePlan.levels,
+        sourceStartAt: xenonTestSession.at(0, 0),
+        sourceEndAt: xenonTestSession.at(46, 0),
+        maximumHoldingMinutes: 149,
+        source: { setup: 'XENON_V2D', tag: 'P2_MID_SEMI', targetBasis: 'PROTECTIVE_BRACKET' },
+      },
+    } as FundedEntryExitPlan
+    const holdBuild = buildManagedHoldFromEntryTarget({
+      protocolDocument: activeJevProtocolDocument,
+      protocol,
+      symbol,
+      exitPolicy: {
+        ...native.portfolio.exitPolicy,
+        maximumHoldingMinutes: 149,
+        plans: { [symbol]: entryPlan },
+      } as Result.Result.Success<ReturnType<typeof decideJevEntry>>['exitPolicy'],
+      exitPlan: entryPlan,
+      fillAt,
+      observedAt,
+      fillPrice: 100,
+      bidPrice: 99.9,
+      askPrice: 100.1,
+    })
+    const hold = Result.getOrThrow(holdBuild.holdResult) as JevPositionHold
+    const policyWithoutRolling = compileServingPolicy(
+      incumbentXenonServingPolicy.setups.filter((setup) => setup.tags?.includes('P2_MID_SEMI') !== true),
+      { maxAdmittedGroupsPerBatch: 4, maxAdmittedLegsPerBatch: 12 },
+    )
+    const store = makeInMemoryAdviceStore()
+    let contextLoads = 0
+    const http = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+    const layer = Layer.mergeAll(
+      Logger.layer([]),
+      JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(http.layer)),
+      Layer.succeed(JevExitAdviceStore, store.store),
+    )
+    const marketData = makeOrbManagementMarketData({
+      protocol,
+      symbol,
+      direction: 'LONG',
+      postFillClose: 99.5,
+      quotePrice: 99.5,
+      onLoad: () => {
+        contextLoads += 1
+      },
+    })
+    const prepared = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(observedAt))
+        return yield* prepareJevPositionExitConsultation({
+          hold,
+          cycle: holdBuild.cycle,
+          calendar: xenonTestSession.calendar,
+          marketData,
+          loadContextSnapshot: makeJevExitContextLoader(marketData),
+          beforeMs: Date.parse(xenonTestSession.at(80, 0)),
+          servingPolicy: policyWithoutRolling,
+        })
+      }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
+    )
+    expect(prepared).toBeUndefined()
+    expect(store.historyReads).toBe(0)
+    expect(contextLoads).toBe(0)
+    expect(http.captured).toHaveLength(0)
   })
 })

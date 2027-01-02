@@ -105,11 +105,6 @@ export const hashXenonCompanionSet = (
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Unable to hash setup companion set', cause })))
 }
 
-const toIncumbentSetupFamily = (family: string): 'OPENING_DIRECTIONAL' | 'OPENING_PAIR' | 'ROLLING' => {
-  if (family === 'OPENING_DIRECTIONAL' || family === 'OPENING_PAIR' || family === 'ROLLING') return family
-  throw new Error(`Unsupported incumbent serving setup family: ${family}`)
-}
-
 export const makeJevSetupProposalBinding = (
   input: {
     readonly protocolHash: string
@@ -128,11 +123,10 @@ export const makeJevSetupProposalBinding = (
   policy: CompiledServingPolicy<AnySetupDefinition> = incumbentXenonPolicyDescriptor,
 ): JevSetupProposalBinding => {
   const setup = requireSetupByTag(policy, input.groupTag)
-  const isIncumbent = policy.policyVersionHash === incumbentXenonPolicyDescriptor.policyVersionHash
   return Object.freeze({
     schemaVersion: JEV_SETUP_PROPOSAL_BINDING_SCHEMA_VERSION,
     setupId: setup.ref.setupId,
-    setupFamily: isIncumbent ? toIncumbentSetupFamily(setup.ref.family) : setup.ref.family,
+    setupFamily: setup.ref.family,
     setupVersion: setup.ref.version,
     setupVersionHash: setup.ref.versionHash,
     builderRevision: setup.ref.behaviorHash,

@@ -701,7 +701,7 @@ const hashJevBatchQuestionSet = (
             )
             candidateBindings.push({
               symbol: candidate.symbol,
-              kind: 'INSTALLED_SETUP' as const,
+              kind: 'SETUP_POLICY' as const,
               setupId: sc.setupId,
               setupVersionHash: sc.setupVersionHash,
               tag: sc.tag,

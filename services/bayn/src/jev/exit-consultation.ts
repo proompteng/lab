@@ -53,9 +53,11 @@ import {
   type JevExitAdviceDecision,
   type JevExitAdviceEvaluationReceipt,
   type JevExitAdviceEvaluationRequest,
+  type JevExitAdviceEvidence,
   type JevExitAdviceFacts,
   type JevExitAdviceRecordedExit,
   type JevExitAdviceWindowBarSummary,
+  type SetupExitAdviceEvidence,
 } from './exit-advice'
 import {
   deriveJevExitConsultationOutcome,
@@ -67,7 +69,6 @@ import { JevPurpose } from './portfolio'
 import { jevObservationQuery, jevPricingQuery } from './runtime'
 import { jevSignalWindowEndMs } from './observation-query'
 import { incumbentXenonServingPolicy, resolveExitControlsForExitPlanSource, type ExitAdviceJevRule } from './setups/incumbent'
-import { lookupSetupById } from './setups/registry'
 import type { AnySetupDefinition, CompiledServingPolicy, ManagementRule } from './setups/types'
 
 const MAX_OBSERVED_WINDOWS = 128
@@ -441,215 +442,45 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       exitAt,
       position: heldPosition,
     } = yield* Effect.fromResult(validateJevPositionEvidence(hold.evidence))
+    const activePolicy = input.servingPolicy ?? incumbentXenonServingPolicy
     const entrySource = entryPlan.levels.source
-    if ('setup' in entrySource && entrySource.setup === 'INSTALLED_SETUP') {
-      const activePolicy = input.servingPolicy ?? incumbentXenonServingPolicy
-      const setupResult = lookupSetupById(activePolicy, entrySource.setupId)
-      if (
-        Result.isFailure(setupResult) ||
-        setupResult.success.workflow === undefined ||
-        setupResult.success.ref.versionHash !== entrySource.setupVersionHash ||
-        activePolicy.policyVersionHash !== entrySource.policyVersionHash ||
-        setupResult.success.tags?.includes(entrySource.tag) !== true
-      ) {
-        return
-      }
-      const setupWorkflow = setupResult.success.workflow
-      const observedMs = parseUtcMillis(observedAt)
-      const fillMs = parseUtcMillis(fill.occurredAt)
-      const holdValidUntilMs = parseUtcMillis(hold.validUntil)
-      if (observedMs === undefined || fillMs === undefined || holdValidUntilMs === undefined) return
-      const checkpointMinuteEndMs = jevSignalWindowEndMs(observedMs, {
-        decisionDelaySeconds: protocol.decisionDelaySeconds,
-      })
-      if (checkpointMinuteEndMs <= fillMs || checkpointMinuteEndMs - 60_000 < fillMs) return
-      const checkpointMinuteEndAt = utcInstantFromEpochMillis(checkpointMinuteEndMs)
-      const store = yield* Effect.serviceOption(JevExitAdviceStore)
-      const client = yield* Effect.serviceOption(JevClient)
-      if (Option.isNone(store) || Option.isNone(client)) return
-      const position = { cycleId, entryDecisionHash, symbol, checkpointMinuteEndAt }
-      const phaseCloseMs = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, sessionDate)
-      const mandatoryAtMs = Math.min(input.beforeMs, Date.parse(exitAt), phaseCloseMs ?? Number.POSITIVE_INFINITY)
-      if (!Number.isFinite(mandatoryAtMs) || mandatoryAtMs - observedMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS) {
-        return
-      }
-      const safetyDeadlineMs = Math.min(mandatoryAtMs, input.passDeadlineMs ?? mandatoryAtMs)
-      if (!Number.isFinite(safetyDeadlineMs)) return
-      const passOptionalCutoffMs = Math.min(
-        safetyDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
-        holdValidUntilMs - JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
-      )
-      const effectiveExitAt = utcInstantFromEpochMillis(mandatoryAtMs)
-      const expiresAtMs = observedMs + protocol.inferenceValidityMs
-      const expiresAt = utcInstantFromEpochMillis(expiresAtMs)
-      const optionalCutoffMs = computeJevExitAdviceOptionalCutoffMs({
-        expiresAtMs,
-        safetyDeadlineMs,
-        holdValidUntilMs,
-      })
-      const remaining = (now: number) =>
-        computeJevExitAdviceInferenceBudgetMs({
-          protocolInferenceValidityMs: expiresAtMs - now,
-          remainingHoldMs: safetyDeadlineMs - now,
-          brokerFreshRemainingMs: holdValidUntilMs - now,
-        })
-      const initialNowMs = Date.parse(yield* currentUtcInstant)
-      if (initialNowMs >= passOptionalCutoffMs) return
-      const short = isShortExitPlan(entryPlan)
-      const { quote } = yield* Effect.fromResult(
-        verifiedPositionQuote({ ...hold.evidence, symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) }, source),
-      )
-      if (computeExitSpreadBps(quote.bidPrice, quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return
-      if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
-      const historyReadNowMs = Date.parse(yield* currentUtcInstant)
-      const historyTimeoutMs = Math.min(
-        Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT),
-        Math.max(1, passOptionalCutoffMs - historyReadNowMs),
-      )
-      if (historyReadNowMs >= passOptionalCutoffMs) return
-      const history = yield* store.value
-        .readPositionHistory({
-          ...position,
-          observedAt,
-          ...(input.protectionCancelTarget === undefined ? {} : { protectionCancelTarget: input.protectionCancelTarget }),
-          timeoutMs: historyTimeoutMs,
-        })
-        .pipe(Effect.timeoutOption(Duration.millis(historyTimeoutMs)))
-      if (Option.isNone(history)) return
-      if (!isJevExitAdviceCooldownElapsed(history.value, checkpointMinuteEndAt)) return
-      const query = yield* Effect.fromResult(
-        jevObservationQuery(cycle, protocol, calendar, observedAt, JevPurpose.Manage, protocol.candidateSymbols),
-      )
-      if (query.rangeEndAt !== checkpointMinuteEndAt) return
-      const contextNowMs = Date.parse(yield* currentUtcInstant)
-      const contextSlackMs = optionalCutoffMs - contextNowMs - JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
-      if (contextSlackMs <= 0) return
-      const context = yield* input
-        .loadContextSnapshot(query)
-        .pipe(
-          Effect.timeoutOption(Duration.millis(Math.min(Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT), contextSlackMs))),
-        )
-      if (Option.isNone(context) || Option.isNone(context.value)) return
-      const contextSnapshot = context.value.value
-      if (
-        contextSnapshot.manifest.rangeEndAt !== checkpointMinuteEndAt ||
-        contextSnapshot.manifest.observedAt !== observedAt ||
-        (contextSnapshot.manifest.candidateExclusions ?? []).some(
-          (entry) => entry.symbol === symbol && entry.reason === 'not-ready',
-        ) ||
-        hasFutureAvailableStreamingRecord(contextSnapshot.manifest, observedMs)
-      ) {
-        return
-      }
-      const checkpoint = setupWorkflow.evaluateManagementCheckpoint({
-        symbol,
-        direction: short ? 'SHORT' : 'LONG',
-        tag: entrySource.tag,
-        openedAt: fill.occurredAt,
-        fillPriceMicros: heldPosition.averageEntryPriceMicros,
-        maximumHoldExitAt: effectiveExitAt,
-        maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
-        decisionDelaySeconds: protocol.decisionDelaySeconds,
-        observedAt,
-        calendar,
-        bars: contextSnapshot.bars.map((bar) => ({
-          symbol: bar.symbol,
-          eventAt: bar.eventAt,
-          ingestedAt: bar.ingestedAt,
-          channel: bar.channel,
-          final: bar.final,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-          volume: bar.volume,
-          ...(bar.sourceOffset === undefined ? {} : { sourceOffset: bar.sourceOffset }),
-        })),
-        quote: {
-          symbol: quote.symbol,
-          eventAt: quote.eventAt,
-          ingestedAt: quote.ingestedAt,
-          bidPrice: quote.bidPrice,
-          askPrice: quote.askPrice,
-          bidSize: quote.bidSize,
-          askSize: quote.askSize,
-        },
-        ...(entrySource.meta === undefined ? {} : { positionSourceMeta: entrySource.meta }),
-      })
-      if (checkpoint.kind !== 'CHECKPOINT') return
-      if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
-      const { request, requestHash } = yield* Effect.fromResult(setupWorkflow.presentManagementExit(checkpoint.facts))
-      const contextSnapshotId = contextSnapshot.manifest.snapshotId
-      const snapshotId = yield* Effect.fromResult(
-        computeJevExitAdviceSnapshotId({ ...position, contextSnapshotId, factsHash: checkpoint.factsHash }),
-      )
-      const evaluation = yield* Effect.fromResult(
-        makeJevExitAdviceEvaluationRequest({
-          cycleId,
-          authorityGenerationHash,
-          snapshotId,
-          symbol,
-          observedAt,
-          expiresAt,
-          requestHash,
-          request,
-          validateRequest: () => Result.void,
-        }),
-      )
-      return {
-        mode: 'SETUP_CONSULT' as const,
-        input,
-        store: store.value,
-        client: client.value,
-        portfolio,
-        position,
-        positionSide: short ? ('SHORT' as const) : ('LONG' as const),
-        safetyDeadlineMs,
-        optionalCutoffMs,
-        remaining,
-        contextSnapshotId,
-        setupSource: entrySource,
-        setupWorkflow,
-        setupFacts: checkpoint.facts,
-        factsHash: checkpoint.factsHash,
-        evaluation,
-        urgencyFacts: {
-          symbol,
-          actionableZone: 'FAILED_TRADE' as const,
-          netUnrealizedBps: 0,
-          barConfirmedGivebackBps: null,
-          sustainedPeakFavorableExcursionBps: null,
-          peakFavorableExcursionBps: null,
-        },
-      }
-    }
-    const slot = resolveJevExitAdviceCheckpointSlot(fill.occurredAt, observedAt, protocol.decisionDelaySeconds)
-    if (slot === null) return
-    const { checkpointMinuteEndAt } = slot
-    const checkpointMinuteEndMs = parseUtcMillis(checkpointMinuteEndAt)
+    const resolvedControls = Result.try({
+      try: () => resolveExitControlsForExitPlanSource(entrySource, activePolicy),
+      catch: (cause) => cause,
+    })
+    if (Result.isFailure(resolvedControls)) return
+    const exitControls = resolvedControls.success
+    const isWorkflow = exitControls.kind === 'WORKFLOW'
     const observedMs = parseUtcMillis(observedAt)
     const fillMs = parseUtcMillis(fill.occurredAt)
     const holdValidUntilMs = parseUtcMillis(hold.validUntil)
-    if (
-      checkpointMinuteEndMs === undefined ||
-      observedMs === undefined ||
-      fillMs === undefined ||
-      holdValidUntilMs === undefined
-    )
-      return
+    if (observedMs === undefined || fillMs === undefined || holdValidUntilMs === undefined) return
+    let checkpointMinuteEndAt: string
+    let checkpointMinuteEndMs: number
+    if (isWorkflow) {
+      checkpointMinuteEndMs = jevSignalWindowEndMs(observedMs, { decisionDelaySeconds: protocol.decisionDelaySeconds })
+      if (checkpointMinuteEndMs <= fillMs || checkpointMinuteEndMs - 60_000 < fillMs) return
+      checkpointMinuteEndAt = utcInstantFromEpochMillis(checkpointMinuteEndMs)
+    } else {
+      const slot = resolveJevExitAdviceCheckpointSlot(fill.occurredAt, observedAt, protocol.decisionDelaySeconds)
+      if (slot === null) return
+      checkpointMinuteEndAt = slot.checkpointMinuteEndAt
+      const parsedCp = parseUtcMillis(checkpointMinuteEndAt)
+      if (parsedCp === undefined) return
+      checkpointMinuteEndMs = parsedCp
+    }
     const store = yield* Effect.serviceOption(JevExitAdviceStore)
     const client = yield* Effect.serviceOption(JevClient)
-    if (Option.isNone(store)) return
+    if (Option.isNone(store) || (isWorkflow && Option.isNone(client))) return
     const position = { cycleId, entryDecisionHash, symbol, checkpointMinuteEndAt }
     const phaseCloseMs = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, sessionDate)
     const mandatoryAtMs = Math.min(input.beforeMs, Date.parse(exitAt), phaseCloseMs ?? Number.POSITIVE_INFINITY)
-    // Allow [110s, 120s) only to recover a previously accepted EXIT within its 10s validity window;
+    // Incumbent allows [110s, 120s) only to recover a previously accepted EXIT within its 10s validity window;
     // new consultations strictly require >= 120s remaining below.
-    if (
-      !Number.isFinite(mandatoryAtMs) ||
-      mandatoryAtMs - observedMs < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS - protocol.inferenceValidityMs
-    )
-      return
+    const minimumRemainingMs = isWorkflow
+      ? JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
+      : JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS - protocol.inferenceValidityMs
+    if (!Number.isFinite(mandatoryAtMs) || mandatoryAtMs - observedMs < minimumRemainingMs) return
     const canStartNewConsultation = mandatoryAtMs - observedMs >= JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS
     // Preserve this position's horizon while reserving time for the earliest mandatory close.
     const safetyDeadlineMs = Math.min(mandatoryAtMs, input.passDeadlineMs ?? mandatoryAtMs)
@@ -685,53 +516,58 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
     )
     const executablePriceMicros = short ? ask : bid
     if (computeExitSpreadBps(quote.bidPrice, quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return
-    const mark = yield* Effect.fromResult(
-      prepareJevExitAdviceQuote({
-        portfolio,
-        exitPlan: entryPlan,
-        protocol,
-        symbol,
-        observedAt,
-        exitAt: effectiveExitAt,
-        quote,
-      }),
-    )
-    if (!mark.canQualify) return
-    const { management: managementRule, exit: exitRule } = resolveExitControlsForExitPlanSource(entryPlan.levels.source)
-    const observedWindows = getObservedWindows(store.value, marketData)
-    const barsKey = barsEvidenceKey(quoteSnapshot.manifest)
-    const windowKey =
-      barsKey === null
-        ? null
-        : [
-            cycleId,
-            entryDecisionHash,
-            symbol,
-            mark.quoteState.positionSide,
-            authorityGenerationHash,
-            mark.quoteState.quantityAtoms,
-            mark.quoteState.fillBasisPriceMicros,
-            mark.quoteState.activeStopPriceMicros,
-            mark.quoteState.profitLimitPriceMicros,
-            fill.occurredAt,
-            effectiveExitAt,
-            checkpointMinuteEndAt,
-            cycle.identity.strategyProtocolHash,
-            jevExitAdvicePolicyHash,
-            managementRule.ruleId,
-            barsKey,
-          ].join('|')
-    if (windowKey !== null) {
-      const cached = getCachedWindow(observedWindows, windowKey)
-      if (cached !== undefined) {
-        if (cached.validBeforeObservedMs !== null && observedMs >= cached.validBeforeObservedMs) {
-          observedWindows.delete(windowKey)
-        } else if (
-          observedMs >= cached.validFromObservedMs &&
-          cached.summary.estimatedRoundTripFeeBps === mark.quoteState.estimatedRoundTripFeeBps
-        ) {
-          const recheckedZone = managementRule.recheckCachedZone(cached.summary, mark.quoteState)
-          if (!managementRule.isActionableZone(recheckedZone)) return
+
+    let mark: ReturnType<typeof prepareJevExitAdviceQuote> extends Result.Result<infer A, infer _E> ? A | undefined : never
+    let observedWindows: ReturnType<typeof getObservedWindows> | undefined
+    let windowKey: string | null = null
+    if (!isWorkflow) {
+      mark = yield* Effect.fromResult(
+        prepareJevExitAdviceQuote({
+          portfolio,
+          exitPlan: entryPlan,
+          protocol,
+          symbol,
+          observedAt,
+          exitAt: effectiveExitAt,
+          quote,
+        }),
+      )
+      if (!mark.canQualify) return
+      observedWindows = getObservedWindows(store.value, marketData)
+      const barsKey = barsEvidenceKey(quoteSnapshot.manifest)
+      windowKey =
+        barsKey === null
+          ? null
+          : [
+              cycleId,
+              entryDecisionHash,
+              symbol,
+              mark.quoteState.positionSide,
+              authorityGenerationHash,
+              mark.quoteState.quantityAtoms,
+              mark.quoteState.fillBasisPriceMicros,
+              mark.quoteState.activeStopPriceMicros,
+              mark.quoteState.profitLimitPriceMicros,
+              fill.occurredAt,
+              effectiveExitAt,
+              checkpointMinuteEndAt,
+              cycle.identity.strategyProtocolHash,
+              jevExitAdvicePolicyHash,
+              exitControls.management.ruleId,
+              barsKey,
+            ].join('|')
+      if (windowKey !== null) {
+        const cached = getCachedWindow(observedWindows, windowKey)
+        if (cached !== undefined) {
+          if (cached.validBeforeObservedMs !== null && observedMs >= cached.validBeforeObservedMs) {
+            observedWindows.delete(windowKey)
+          } else if (
+            observedMs >= cached.validFromObservedMs &&
+            cached.summary.estimatedRoundTripFeeBps === mark.quoteState.estimatedRoundTripFeeBps
+          ) {
+            const recheckedZone = exitControls.management.recheckCachedZone(cached.summary, mark.quoteState)
+            if (!exitControls.management.isActionableZone(recheckedZone)) return
+          }
         }
       }
     }
@@ -755,7 +591,7 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       )
       return
     }
-    if (history.value.pendingExit !== undefined) {
+    if (!isWorkflow && exitControls.kind === 'INCUMBENT' && history.value.pendingExit !== undefined) {
       const recoveryNowMs = Date.parse(yield* currentUtcInstant)
       const recordedPosition = {
         ...position,
@@ -782,8 +618,8 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
         executablePriceMicros,
         entryLevels: entryPlan.levels,
         portfolio,
-        managementRule,
-        exitRule,
+        managementRule: exitControls.management,
+        exitRule: exitControls.exit,
       })
       if (recovery.status === 'AWAIT_CANCEL_PUBLICATION') {
         return {
@@ -842,23 +678,166 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
         (entry) => entry.symbol === symbol && entry.reason === 'not-ready',
       ) ||
       hasFutureAvailableStreamingRecord(contextSnapshot.manifest, observedMs)
-    )
+    ) {
       return
-    const facts = mark.withMarketContext(contextSnapshot)
+    }
+    const contextSnapshotId = contextSnapshot.manifest.snapshotId
+
+    if (exitControls.kind === 'WORKFLOW') {
+      if (!('setup' in entrySource) || entrySource.setup !== 'SETUP_POLICY') return
+      const checkpoint = exitControls.workflow.evaluateManagementCheckpoint({
+        symbol,
+        direction: short ? 'SHORT' : 'LONG',
+        tag: entrySource.tag,
+        openedAt: fill.occurredAt,
+        fillPriceMicros: heldPosition.averageEntryPriceMicros,
+        maximumHoldExitAt: effectiveExitAt,
+        maximumQuoteAgeMs: protocol.maximumQuoteAgeMs,
+        decisionDelaySeconds: protocol.decisionDelaySeconds,
+        observedAt,
+        calendar,
+        bars: contextSnapshot.bars.map((bar) => ({
+          symbol: bar.symbol,
+          eventAt: bar.eventAt,
+          ingestedAt: bar.ingestedAt,
+          channel: bar.channel,
+          final: bar.final,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: bar.volume,
+          ...(bar.sourceOffset === undefined ? {} : { sourceOffset: bar.sourceOffset }),
+        })),
+        quote: {
+          symbol: quote.symbol,
+          eventAt: quote.eventAt,
+          ingestedAt: quote.ingestedAt,
+          bidPrice: quote.bidPrice,
+          askPrice: quote.askPrice,
+          bidSize: quote.bidSize,
+          askSize: quote.askSize,
+        },
+        ...(entrySource.state === undefined ? {} : { positionSourceMeta: entrySource.state }),
+      })
+      if (checkpoint.kind !== 'CHECKPOINT') return
+      if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
+      const { request, requestHash } = yield* Effect.fromResult(
+        exitControls.workflow.presentManagementExit(checkpoint.facts),
+      )
+      const snapshotId = yield* Effect.fromResult(
+        computeJevExitAdviceSnapshotId({ ...position, contextSnapshotId, factsHash: checkpoint.factsHash }),
+      )
+      const evaluation = yield* Effect.fromResult(
+        makeJevExitAdviceEvaluationRequest({
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          symbol,
+          observedAt,
+          expiresAt,
+          requestHash,
+          request,
+          validateRequest: () => Result.void,
+        }),
+      )
+      const workflow = exitControls.workflow
+      const setupId = entrySource.setupId
+      const setupVersionHash = entrySource.setupVersionHash
+      const positionSide = short ? ('SHORT' as const) : ('LONG' as const)
+      return {
+        mode: 'CONSULT' as const,
+        input,
+        store: store.value,
+        client: client.value,
+        portfolio,
+        position,
+        safetyDeadlineMs,
+        optionalCutoffMs,
+        remaining,
+        contextSnapshotId,
+        factsHash: checkpoint.factsHash,
+        policyHash: workflow.managementPolicyHash,
+        evaluation,
+        urgencyFacts: {
+          symbol,
+          actionableZone: 'FAILED_TRADE' as const,
+          netUnrealizedBps: 0,
+          barConfirmedGivebackBps: null,
+          sustainedPeakFavorableExcursionBps: null,
+          peakFavorableExcursionBps: null,
+        } satisfies ExitPriority,
+        persistExtraOnExit: undefined,
+        interpret: (inference: {
+          readonly requestHash: string
+          readonly responseHash: string
+          readonly response: unknown
+        }) => {
+          const decision = workflow.interpretManagementExit(
+            {
+              request,
+              requestHash: inference.requestHash,
+              responseHash: inference.responseHash,
+              response: inference.response,
+            },
+            checkpoint.facts,
+          )
+          const subreason = decision.action === 'EXIT' ? ('FAILED_THESIS' as const) : null
+          return { action: decision.action, subreason, reason: decision.reason, requestHash: decision.requestHash, responseHash: decision.responseHash }
+        },
+        buildAdvice: (params: {
+          readonly inference: Extract<JevExitAdviceEvaluationReceipt['outcome'], { status: 'RECEIVED' }>['inference']
+          readonly receiptHash: string
+          readonly decision: {
+            readonly action: 'EXIT' | 'HOLD'
+            readonly subreason: 'FAILED_THESIS' | null
+            readonly reason?: string
+            readonly requestHash?: string
+            readonly responseHash?: string
+          }
+        }) => ({
+          schemaVersion: 'bayn.jev-setup-exit-advice.v1' as const,
+          ...position,
+          authorityGenerationHash,
+          positionSide,
+          setupId,
+          setupVersionHash,
+          factsObservedAt: observedAt,
+          contextSnapshotId,
+          facts: checkpoint.facts,
+          factsHash: checkpoint.factsHash,
+          request,
+          requestHash,
+          requestId: evaluation.requestId,
+          inference: params.inference,
+          receiptHash: params.receiptHash,
+          policyHash: workflow.managementPolicyHash,
+          decision: {
+            action: 'EXIT' as const,
+            subreason: 'FAILED_THESIS' as const,
+            reason: params.decision.reason ?? 'EXIT',
+            requestHash: params.decision.requestHash ?? requestHash,
+            responseHash: params.decision.responseHash ?? params.inference.responseHash,
+          },
+        }),
+      }
+    }
+
+    const facts = mark!.withMarketContext(contextSnapshot)
     if (facts.postFillBarCount < JEV_EXIT_ADVICE_MIN_POST_FILL_BARS) return
     const inspection = inspectSymbolWindowBars({
       bars: contextSnapshot.bars,
       symbol,
-      positionSide: mark.quoteState.positionSide,
-      fillBasisPriceMicros: mark.quoteState.fillBasisPriceMicros,
+      positionSide: mark!.quoteState.positionSide,
+      fillBasisPriceMicros: mark!.quoteState.fillBasisPriceMicros,
       estimatedRoundTripFeeBps: facts.estimatedRoundTripFeeBps,
       firstFillMs: fillMs,
       observedAt,
       checkpointMinuteEndMs,
     })
     if (!inspection.hasLatestMinuteBar || inspection.hasFutureIngestedSymbolBar) return
-    if (!managementRule.isActionableZone(facts.actionableZone)) {
-      if (windowKey !== null) {
+    if (!exitControls.management.isActionableZone(facts.actionableZone)) {
+      if (windowKey !== null && observedWindows !== undefined) {
         const pendingBarRevisions = pendingBarRevisionAvailableAtForSnapshot(contextSnapshot)
         if (pendingBarRevisions !== undefined) {
           const validBeforeObservedMs = pendingBarRevisions[symbol] ?? null
@@ -880,12 +859,12 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       }
       return
     }
-    if (windowKey !== null) observedWindows.delete(windowKey)
+    if (windowKey !== null && observedWindows !== undefined) observedWindows.delete(windowKey)
     if (remaining(Date.parse(yield* currentUtcInstant)) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) return
 
+    const exitRule = exitControls.exit
     const { request, requestHash } = yield* Effect.fromResult(exitRule.present(facts))
     const factsHash = yield* Effect.fromResult(canonicalHashV1Result(facts))
-    const contextSnapshotId = contextSnapshot.manifest.snapshotId
     const snapshotId = yield* Effect.fromResult(
       computeJevExitAdviceSnapshotId({ ...position, contextSnapshotId, factsHash }),
     )
@@ -912,10 +891,45 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
       optionalCutoffMs,
       remaining,
       contextSnapshotId,
-      exitRule,
-      facts,
       factsHash,
+      policyHash: jevExitAdvicePolicyHash,
       evaluation,
+      urgencyFacts: facts as ExitPriority,
+      persistExtraOnExit: { contextSnapshotId, facts },
+      interpret: (inference: {
+        readonly requestHash: string
+        readonly responseHash: string
+        readonly response: unknown
+      }) =>
+        exitRule.interpret(
+          {
+            request,
+            requestHash: inference.requestHash,
+            responseHash: inference.responseHash,
+            response: inference.response,
+          },
+          facts,
+        ),
+      buildAdvice: (params: {
+        readonly inference: Extract<JevExitAdviceEvaluationReceipt['outcome'], { status: 'RECEIVED' }>['inference']
+        readonly receiptHash: string
+        readonly decision: JevExitAdviceDecision
+      }) => ({
+        schemaVersion: 'bayn.jev-exit-advice.v1' as const,
+        ...position,
+        authorityGenerationHash,
+        positionSide: facts.positionSide,
+        factsObservedAt: observedAt,
+        contextSnapshotId,
+        facts,
+        request,
+        requestHash,
+        requestId: evaluation.requestId,
+        inference: params.inference,
+        receiptHash: params.receiptHash,
+        policyHash: jevExitAdvicePolicyHash,
+        decision: params.decision,
+      }),
     }
   }).pipe(
     Effect.catch((cause) =>
@@ -936,7 +950,6 @@ const preparedModePriority = {
   AWAIT_CANCEL_PUBLICATION: 0,
   RECOVER: 1,
   CONSULT: 2,
-  SETUP_CONSULT: 2,
 } as const
 
 // Read concurrently but keep exactly one consumer for claims and broker actions. Rank all
@@ -983,7 +996,7 @@ export const makeJevExitConsultationQueue = <A>(
         const slack =
           Math.min(
             ...ready.map(({ prepared }) =>
-              prepared.mode === 'CONSULT' || prepared.mode === 'SETUP_CONSULT'
+              prepared.mode === 'CONSULT'
                 ? Math.min(
                     prepared.remaining(now) - JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS,
                     prepared.input.beforeMs - now - JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
@@ -997,8 +1010,8 @@ export const makeJevExitConsultationQueue = <A>(
         .sort(
           (a, b) =>
             compareJevExitUrgency(
-              a.prepared.mode === 'SETUP_CONSULT' ? a.prepared.urgencyFacts : a.prepared.facts,
-              b.prepared.mode === 'SETUP_CONSULT' ? b.prepared.urgencyFacts : b.prepared.facts,
+              a.prepared.mode === 'CONSULT' ? a.prepared.urgencyFacts : a.prepared.facts,
+              b.prepared.mode === 'CONSULT' ? b.prepared.urgencyFacts : b.prepared.facts,
             ) || preparedModePriority[a.prepared.mode] - preparedModePriority[b.prepared.mode],
         )
         .shift()
@@ -1009,206 +1022,44 @@ export const makeJevExitConsultationQueue = <A>(
 export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
   Effect.gen(function* () {
     if (prepared.mode === 'AWAIT_CANCEL_PUBLICATION') return
-    if (prepared.mode === 'SETUP_CONSULT') {
-      const {
-        input: { hold, cycle, calendar, marketData, servingPolicy },
-        portfolio,
-        position,
-        positionSide,
-        optionalCutoffMs,
-        contextSnapshotId,
-        setupSource,
-        setupWorkflow,
-        setupFacts,
-        factsHash,
-        evaluation,
-        store,
-        client,
-        remaining,
-      } = prepared
-      const { protocol, sessionDate } = hold.evidence
-      const { cycleId, symbol, entryDecisionHash, checkpointMinuteEndAt } = position
-      const { authorityGenerationHash, observedAt, expiresAt, request, requestHash } = evaluation
-      const preClaimNowMs = Date.parse(yield* currentUtcInstant)
-      if (preClaimNowMs >= optionalCutoffMs || remaining(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
-        yield* recordJevExitConsultationOutcomeMetric('EXPIRED', null)
-        return
-      }
-      const claimTimeoutMs = Math.max(
-        1,
-        Math.min(Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT), optionalCutoffMs - preClaimNowMs),
-      )
-      const claim = yield* store.claimRequest({
-        request: evaluation,
-        entryDecisionHash,
-        checkpointMinuteEndAt,
-        timeoutMs: claimTimeoutMs,
-      })
-      if (claim !== 'CLAIMED') {
-        yield* recordJevExitConsultationOutcomeMetric('SKIPPED', null)
-        return
-      }
-      const startedAt = yield* currentUtcInstant
-      const startedMs = Date.parse(startedAt)
-      const budget = startedMs >= optionalCutoffMs ? 0 : remaining(startedMs)
-      const response =
-        budget < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS
-          ? Result.fail(
-              new JevError({ failure: JevFailure.Request, message: 'Exit evidence expired before inference' }),
-            )
-          : yield* client.evaluate(request, budget).pipe(
-              Effect.timeoutOrElse({
-                duration: Duration.millis(budget),
-                orElse: () =>
-                  Effect.fail(
-                    new JevError({
-                      failure: JevFailure.Timeout,
-                      message: 'Position consultation exhausted its budget',
-                    }),
-                  ),
-              }),
-              Effect.result,
-            )
-      const completedAt = yield* currentUtcInstant
-      const rejectedResponse = Result.isFailure(response) ? rejectedUsage(response.failure, requestHash) : null
-      const responseHash =
-        rejectedResponse === null ? null : yield* Effect.fromResult(canonicalHashV1Result(rejectedResponse))
-      const receipt = yield* Effect.fromResult(
-        makeJevExitAdviceEvaluationReceipt(evaluation, {
-          startedAt,
-          completedAt,
-          outcome: Result.isSuccess(response)
-            ? { status: 'RECEIVED', inference: response.success }
-            : {
-                status: 'FAILED',
-                failure: response.failure.failure,
-                httpStatus: response.failure.status ?? null,
-                responseHash,
-                rejectedResponse,
-              },
-        }),
-      )
-      const resolution = yield* Effect.fromResult(makeJevExitAdviceResolution(evaluation, receipt))
-      const decision = Result.isSuccess(response)
-        ? setupWorkflow.interpretManagementExit(
-            {
-              request,
-              requestHash: response.success.requestHash,
-              responseHash: response.success.responseHash,
-              response: response.success.response,
-            },
-            setupFacts,
-          )
-        : undefined
-      const action = decision?.action ?? 'HOLD'
-      const subreason = action === 'EXIT' ? ('FAILED_THESIS' as const) : null
-      yield* store.recordOutcome({
-        request: evaluation,
-        receipt,
-        resolution,
-        entryDecisionHash,
-        checkpointMinuteEndAt,
-        factsHash,
-        policyHash: setupWorkflow.managementPolicyHash,
-        action,
-        subreason,
-      })
-      const derivedOutcome = yield* Effect.fromResult(
-        deriveJevExitConsultationOutcome({
-          request: evaluation,
-          checkpointMinuteEndAt,
-          receipt,
-          evaluation: { requestId: evaluation.requestId, action, subreason },
-          actionTaken: false,
-        }),
-      )
-      yield* recordJevExitConsultationOutcomeMetric(derivedOutcome.outcome, derivedOutcome.httpStatus)
-      if (Result.isFailure(response) || decision?.action !== 'EXIT') return
-      const exitObservedAt = yield* currentUtcInstant
-      const exitObservedMs = Date.parse(exitObservedAt)
-      if (exitObservedAt >= hold.validUntil || exitObservedAt >= expiresAt || exitObservedMs >= optionalCutoffMs) return
-      const refreshTimeoutMs = Math.min(Duration.toMillis(EXIT_ADVICE_READ_TIMEOUT), optionalCutoffMs - exitObservedMs)
-      if (refreshTimeoutMs <= 0) return
-      const pricing = yield* Effect.fromResult(
-        jevPricingQuery(cycle, protocol, calendar, exitObservedAt, [symbol], IntradaySnapshotPurpose.Liquidation),
-      )
-      const refreshed = yield* loadIntradaySnapshot(marketData, pricing).pipe(
-        Effect.timeoutOption(Duration.millis(refreshTimeoutMs)),
-      )
-      if (Option.isNone(refreshed) || refreshed.value.manifest.observedAt !== exitObservedAt) return
-      const rows = yield* Effect.fromResult(persistIntradayRecordRows(refreshed.value))
-      const target = yield* Effect.fromResult(
-        decideJevExit(
-          {
-            cycleId,
-            sessionDate,
-            protocol,
-            portfolio,
-            symbol,
-            observedAt: exitObservedAt,
-            trigger: {
-              reason: JevExitReason.JevExitAdvice,
-              manifest: refreshed.value.manifest,
-              rows,
-              advice: {
-                schemaVersion: 'bayn.jev-setup-exit-advice.v1',
-                ...position,
-                authorityGenerationHash,
-                positionSide,
-                setupId: setupSource.setupId,
-                setupVersionHash: setupSource.setupVersionHash,
-                policyVersionHash: setupSource.policyVersionHash,
-                factsObservedAt: observedAt,
-                contextSnapshotId,
-                facts: setupFacts,
-                factsHash,
-                request,
-                requestHash,
-                requestId: evaluation.requestId,
-                inference: response.success,
-                receiptHash: receipt.receiptHash,
-                policyHash: setupWorkflow.managementPolicyHash,
-                decision: {
-                  action: 'EXIT',
-                  subreason: 'FAILED_THESIS',
-                  reason: decision.reason,
-                  requestHash: decision.requestHash,
-                  responseHash: decision.responseHash,
-                },
-              },
-            },
-          },
-          servingPolicy === undefined ? undefined : { servingPolicy },
-        ),
-      )
-      const now = yield* currentUtcInstant
-      if (now >= hold.validUntil || now >= target.commitDeadlineAt || Date.parse(now) >= optionalCutoffMs) return
-      yield* recordJevExitConsultationActionTakenMetric('FAILED_THESIS')
-      return target
-    }
     const {
-      input: { hold, cycle, calendar, marketData },
+      input: { hold, cycle, calendar, marketData, servingPolicy },
       portfolio,
       position,
       optionalCutoffMs,
-      contextSnapshotId,
-      facts,
       evaluation,
     } = prepared
     const { protocol, sessionDate } = hold.evidence
     const { cycleId, symbol, entryDecisionHash, checkpointMinuteEndAt } = position
-    const { authorityGenerationHash, observedAt, expiresAt, request, requestHash } = evaluation
+    const { observedAt, expiresAt, request, requestHash } = evaluation
     let acceptedInference:
       | Extract<JevExitAdviceEvaluationReceipt['outcome'], { status: 'RECEIVED' }>['inference']
       | undefined
     let acceptedReceiptHash: string | undefined
-    let acceptedDecision: JevExitAdviceDecision | undefined
+    let acceptedAdvice: JevExitAdviceEvidence | SetupExitAdviceEvidence
+    let acceptedSubreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null = null
     if (prepared.mode === 'RECOVER') {
       acceptedInference = prepared.inference
       acceptedReceiptHash = prepared.receipt.receiptHash
-      acceptedDecision = prepared.decision
+      acceptedSubreason = prepared.decision.subreason
+      acceptedAdvice = {
+        schemaVersion: 'bayn.jev-exit-advice.v1' as const,
+        ...position,
+        authorityGenerationHash: evaluation.authorityGenerationHash,
+        positionSide: prepared.facts.positionSide,
+        factsObservedAt: observedAt,
+        contextSnapshotId: prepared.contextSnapshotId,
+        facts: prepared.facts,
+        request,
+        requestHash,
+        requestId: evaluation.requestId,
+        inference: acceptedInference,
+        receiptHash: acceptedReceiptHash,
+        policyHash: jevExitAdvicePolicyHash,
+        decision: prepared.decision,
+      }
     } else {
-      const { store, client, remaining, exitRule, factsHash } = prepared
+      const { store, client, remaining, factsHash, policyHash, persistExtraOnExit } = prepared
       const preClaimNowMs = Date.parse(yield* currentUtcInstant)
       if (preClaimNowMs >= optionalCutoffMs || remaining(preClaimNowMs) < JEV_EXIT_ADVICE_MIN_INFERENCE_BUDGET_MS) {
         yield* recordJevExitConsultationOutcomeMetric('EXPIRED', null)
@@ -1269,17 +1120,7 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
         }),
       )
       const resolution = yield* Effect.fromResult(makeJevExitAdviceResolution(evaluation, receipt))
-      const decision = Result.isSuccess(response)
-        ? exitRule.interpret(
-            {
-              request,
-              requestHash: response.success.requestHash,
-              responseHash: response.success.responseHash,
-              response: response.success.response,
-            },
-            facts,
-          )
-        : undefined
+      const decision = Result.isSuccess(response) ? prepared.interpret(response.success) : undefined
       const action = decision?.action ?? 'HOLD'
       const subreason = decision?.subreason ?? null
       // Never truncate recordOutcome by the optional cutoff: a paid response must be persisted durably.
@@ -1290,10 +1131,10 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
         entryDecisionHash,
         checkpointMinuteEndAt,
         factsHash,
-        policyHash: jevExitAdvicePolicyHash,
+        policyHash,
         action,
         subreason,
-        ...(action === 'EXIT' ? { contextSnapshotId, facts } : {}),
+        ...(action === 'EXIT' && persistExtraOnExit !== undefined ? persistExtraOnExit : {}),
       })
       const derivedOutcome = yield* Effect.fromResult(
         deriveJevExitConsultationOutcome({
@@ -1324,7 +1165,12 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
       if (Result.isFailure(response) || decision?.action !== 'EXIT') return
       acceptedInference = response.success
       acceptedReceiptHash = receipt.receiptHash
-      acceptedDecision = decision
+      acceptedSubreason = decision.subreason
+      acceptedAdvice = prepared.buildAdvice({
+        inference: acceptedInference,
+        receiptHash: acceptedReceiptHash,
+        decision: decision as never,
+      }) as typeof acceptedAdvice
     }
     const exitObservedAt = yield* currentUtcInstant
     const exitObservedMs = Date.parse(exitObservedAt)
@@ -1340,40 +1186,28 @@ export const executeJevPositionExitConsultation = (prepared: PreparedExit) =>
     if (Option.isNone(refreshed) || refreshed.value.manifest.observedAt !== exitObservedAt) return
     const rows = yield* Effect.fromResult(persistIntradayRecordRows(refreshed.value))
     const target = yield* Effect.fromResult(
-      decideJevExit({
-        cycleId,
-        sessionDate,
-        protocol,
-        portfolio,
-        symbol,
-        observedAt: exitObservedAt,
-        trigger: {
-          reason: JevExitReason.JevExitAdvice,
-          manifest: refreshed.value.manifest,
-          rows,
-          advice: {
-            schemaVersion: 'bayn.jev-exit-advice.v1',
-            ...position,
-            authorityGenerationHash,
-            positionSide: facts.positionSide,
-            factsObservedAt: observedAt,
-            contextSnapshotId,
-            facts,
-            request,
-            requestHash,
-            requestId: evaluation.requestId,
-            inference: acceptedInference,
-            receiptHash: acceptedReceiptHash,
-            policyHash: jevExitAdvicePolicyHash,
-            decision: acceptedDecision,
+      decideJevExit(
+        {
+          cycleId,
+          sessionDate,
+          protocol,
+          portfolio,
+          symbol,
+          observedAt: exitObservedAt,
+          trigger: {
+            reason: JevExitReason.JevExitAdvice,
+            manifest: refreshed.value.manifest,
+            rows,
+            advice: acceptedAdvice,
           },
         },
-      }),
+        servingPolicy === undefined ? undefined : { servingPolicy },
+      ),
     )
     const now = yield* currentUtcInstant
     if (now >= hold.validUntil || now >= target.commitDeadlineAt || Date.parse(now) >= optionalCutoffMs) return
-    if (acceptedDecision.subreason !== null) {
-      yield* recordJevExitConsultationActionTakenMetric(acceptedDecision.subreason)
+    if (acceptedSubreason !== null) {
+      yield* recordJevExitConsultationActionTakenMetric(acceptedSubreason)
     }
     return target
   }).pipe(

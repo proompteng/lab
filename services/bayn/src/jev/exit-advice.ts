@@ -242,7 +242,6 @@ export const SetupExitAdviceEvidenceSchema = Schema.Struct({
   positionSide: DirectionSchema,
   setupId: StrictNonEmptyStringSchema,
   setupVersionHash: Sha256Schema,
-  policyVersionHash: Sha256Schema,
   factsObservedAt: UtcInstantSchema,
   checkpointMinuteEndAt: UtcInstantSchema,
   contextSnapshotId: Schema.NullOr(Sha256Schema),
@@ -1778,7 +1777,6 @@ export const verifySetupExitAdviceTrigger = (input: {
   readonly positionSide: 'LONG' | 'SHORT'
   readonly setupId: string
   readonly setupVersionHash: string
-  readonly policyVersionHash: string
   readonly firstFillOccurredAt: string
   readonly exitObservedAt: string
   readonly decisionDelaySeconds: 1 | 2
@@ -1795,7 +1793,6 @@ export const verifySetupExitAdviceTrigger = (input: {
       advice.positionSide !== input.positionSide ||
       advice.setupId !== input.setupId ||
       advice.setupVersionHash !== input.setupVersionHash ||
-      advice.policyVersionHash !== input.policyVersionHash ||
       advice.policyHash !== workflow.managementPolicyHash ||
       advice.request.model !== jevModel ||
       advice.decision.action !== 'EXIT'
