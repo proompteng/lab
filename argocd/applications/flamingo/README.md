@@ -39,6 +39,7 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --max-num-seqs 8
 --max-num-batched-tokens 8192
 --enable-prefix-caching
+--enable-prompt-tokens-details
 --reasoning-parser qwen3
 --enable-auto-tool-choice
 --tool-call-parser qwen3_coder
