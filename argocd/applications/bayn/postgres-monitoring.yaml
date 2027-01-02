@@ -194,6 +194,7 @@ data:
                COALESCE(sum(stats.idx_scan), 0)::bigint AS idx_scans_total
         FROM (
           VALUES
+            ('autonomous_cycle_paper_closures'),
             ('autonomous_cycle_shadow_decisions'),
             ('broker_events'),
             ('broker_order_tails'),
@@ -201,6 +202,7 @@ data:
             ('execution_controller_observations'),
             ('intraday_candidate_observations'),
             ('jev_evaluation_requests'),
+            ('native_protection_cancel_commands'),
             ('streaming_snapshot_references')
         ) AS expected(table_name)
         LEFT JOIN pg_catalog.pg_class AS parent
