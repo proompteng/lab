@@ -1468,22 +1468,19 @@ describe('AgentRun v1 API', () => {
       expect(((await deniedRepo.json()) as { error: string }).error).toContain('not allowed')
     }
 
-    // Denied: missing repository (400 when required, 403 when optional and no binding).
-    const missingRepoRequired = await submit(
-      'agy-gh-no-repo-req',
-      { ...basePayload, parameters: {} },
-      { token: 'operator-token', dryRun: true },
-    )
-    expect(missingRepoRequired.status).toBe(400)
-    expect(((await missingRepoRequired.json()) as { error: string }).error).toContain('parameters.repository')
-
-    const missingRepoOptional = await submit(
-      'agy-gh-no-repo-opt',
-      { ...basePayload, parameters: {}, vcsPolicy: { required: false, mode: 'read-write' } },
-      { token: 'operator-token', dryRun: true },
-    )
-    expect(missingRepoOptional.status).toBe(403)
-    expect(((await missingRepoOptional.json()) as { error: string }).error).toContain('secretBindingRef is required')
+    // Denied: missing repository never defaults a binding (fails closed with 403 whether required or optional).
+    for (const [id, required] of [
+      ['agy-gh-no-repo-req', true],
+      ['agy-gh-no-repo-opt', false],
+    ] as const) {
+      const missingRepo = await submit(
+        id,
+        { ...basePayload, parameters: {}, vcsPolicy: { required, mode: 'read-write' } },
+        { token: 'operator-token', dryRun: true },
+      )
+      expect(missingRepo.status).toBe(403)
+      expect(((await missingRepo.json()) as { error: string }).error).toContain('secretBindingRef is required')
+    }
 
     // Denied: explicit secrets never infer a binding; explicit agy-ultra-github-token rejects extra secrets.
     for (const secrets of [['codex-auth'], ['github-token']]) {
@@ -1524,5 +1521,398 @@ describe('AgentRun v1 API', () => {
       { token: 'operator-token', dryRun: true },
     )
     expect(nonGithub.status).toBe(403)
+  })
+
+  it('resolves VCS repository with controller semantics for explicit-bound, agy-ultra default, denied, and callback cases', async () => {
+    const readYaml = (relativePath: string) =>
+      parseAllDocuments(readFileSync(new URL(relativePath, import.meta.url), 'utf8')).map(
+        (doc) => doc.toJS() as Record<string, unknown>,
+      )
+
+    const ultraDocs = readYaml('../../../../../argocd/applications/agents/agy-ultra-agent.yaml')
+    const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
+    const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+    const ultraSecretBinding = readYaml('../../../../../argocd/applications/agents/agy-ultra-secretbinding.yaml')[0]!
+    const codexSecretBinding = readYaml('../../../../../argocd/applications/agents/codex-secretbinding.yaml')[0]!
+    const githubVcsProvider = readYaml(
+      '../../../../../argocd/applications/agents/codex-versioncontrolprovider.yaml',
+    )[0]!
+    const denyingGithubVcsProvider = {
+      ...githubVcsProvider,
+      metadata: { name: 'github-deny', namespace: 'agents' },
+      spec: {
+        ...(githubVcsProvider.spec as Record<string, unknown>),
+        repositoryPolicy: { allow: ['proompteng/*'], deny: ['proompteng/secret'] },
+      },
+    }
+
+    const implementationSpecs: Record<string, Record<string, unknown>> = {
+      'gh-issue-impl': {
+        spec: {
+          text: 'Fix issue from ImplementationSpec source.',
+          source: { provider: 'github', externalId: 'proompteng/lab#456' },
+        },
+      },
+      'mapped-impl': {
+        spec: {
+          text: 'Fix issue from ImplementationSpec mapping.',
+          contract: { mappings: [{ from: 'targetRepo', to: 'repository' }] },
+        },
+      },
+      'gh-denied-impl': {
+        spec: {
+          text: 'Fix issue in disallowed repo.',
+          source: { provider: 'github', externalId: 'other/repo#99' },
+        },
+      },
+    }
+
+    const kube = {
+      ...createKubeMock(),
+      get: vi.fn(async (resource: string, name: string, namespace: string) => {
+        if (namespace !== 'agents') return null
+        if (resource === RESOURCE_MAP.Agent && name === 'agy-ultra') return ultraAgent
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'agy-ultra') return ultraProvider
+        if (resource === RESOURCE_MAP.Agent && name === 'codex-agent')
+          return { spec: { providerRef: { name: 'codex' } } }
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'codex') return { spec: {} }
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'agy-ultra-github-token') return ultraSecretBinding
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'codex-github-token') return codexSecretBinding
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github') return githubVcsProvider
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github-deny') return denyingGithubVcsProvider
+        if (resource === RESOURCE_MAP.ImplementationSpec) return implementationSpecs[name] ?? null
+        return null
+      }),
+    } as unknown as KubernetesClient
+
+    const fakeAuthenticator = {
+      review: async (token: string) =>
+        token === 'operator-token'
+          ? {
+              authenticated: true,
+              username: 'oidc:greg',
+              groups: ['system:authenticated'],
+              extra: {},
+              audiences: [],
+              error: null,
+            }
+          : { authenticated: false, username: null, groups: [], extra: {}, audiences: [], error: 'invalid token' },
+      checkResource: async (reviewIdentity: { username: string | null }) => reviewIdentity.username === 'oidc:greg',
+    }
+
+    const baseDeps = {
+      storeFactory: createStoreMock,
+      kubeClient: kube,
+      runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+      authorizeWorkloadIsolatedSubmission: (
+        request: Request,
+        input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+      ) => authorizeWorkloadIsolatedSubmissionRequest(request, { ...input, authenticator: fakeAuthenticator }),
+    }
+
+    const submit = (
+      deliveryId: string,
+      payload: Record<string, unknown>,
+      opts: {
+        dryRun?: boolean
+        deps?: Partial<typeof baseDeps> & {
+          validatePolicies?: Parameters<typeof postAgentRunsHandler>[1]['validatePolicies']
+          resolveRepositoryFromParameters?: Parameters<
+            typeof postAgentRunsHandler
+          >[1]['resolveRepositoryFromParameters']
+        }
+      } = {},
+    ) =>
+      postAgentRunsHandler(
+        new Request(`http://agents.local/v1/agent-runs${opts.dryRun === false ? '' : '?dryRun=true'}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': deliveryId,
+            authorization: 'Bearer operator-token',
+          },
+          body: JSON.stringify(payload),
+        }),
+        { ...baseDeps, ...opts.deps },
+      )
+
+    const codexBase = {
+      namespace: 'agents',
+      agentRef: { name: 'codex-agent' },
+      runtime: { type: 'job' },
+      vcsRef: { name: 'github' },
+      vcsPolicy: { required: true, mode: 'read-write' },
+      policy: { secretBindingRef: 'codex-github-token' },
+    }
+
+    // Explicit-bound lossless cases without parameters.repository.
+    const explicitCases: Array<[string, Record<string, unknown>]> = [
+      [
+        'explicit-inline-mapping',
+        {
+          ...codexBase,
+          implementation: {
+            text: 'Run mapped task.',
+            contract: { mappings: [{ from: 'targetRepo', to: 'repository' }] },
+          },
+          parameters: { targetRepo: 'proompteng/lab' },
+        },
+      ],
+      [
+        'explicit-inline-source',
+        {
+          ...codexBase,
+          implementation: {
+            text: 'Run GitHub issue task.',
+            source: { provider: 'github', externalId: 'proompteng/lab#123' },
+          },
+          parameters: {},
+        },
+      ],
+      [
+        'explicit-impl-spec-source',
+        {
+          ...codexBase,
+          implementationSpecRef: { name: 'gh-issue-impl' },
+          parameters: {},
+        },
+      ],
+      [
+        'explicit-impl-spec-mapping',
+        {
+          ...codexBase,
+          implementationSpecRef: { name: 'mapped-impl' },
+          parameters: { targetRepo: 'proompteng/lab' },
+        },
+      ],
+      [
+        'explicit-workflow-step-repo',
+        {
+          ...codexBase,
+          implementationSpecRef: { name: 'mapped-impl' },
+          runtime: { type: 'workflow' },
+          parameters: {},
+          workflow: {
+            steps: [{ name: 'implement', parameters: { repository: 'proompteng/lab' } }],
+          },
+        },
+      ],
+    ]
+    for (const [id, payload] of explicitCases) {
+      const res = await submit(id, payload, { dryRun: true })
+      expect(res.status, id).toBe(200)
+      expect(await res.json(), id).toMatchObject({
+        ok: true,
+        dryRun: true,
+        policy: { secretBindingRef: 'codex-github-token', requiredSecrets: ['github-token'] },
+      })
+    }
+
+    // Live create still succeeds for explicit-bound source.externalId.
+    const explicitLive = await submit(
+      'explicit-inline-source-live',
+      {
+        ...codexBase,
+        implementation: {
+          text: 'Run GitHub issue task.',
+          source: { provider: 'github', externalId: 'proompteng/lab#123' },
+        },
+        parameters: {},
+      },
+      { dryRun: false },
+    )
+    expect(explicitLive.status).toBe(201)
+
+    // agy-ultra GitHub default with controller-resolved repository.
+    const ultraBase = {
+      namespace: 'agents',
+      agentRef: { name: 'agy-ultra' },
+      runtime: { type: 'job' },
+      vcsRef: { name: 'github' },
+      vcsPolicy: { required: true, mode: 'read-write' },
+    }
+    const ultraDefaultCases: Array<[string, Record<string, unknown>]> = [
+      [
+        'ultra-inline-mapping',
+        {
+          ...ultraBase,
+          implementation: {
+            text: 'Run mapped task.',
+            contract: { mappings: [{ from: 'targetRepo', to: 'repository' }] },
+          },
+          parameters: { targetRepo: 'proompteng/lab' },
+        },
+      ],
+      [
+        'ultra-inline-source',
+        {
+          ...ultraBase,
+          implementation: {
+            text: 'Run GitHub issue task.',
+            source: { provider: 'github', externalId: 'proompteng/lab#123' },
+          },
+          parameters: {},
+        },
+      ],
+      [
+        'ultra-impl-spec-source',
+        {
+          ...ultraBase,
+          implementationSpecRef: { name: 'gh-issue-impl' },
+          parameters: {},
+        },
+      ],
+    ]
+    for (const [id, payload] of ultraDefaultCases) {
+      const res = await submit(id, payload, { dryRun: true })
+      expect(res.status, id).toBe(200)
+      expect(await res.json(), id).toMatchObject({
+        ok: true,
+        dryRun: true,
+        policy: {
+          secretBindingRef: 'agy-ultra-github-token',
+          requiredSecrets: ['github-token'],
+          subject: { kind: 'Agent', name: 'agy-ultra', namespace: 'agents' },
+        },
+      })
+    }
+
+    // Denied: unauthorized mapped, inline source, and ImplementationSpec repositories (omitted and explicit).
+    const deniedUnauthorizedCases: Array<[string, Record<string, unknown>]> = [
+      [
+        'deny-ultra-mapping',
+        {
+          ...ultraBase,
+          implementation: {
+            text: 'Task',
+            contract: { mappings: [{ from: 'targetRepo', to: 'repository' }] },
+          },
+          parameters: { targetRepo: 'other/repo' },
+        },
+      ],
+      [
+        'deny-ultra-source',
+        {
+          ...ultraBase,
+          implementation: { text: 'Task', source: { provider: 'github', externalId: 'other/repo#7' } },
+          parameters: {},
+        },
+      ],
+      [
+        'deny-ultra-impl-spec',
+        {
+          ...ultraBase,
+          implementationSpecRef: { name: 'gh-denied-impl' },
+          parameters: {},
+        },
+      ],
+      [
+        'deny-codex-impl-spec-explicit',
+        {
+          ...codexBase,
+          implementationSpecRef: { name: 'gh-denied-impl' },
+          parameters: {},
+        },
+      ],
+    ]
+    for (const [id, payload] of deniedUnauthorizedCases) {
+      const res = await submit(id, payload, { dryRun: true })
+      expect(res.status, id).toBe(403)
+      expect(((await res.json()) as { error: string }).error, id).toContain('not allowed')
+    }
+
+    // Denied: repositoryPolicy.deny match.
+    const deniedByPolicy = await submit(
+      'deny-policy-pattern',
+      {
+        ...codexBase,
+        vcsRef: { name: 'github-deny' },
+        implementation: { text: 'Task' },
+        parameters: { repository: 'proompteng/secret' },
+      },
+      { dryRun: true },
+    )
+    expect(deniedByPolicy.status).toBe(403)
+    expect(((await deniedByPolicy.json()) as { error: string }).error).toContain('denied')
+
+    // Denied: non-GitHub source or malformed GitHub externalId never guess repo or default binding.
+    for (const [id, source] of [
+      ['deny-linear-source', { provider: 'linear', externalId: 'PROOMPT-123' }],
+      ['deny-malformed-github-source', { provider: 'github', externalId: 'proompteng/lab' }],
+    ] as const) {
+      const res = await submit(
+        id,
+        { ...ultraBase, implementation: { text: 'Task', source }, parameters: {} },
+        { dryRun: true },
+      )
+      expect(res.status, id).toBe(403)
+      expect(((await res.json()) as { error: string }).error, id).toContain('secretBindingRef is required')
+    }
+
+    // Callback validation preserved: validatePolicies invoked and failures return 403.
+    const validatePoliciesAllow = vi.fn(async () => {})
+    const callbackAllowed = await submit(
+      'callback-validate-allow',
+      {
+        ...ultraBase,
+        implementation: { text: 'Task', source: { provider: 'github', externalId: 'proompteng/lab#1' } },
+        parameters: {},
+      },
+      { dryRun: true, deps: { validatePolicies: validatePoliciesAllow } },
+    )
+    expect(callbackAllowed.status).toBe(200)
+    expect(validatePoliciesAllow).toHaveBeenCalledWith(
+      'agents',
+      expect.objectContaining({
+        secretBindingRef: 'agy-ultra-github-token',
+        requiredSecrets: ['github-token'],
+        subject: { kind: 'Agent', name: 'agy-ultra', namespace: 'agents' },
+      }),
+      kube,
+    )
+
+    const validatePoliciesDeny = vi.fn(async () => {
+      throw new Error('callback denied')
+    })
+    const callbackDenied = await submit(
+      'callback-validate-deny',
+      {
+        ...ultraBase,
+        implementation: { text: 'Task', source: { provider: 'github', externalId: 'proompteng/lab#1' } },
+        parameters: {},
+      },
+      { dryRun: true, deps: { validatePolicies: validatePoliciesDeny } },
+    )
+    expect(callbackDenied.status).toBe(403)
+    expect(((await callbackDenied.json()) as { error: string }).error).toContain('callback denied')
+
+    // Callback validation preserved: resolveRepositoryFromParameters respected.
+    const resolverDenied = await submit(
+      'callback-repo-resolver-deny',
+      {
+        ...ultraBase,
+        implementation: { text: 'Task' },
+        parameters: { customRepo: 'other/repo' },
+      },
+      { dryRun: true, deps: { resolveRepositoryFromParameters: () => 'other/repo' } },
+    )
+    expect(resolverDenied.status).toBe(403)
+    expect(((await resolverDenied.json()) as { error: string }).error).toContain('not allowed')
+
+    const resolverAllowed = await submit(
+      'callback-repo-resolver-allow',
+      {
+        ...ultraBase,
+        implementation: { text: 'Task' },
+        parameters: { customRepo: 'proompteng/lab' },
+      },
+      { dryRun: true, deps: { resolveRepositoryFromParameters: () => 'proompteng/lab' } },
+    )
+    expect(resolverAllowed.status).toBe(200)
+    expect(await resolverAllowed.json()).toMatchObject({
+      ok: true,
+      dryRun: true,
+      policy: { secretBindingRef: 'agy-ultra-github-token', requiredSecrets: ['github-token'] },
+    })
   })
 })
