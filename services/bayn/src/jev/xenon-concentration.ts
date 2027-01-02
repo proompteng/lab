@@ -8,8 +8,14 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { portfolioRiskClusterForSymbol, type PortfolioRiskPolicy } from './portfolio-risk-allocator'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from './protocol-features'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
-import { matchedPeerCorrelation, PEER_CONTEXT_CONFIG, type PeerContextIndex } from './xenon-peer-context'
+import {
+  matchedPeerCorrelation,
+  PEER_CONTEXT_CONFIG,
+  V62_PEER_CONTEXT_CONFIG,
+  type PeerContextIndex,
+} from './xenon-peer-context'
 
 type Exposure = Pick<XenonPlannedEnterOrder, 'symbol' | 'side'>
 
@@ -71,10 +77,15 @@ const exposureLimit = (
   originatingMinute: number,
   observedRolling: boolean,
   policy: PortfolioRiskPolicy,
+  protocol?: ProtocolVersionInput,
 ) => {
-  const limit = observedRolling
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  const clusterLimit = observedRolling
     ? Math.min(OBSERVED_P2_RANKING_CONFIG.maxCoreLegsPerCluster, policy.maxSameDirectionPerCluster)
     : policy.maxSameDirectionPerCluster
+  // Under v62, keep `maxCoreLegsPerCluster = 1` strictly inside the per-cluster loop while
+  // letting cross-cluster peer correlation admit 2-3 diversified legs across distinct clusters.
+  const peerLimit = isV62 ? policy.maxSameDirectionPerCluster : clusterLimit
   // All combinations share one immutable cut. Measure each unordered pair once, before applying sides.
   const pairs = new Map<string, number | null>()
   const shares = (left: Exposure, right: Exposure): boolean | null => {
@@ -89,15 +100,22 @@ const exposureLimit = (
     }
     if (correlation === null) return null
     const directional = left.side === right.side ? correlation : -correlation
-    return directional >= PEER_CONTEXT_CONFIG.crowdedCorrelationAtLeast
+    const leftCluster = portfolioRiskClusterForSymbol(a)
+    const rightCluster = portfolioRiskClusterForSymbol(b)
+    const distinctClusters = leftCluster !== undefined && rightCluster !== undefined && leftCluster !== rightCluster
+    const threshold =
+      isV62 && distinctClusters
+        ? V62_PEER_CONTEXT_CONFIG.crossClusterCrowdedCorrelationAtLeast
+        : PEER_CONTEXT_CONFIG.crowdedCorrelationAtLeast
+    return directional >= threshold
   }
 
   const peerLimitReached = (candidate: Exposure, reserved: readonly Exposure[]) => {
     const linked = reserved.filter((leg) => shares(candidate, leg) === true)
-    if (linked.length >= limit) return true
+    if (linked.length >= peerLimit) return true
     // A new leg can't push an existing exposure past the limit either.
     return linked.some(
-      (leg) => 1 + reserved.filter((other) => other !== leg && shares(leg, other) === true).length >= limit,
+      (leg) => 1 + reserved.filter((other) => other !== leg && shares(leg, other) === true).length >= peerLimit,
     )
   }
   const crowded = (candidate: Exposure, reserved: readonly Exposure[]) => {
@@ -108,7 +126,7 @@ const exposureLimit = (
     for (const leg of reserved) {
       if (leg.side !== candidate.side || portfolioRiskClusterForSymbol(leg.symbol) !== cluster) continue
       count += 1
-      if (count >= limit) return true
+      if (count >= clusterLimit) return true
     }
     return peerLimitReached(candidate, reserved)
   }
@@ -120,8 +138,9 @@ export const preferIndependentXenonLegs = (
   originatingMinute: number,
   rolling: boolean,
   policy: PortfolioRiskPolicy,
+  protocol?: ProtocolVersionInput,
 ): XenonExposurePreference => {
-  const exposure = exposureLimit(peers, originatingMinute, rolling, policy)
+  const exposure = exposureLimit(peers, originatingMinute, rolling, policy, protocol)
   const { shares } = exposure
   const crowded = rolling ? exposure.crowded : exposure.peerLimitReached
   return (slots, side, held) => {
@@ -169,9 +188,10 @@ export const independentXenonChoices = (input: {
   readonly peers: PeerContextIndex | null
   readonly originatingMinute: number
   readonly observedQuality: ((order: XenonPlannedEnterOrder) => bigint) | undefined
+  readonly protocol?: ProtocolVersionInput
 }) => {
-  const { choices, held, policy, peers, originatingMinute, observedQuality } = input
-  const { shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy)
+  const { choices, held, policy, peers, originatingMinute, observedQuality, protocol } = input
+  const { shares, crowded } = exposureLimit(peers, originatingMinute, observedQuality !== undefined, policy, protocol)
   const positions = Array.from(held, ([symbol, side]) => ({ symbol, side }))
 
   // Each funding choice contains only pending admissions. Broker positions

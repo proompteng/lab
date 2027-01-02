@@ -1,9 +1,9 @@
 {
   "schemaVersion": "bayn.setup-builder-revisions.v1",
-  "identityHash": "f7c45d267efc90928d52c71e5d4988c26c42055807667dbd7ce38223623e5a7a",
+  "identityHash": "5d690d48cd562ab0f7c249a422ca7f52c9e4996e121bde6aa59c9aa199b83830",
   "revisions": {
-    "xenon-opening-directional": "a2548f89a62c4c21348c21cf27f95eb2536d1800f5dfbdd864a93dbe9629a22c",
-    "xenon-opening-pair": "03034117e23985e259cfbfa55bf9460b12502babf631d383e675f83256c6b819",
-    "xenon-rolling": "ed8ef5490de9aa293ec51ebdc346cc24e456a30d4f0dba9473202a4d1dd93af4"
+    "xenon-opening-directional": "1e2a64cab228176f7386337077ff9b842b28161f0a2abba1fdb2a947054a0708",
+    "xenon-opening-pair": "0323f4ca321e35d6e3dd3d693dcaaa2efca7427cbe0cda15dafa38757f6f69ec",
+    "xenon-rolling": "cd6430e838997072b6791fc516e29f0823adb5912e3129392b32d978be5c8ac3"
   }
 }

@@ -10,6 +10,7 @@ import {
   selectObservedP2Candidates,
   type XenonExposurePreference,
   type ObservedP2ExclusionCategory,
+  type ObservedP2FeeContext,
   type ObservedP2SelectionExclusion,
   type XenonObservedBarWindowStats,
   type XenonObservedP2Input,
@@ -31,11 +32,20 @@ import {
 
 export type {
   ObservedP2ExclusionCategory,
+  ObservedP2FeeContext,
   ObservedP2SelectionExclusion,
   XenonObservedBarWindowStats,
   XenonObservedP2Input,
   XenonObservedQuote,
   XenonObservedTechnicalCompleteness,
+}
+
+export interface XenonOpeningCorroboration {
+  readonly corroborated: boolean
+  readonly effectiveHalfSpreadBps: number
+  readonly effectiveLongTobUsd: number
+  readonly effectiveShortTobUsd: number
+  readonly source: 'IEX_NATIVE' | 'IEX_TRADE_TAPE' | 'WEBULL_NASDAQ_BASIC' | 'TRADE_AND_WEBULL' | 'UNCORROBORATED'
 }
 
 export type XenonCluster = PortfolioRiskCluster | 'OTHER'
@@ -174,6 +184,7 @@ export interface XenonBarInput {
   readonly rollingEntry?: boolean
   readonly observedRanking?: XenonObservedP2Input
   readonly observedOpeningQuotes?: readonly (XenonObservedQuote | null)[]
+  readonly observedOpeningCorroboration?: readonly (XenonOpeningCorroboration | null)[]
   readonly useBar0ScoresForW1bDrop?: boolean
   readonly pinnedSides?: ReadonlyMap<string, XenonOrderSide>
   readonly eligibleF1Hedge?: (order: XenonPlannedEnterOrder) => boolean
@@ -826,10 +837,10 @@ export class XenonIntradayCorePlanner {
     return out
   }
 
-  private maskObservedQuotesByAtr(
-    quotes: readonly (XenonObservedQuote | null)[] | undefined,
+  private maskObservedQuotesByAtr<T>(
+    quotes: readonly (T | null)[] | undefined,
     atr: readonly number[],
-  ): (XenonObservedQuote | null)[] | undefined {
+  ): (T | null)[] | undefined {
     if (quotes === undefined) return undefined
     return quotes.map((quote, si) => (isValidObservedAtr(atr[si]) ? quote : null))
   }
@@ -972,6 +983,7 @@ export class XenonIntradayCorePlanner {
     obsQuotes?: readonly (XenonObservedQuote | null)[],
     side: 1 | -1 = 1,
     pinnedSymbols?: ReadonlySet<string>,
+    obsCorroboration?: readonly (XenonOpeningCorroboration | null)[],
   ): { readonly si: number; readonly sym: string; readonly histDv: number; readonly px: number }[] {
     const cands: {
       readonly si: number
@@ -990,15 +1002,23 @@ export class XenonIntradayCorePlanner {
       if (obsQuotes !== undefined) {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
         const liq = observedSideLiquidity(obsQuotes[si], side)
-        if (
-          !isPinned &&
-          (liq === null ||
-            liq.halfSpreadBps * 2 > OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps ||
-            liq.sideTobUsd < this.policy.minTobUsd)
-        ) {
+        const nativeOk =
+          liq !== null &&
+          liq.halfSpreadBps * 2 <= OBSERVED_P2_RANKING_CONFIG.maxObservedSpreadBps &&
+          liq.sideTobUsd >= this.policy.minTobUsd
+        const corrob = obsCorroboration?.[si]
+        const corrobOk = liq !== null && corrob?.corroborated === true
+        if (!isPinned && !nativeOk && !corrobOk) {
           continue
         }
-        score = liq !== null ? liq.sideTobUsd / Math.max(liq.halfSpreadBps, 0.2) : 0
+        if (nativeOk && liq !== null) {
+          score = liq.sideTobUsd / Math.max(liq.halfSpreadBps, 0.2)
+        } else if (corrobOk && corrob !== undefined && corrob !== null) {
+          const effTob = side > 0 ? corrob.effectiveLongTobUsd : corrob.effectiveShortTobUsd
+          score = effTob / Math.max(corrob.effectiveHalfSpreadBps, 0.2)
+        } else {
+          score = 0
+        }
       }
       const vol = vm[si]
       const barDv = vol !== undefined && Number.isFinite(vol) ? px * Math.max(vol, 0.0) : 0.0
@@ -1021,6 +1041,7 @@ export class XenonIntradayCorePlanner {
     obsQuotes?: readonly (XenonObservedQuote | null)[],
     side: 1 | -1 = 1,
     pinnedSymbols?: ReadonlySet<string>,
+    obsCorroboration?: readonly (XenonOpeningCorroboration | null)[],
   ): { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] {
     const cands: { readonly si: number; readonly sym: string; readonly score: number; readonly px: number }[] = []
     for (let si = 0; si < this.symbols.length; si++) {
@@ -1034,19 +1055,23 @@ export class XenonIntradayCorePlanner {
         const isPinned = pinnedSymbols?.has(meta.symbol) === true
         const liq = observedSideLiquidity(obsQuotes[si], side)
         const validAtr = isValidObservedAtr(atrSi)
-        if (
-          !isPinned &&
-          (liq === null ||
-            !validAtr ||
-            liq.halfSpreadBps > this.policy.maxSemiHalfSpreadBps ||
-            liq.sideTobUsd < this.policy.minTobUsd)
-        ) {
+        const nativeOk =
+          liq !== null &&
+          validAtr &&
+          liq.halfSpreadBps <= this.policy.maxSemiHalfSpreadBps &&
+          liq.sideTobUsd >= this.policy.minTobUsd
+        const corrob = obsCorroboration?.[si]
+        const corrobOk = liq !== null && validAtr && corrob?.corroborated === true
+        if (!isPinned && !nativeOk && !corrobOk) {
           continue
         }
         const score =
-          liq !== null && validAtr
+          nativeOk && liq !== null && validAtr
             ? liq.sideTobUsd / (Math.max(liq.halfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
-            : Number.POSITIVE_INFINITY
+            : corrobOk && validAtr && corrob !== undefined && corrob !== null
+              ? (side > 0 ? corrob.effectiveLongTobUsd : corrob.effectiveShortTobUsd) /
+                (Math.max(corrob.effectiveHalfSpreadBps, 0.2) * Math.max(atrSi, 50.0))
+              : Number.POSITIVE_INFINITY
         cands.push({ si, sym: meta.symbol, score, px })
         continue
       }
@@ -1167,6 +1192,11 @@ export class XenonIntradayCorePlanner {
       const rawObsQuotes =
         input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
       if (rawObsQuotes !== undefined && rawObsQuotes.length !== nSym) return orders
+      const rawObsCorroboration =
+        input.observedOpeningCorroboration === undefined
+          ? undefined
+          : this.projectObserved(input.observedOpeningCorroboration)
+      if (rawObsCorroboration !== undefined && rawObsCorroboration.length !== nSym) return orders
 
       const okOpen = Array.from({ length: nSym }, (): boolean => false)
       let okCount = 0
@@ -1199,6 +1229,7 @@ export class XenonIntradayCorePlanner {
       const dv = this.lastObservedDvol10Usd ?? this.dvol10(nSym)
       const vsc = this.volScale(atr)
       const obsQuotes = this.maskObservedQuotesByAtr(rawObsQuotes, atr)
+      const obsCorroboration = this.maskObservedQuotesByAtr(rawObsCorroboration, atr)
 
       if (
         mac !== null &&
@@ -1239,11 +1270,12 @@ export class XenonIntradayCorePlanner {
             const isPinned = isPinnedForSide(meta.symbol, hedgeOrderSide)
             if (!isPinned) {
               const liq = observedSideLiquidity(obsQuotes[si], hedgeSide)
-              if (
-                liq === null ||
-                liq.halfSpreadBps > this.policy.maxMegaHalfSpreadBps ||
-                liq.sideTobUsd < this.policy.minTobUsd
-              ) {
+              const nativeOk =
+                liq !== null &&
+                liq.halfSpreadBps <= this.policy.maxMegaHalfSpreadBps &&
+                liq.sideTobUsd >= this.policy.minTobUsd
+              const corrobOk = liq !== null && obsCorroboration?.[si]?.corroborated === true
+              if (!nativeOk && !corrobOk) {
                 continue
               }
               if (input.eligibleCandidate !== undefined && !input.eligibleCandidate(meta.symbol, hedgeOrderSide)) {
@@ -1306,14 +1338,14 @@ export class XenonIntradayCorePlanner {
             ? input.eligibleCandidate
             : (sym: string) => input.eligibleCandidate!(sym, dirOrderSide)
         const dirSideEligible = obsQuotes !== undefined && !hasHedge ? () => false : sideEligible
-        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols)
+        const rankedSemisRaw = this.rankSemis(cm, valM, atr, obsQuotes, dm, dirPinnedSymbols, obsCorroboration)
         const rankedSemis =
           obsQuotes !== undefined
             ? rankedSemisRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
             : rankedSemisRaw
         const semis = selectRankedLegs(rankedSemis, 2, dirSideEligible, dirPinnedSymbols)
         const unfilteredSemiSlots = obsQuotes !== undefined && !hasHedge ? semis : rankedSemis.slice(0, 2)
-        const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols)
+        const rankedEtfsRaw = this.rankEtfs(cm, vm, valM, dv, obsQuotes, dm, dirPinnedSymbols, obsCorroboration)
         const rankedEtfs =
           obsQuotes !== undefined
             ? rankedEtfsRaw.filter((cand) => !isPinnedOppositeSide(cand.sym, dirOrderSide))
@@ -1441,11 +1473,15 @@ export class XenonIntradayCorePlanner {
             if (!(atrSi <= atrCap)) continue
             const px = cm[si]
             if (px === undefined || !Number.isFinite(px) || px <= 0) continue
+            const corrob = obsCorroboration?.[si]
             const longLiq = observedSideLiquidity(obsQuotes[si], 1)
-            if (
+            const longNativeOk =
               longLiq !== null &&
               longLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
-              longLiq.sideTobUsd >= this.policy.minTobUsd &&
+              longLiq.sideTobUsd >= this.policy.minTobUsd
+            const longCorrobOk = longLiq !== null && corrob?.corroborated === true
+            if (
+              (longNativeOk || longCorrobOk) &&
               (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'LONG')) &&
               this.makeEnterOrder(
                 meta.symbol,
@@ -1458,13 +1494,21 @@ export class XenonIntradayCorePlanner {
               ) !== null
             ) {
               longElig.push(si)
-              longLiqScores[si] = longLiq.sideTobUsd / Math.max(longLiq.halfSpreadBps, 0.2)
+              longLiqScores[si] =
+                longNativeOk && longLiq !== null
+                  ? longLiq.sideTobUsd / Math.max(longLiq.halfSpreadBps, 0.2)
+                  : corrob !== undefined && corrob !== null
+                    ? corrob.effectiveLongTobUsd / Math.max(corrob.effectiveHalfSpreadBps, 0.2)
+                    : 0
             }
             const shortLiq = observedSideLiquidity(obsQuotes[si], -1)
-            if (
+            const shortNativeOk =
               shortLiq !== null &&
               shortLiq.halfSpreadBps <= this.policy.maxF3HalfSpreadBps &&
-              shortLiq.sideTobUsd >= this.policy.minTobUsd &&
+              shortLiq.sideTobUsd >= this.policy.minTobUsd
+            const shortCorrobOk = shortLiq !== null && corrob?.corroborated === true
+            if (
+              (shortNativeOk || shortCorrobOk) &&
               (input.eligibleCandidate === undefined || input.eligibleCandidate(meta.symbol, 'SHORT')) &&
               this.makeEnterOrder(
                 meta.symbol,
@@ -1477,7 +1521,12 @@ export class XenonIntradayCorePlanner {
               ) !== null
             ) {
               shortElig.push(si)
-              shortLiqScores[si] = shortLiq.sideTobUsd / Math.max(shortLiq.halfSpreadBps, 0.2)
+              shortLiqScores[si] =
+                shortNativeOk && shortLiq !== null
+                  ? shortLiq.sideTobUsd / Math.max(shortLiq.halfSpreadBps, 0.2)
+                  : corrob !== undefined && corrob !== null
+                    ? corrob.effectiveShortTobUsd / Math.max(corrob.effectiveHalfSpreadBps, 0.2)
+                    : 0
             }
           }
           ;({ longs, shorts } = selectObservedF3Pair({
@@ -1614,6 +1663,11 @@ export class XenonIntradayCorePlanner {
       const rawObsQuotes =
         input.observedOpeningQuotes === undefined ? undefined : this.projectObserved(input.observedOpeningQuotes)
       if (rawObsQuotes !== undefined && rawObsQuotes.length !== nSym) return orders
+      const rawObsCorroboration =
+        input.observedOpeningCorroboration === undefined
+          ? undefined
+          : this.projectObserved(input.observedOpeningCorroboration)
+      if (rawObsCorroboration !== undefined && rawObsCorroboration.length !== nSym) return orders
       this.w1bDone = true
       this.lastObservedAtr10Bps = rawObsQuotes === undefined ? null : this.observedAtr10Bps(nSym, 'opening')
       this.lastObservedDvol10Usd = rawObsQuotes === undefined ? null : this.observedDvol10(nSym)

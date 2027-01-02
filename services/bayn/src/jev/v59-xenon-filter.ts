@@ -1,5 +1,6 @@
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
+import { IsoDateSchema } from '../schemas'
 import { defaultXenonIntradayCorePolicy } from '../strategy/xenon-intraday-core/policy'
 import {
   notionalMicrosToUsd,
@@ -27,6 +28,7 @@ import {
   type XenonDirection,
   type XenonOrderTag,
 } from './v59-xenon-features'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from './protocol-features'
 import { usesXenonCompletedOrderFlow } from './protocol-schema'
 import {
   V59_XENON_QUESTION_NAMES,
@@ -35,8 +37,15 @@ import {
   type V59XenonJevRequest,
   type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
+import { matchesV62XenonQuestionsForDirection } from './v62-xenon-prompt'
+import { ClosingBarsSchema, maximumUnverifiedGap } from './xenon-history'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
+import {
+  computeObservedMarketBarContext,
+  STANDARD_REGULAR_SESSION_MINUTES,
+  type ObservedMarketBarContextInput,
+} from './xenon-observed-market'
 import { isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { requireIncumbentLeg } from './setups/incumbent-metadata'
 
@@ -165,8 +174,9 @@ export const evaluateV59XenonJevFilter = (input: {
     return failClosed()
   }
 
-  const v60 = isPaperXenonV60OrNewerProtocol(input.protocol)
-  const orderFlow = input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)
+  const isV62 = input.protocol !== undefined && isJevProtocolV62OrNewer(input.protocol)
+  const v60 = isPaperXenonV60OrNewerProtocol(input.protocol) || isV62
+  const orderFlow = (input.protocol !== undefined && usesXenonCompletedOrderFlow(input.protocol)) || isV62
   if (
     input.protocol !== undefined &&
     !orderFlow &&
@@ -189,13 +199,16 @@ export const evaluateV59XenonJevFilter = (input: {
       ? candidate?.sleeveFamily !== 'OPENING_MEAN_REVERSION_PAIR' &&
         (!isOpeningPair || candidate?.sleeveFamily === 'OPENING_MOMENTUM_PAIR')
       : candidate?.sleeveFamily !== 'OPENING_MOMENTUM_PAIR'
+    const questionsMatch = isV62
+      ? matchesV62XenonQuestionsForDirection(input.request, input.side)
+      : matchesXenonQuestionsForDirection(input.request, input.side, expectedQuestionSet)
     if (
       input.request.state?.symbol !== input.symbol ||
       candidate?.direction !== input.side ||
       !hasCompatibleMarket ||
       !hasCompatibleTape ||
       !hasCompatibleSleeve ||
-      !matchesXenonQuestionsForDirection(input.request, input.side, expectedQuestionSet)
+      !questionsMatch
     ) {
       return failClosed()
     }
@@ -295,6 +308,49 @@ export const evaluateV59XenonJevFilter = (input: {
     maxScoreLowerTailMicros,
     compositeQualityMicros,
   })
+
+  // Under dormant v62, screen `F1_MEGA_HEDGE` strictly on tape and liquidity hygiene
+  // (brokenTape, readable chart, and tapeQuality lower tail) — never directional SPY
+  // continuation vetoes that kill counter-trend hedges and collapse the F1 basket.
+  if (isV62 && input.tag === 'F1_MEGA_HEDGE') {
+    const hedgeReject = (rejectionReason: V59RejectionReason): V59XenonFilterDecision => ({
+      symbol: input.symbol,
+      tag: input.tag,
+      side: input.side,
+      admitted: false,
+      rejectionReason,
+      tier: null,
+      catalystBand,
+      excursionBand,
+      redFlagBand: bandForV59NoulMicros(rf3),
+      maxRedFlagMicros: rf3,
+      maxScoreLowerTailMicros: tapeTail,
+      compositeQualityMicros,
+    })
+    if (rf3 >= v59XenonJevPolicy.redFlagVetoAtLeastMicros) {
+      return hedgeReject('RED_FLAG_VETO')
+    }
+    if (chartIdMicros <= v59XenonJevPolicy.chartUnreadableAtMostMicros) {
+      return hedgeReject('UNREADABLE_CHART')
+    }
+    if (tapeTail >= v59XenonJevPolicy.bimodalLowerTailP0P1RejectAtLeastMicros) {
+      return hedgeReject('BIMODAL_SCORE_RISK')
+    }
+    return {
+      symbol: input.symbol,
+      tag: input.tag,
+      side: input.side,
+      admitted: true,
+      rejectionReason: null,
+      tier: null,
+      catalystBand,
+      excursionBand,
+      redFlagBand: bandForV59NoulMicros(rf3),
+      maxRedFlagMicros: rf3,
+      maxScoreLowerTailMicros: tapeTail,
+      compositeQualityMicros,
+    }
+  }
 
   if (maxRedFlagMicros >= v59XenonJevPolicy.redFlagVetoAtLeastMicros) {
     return reject('RED_FLAG_VETO')
@@ -654,5 +710,241 @@ export const applyV59BasketHedgePolicy = (input: {
     droppedReasons,
     orphanHedgeDropped: false,
     unhedgedEmitted: false,
+  }
+}
+
+const isIsoDateString = Schema.is(IsoDateSchema)
+const isValidClosingBars = Schema.is(ClosingBarsSchema)
+
+export interface V62MinuteOneWarmupResult {
+  readonly warmedFromPriorSession: boolean
+  readonly priorTailBarsUsed: number
+  readonly barContext: ObservedMarketBarContextInput
+}
+
+/**
+ * Dormant `bayn.jev.protocol.v62` minute-1 feature warmup from strictly completed prior-session
+ * tail bars (`ClosingBarsSchema`), with zero future lookahead:
+ * - Under `v61` and earlier: returns the raw un-warmed `computeObservedMarketBarContext` unchanged.
+ * - Under `v62` at `signalMinute < 5` (e.g. minute 1 / `09:31 ET`): validates `priorSessionDate < currentSessionDate`,
+ *   contiguous prior-session tail bars ending at `minutesBeforeClose = 1`, `< 20%` continuity against current
+ *   bar 0, and strictly ignores any current-session bar with minute `> signalMinute`.
+ */
+export const warmV62MinuteOneFeaturesFromPriorSession = (input: {
+  readonly protocol: ProtocolVersionInput
+  readonly currentSessionDate: string
+  readonly priorSessionDate: string | undefined
+  readonly priorSessionClosingBars: readonly (readonly [number, number, number, number, number, number])[] | undefined
+  readonly currentBarsByMinute: ReadonlyMap<
+    number,
+    {
+      readonly open?: number
+      readonly high: number
+      readonly low: number
+      readonly close: number
+      readonly volume: number
+    }
+  >
+  readonly signalMinute: number
+  readonly lookbackStartMinute: number
+  readonly totalSessionMinutes: number
+  readonly dvol10Usd: number
+}): V62MinuteOneWarmupResult => {
+  // Strictly truncate current bars to `0..signalMinute` so future bars can never leak into warmup.
+  const causalCurrentBars = new Map<
+    number,
+    {
+      readonly open?: number
+      readonly high: number
+      readonly low: number
+      readonly close: number
+      readonly volume: number
+    }
+  >()
+  if (Number.isInteger(input.signalMinute) && input.signalMinute >= 0) {
+    for (let m = 0; m <= input.signalMinute; m++) {
+      const bar = input.currentBarsByMinute.get(m)
+      if (bar !== undefined) causalCurrentBars.set(m, bar)
+    }
+  }
+  const baseContext = computeObservedMarketBarContext({
+    barsByMinute: causalCurrentBars,
+    signalMinute: input.signalMinute,
+    lookbackStartMinute: input.lookbackStartMinute,
+    totalSessionMinutes: input.totalSessionMinutes,
+    dvol10Usd: input.dvol10Usd,
+  })
+  if (
+    !isJevProtocolV62OrNewer(input.protocol) ||
+    !Number.isInteger(input.signalMinute) ||
+    input.signalMinute < 0 ||
+    input.signalMinute >= 5 ||
+    input.priorSessionDate === undefined ||
+    !isIsoDateString(input.currentSessionDate) ||
+    !isIsoDateString(input.priorSessionDate) ||
+    input.priorSessionDate >= input.currentSessionDate ||
+    input.priorSessionClosingBars === undefined ||
+    !isValidClosingBars(input.priorSessionClosingBars)
+  ) {
+    return {
+      warmedFromPriorSession: false,
+      priorTailBarsUsed: 0,
+      barContext: baseContext,
+    }
+  }
+
+  const bar0 = causalCurrentBars.get(0)
+  const endBar = causalCurrentBars.get(input.signalMinute)
+  if (
+    bar0 === undefined ||
+    endBar === undefined ||
+    !Number.isFinite(bar0.close) ||
+    bar0.close <= 0 ||
+    !Number.isFinite(endBar.close) ||
+    endBar.close <= 0
+  ) {
+    return {
+      warmedFromPriorSession: false,
+      priorTailBarsUsed: 0,
+      barContext: baseContext,
+    }
+  }
+
+  // Require contiguous current-session bars from 0..signalMinute.
+  for (let m = 0; m <= input.signalMinute; m++) {
+    const cur = causalCurrentBars.get(m)
+    if (
+      cur === undefined ||
+      !Number.isFinite(cur.high) ||
+      !Number.isFinite(cur.low) ||
+      !Number.isFinite(cur.close) ||
+      !Number.isFinite(cur.volume) ||
+      cur.low <= 0 ||
+      cur.close <= 0 ||
+      cur.high < cur.low ||
+      cur.volume < 0
+    ) {
+      return {
+        warmedFromPriorSession: false,
+        priorTailBarsUsed: 0,
+        barContext: baseContext,
+      }
+    }
+  }
+
+  const lastPriorBar = input.priorSessionClosingBars.at(-1)!
+  const lastPriorClose = lastPriorBar[4]
+  const bar0Anchor = bar0.open !== undefined && Number.isFinite(bar0.open) && bar0.open > 0 ? bar0.open : bar0.close
+  if (Math.abs(bar0Anchor - lastPriorClose) >= maximumUnverifiedGap * lastPriorClose) {
+    return {
+      warmedFromPriorSession: false,
+      priorTailBarsUsed: 0,
+      barContext: baseContext,
+    }
+  }
+
+  // Collect the longest contiguous trailing suffix of prior-session closing bars ending at minutesBeforeClose = 1.
+  const contiguousTail: {
+    readonly high: number
+    readonly low: number
+    readonly close: number
+    readonly volume: number
+  }[] = []
+  let expectedMinutesBeforeClose = 1
+  for (let i = input.priorSessionClosingBars.length - 1; i >= 0; i--) {
+    const row = input.priorSessionClosingBars[i]!
+    if (row[0] !== expectedMinutesBeforeClose) break
+    contiguousTail.push({ high: row[2], low: row[3], close: row[4], volume: row[5] })
+    expectedMinutesBeforeClose += 1
+  }
+  contiguousTail.reverse()
+  if (contiguousTail.length === 0) {
+    return {
+      warmedFromPriorSession: false,
+      priorTailBarsUsed: 0,
+      barContext: baseContext,
+    }
+  }
+
+  const stitched: { readonly high: number; readonly low: number; readonly close: number; readonly volume: number }[] = [
+    ...contiguousTail,
+  ]
+  for (let m = 0; m <= input.signalMinute; m++) {
+    stitched.push(causalCurrentBars.get(m)!)
+  }
+  const lastIdx = stitched.length - 1
+  const currentCount = input.signalMinute + 1
+
+  let recentFiveMinuteReturnBps = baseContext.recentFiveMinuteReturnBps
+  let recentFiveMinuteReturnStatus = baseContext.recentFiveMinuteReturnStatus
+  if (lastIdx >= 5) {
+    const refClose = stitched[lastIdx - 5]!.close
+    const ret = (endBar.close / refClose - 1) * 10_000
+    if (Number.isFinite(ret)) {
+      recentFiveMinuteReturnBps = ret
+      recentFiveMinuteReturnStatus = 'READY'
+    }
+  }
+
+  let lookbackPathEfficiency = baseContext.lookbackPathEfficiency
+  let lookbackPathEfficiencyStatus = baseContext.lookbackPathEfficiencyStatus
+  if (stitched.length >= 3) {
+    const effStartIdx = Math.max(0, lastIdx - Math.max(4, currentCount))
+    let path = 0
+    for (let i = effStartIdx + 1; i <= lastIdx; i++) {
+      path += Math.abs(stitched[i]!.close - stitched[i - 1]!.close)
+    }
+    const netMove = Math.abs(stitched[lastIdx]!.close - stitched[effStartIdx]!.close)
+    const rawEff = path > 0 ? netMove / path : 0
+    if (Number.isFinite(rawEff)) {
+      lookbackPathEfficiency = rawEff
+      lookbackPathEfficiencyStatus = 'READY'
+    }
+  }
+
+  let recentFiveMinuteAvgVolume = baseContext.recentFiveMinuteAvgVolume
+  let earlierTodayAvgVolume = baseContext.earlierTodayAvgVolume
+  let recentVolumeStatus = baseContext.recentVolumeStatus
+  if (stitched.length >= 6) {
+    let recentVol = 0
+    for (let i = lastIdx - 4; i <= lastIdx; i++) recentVol += stitched[i]!.volume
+    let priorVol = 0
+    const priorCount = lastIdx - 4
+    for (let i = 0; i < priorCount; i++) priorVol += stitched[i]!.volume
+    if (Number.isFinite(recentVol) && Number.isFinite(priorVol) && priorCount > 0) {
+      recentFiveMinuteAvgVolume = recentVol / 5
+      earlierTodayAvgVolume = priorVol / priorCount
+      recentVolumeStatus = 'READY'
+    }
+  }
+
+  let sessionAvgDollarVolumePerMinute = baseContext.sessionAvgDollarVolumePerMinute
+  const validClock =
+    Number.isFinite(input.totalSessionMinutes) &&
+    input.totalSessionMinutes > 0 &&
+    input.totalSessionMinutes <= STANDARD_REGULAR_SESSION_MINUTES &&
+    input.signalMinute < input.totalSessionMinutes
+  if (validClock && stitched.length >= 5) {
+    let totalDollarVolume = 0
+    for (const bar of stitched) totalDollarVolume += bar.close * bar.volume
+    if (Number.isFinite(totalDollarVolume)) {
+      sessionAvgDollarVolumePerMinute = totalDollarVolume / stitched.length
+    }
+  }
+
+  return {
+    warmedFromPriorSession: true,
+    priorTailBarsUsed: contiguousTail.length,
+    barContext: {
+      ...baseContext,
+      recentFiveMinuteReturnBps,
+      recentFiveMinuteReturnStatus,
+      lookbackPathEfficiency,
+      lookbackPathEfficiencyStatus,
+      recentFiveMinuteAvgVolume,
+      earlierTodayAvgVolume,
+      recentVolumeStatus,
+      sessionAvgDollarVolumePerMinute,
+    },
   }
 }

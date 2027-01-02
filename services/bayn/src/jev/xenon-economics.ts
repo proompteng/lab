@@ -5,6 +5,7 @@ import { quantityScale } from '../quantity'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { jevExitLimitValue } from './liquidation-economics'
 import type { JevProtocolMaterial } from './protocol'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from './protocol-features'
 import { shortCoverCostMicros } from './short-entry'
 
 export type ConservativeXenonEntryEconomics = {
@@ -228,20 +229,37 @@ export const V60_P2_BPS_MICROS = 1_000_000n
 export const V60_P2_MIN_ALLOCATION_WEIGHT_MICROS = 1_000n
 export const V60_P2_MAX_ALLOCATION_WEIGHT_MICROS = 2_000_000n
 
+/**
+ * Dormant `bayn.jev.protocol.v62` late-stage 30m P2 overextension penalty:
+ * Starts penalizing aligned 30m moves beyond `0.50 * ATR10` (fallback `150 bp`)
+ * and ramps linearly to a `75%` gross-edge haircut at `>= 1.00 * ATR10` (fallback `300 bp`).
+ */
+export const V62_P2_OVEREXTENSION_POLICY = Object.freeze({
+  schemaVersion: 'bayn.v62-p2-overextension-policy.v1' as const,
+  startAtrFractionBps: 5_000n,
+  capAtrFractionBps: 10_000n,
+  fallbackStartBps: 150n,
+  fallbackCapBps: 300n,
+  maxPenaltyShareBps: 7_500n,
+})
+
 export interface V60P2LegAllocationWeight {
   readonly costAdjustedEdgeBpsMicros: bigint | null
   readonly qualityFactorMicros: bigint
   readonly weightMicros: bigint
   readonly weightFloorApplied: boolean
+  readonly rejectedNonPositiveEdge?: boolean
+  readonly overextensionPenaltyBpsMicros?: bigint
 }
 
 const minBigIntEcon = (a: bigint, b: bigint): bigint => (a < b ? a : b)
 const clampBigInt = (value: bigint, lo: bigint, hi: bigint): bigint => (value < lo ? lo : value > hi ? hi : value)
 
 /**
- * Computes a signed, cost-adjusted causal heuristic allocation weight for a V60 P2 leg.
- * Preserves negative and absent edge semantics; applies a minimal positive water-fill floor
- * strictly to `weightMicros` (flagged via `weightFloorApplied`) without fabricating edge.
+ * Computes a signed, cost-adjusted causal heuristic allocation weight for a V60/V62 P2 leg.
+ * - Under `v61` and earlier: preserves negative/absent edge semantics with the legacy `1_000n` water-fill floor.
+ * - Under dormant `v62` (`isJevProtocolV62OrNewer`): applies the late-stage 30m overextension penalty and
+ *   hard-rejects legs with `costAdjustedEdgeBpsMicros <= 0n` (`weightMicros = 0n`, no artificial `1_000n` floor).
  */
 export const computeV60P2LegAllocationWeight = (input: {
   readonly alignedReturnBpsMicros: bigint | undefined
@@ -250,7 +268,10 @@ export const computeV60P2LegAllocationWeight = (input: {
   readonly stopDistanceBps: bigint
   readonly compositeQualityMicros: bigint
   readonly horizonScaleMicros?: bigint
+  readonly protocol?: ProtocolVersionInput
+  readonly atr10Bps?: bigint
 }): V60P2LegAllocationWeight => {
+  const isV62 = input.protocol !== undefined && isJevProtocolV62OrNewer(input.protocol)
   const horizonScaleMicros =
     input.horizonScaleMicros === undefined
       ? V60_P2_BPS_MICROS
@@ -261,9 +282,68 @@ export const computeV60P2LegAllocationWeight = (input: {
     input.alignedReturnBpsMicros === undefined
       ? null
       : (input.alignedReturnBpsMicros * horizonScaleMicros) / V60_P2_BPS_MICROS
+  const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 0n, 1_000_000n)
+
+  if (isV62) {
+    let overextensionPenaltyBpsMicros = 0n
+    if (
+      input.alignedReturnBpsMicros !== undefined &&
+      input.alignedReturnBpsMicros > 0n &&
+      scaledAlignedReturnBpsMicros !== null &&
+      scaledAlignedReturnBpsMicros > 0n
+    ) {
+      const hasAtr = input.atr10Bps !== undefined && input.atr10Bps > 0n
+      const startThresholdBpsMicros = hasAtr
+        ? (input.atr10Bps! * V62_P2_OVEREXTENSION_POLICY.startAtrFractionBps * V60_P2_BPS_MICROS) / 10_000n
+        : V62_P2_OVEREXTENSION_POLICY.fallbackStartBps * V60_P2_BPS_MICROS
+      const capThresholdBpsMicros = hasAtr
+        ? (input.atr10Bps! * V62_P2_OVEREXTENSION_POLICY.capAtrFractionBps * V60_P2_BPS_MICROS) / 10_000n
+        : V62_P2_OVEREXTENSION_POLICY.fallbackCapBps * V60_P2_BPS_MICROS
+      if (input.alignedReturnBpsMicros > startThresholdBpsMicros && capThresholdBpsMicros > startThresholdBpsMicros) {
+        const excessSpan = capThresholdBpsMicros - startThresholdBpsMicros
+        const excessFractionMicros = clampBigInt(
+          ((input.alignedReturnBpsMicros - startThresholdBpsMicros) * 1_000_000n) / excessSpan,
+          0n,
+          1_000_000n,
+        )
+        overextensionPenaltyBpsMicros =
+          (scaledAlignedReturnBpsMicros * excessFractionMicros * V62_P2_OVEREXTENSION_POLICY.maxPenaltyShareBps) /
+          (1_000_000n * 10_000n)
+      }
+    }
+    const costAdjustedEdgeBpsMicros =
+      scaledAlignedReturnBpsMicros === null
+        ? null
+        : scaledAlignedReturnBpsMicros - overextensionPenaltyBpsMicros - (roundTripSpreadCost + feeCost)
+    if (costAdjustedEdgeBpsMicros === null || costAdjustedEdgeBpsMicros <= 0n || qualityFactorMicros <= 0n) {
+      return {
+        costAdjustedEdgeBpsMicros,
+        qualityFactorMicros,
+        weightMicros: 0n,
+        weightFloorApplied: false,
+        rejectedNonPositiveEdge: true,
+        overextensionPenaltyBpsMicros,
+      }
+    }
+    const stopDistanceBpsMicros = (input.stopDistanceBps > 50n ? input.stopDistanceBps : 50n) * V60_P2_BPS_MICROS
+    const rawWeightMicros = (costAdjustedEdgeBpsMicros * qualityFactorMicros) / stopDistanceBpsMicros
+    const weightMicros = clampBigInt(
+      rawWeightMicros > 0n ? rawWeightMicros : 1n,
+      1n,
+      V60_P2_MAX_ALLOCATION_WEIGHT_MICROS,
+    )
+    return {
+      costAdjustedEdgeBpsMicros,
+      qualityFactorMicros,
+      weightMicros,
+      weightFloorApplied: false,
+      rejectedNonPositiveEdge: false,
+      overextensionPenaltyBpsMicros,
+    }
+  }
+
   const costAdjustedEdgeBpsMicros =
     scaledAlignedReturnBpsMicros === null ? null : scaledAlignedReturnBpsMicros - (roundTripSpreadCost + feeCost)
-  const qualityFactorMicros = clampBigInt(input.compositeQualityMicros, 0n, 1_000_000n)
   if (costAdjustedEdgeBpsMicros === null || costAdjustedEdgeBpsMicros <= 0n || qualityFactorMicros <= 0n) {
     return {
       costAdjustedEdgeBpsMicros,
