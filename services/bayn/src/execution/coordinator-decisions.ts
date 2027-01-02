@@ -85,7 +85,12 @@ export type ExecutionDecisionFailure =
   | {
       readonly _tag: 'InvalidInstant'
       readonly operation: MutationOperation
-      readonly field: 'stored-updated-at' | 'occurred-at' | 'risk-expires-at' | 'current-time'
+      readonly field:
+        | 'stored-updated-at'
+        | 'occurred-at'
+        | 'risk-expires-at'
+        | 'current-time'
+        | 'submit-lease-expires-at'
       readonly value: string | number
     }
 
@@ -194,6 +199,64 @@ const validateCurrentTime = (
   currentTimeMillis: number,
 ): Result.Result<number, ExecutionDecisionFailure> =>
   Result.map(formatInstant(operation, 'current-time', currentTimeMillis), () => currentTimeMillis)
+
+export const defaultOperationTimeoutMs = 30_000
+export const submitLeasePersistenceHeadroomMs = 5_000
+export const defaultSubmitLeaseDurationMs = defaultOperationTimeoutMs + submitLeasePersistenceHeadroomMs
+
+export const deriveSubmitLeaseDurationMs = (operationTimeoutMs: number): number =>
+  Math.max(defaultSubmitLeaseDurationMs, operationTimeoutMs + submitLeasePersistenceHeadroomMs)
+
+export const resolveSubmitLeaseDurationMs = (options?: {
+  readonly operationTimeoutMs?: number
+  readonly submitLeaseDurationMs?: number
+}): Result.Result<number, ExecutionDecisionFailure> => {
+  const operationTimeoutMs = options?.operationTimeoutMs
+  if (operationTimeoutMs !== undefined && (!Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs <= 0)) {
+    return Result.fail({
+      _tag: 'InvalidInstant',
+      operation: MutationOperation.Submit,
+      field: 'submit-lease-expires-at',
+      value: operationTimeoutMs,
+    })
+  }
+  const configuredLeaseMs = options?.submitLeaseDurationMs
+  if (configuredLeaseMs !== undefined) {
+    if (
+      !Number.isSafeInteger(configuredLeaseMs) ||
+      configuredLeaseMs <= 0 ||
+      (operationTimeoutMs !== undefined && configuredLeaseMs <= operationTimeoutMs)
+    ) {
+      return Result.fail({
+        _tag: 'InvalidInstant',
+        operation: MutationOperation.Submit,
+        field: 'submit-lease-expires-at',
+        value: configuredLeaseMs,
+      })
+    }
+    return Result.succeed(configuredLeaseMs)
+  }
+  return Result.succeed(
+    operationTimeoutMs === undefined ? defaultSubmitLeaseDurationMs : deriveSubmitLeaseDurationMs(operationTimeoutMs),
+  )
+}
+
+export const submitLeaseExpiresAt = (
+  occurredAt: string,
+  leaseDurationMs: number,
+): Result.Result<string, ExecutionDecisionFailure> => {
+  if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs <= 0) {
+    return Result.fail({
+      _tag: 'InvalidInstant',
+      operation: MutationOperation.Submit,
+      field: 'submit-lease-expires-at',
+      value: leaseDurationMs,
+    })
+  }
+  return Result.flatMap(parseInstant(MutationOperation.Submit, 'occurred-at', occurredAt), (occurredAtMillis) =>
+    formatInstant(MutationOperation.Submit, 'submit-lease-expires-at', occurredAtMillis + leaseDurationMs),
+  )
+}
 
 export const nextInstant = (
   operation: MutationOperation,
@@ -490,19 +553,32 @@ export const ensureRecoveryDelay = (
   operation: MutationOperation,
   event: MutationEvent,
   currentMillis: number,
+  activeSubmitLeaseExpiresAt?: string,
 ): Result.Result<MutationEvent, ExecutionDecisionFailure> =>
   Result.flatMap(parseInstant(operation, 'occurred-at', event.occurredAt), (occurredAt) =>
     Result.flatMap(validateCurrentTime(operation, currentMillis), (now) => {
-      const eligibleMillis = occurredAt + event.consistencyDelayMs
-      return now >= eligibleMillis
-        ? Result.succeed(event)
-        : Result.flatMap(formatInstant(operation, 'occurred-at', eligibleMillis), (eligibleAt) =>
-            Result.fail({
-              _tag: 'RecoveryTooEarly',
-              operation,
-              eligibleAt,
-            }),
-          )
+      const consistencyEligibleMillis = occurredAt + event.consistencyDelayMs
+      const leaseEligible =
+        operation === MutationOperation.Submit &&
+        event.eventType === MutationEventType.SubmitStarted &&
+        activeSubmitLeaseExpiresAt !== undefined
+          ? parseInstant(operation, 'submit-lease-expires-at', activeSubmitLeaseExpiresAt)
+          : Result.succeed(undefined)
+      return Result.flatMap(leaseEligible, (leaseEligibleMillis) => {
+        const eligibleMillis =
+          leaseEligibleMillis !== undefined && leaseEligibleMillis > consistencyEligibleMillis
+            ? leaseEligibleMillis
+            : consistencyEligibleMillis
+        return now >= eligibleMillis
+          ? Result.succeed(event)
+          : Result.flatMap(formatInstant(operation, 'occurred-at', eligibleMillis), (eligibleAt) =>
+              Result.fail({
+                _tag: 'RecoveryTooEarly',
+                operation,
+                eligibleAt,
+              }),
+            )
+      })
     }),
   )
 

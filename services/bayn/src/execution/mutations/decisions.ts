@@ -177,6 +177,7 @@ export interface MutationStoreErrorInput {
   readonly failure: MutationStoreError['failure']
   readonly message: string
   readonly cause?: unknown
+  readonly activeSubmitLeaseExpiresAt?: string
 }
 
 export const storeError = (input: MutationStoreErrorInput): MutationStoreError => new MutationStoreErrorValue(input)

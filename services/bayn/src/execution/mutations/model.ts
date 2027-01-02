@@ -123,6 +123,7 @@ export const StartInputSchema = Schema.Struct({
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
   protectionProofId: Schema.optionalKey(Sha256),
   expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
+  submitLeaseExpiresAt: Schema.optionalKey(UtcInstant),
   executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
@@ -166,6 +167,7 @@ export class MutationStoreError extends Data.TaggedError('MutationStoreError')<{
   readonly message: string
   readonly cause?: unknown
   readonly canonicalizationFailure?: MutationCanonicalizationFailure
+  readonly activeSubmitLeaseExpiresAt?: string
 }> {}
 
 export type StartStoreOperation = Extract<MutationStoreError['operation'], 'begin-submit' | 'begin-cancel'>
@@ -190,6 +192,12 @@ export interface MutationStoreShape {
     intentId: string,
     closeOnly?: boolean,
   ) => Effect.Effect<void, MutationStoreError | WriterFenceError>
+  readonly acquireSubmitLease?: (
+    intentId: string,
+    accountId: string,
+    leaseExpiresAt: string,
+  ) => Effect.Effect<void, MutationStoreError | WriterFenceError>
+  readonly readSubmitLease?: (intentId: string) => Effect.Effect<string | undefined, MutationStoreError>
   readonly beginSubmit: (
     intentId: string,
     requestHash: string,
@@ -197,6 +205,7 @@ export interface MutationStoreShape {
     occurredAt: string,
     closeOnly?: boolean,
     protectionClose?: ProtectionCloseCommit,
+    submitLeaseExpiresAt?: string,
   ) => Effect.Effect<StartReceipt, MutationStoreError | WriterFenceError>
   readonly submitAccepted: (
     intentId: string,
@@ -222,6 +231,7 @@ export interface MutationStoreShape {
     occurredAt: string,
     evidence?: PartialMutationEvidence,
     brokerOrderId?: string,
+    options?: { readonly requireExpiredSubmitLease?: true },
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
   readonly beginCancel: (
     intentId: string,
@@ -332,7 +342,7 @@ export type MutationOutcomeDefinition =
   | { readonly _tag: 'SubmitAccepted'; readonly terminalOutcome?: TerminalOutcome }
   | { readonly _tag: 'SubmitRejected' }
   | { readonly _tag: 'SubmitDenied' }
-  | { readonly _tag: 'SubmitUnknown' }
+  | { readonly _tag: 'SubmitUnknown'; readonly requireExpiredSubmitLease?: true }
   | { readonly _tag: 'CancelAccepted' }
   | { readonly _tag: 'CancelUnknown' }
   | {

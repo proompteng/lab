@@ -2309,29 +2309,544 @@ describe('execution coordinator', () => {
     expect(harness.state()).toBe(IntentState.Approved)
   })
 
-  test('leaves a committed start for lookup when the final writer is busy before transport', async () => {
+  test('maps exhausted TX 3 writer fence failure after transport to unknownOutcome and leaves SUBMIT_STARTED for lookup', async () => {
     const harness = makeHarness()
     const busy = new WriterFenceError({
       failure: 'busy',
       operation: 'transaction',
-      message: 'a competing writer took the lock after admission',
+      message: 'a competing writer held TX 3 after transport',
     })
+    let tx3Attempts = 0
     const result = await Effect.runPromise(
       harness.provide(
         Effect.gen(function* () {
-          const failure = yield* submit(intentId, 1_000).pipe(
-            Effect.provideService(WriterFence, { check: Effect.void, transaction: () => Effect.fail(busy) }),
+          const fiber = yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(WriterFence, {
+              check: Effect.void,
+              transaction: () =>
+                Effect.sync(() => {
+                  tx3Attempts += 1
+                }).pipe(Effect.andThen(Effect.fail(busy))),
+            }),
             Effect.flip,
+            Effect.forkChild({ startImmediately: true }),
           )
+          for (const delay of [25, 50, 100, 200, 400, 800]) {
+            yield* TestClock.adjust(delay)
+          }
+          const failure = yield* Fiber.join(fiber)
           const replay = yield* submit(intentId, 1_000)
           return { failure, replay }
         }),
       ),
     )
-    expect(result.failure).toBe(busy)
+    expect(tx3Attempts).toBe(7)
+    expect(result.failure).toBeInstanceOf(BrokerMutationError)
+    expect(result.failure).toMatchObject({
+      failure: MutationFailure.Unknown,
+      outcome: MutationOutcome.Unknown,
+    })
     expect(result.replay.eventType).toBe(MutationEventType.SubmitStarted)
+    expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
+    expect(harness.state()).toBe(IntentState.IoStarted)
+  })
+
+  test('defers submit recovery until an active submit lease expires even after consistencyDelayMs elapses', async () => {
+    const harness = makeHarness()
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    let activeLease: string | undefined = leaseExpiresAt
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(activeLease),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* leasedMutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          // Advance past 1_000ms consistencyDelayMs while the 35s submit lease is still active.
+          yield* TestClock.adjust(2_000)
+          const fenced = yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.flip,
+          )
+          // Advance to lease expiry; recovery proceeds and converges cleanly.
+          yield* TestClock.adjust(33_000)
+          const recovered = yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+          )
+          return { fenced, recovered }
+        }),
+      ),
+    )
+
+    expect(result.fenced).toBeInstanceOf(ExecutionError)
+    expect(result.fenced).toMatchObject({
+      failure: ExecutionFailure.RecoveryTooEarly,
+      eligibleAt: leaseExpiresAt,
+    })
+    expect(result.recovered.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 1 })
+    expect(harness.state()).toBe(IntentState.Acknowledged)
+  })
+
+  test('maps an atomic active-lease conflict inside markInterruptedStart WriterFence to RecoveryTooEarly without broker lookup', async () => {
+    const harness = makeHarness()
+    const expiredLeaseAt = '1970-01-01T00:00:01.000Z'
+    const renewedLeaseAt = '1970-01-01T00:00:37.000Z'
+    let receivedRequireExpiredFlag = false
+    const racingMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(expiredLeaseAt),
+      submitUnknown: (_intentId, _requestHash, _occurredAt, _evidence, _brokerOrderId, options) => {
+        receivedRequireExpiredFlag = options?.requireExpiredSubmitLease === true
+        return Effect.fail(
+          new MutationStoreError({
+            operation: 'record-submit',
+            failure: 'conflict',
+            message: `active in-flight submit lease prevents marking submission unknown before ${renewedLeaseAt}`,
+            activeSubmitLeaseExpiresAt: renewedLeaseAt,
+          }),
+        )
+      },
+    }
+    const failure = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          yield* TestClock.adjust(2_000)
+          return yield* recover(intentId, MutationOperation.Submit).pipe(
+            Effect.provideService(MutationStore, racingMutations),
+            Effect.flip,
+          )
+        }),
+      ),
+    )
+
+    expect(receivedRequireExpiredFlag).toBe(true)
+    expect(failure).toBeInstanceOf(ExecutionError)
+    expect(failure).toMatchObject({
+      failure: ExecutionFailure.RecoveryTooEarly,
+      eligibleAt: renewedLeaseAt,
+    })
     expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
     expect(harness.state()).toBe(IntentState.IoStarted)
+  })
+
+  test('allowPositiveLeaseRecovery resolves exact broker matches during an active submit lease while still deferring NotFound', async () => {
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const harness = makeHarness({ notFoundOnce: true, lookupOrder: brokerOrder(OrderStatus.Filled) })
+    let submitUnknownCalls = 0
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (...args) => {
+        submitUnknownCalls += 1
+        return harness.mutations.submitUnknown(...args)
+      },
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          // Past 1s consistencyDelayMs, still 33s before lease expiry.
+          yield* TestClock.adjust(2_000)
+          // First broker lookup returns NotFound: must still defer RecoveryTooEarly with zero SUBMIT_UNKNOWN writes.
+          const deferredOnNotFound = yield* recover(intentId, MutationOperation.Submit, {
+            allowPositiveLeaseRecovery: true,
+          }).pipe(Effect.provideService(MutationStore, leasedMutations), Effect.flip)
+          const writesAfterNotFound = submitUnknownCalls
+          // Second broker lookup returns exact matching Filled order: resolves immediately to RECOVERY_FOUND.
+          const resolvedOnFound = yield* recover(intentId, MutationOperation.Submit, {
+            allowPositiveLeaseRecovery: true,
+          }).pipe(Effect.provideService(MutationStore, leasedMutations))
+          return { deferredOnNotFound, writesAfterNotFound, resolvedOnFound }
+        }),
+      ),
+    )
+
+    expect(result.deferredOnNotFound).toBeInstanceOf(ExecutionError)
+    expect(result.deferredOnNotFound).toMatchObject({
+      failure: ExecutionFailure.RecoveryTooEarly,
+      eligibleAt: leaseExpiresAt,
+    })
+    expect(result.writesAfterNotFound).toBe(0)
+    expect(result.resolvedOnFound.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(result.resolvedOnFound.brokerOrderId).toBe(orderId)
+    expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 2 })
+  })
+
+  test('late TX 3 submitAccepted replays cleanly when positive lease recovery already recorded matching RECOVERY_FOUND', async () => {
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitAccepted: (...args) =>
+        harness.mutations.latest(args[0], MutationOperation.Submit).pipe(
+          Effect.flatMap((current) =>
+            current?.eventType === MutationEventType.RecoveryFound
+              ? Effect.fail(
+                  new MutationStoreError({
+                    operation: 'record-submit',
+                    failure: 'conflict',
+                    message: 'invalid mutation transition from RECOVERY_FOUND to SUBMIT_ACCEPTED',
+                  }),
+                )
+              : harness.mutations.submitAccepted(...args),
+          ),
+        ),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const broker = yield* BrokerMutation
+          return yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.provideService(BrokerMutation, {
+              ...broker,
+              submit: (submitted) =>
+                Effect.gen(function* () {
+                  const receipt = yield* broker.submit(submitted)
+                  yield* TestClock.adjust(2_000)
+                  // Simulate restricted CloseOnly positive-lease recovery resolving before TX 3 runs.
+                  yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+                    Effect.provideService(MutationStore, leasedMutations),
+                  )
+                  return receipt
+                }),
+            }),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(result.brokerOrderId).toBe(orderId)
+    expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 1 })
+  })
+
+  test.each([
+    {
+      name: 'ACKNOWLEDGED open order',
+      acceptedOrder: brokerOrder(OrderStatus.Accepted, '1970-01-01T00:00:01.000Z'),
+      lookupOrder: brokerOrder(OrderStatus.Accepted, '1970-01-01T00:00:02.000Z'),
+      terminalOutcome: undefined,
+      expectedEvent: MutationEventType.SubmitAccepted,
+      expectedState: IntentState.Acknowledged,
+      expectedRecoveryFoundCalls: 0,
+    },
+    {
+      name: 'TERMINAL FILLED order',
+      acceptedOrder: brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:01.000Z'),
+      lookupOrder: brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:02.000Z'),
+      terminalOutcome: TerminalOutcome.Filled,
+      expectedEvent: MutationEventType.SubmitAccepted,
+      expectedState: IntentState.Terminal,
+      expectedRecoveryFoundCalls: 0,
+    },
+    {
+      name: 'ACKNOWLEDGED submit followed by FILLED broker lookup advances to TERMINAL',
+      acceptedOrder: brokerOrder(OrderStatus.Accepted, '1970-01-01T00:00:01.000Z'),
+      lookupOrder: brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:02.000Z'),
+      terminalOutcome: undefined,
+      expectedEvent: MutationEventType.RecoveryFound,
+      expectedState: IntentState.Terminal,
+      expectedRecoveryFoundCalls: 1,
+    },
+  ])(
+    'allowPositiveLeaseRecovery handles concurrent TX 3 SUBMIT_ACCEPTED ($name) without conflict',
+    async ({
+      acceptedOrder,
+      lookupOrder,
+      terminalOutcome,
+      expectedEvent,
+      expectedState,
+      expectedRecoveryFoundCalls,
+    }) => {
+      const harness = makeHarness({ lookupOrder })
+      const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+      let recoveryFoundCalls = 0
+      const racingMutations: MutationStoreShape = {
+        ...harness.mutations,
+        readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+        submitUnknown: (id, reqHash) =>
+          // Simulate TX 3 committing SUBMIT_ACCEPTED between orderByClientId and markInterruptedStart.
+          harness.mutations
+            .submitAccepted(id, reqHash, acceptedOrder, evidence(200, '1970-01-01T00:00:01.000Z'), terminalOutcome)
+            .pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new MutationStoreError({
+                    operation: 'record-submit',
+                    failure: 'conflict',
+                    message: 'invalid mutation transition from SUBMIT_ACCEPTED to SUBMIT_UNKNOWN',
+                  }),
+                ),
+              ),
+            ),
+        recoveryFound: (...args) => {
+          recoveryFoundCalls += 1
+          return harness.mutations.recoveryFound(...args)
+        },
+      }
+      const result = await Effect.runPromise(
+        harness.provide(
+          Effect.gen(function* () {
+            const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+            yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+            yield* TestClock.adjust(2_000)
+            return yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+              Effect.provideService(MutationStore, racingMutations),
+            )
+          }),
+        ),
+      )
+
+      expect(result.eventType).toBe(expectedEvent)
+      expect(result.brokerOrderId).toBe(orderId)
+      expect(harness.state()).toBe(expectedState)
+      expect(recoveryFoundCalls).toBe(expectedRecoveryFoundCalls)
+    },
+  )
+
+  test('allowPositiveLeaseRecovery fails closed if concurrent TX 3 SUBMIT_ACCEPTED recorded a different brokerOrderId', async () => {
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:02.000Z') })
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const mismatchedOrder = {
+      ...brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:01.000Z'),
+      brokerOrderId: '99999999-9999-4999-8999-999999999999',
+    }
+    let recoveryFoundCalls = 0
+    const racingMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (id, reqHash) =>
+        harness.mutations
+          .submitAccepted(
+            id,
+            reqHash,
+            mismatchedOrder,
+            evidence(200, '1970-01-01T00:00:01.000Z'),
+            TerminalOutcome.Filled,
+          )
+          .pipe(
+            Effect.andThen(
+              Effect.fail(
+                new MutationStoreError({
+                  operation: 'record-submit',
+                  failure: 'conflict',
+                  message: 'invalid mutation transition from SUBMIT_ACCEPTED to SUBMIT_UNKNOWN',
+                }),
+              ),
+            ),
+          ),
+      recoveryFound: (...args) => {
+        recoveryFoundCalls += 1
+        return harness.mutations.recoveryFound(...args)
+      },
+    }
+    const failure = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          yield* TestClock.adjust(2_000)
+          return yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+            Effect.provideService(MutationStore, racingMutations),
+            Effect.flip,
+          )
+        }),
+      ),
+    )
+
+    expect(failure).toBeInstanceOf(ExecutionError)
+    expect(failure).toMatchObject({
+      failure: ExecutionFailure.InvalidState,
+      message: 'concurrent submit resolution recorded a different broker order identity',
+    })
+    expect(recoveryFoundCalls).toBe(0)
+  })
+
+  test('allowPositiveLeaseRecovery returns cleanly when a sibling recovery already committed TERMINAL RECOVERY_FOUND', async () => {
+    const filledOrder = brokerOrder(OrderStatus.Filled, '1970-01-01T00:00:02.000Z')
+    const harness = makeHarness({ lookupOrder: filledOrder })
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    let recoveryFoundCalls = 0
+    const racingMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (id, reqHash, occurredAt) =>
+        // Simulate a sibling CloseOnly recovery writing SUBMIT_UNKNOWN -> RECOVERY_FOUND(TERMINAL/FILLED)
+        // with a different requestId before this fiber reaches markInterruptedStart.
+        harness.mutations.submitUnknown(id, reqHash, occurredAt).pipe(
+          Effect.andThen(
+            harness.mutations.recoveryFound(
+              id,
+              MutationOperation.Submit,
+              reqHash,
+              orderId,
+              {
+                ...evidence(200, '1970-01-01T00:00:02.000Z'),
+                requestId: 'sibling-recovery-request-id',
+              },
+              TerminalOutcome.Filled,
+              filledOrder,
+            ),
+          ),
+          Effect.andThen(
+            Effect.fail(
+              new MutationStoreError({
+                operation: 'record-submit',
+                failure: 'conflict',
+                message: 'invalid mutation transition from RECOVERY_FOUND to SUBMIT_UNKNOWN',
+              }),
+            ),
+          ),
+        ),
+      recoveryFound: () => {
+        recoveryFoundCalls += 1
+        return Effect.fail(
+          new MutationStoreError({
+            operation: 'record-recovery',
+            failure: 'conflict',
+            message: 'mutation outcome does not match the current durable intent state',
+          }),
+        )
+      },
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          yield* TestClock.adjust(2_000)
+          return yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+            Effect.provideService(MutationStore, racingMutations),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(result.brokerOrderId).toBe(orderId)
+    expect(result.requestId).toBe('sibling-recovery-request-id')
+    expect(harness.state()).toBe(IntentState.Terminal)
+    expect(recoveryFoundCalls).toBe(0)
+  })
+
+  test('allowPositiveLeaseRecovery commits SUBMIT_UNKNOWN and RECOVERY_FOUND inside one WriterFence transaction', async () => {
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
+    let fenceDepth = 0
+    let fenceTransactions = 0
+    const writeDepths: number[] = []
+    const countingFence = {
+      check: Effect.void,
+      transaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            fenceTransactions += 1
+            fenceDepth += 1
+          }),
+          () => effect,
+          () =>
+            Effect.sync(() => {
+              fenceDepth -= 1
+            }),
+        ),
+    }
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (...args) =>
+        Effect.sync(() => {
+          writeDepths.push(fenceDepth)
+        }).pipe(Effect.andThen(harness.mutations.submitUnknown(...args))),
+      recoveryFound: (...args) =>
+        Effect.sync(() => {
+          writeDepths.push(fenceDepth)
+        }).pipe(Effect.andThen(harness.mutations.recoveryFound(...args))),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const requestHash = Result.getOrThrow(canonicalHashV1Result(encodedRequest(intent)))
+          yield* harness.mutations.beginSubmit(intentId, requestHash, 1_000, '1970-01-01T00:00:00.000Z')
+          yield* TestClock.adjust(2_000)
+          return yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.provideService(WriterFence, countingFence),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(fenceTransactions).toBe(1)
+    expect(writeDepths).toEqual([1, 1])
+    expect(harness.state()).toBe(IntentState.Terminal)
+  })
+
+  test('late TX 3 submitUnknown timeout replays cleanly when positive lease recovery already recorded matching RECOVERY_FOUND', async () => {
+    const harness = makeHarness({ lookupOrder: brokerOrder(OrderStatus.Filled) })
+    const leaseExpiresAt = '1970-01-01T00:00:35.000Z'
+    const leasedMutations: MutationStoreShape = {
+      ...harness.mutations,
+      readSubmitLease: () => Effect.succeed(leaseExpiresAt),
+      submitUnknown: (...args) =>
+        harness.mutations.latest(args[0], MutationOperation.Submit).pipe(
+          Effect.flatMap((current) =>
+            current?.eventType === MutationEventType.RecoveryFound
+              ? Effect.fail(
+                  new MutationStoreError({
+                    operation: 'record-submit',
+                    failure: 'conflict',
+                    message: 'invalid mutation transition from RECOVERY_FOUND to SUBMIT_UNKNOWN',
+                  }),
+                )
+              : harness.mutations.submitUnknown(...args),
+          ),
+        ),
+    }
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const broker = yield* BrokerMutation
+          return yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(MutationStore, leasedMutations),
+            Effect.provideService(BrokerMutation, {
+              ...broker,
+              submit: () =>
+                Effect.gen(function* () {
+                  yield* TestClock.adjust(2_000)
+                  // Simulate restricted CloseOnly positive-lease recovery committing RECOVERY_FOUND while POST is in flight.
+                  yield* recover(intentId, MutationOperation.Submit, { allowPositiveLeaseRecovery: true }).pipe(
+                    Effect.provideService(MutationStore, leasedMutations),
+                    Effect.provideService(IntentStore, harness.intentStore),
+                    Effect.provideService(BrokerRead, harness.read),
+                    Effect.orDie,
+                  )
+                  // Original POST then times out without a brokerOrderId -> TX 3 attempts submitUnknown.
+                  return yield* unknownOutcome({
+                    operation: MutationOperation.Submit,
+                    message: 'late POST timed out after positive lease recovery',
+                  })
+                }),
+            }),
+          )
+        }),
+      ),
+    )
+
+    expect(result.eventType).toBe(MutationEventType.RecoveryFound)
+    expect(result.brokerOrderId).toBe(orderId)
+    expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 1 })
   })
 
   test('recovers an ambiguous POST through verified read lookup after the committed delay', async () => {

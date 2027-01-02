@@ -60,6 +60,7 @@ export interface IntentExpectation {
   readonly expectsBrokerOrder: boolean
   readonly brokerOrderId?: string
   readonly unknownSince?: string
+  readonly submitLeaseExpiresAt?: string
 }
 
 export interface DurableFill {
