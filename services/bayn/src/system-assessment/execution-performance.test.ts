@@ -229,8 +229,8 @@ describe('execution performance tracing and release comparison', () => {
     const zeroToHugeWal = comparePerformanceRuns({
       scenario: 'read-only-history',
       phase: 'warm',
-      baseRuns: [makeRun({ latency: baseLatency, walBytesPerUnit: 0 })],
-      candidateRuns: [makeRun({ latency: fasterLatency, walBytesPerUnit: 1_000_000 })],
+      baseRuns: [makeRun({ scenario: 'read-only-history', latency: baseLatency, walBytesPerUnit: 0 })],
+      candidateRuns: [makeRun({ scenario: 'read-only-history', latency: fasterLatency, walBytesPerUnit: 1_000_000 })],
     })
     expect(zeroToHugeWal.verdict).toBe('FAIL')
     expect(zeroToHugeWal.failures).toContain('WAL_GROWTH_EXCEEDED:pair-0')
@@ -238,8 +238,8 @@ describe('execution performance tracing and release comparison', () => {
     const zeroToZeroWal = comparePerformanceRuns({
       scenario: 'read-only-history',
       phase: 'warm',
-      baseRuns: [makeRun({ latency: baseLatency, walBytesPerUnit: 0 })],
-      candidateRuns: [makeRun({ latency: fasterLatency, walBytesPerUnit: 0 })],
+      baseRuns: [makeRun({ scenario: 'read-only-history', latency: baseLatency, walBytesPerUnit: 0 })],
+      candidateRuns: [makeRun({ scenario: 'read-only-history', latency: fasterLatency, walBytesPerUnit: 0 })],
     })
     expect(zeroToZeroWal.verdict).toBe('PASS')
     expect(zeroToZeroWal.failures).toEqual([])
@@ -247,8 +247,8 @@ describe('execution performance tracing and release comparison', () => {
     const unmeasuredWal = comparePerformanceRuns({
       scenario: 'read-only-history',
       phase: 'warm',
-      baseRuns: [makeRun({ latency: baseLatency, walBytesPerUnit: -1 })],
-      candidateRuns: [makeRun({ latency: fasterLatency, walBytesPerUnit: 0 })],
+      baseRuns: [makeRun({ scenario: 'read-only-history', latency: baseLatency, walBytesPerUnit: -1 })],
+      candidateRuns: [makeRun({ scenario: 'read-only-history', latency: fasterLatency, walBytesPerUnit: 0 })],
     })
     expect(unmeasuredWal.verdict).toBe('INCONCLUSIVE')
     expect(unmeasuredWal.inconclusiveReasons).toContain('WAL_UNMEASURED:pair-0')
@@ -267,8 +267,8 @@ describe('execution performance tracing and release comparison', () => {
     const zeroToHundred = comparePerformanceRuns({
       scenario: 'cached-read',
       phase: 'warm',
-      baseRuns: [makeRun({ latency: zeroLatency })],
-      candidateRuns: [makeRun({ latency: hundredMsLatency })],
+      baseRuns: [makeRun({ scenario: 'cached-read', latency: zeroLatency })],
+      candidateRuns: [makeRun({ scenario: 'cached-read', latency: hundredMsLatency })],
     })
     expect(zeroToHundred.verdict).toBe('FAIL')
     expect(zeroToHundred.failures).toContain('P95_REGRESSION_EXCEEDED')
@@ -277,8 +277,8 @@ describe('execution performance tracing and release comparison', () => {
     const zeroToZero = comparePerformanceRuns({
       scenario: 'cached-read',
       phase: 'warm',
-      baseRuns: [makeRun({ latency: zeroLatency })],
-      candidateRuns: [makeRun({ latency: zeroLatency })],
+      baseRuns: [makeRun({ scenario: 'cached-read', latency: zeroLatency })],
+      candidateRuns: [makeRun({ scenario: 'cached-read', latency: zeroLatency })],
     })
     expect(zeroToZero.verdict).toBe('INCONCLUSIVE')
     expect(zeroToZero.failures).toEqual([])
@@ -319,5 +319,103 @@ describe('execution performance tracing and release comparison', () => {
     expect(censoredRegressingCandidate.verdict).toBe('FAIL')
     expect(censoredRegressingCandidate.failures).toContain('P95_REGRESSION_EXCEEDED')
     expect(censoredRegressingCandidate.inconclusiveReasons).toContain('CENSORED_COMPLETIONS:pair-0')
+  })
+
+  test('comparePerformanceRuns rejects mismatched scenario or phase before computing paired tolerances', () => {
+    const coldLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 100),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const warmLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 50),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const mixedPhase = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'cold',
+      baseRuns: [makeRun({ phase: 'cold', latency: coldLatency })],
+      candidateRuns: [makeRun({ phase: 'warm', latency: warmLatency })],
+    })
+    expect(mixedPhase.verdict).toBe('FAIL')
+    expect(mixedPhase.failures).toContain('PHASE_MISMATCH:candidate-0')
+    expect(mixedPhase.baseMedianP95Ms).toBeNull()
+    expect(mixedPhase.candidateMedianP95Ms).toBeNull()
+
+    const wrongScenarioBase = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ scenario: 'other-scenario', latency: coldLatency })],
+      candidateRuns: [makeRun({ latency: warmLatency })],
+    })
+    expect(wrongScenarioBase.verdict).toBe('FAIL')
+    expect(wrongScenarioBase.failures).toContain('SCENARIO_MISMATCH:base-0')
+    expect(wrongScenarioBase.baseMedianP95Ms).toBeNull()
+    expect(wrongScenarioBase.candidateMedianP95Ms).toBeNull()
+
+    const wrongScenarioTrailing = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: coldLatency })],
+      candidateRuns: [makeRun({ latency: warmLatency }), makeRun({ scenario: 'trailing-mismatch' })],
+    })
+    expect(wrongScenarioTrailing.verdict).toBe('FAIL')
+    expect(wrongScenarioTrailing.failures).toContain('SCENARIO_MISMATCH:candidate-1')
+    expect(wrongScenarioTrailing.baseMedianP95Ms).toBeNull()
+    expect(wrongScenarioTrailing.candidateMedianP95Ms).toBeNull()
+  })
+
+  test('comparePerformanceRuns requires measured finite p95 and p99 for every paired run', () => {
+    const baseLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 100),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const fastLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 50),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+
+    const nullP99 = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: baseLatency })],
+      candidateRuns: [makeRun({ latency: { ...fastLatency, p99Ms: null } })],
+    })
+    expect(nullP99.verdict).toBe('INCONCLUSIVE')
+    expect(nullP99.inconclusiveReasons).toContain('P99_UNMEASURED:pair-0')
+    expect(nullP99.baseMedianP99Ms).toBeNull()
+    expect(nullP99.candidateMedianP99Ms).toBeNull()
+
+    const nullP95SecondPair = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: baseLatency }), makeRun({ latency: baseLatency })],
+      candidateRuns: [makeRun({ latency: fastLatency }), makeRun({ latency: { ...fastLatency, p95Ms: null } })],
+    })
+    expect(nullP95SecondPair.verdict).toBe('INCONCLUSIVE')
+    expect(nullP95SecondPair.inconclusiveReasons).toContain('P95_UNMEASURED:pair-1')
+    expect(nullP95SecondPair.baseMedianP95Ms).toBeNull()
+    expect(nullP95SecondPair.candidateMedianP95Ms).toBeNull()
+
+    const nonFiniteP99 = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: baseLatency }), makeRun({ latency: baseLatency })],
+      candidateRuns: [makeRun({ latency: fastLatency }), makeRun({ latency: { ...fastLatency, p99Ms: Number.NaN } })],
+    })
+    expect(nonFiniteP99.verdict).toBe('INCONCLUSIVE')
+    expect(nonFiniteP99.inconclusiveReasons).toContain('P99_UNMEASURED:pair-1')
+    expect(nonFiniteP99.baseMedianP99Ms).toBeNull()
+    expect(nonFiniteP99.candidateMedianP99Ms).toBeNull()
+
+    const negativeP99 = comparePerformanceRuns({
+      scenario: 'four-held-positions',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: baseLatency }), makeRun({ latency: baseLatency })],
+      candidateRuns: [makeRun({ latency: fastLatency }), makeRun({ latency: { ...fastLatency, p99Ms: -1 } })],
+    })
+    expect(negativeP99.verdict).toBe('INCONCLUSIVE')
+    expect(negativeP99.inconclusiveReasons).toContain('P99_UNMEASURED:pair-1')
+    expect(negativeP99.baseMedianP99Ms).toBeNull()
+    expect(negativeP99.candidateMedianP99Ms).toBeNull()
   })
 })

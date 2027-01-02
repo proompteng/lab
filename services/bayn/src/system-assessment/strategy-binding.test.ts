@@ -5,7 +5,16 @@ import { canonicalHashV1Result, sha256 } from '../hash'
 import { nativeReplayPolicyIdentity, nativeReplayPolicyManifest } from '../intraday-replay/native-policy'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
-import { retainedJevProtocolV47Document, retainedJevProtocolV49Document } from '../jev/protocol'
+import {
+  candidateJevProtocolV59Document,
+  candidateJevProtocolV60Document,
+  candidateJevProtocolV60OrderFlowDocument,
+  candidateJevProtocolV61Document,
+  jevBehaviorHash,
+  jevBehaviorHashForProtocol,
+  retainedJevProtocolV47Document,
+  retainedJevProtocolV49Document,
+} from '../jev/protocol'
 import { loadSharedJevProtocol } from '../strategy'
 import { intradayAlphaPromptsHash, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
 import { makeRepeatedMomentumPolicy } from '../strategy/repeated-momentum/policy'
@@ -13,12 +22,14 @@ import frozenProtocol from './fixtures/frozen-control-protocol.json'
 import { frozenControlOrigin, frozenDeployedControlIdentity } from './frozen-control-identity'
 import {
   ResearchStrategyEngine,
+  exactStrategyPolicyMaterial,
   makeResearchStrategyBinding,
   nativeJevPolicyPrompts,
   researchStrategyEngineMatchesRole,
   researchStrategyInferenceModels,
   researchStrategyPolicyMaterial,
   researchStrategyProtocol,
+  resolveExactResearchStrategyBinding,
   validateResearchStrategyBinding,
 } from './strategy-binding'
 
@@ -199,5 +210,90 @@ describe('explicit research engine binding', () => {
         }),
       ),
     ).toBe(true)
+  })
+
+  test('resolves exact strategy bindings by protocolHash and rejects engine-name collisions or duplicates', () => {
+    const v60 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV60Document }),
+    )
+    const v60OrderFlow = Result.getOrThrow(
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.Jev,
+        parameters: candidateJevProtocolV60OrderFlowDocument,
+      }),
+    )
+    const v61 = Result.getOrThrow(
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.Jev,
+        parameters: candidateJevProtocolV61Document,
+      }),
+    )
+    expect(v60.engine).toBe(v60OrderFlow.engine)
+    expect(v60.engine).toBe(v61.engine)
+    expect(new Set([v60.protocolHash, v60OrderFlow.protocolHash, v61.protocolHash]).size).toBe(3)
+    expect(v60.strategy.behaviorHash).toBe(jevBehaviorHash)
+    expect(v61.strategy.behaviorHash).toBe(jevBehaviorHashForProtocol(candidateJevProtocolV61Document))
+    expect(v61.strategy.behaviorHash).not.toBe(v60.strategy.behaviorHash)
+
+    const v60Material = Result.getOrThrow(exactStrategyPolicyMaterial(v60))
+    const v60OrderFlowMaterial = Result.getOrThrow(exactStrategyPolicyMaterial(v60OrderFlow))
+    const v61Material = Result.getOrThrow(exactStrategyPolicyMaterial(v61))
+    expect(
+      new Set([v60Material.policyMaterialHash, v60OrderFlowMaterial.policyMaterialHash, v61Material.policyMaterialHash])
+        .size,
+    ).toBe(3)
+
+    expect(Result.getOrThrow(resolveExactResearchStrategyBinding(v60, [v60, v60OrderFlow, v61, alpha]))).toEqual(v60)
+    expect(
+      Result.getOrThrow(resolveExactResearchStrategyBinding(v60OrderFlow, [v60, v60OrderFlow, v61, alpha])),
+    ).toEqual(v60OrderFlow)
+    expect(Result.getOrThrow(resolveExactResearchStrategyBinding(v61, [v60, v60OrderFlow, v61, alpha]))).toEqual(v61)
+    // Same engine name in catalog does not match a different protocolHash.
+    expect(Result.isFailure(resolveExactResearchStrategyBinding(v60, [v60OrderFlow, v61, alpha]))).toBe(true)
+    expect(Result.isFailure(resolveExactResearchStrategyBinding(v61, [v60, v60OrderFlow, alpha]))).toBe(true)
+    // Duplicate protocolHash entries in catalog fail closed.
+    expect(Result.isFailure(resolveExactResearchStrategyBinding(v60, [v60, v60]))).toBe(true)
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LSkAc): exactStrategyPolicyMaterial hashes protocol-selected Xenon question sets while preserving legacy identities', () => {
+    const v59 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV59Document }),
+    )
+    const v60 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV60Document }),
+    )
+    const v60OrderFlow = Result.getOrThrow(
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.Jev,
+        parameters: candidateJevProtocolV60OrderFlowDocument,
+      }),
+    )
+    const v61 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV61Document }),
+    )
+
+    // Historical researchStrategyPolicyMaterial preserves legacy entryQuestionPolicyHash for every protocol.
+    for (const [binding, parameters] of [
+      [v59, candidateJevProtocolV59Document],
+      [v60, candidateJevProtocolV60Document],
+      [v60OrderFlow, candidateJevProtocolV60OrderFlowDocument],
+      [v61, candidateJevProtocolV61Document],
+    ] as const) {
+      expect(Result.getOrThrow(canonicalHashV1Result(researchStrategyPolicyMaterial(binding).prompts))).toBe(
+        parameters.entryQuestionPolicyHash,
+      )
+    }
+
+    const v59Material = Result.getOrThrow(exactStrategyPolicyMaterial(v59))
+    const v60Material = Result.getOrThrow(exactStrategyPolicyMaterial(v60))
+    const v60OrderFlowMaterial = Result.getOrThrow(exactStrategyPolicyMaterial(v60OrderFlow))
+    const v61Material = Result.getOrThrow(exactStrategyPolicyMaterial(v61))
+
+    // Exact promptsHash distinguishes v59, v60, and v60_order_flow (and differs from legacy entryQuestionPolicyHash).
+    expect(new Set([v59Material.promptsHash, v60Material.promptsHash, v60OrderFlowMaterial.promptsHash]).size).toBe(3)
+    expect(v60Material.promptsHash).not.toBe(candidateJevProtocolV60Document.entryQuestionPolicyHash)
+    expect(v60OrderFlowMaterial.promptsHash).not.toBe(candidateJevProtocolV60OrderFlowDocument.entryQuestionPolicyHash)
+    // v61 uses the same v60_order_flow question set and model as v60OrderFlow.
+    expect(v61Material.promptsHash).toBe(v60OrderFlowMaterial.promptsHash)
   })
 })
