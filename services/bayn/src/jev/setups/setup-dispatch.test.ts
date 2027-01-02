@@ -272,9 +272,14 @@ const buildOrbFixture = (options: {
   readonly minute: number
   readonly direction: 'LONG' | 'SHORT'
   readonly breakingSymbol: string
+  readonly breakingSymbols?: readonly string[]
+  readonly breakoutStartMinute?: number
   readonly observedOffsetMs?: number
 }) => {
   const { protocolDocument, minute, direction, breakingSymbol } = options
+  const breakoutSymbols = new Set(options.breakingSymbols ?? [breakingSymbol])
+  // Emit a first confirmed 2-bar breakout streak ending at `minute` unless overridden (e.g. streak >= 3 regressions).
+  const breakoutStartMinute = options.breakoutStartMinute ?? Math.max(15, minute - 1)
   const observedOffsetMs = options.observedOffsetMs ?? 1_000
   const baseObservedAt = xenonTestSession.at(minute + 1, observedOffsetMs)
   const fixture = makeObservedEntryFixture({
@@ -287,10 +292,10 @@ const buildOrbFixture = (options: {
     closeAtMinute: (symbol, t) => {
       // OR bars t=0..14 stay cleanly bounded in [99.8, 100.2]
       if (t <= 14) return t % 2 === 0 ? 100.05 : 99.95
-      if (symbol === breakingSymbol) {
-        return direction === 'LONG' ? 100.8 + (t - 15) * 0.1 : 99.2 - (t - 15) * 0.1
+      if (breakoutSymbols.has(symbol) && t >= breakoutStartMinute) {
+        return direction === 'LONG' ? 100.8 + (t - breakoutStartMinute) * 0.1 : 99.2 - (t - breakoutStartMinute) * 0.1
       }
-      // Non-breaking symbol stays inside opening range
+      // Pre-onset and non-breaking symbols stay inside opening range
       return 100.0
     },
     transformBar: (bar, t) => {
@@ -298,8 +303,9 @@ const buildOrbFixture = (options: {
         const close = t % 2 === 0 ? 100.05 : 99.95
         return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000, vwap: 100.0 }
       }
-      if (bar.symbol === breakingSymbol) {
-        const close = direction === 'LONG' ? 100.8 + (t - 15) * 0.1 : 99.2 - (t - 15) * 0.1
+      if (breakoutSymbols.has(bar.symbol) && t >= breakoutStartMinute) {
+        const close =
+          direction === 'LONG' ? 100.8 + (t - breakoutStartMinute) * 0.1 : 99.2 - (t - breakoutStartMinute) * 0.1
         const open = direction === 'LONG' ? close - 0.15 : close + 0.15
         return {
           ...bar,
@@ -2589,6 +2595,9 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         minute,
         direction: 'LONG',
         breakingSymbol: 'NVDA',
+        // NVDA is outside ORB's ['AAPL', 'MSFT'] candidate set and starts moving at minute 15
+        // so the incumbent opening-pair window at minute 29 emits QQQ.
+        breakoutStartMinute: 15,
       })
       const expiresAt = utcInstantFromEpochMillis(
         Date.parse(graceFixture.observedAt) + graceFixture.protocol.inferenceValidityMs,
@@ -3179,6 +3188,361 @@ describe('installed strategy setup dispatch via the shared incumbent public work
         }),
       )
       expect(wideMaxHoldExit.reason).toBe(JevExitReason.MaximumHold)
+    }
+  })
+
+  test('enforces #18077 onset-only streak, remaining portfolio slots, Reg-T 150% SHORT margin, and exact boundary retest through shared dispatch and management', async () => {
+    const protocol = Result.getOrThrow(decodeJevProtocol(activeJevProtocolDocument))
+    const orbSetup = createOpeningRangeBreakoutSetup({
+      candidateSymbols: ['AAPL', 'MSFT'],
+      protectiveStopBps: 120,
+      profitTargetBps: 240,
+    })
+    const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+    const makeProposalContextFromFixture = (fixture: ReturnType<typeof buildOrbFixture>) => {
+      const { portfolio, snapshot } = fixture
+      if (portfolio.purpose !== JevPurpose.Entry) throw new Error('Expected entry portfolio')
+      return {
+        sessionDate: snapshot.manifest.sessionDate,
+        observedAt: snapshot.manifest.observedAt,
+        rangeStartAt: snapshot.manifest.rangeStartAt,
+        rangeEndAt: snapshot.manifest.rangeEndAt,
+        decisionDelaySeconds: protocol.decisionDelaySeconds,
+        calendar: snapshot.manifest.calendar,
+        bars: snapshot.bars.map((bar) => ({
+          symbol: bar.symbol,
+          eventAt: bar.eventAt,
+          ingestedAt: bar.ingestedAt,
+          channel: bar.channel,
+          final: bar.final,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: bar.volume,
+          ...(bar.sourceOffset === undefined ? {} : { sourceOffset: bar.sourceOffset }),
+        })),
+        latestQuotes: Object.fromEntries(
+          Object.entries(snapshot.latestQuotes).map(([symbol, quote]) => [
+            symbol,
+            {
+              symbol: quote.symbol,
+              eventAt: quote.eventAt,
+              ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+              bidPrice: quote.bidPrice,
+              askPrice: quote.askPrice,
+              bidSize: quote.bidSize,
+              askSize: quote.askSize,
+            },
+          ]),
+        ),
+        candidateSymbols: snapshot.manifest.candidateSymbols ?? [],
+        excludedSymbols: new Set<string>(),
+        occupiedSymbols: portfolio.brokerState.positions
+          .filter((p) => BigInt(p.quantityAtoms) !== 0n)
+          .map((p) => p.symbol),
+        shortEligibleSymbols: snapshot.manifest.candidateSymbols ?? [],
+        maxConcurrentPositions: protocol.maximumPositions,
+        availableBuyingPowerMicros: portfolio.brokerState.account.buyingPowerMicros,
+        minimumOrderNotionalMicros: protocol.executionModel.precision.minimumBuyNotionalMicros,
+        equityMicros: portfolio.brokerState.account.equityMicros,
+        sessionClosedRoundTrips: [],
+        sessionIncompleteSymbols: [],
+      }
+    }
+    const rebindFixturePortfolio = (
+      fixture: ReturnType<typeof buildOrbFixture>,
+      overrides: {
+        readonly buyingPowerMicros?: string
+        readonly cashMicros?: string
+        readonly positions?: readonly ReturnType<typeof makeHeldPositionAndStop>['position'][]
+        readonly orders?: readonly ReturnType<typeof makeHeldPositionAndStop>['stopOrder'][]
+      },
+    ) => {
+      const base = fixture.portfolio
+      if (base.purpose !== JevPurpose.Entry) throw new Error('Expected entry portfolio')
+      const account = {
+        ...base.brokerState.account,
+        ...(overrides.buyingPowerMicros === undefined ? {} : { buyingPowerMicros: overrides.buyingPowerMicros }),
+        ...(overrides.cashMicros === undefined ? {} : { cashMicros: overrides.cashMicros }),
+      }
+      const positions = [...(overrides.positions ?? base.brokerState.positions)].toSorted((a, b) =>
+        a.symbol.localeCompare(b.symbol),
+      )
+      const orders = [...(overrides.orders ?? base.brokerState.orders)].toSorted((a, b) =>
+        a.brokerOrderId.localeCompare(b.brokerOrderId),
+      )
+      const stateHash = Result.getOrThrow(
+        reconciledStateHash({
+          account,
+          positions,
+          positionsObservedAt: base.brokerState.positionsObservedAt,
+          orders,
+          ordersObservedAt: base.brokerState.ordersObservedAt,
+          accountingHash: base.brokerState.accountingHash,
+        }),
+      )
+      const portfolio = Result.getOrThrow(
+        decodeJevPortfolio({
+          ...base,
+          brokerState: {
+            ...base.brokerState,
+            account,
+            positions,
+            orders,
+            reconciliation: {
+              ...base.brokerState.reconciliation,
+              expectedHash: stateHash,
+              observedHash: stateHash,
+            },
+          },
+        }),
+      )
+      const obs = Result.getOrThrow(
+        makeJevObservation({
+          cycleId: fixture.observation.payload.cycleId,
+          authorityGenerationHash: fixture.observation.payload.authorityGenerationHash,
+          portfolio,
+          protocol: fixture.protocol,
+          snapshot: fixture.snapshot,
+          ...(fixture.observation.payload.xenonHistory === undefined
+            ? {}
+            : { xenonHistory: fixture.observation.payload.xenonHistory }),
+          ...(fixture.observation.payload.equityShortEligibility === undefined
+            ? {}
+            : { equityShortEligibility: fixture.observation.payload.equityShortEligibility }),
+        }),
+      )
+      return {
+        ...fixture,
+        portfolio,
+        observation: obs,
+        owned: Result.getOrThrow(ownJevObservation(obs.payload)),
+      }
+    }
+    const makeHeldPositionAndStop = (accountId: string, observedAt: string, symbol: string, idx: number) => ({
+      position: {
+        schemaVersion: 'bayn.position.v2' as const,
+        accountId,
+        symbol,
+        quantityAtoms: '10000000',
+        averageEntryPriceMicros: '100000000',
+        costBasisMicros: '1000000000',
+        marketPriceMicros: '100000000',
+        marketValueMicros: '1000000000',
+        unrealizedPnlMicros: '0',
+        observedAt,
+      },
+      stopOrder: {
+        schemaVersion: 'bayn.order.v3' as const,
+        accountId,
+        brokerOrderId: `held-orb-slot-stop-${idx}`,
+        clientOrderId: `held-orb-slot-client-${idx}`,
+        intentId: String(idx + 3).repeat(64),
+        symbol,
+        side: OrderSide.Sell,
+        orderType: OrderType.StopLimit,
+        timeInForce: TimeInForce.Day,
+        quantityAtoms: '10000000',
+        filledQuantityAtoms: '0',
+        limitPriceMicros: '98500000',
+        stopPriceMicros: '99000000',
+        status: OrderStatus.New,
+        observedAt,
+      },
+    })
+
+    // 1. Continuation streak (streak === 3 at minute 17 with breakoutStartMinute=15) emits 0 requests
+    //    and maps BREAKOUT_ALREADY_CONFIRMED to NO_SIGNAL.
+    const continuationFixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 17,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+      breakoutStartMinute: 15,
+    })
+    const continuationExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(continuationFixture.observedAt) + continuationFixture.protocol.inferenceValidityMs,
+    )
+    const continuationBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(continuationFixture.owned, continuationExpiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy,
+      }),
+    )
+    expect(continuationBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual([])
+    const continuationEval = orbSetup.workflow!.propose(makeProposalContextFromFixture(continuationFixture))
+    expect(continuationEval.batches).toEqual([])
+    expect(continuationEval.exclusions).toContainEqual(
+      expect.objectContaining({
+        symbol: 'AAPL',
+        stage: 'BREAKOUT_ALREADY_CONFIRMED',
+        category: 'NO_SIGNAL',
+      }),
+    )
+
+    // 2. Remaining portfolio slots: 3 held out of maxConcurrentPositions (4) with AAPL and MSFT breaking onset.
+    const multiOnsetBase = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+      breakingSymbols: ['AAPL', 'MSFT'],
+    })
+    const accountId = multiOnsetBase.portfolio.brokerState.account.accountId
+    const heldAt = multiOnsetBase.observedAt
+    const heldEntries = ['AMZN', 'NVDA', 'QQQ'].map((sym, idx) => makeHeldPositionAndStop(accountId, heldAt, sym, idx))
+    const slotLimitedFixture = rebindFixturePortfolio(multiOnsetBase, {
+      positions: heldEntries.map((entry) => entry.position),
+      orders: heldEntries.map((entry) => entry.stopOrder),
+    })
+    const slotExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(slotLimitedFixture.observedAt) + slotLimitedFixture.protocol.inferenceValidityMs,
+    )
+    const slotBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(slotLimitedFixture.owned, slotExpiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy,
+      }),
+    )
+    expect(
+      slotBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol),
+    ).toEqual(['AAPL'])
+    const slotEval = orbSetup.workflow!.propose(makeProposalContextFromFixture(slotLimitedFixture))
+    expect(slotEval.batches.flatMap((batch) => batch.legs.map((leg) => leg.symbol))).toEqual(['AAPL'])
+    expect(slotEval.exclusions).toContainEqual(
+      expect.objectContaining({
+        symbol: 'MSFT',
+        stage: 'MAX_POSITIONS_REACHED',
+        category: 'OCCUPIED_SYMBOL',
+      }),
+    )
+
+    // 3. Reg-T 150% SHORT initial margin: $14,000 BP for $10,000 target notional rejects SHORT but admits LONG.
+    const shortMarginBase = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'SHORT',
+      breakingSymbol: 'AAPL',
+    })
+    const shortMarginFixture = rebindFixturePortfolio(shortMarginBase, {
+      buyingPowerMicros: '14000000000',
+      cashMicros: '14000000000',
+    })
+    const shortMarginExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(shortMarginFixture.observedAt) + shortMarginFixture.protocol.inferenceValidityMs,
+    )
+    const shortMarginBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(shortMarginFixture.owned, shortMarginExpiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy,
+      }),
+    )
+    expect(shortMarginBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toEqual([])
+    const shortMarginEval = orbSetup.workflow!.propose(makeProposalContextFromFixture(shortMarginFixture))
+    expect(shortMarginEval.batches).toEqual([])
+    expect(shortMarginEval.exclusions).toContainEqual(
+      expect.objectContaining({
+        symbol: 'AAPL',
+        stage: 'INSUFFICIENT_FUNDING',
+        category: 'FUNDING_REJECTION',
+      }),
+    )
+
+    const longMarginBase = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const longMarginFixture = rebindFixturePortfolio(longMarginBase, {
+      buyingPowerMicros: '14000000000',
+      cashMicros: '14000000000',
+    })
+    const longMarginExpiresAt = utcInstantFromEpochMillis(
+      Date.parse(longMarginFixture.observedAt) + longMarginFixture.protocol.inferenceValidityMs,
+    )
+    const longMarginBatch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(longMarginFixture.owned, longMarginExpiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy,
+      }),
+    )
+    expect(
+      longMarginBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested).map((c) => c.symbol),
+    ).toEqual(['AAPL'])
+
+    // 4. Exact boundary retest in shared exit consultation holds with 0 Jev HTTP calls;
+    //    strict interior breach triggers consultation.
+    for (const direction of ['LONG', 'SHORT'] as const) {
+      const ready = buildOrbBatchWithCustomObservedAt({
+        protocolDocument: activeJevProtocolDocument,
+        minute: 16,
+        direction,
+        breakingSymbol: 'AAPL',
+        observedOffsetMs: 1_000,
+        servingPolicy,
+      })
+      const batch = Result.getOrThrow(ready.batchResult)
+      const approvedRun = await dispatchAndEvaluateEntry({ batch, servingPolicy, entryMode: 'APPROVE' })
+      const evidence = Result.getOrThrow(
+        prepareJevDecisionEvidence(batch, approvedRun.evaluated.result!, batch.plan.observedAt),
+      )
+      const entryTarget = Result.getOrThrow(decideJevEntry(evidence, { servingPolicy }))
+      const exitPlan = entryTarget.exitPolicy.plans['AAPL']!
+      const fillAt = xenonTestSession.at(17, 2_000)
+      const fillPrice = direction === 'LONG' ? 100.9 : 99.1
+      const checkpointAt = xenonTestSession.at(19, 1_000)
+      const boundaryClose = direction === 'LONG' ? 100.2 : 99.8
+      const interiorClose = direction === 'LONG' ? 100.19 : 99.81
+
+      for (const [label, closePrice, expectsConsultation] of [
+        ['exact-boundary', boundaryClose, false],
+        ['strict-interior', interiorClose, true],
+      ] as const) {
+        const holdBuild = buildManagedHoldFromEntryTarget({
+          protocolDocument: activeJevProtocolDocument,
+          protocol,
+          symbol: 'AAPL',
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: checkpointAt,
+          fillPrice,
+          bidPrice: closePrice - 0.01,
+          askPrice: closePrice + 0.01,
+        })
+        const hold = Result.getOrThrow(holdBuild.holdResult) as JevPositionHold
+        const http = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('HOLD')))
+        const layer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(http.layer)),
+          Layer.succeed(JevExitAdviceStore, makeInMemoryAdviceStore().store),
+        )
+        const marketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: 'AAPL',
+          direction,
+          postFillClose: closePrice,
+          quotePrice: closePrice,
+        })
+        const prepared = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpointAt))
+            return yield* prepareJevPositionExitConsultation({
+              hold,
+              cycle: holdBuild.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData,
+              loadContextSnapshot: makeJevExitContextLoader(marketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+          }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
+        )
+        if (expectsConsultation) {
+          expect(prepared, `${direction}:${label}`).toBeDefined()
+        } else {
+          expect(prepared, `${direction}:${label}`).toBeUndefined()
+          expect(http.captured, `${direction}:${label}`).toHaveLength(0)
+        }
+      }
     }
   })
 })

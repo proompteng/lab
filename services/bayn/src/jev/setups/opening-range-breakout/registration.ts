@@ -40,6 +40,7 @@ import {
   type OpeningRangeBar,
   type OpeningRangeBreakoutParameters,
   type OpeningRangeEntryFacts,
+  type OpeningRangeExclusionReason,
   type OpeningRangeManagementFacts,
   type OpeningRangeTag,
 } from './breakout'
@@ -294,7 +295,7 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
   )
 }
 
-const mapExclusionCategory = (reason: string): CandidateSelectionExclusion['category'] => {
+const mapExclusionCategory = (reason: OpeningRangeExclusionReason): CandidateSelectionExclusion['category'] => {
   switch (reason) {
     case 'MISSING_OPENING_RANGE_BAR':
     case 'DEGENERATE_OPENING_RANGE':
@@ -302,6 +303,7 @@ const mapExclusionCategory = (reason: string): CandidateSelectionExclusion['cate
     case 'STALE_OR_MISSING_QUOTE':
       return 'MISSING_DATA'
     case 'NO_CONFIRMED_BREAKOUT':
+    case 'BREAKOUT_ALREADY_CONFIRMED':
     case 'EQUALITY_RESET':
       return 'NO_SIGNAL'
     case 'OCCUPIED_SYMBOL':
@@ -315,8 +317,10 @@ const mapExclusionCategory = (reason: string): CandidateSelectionExclusion['cate
     case 'WIDE_SPREAD':
     case 'INVALID_BRACKET':
       return 'EXECUTION_CONSTRAINT'
-    default:
-      return 'UNKNOWN'
+    default: {
+      const _exhaustive: never = reason
+      return _exhaustive
+    }
   }
 }
 
