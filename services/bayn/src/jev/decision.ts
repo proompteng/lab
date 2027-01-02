@@ -8,7 +8,15 @@ import {
   usesSetupPolicyBinding,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
-import { bindSetupProposalToBatchRequest, type JevSetupProposalBinding } from './setup-binding'
+import { bindSetupProposalToBatchRequest } from './setup-binding'
+import {
+  decodeSetupCandidateNumericalContext,
+  extractSetupBindingFromNumericalState,
+  type SetupCandidateNumericalContext,
+} from './setup-candidate'
+import { incumbentXenonServingPolicy } from './setups/incumbent'
+import { lookupSetupById } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { type V59XenonJevRequest } from './v59-xenon-jev-questions'
 import { incumbentFamilyForTag, requireIncumbentLeg } from './setups/incumbent-metadata'
 import { selectFundedXenonBasket } from './xenon-basket'
@@ -292,6 +300,7 @@ const finalizeVerifiedDecisionEvidence = (
   plan: VerifiedJevDecisionEvidence['plan'],
   preparedPlan: VerifiedJevDecisionEvidence['preparedPlan'],
   expectedVersion: JevBatchPlanVersion,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<VerifiedJevDecisionEvidence, JevContractError> =>
   Result.gen(function* () {
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
@@ -301,6 +310,7 @@ const finalizeVerifiedDecisionEvidence = (
       evidence.batchResult,
       Date.parse(evidence.decidedAt),
       expectedVersion,
+      servingPolicy,
     )
     const hours = observation.snapshot.manifest.calendar
     const session = isContinuousMarket(hours)
@@ -332,6 +342,10 @@ export interface JevEntryDecisionOptions extends JevTradingSignalOptions {
   readonly legacyXenonPlan?: boolean
 }
 
+interface InternalSelectJevEntryOptions extends JevEntryDecisionOptions {
+  readonly installedSetupCandidates?: ReadonlyMap<string, SetupCandidateNumericalContext>
+}
+
 const reproduceDecodedDecisionEvidence = (
   evidence: JevDecisionEvidence,
   expectedVersion: JevBatchPlanVersion,
@@ -344,7 +358,14 @@ const reproduceDecodedDecisionEvidence = (
   ).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
     Result.flatMap(({ observation, plan, preparedPlan }) =>
-      finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion),
+      finalizeVerifiedDecisionEvidence(
+        evidence,
+        observation,
+        plan,
+        preparedPlan,
+        expectedVersion,
+        options?.servingPolicy,
+      ),
     ),
   )
 
@@ -371,7 +392,14 @@ export const reproduceDecisionEvidence = (
             pickJevTradingSignalOptions(options),
           )
         : yield* reproducePreparedJevTradingSignalBatchEvidence(prepared.batch, options)
-    return yield* finalizeVerifiedDecisionEvidence(evidence, observation, plan, preparedPlan, expectedVersion)
+    return yield* finalizeVerifiedDecisionEvidence(
+      evidence,
+      observation,
+      plan,
+      preparedPlan,
+      expectedVersion,
+      options?.servingPolicy,
+    )
   }).pipe(
     Result.mapError((cause) => new JevContractError({ message: 'Jev decision evidence does not reproduce', cause })),
   )
@@ -668,6 +696,258 @@ const exitPlanForProtocol = (
     ),
   )
 
+const fundInstalledSetupEntry = (input: {
+  readonly observation: {
+    readonly protocol: JevProtocolMaterial
+    readonly snapshot: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation']['snapshot']
+  }
+  readonly candidate: SetupCandidateNumericalContext
+  readonly equityMicros: bigint
+  readonly remainingGrossMicros: bigint
+  readonly remainingBuyingPowerMicros: bigint
+  readonly remainingOpenRiskMicros: bigint
+  readonly perOrderRiskBudgetMicros: bigint
+  readonly maxSymbolExposureMicros: bigint
+  readonly maxPortfolioNetMicros: bigint
+  readonly heldNetMicros: bigint
+}): Result.Result<
+  {
+    readonly symbol: string
+    readonly weight: number
+    readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
+    readonly notionalMicros: bigint
+    readonly openRiskMicros: bigint
+    readonly requiredBuyingPowerMicros: bigint
+  } | null,
+  JevContractError
+> =>
+  Result.gen(function* () {
+    const { observation, candidate } = input
+    const { symbol, side, bracketMicros } = candidate
+    const short = side === 'SHORT'
+    const entryLimit = quantizeInstrumentPriceMicros(
+      symbol,
+      BigInt(bracketMicros.entryLimitPriceMicros),
+      short ? 'DOWN' : 'UP',
+    )
+    const stop = quantizeInstrumentPriceMicros(symbol, BigInt(bracketMicros.stopPriceMicros), short ? 'UP' : 'DOWN')
+    const stopLimit = quantizeInstrumentPriceMicros(
+      symbol,
+      BigInt(bracketMicros.stopLimitPriceMicros),
+      short ? 'UP' : 'DOWN',
+    )
+    const takeProfit = quantizeInstrumentPriceMicros(
+      symbol,
+      BigInt(bracketMicros.takeProfitPriceMicros),
+      short ? 'DOWN' : 'UP',
+    )
+    const validPrices = short
+      ? takeProfit > 0n && takeProfit < entryLimit && entryLimit < stop && stop <= stopLimit
+      : stopLimit > 0n && stopLimit <= stop && stop < entryLimit && entryLimit < takeProfit
+    if (!validPrices) return null
+    const perShareRisk = short ? stopLimit - entryLimit : entryLimit - stopLimit
+    if (perShareRisk <= 0n || input.equityMicros <= 0n) return null
+    const netHeadroom = short
+      ? input.maxPortfolioNetMicros + input.heldNetMicros
+      : input.maxPortfolioNetMicros - input.heldNetMicros
+    const minBuyMicros = BigInt(observation.protocol.executionModel.precision.minimumBuyNotionalMicros)
+    const plannedCap = BigInt(candidate.notionalMicros)
+    const notionalCaps = [
+      plannedCap,
+      input.remainingGrossMicros,
+      input.remainingBuyingPowerMicros,
+      input.maxSymbolExposureMicros,
+      netHeadroom,
+    ]
+    const maxNotional = notionalCaps.reduce((min, v) => (v < min ? v : min))
+    const riskCap =
+      input.remainingOpenRiskMicros < input.perOrderRiskBudgetMicros
+        ? input.remainingOpenRiskMicros
+        : input.perOrderRiskBudgetMicros
+    if (maxNotional < minBuyMicros || riskCap <= 0n) return null
+    let shares = maxNotional / entryLimit
+    const maxRiskShares = riskCap / perShareRisk
+    if (maxRiskShares < shares) shares = maxRiskShares
+    if (short) {
+      const collateralShares = (input.remainingBuyingPowerMicros * 2n) / (entryLimit * 3n)
+      if (collateralShares < shares) shares = collateralShares
+    }
+    if (shares < 1n) return null
+    const notionalMicros = shares * entryLimit
+    if (notionalMicros < minBuyMicros) return null
+    const quantityAtoms = shares * quantityScale
+    const feeAt = observation.snapshot.manifest.observedAt
+    const source = {
+      setup: 'INSTALLED_SETUP' as const,
+      setupId: candidate.setupId,
+      setupFamily: candidate.setupFamily,
+      setupVersionHash: candidate.setupVersionHash,
+      policyVersionHash: candidate.policyVersionHash,
+      tag: candidate.tag,
+      targetBasis: 'PROTECTIVE_BRACKET' as const,
+      ...(candidate.positionSourceMeta === undefined ? {} : { meta: candidate.positionSourceMeta }),
+    }
+    const WEIGHT_SCALE = 1_000_000_000n
+    const weightBillionths = (notionalMicros * WEIGHT_SCALE) / input.equityMicros
+    const weight = (Number(weightBillionths) / Number(WEIGHT_SCALE)) * (short ? -1 : 1)
+    const openRiskMicros = shares * perShareRisk
+
+    if (short) {
+      const entryFees = yield* calculateSessionFees(
+        [{ symbol, side: 'sell', quantityAtoms, notionalMicros }],
+        observation.protocol.executionModel,
+        1_000_000n,
+        cryptoMaximumTakerFeeBps,
+        feeAt,
+      ).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: `Installed setup short fees failed for ${symbol}`, cause }),
+        ),
+      )
+      const saleNetProceedsMicros = notionalMicros - entryFees.cashMicros
+      const collateralMicros = (notionalMicros * 3n) / 2n
+      const stopCover = yield* shortCoverCostMicros({
+        protocol: observation.protocol,
+        symbol,
+        feeAt,
+        quantityAtoms,
+        priceMicros: stopLimit,
+      }).pipe(
+        Result.mapError(
+          (cause) => new JevContractError({ message: `Installed setup short stop cover failed for ${symbol}`, cause }),
+        ),
+      )
+      const targetCover = yield* shortCoverCostMicros({
+        protocol: observation.protocol,
+        symbol,
+        feeAt,
+        quantityAtoms,
+        priceMicros: takeProfit,
+      }).pipe(
+        Result.mapError(
+          (cause) =>
+            new JevContractError({ message: `Installed setup short target cover failed for ${symbol}`, cause }),
+        ),
+      )
+      const estimatedStopPnlMicros = saleNetProceedsMicros - stopCover
+      const estimatedTargetPnlMicros = saleNetProceedsMicros - targetCover
+      if (saleNetProceedsMicros <= 0n || estimatedStopPnlMicros >= 0n || estimatedTargetPnlMicros <= 0n) return null
+      const decoded = Schema.decodeUnknownResult(
+        ShortFundedExitPlanSchema,
+        strictParseOptions,
+      )({
+        schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
+        levels: {
+          schemaVersion: 'bayn.jev-short-strategy-exit-plan.v1',
+          positionSide: 'SHORT',
+          rule: 'source-anchored-complete-plan',
+          proposalId: candidate.proposalHash,
+          source,
+          symbol,
+          sourceStartAt: observation.snapshot.manifest.rangeStartAt,
+          sourceEndAt: observation.snapshot.manifest.rangeEndAt,
+          maximumHoldingMinutes: candidate.maximumHoldingMinutes,
+          minimumEntryPriceMicros: entryLimit.toString(),
+          stopPriceMicros: stop.toString(),
+          stopLimitPriceMicros: stopLimit.toString(),
+          profitLimitPriceMicros: takeProfit.toString(),
+        },
+        maximumQuantityAtoms: quantityAtoms.toString(),
+        saleNetProceedsMicros: saleNetProceedsMicros.toString(),
+        collateralMicros: collateralMicros.toString(),
+        estimatedStopPnlMicros: estimatedStopPnlMicros.toString(),
+        estimatedTargetPnlMicros: estimatedTargetPnlMicros.toString(),
+      })
+      if (Result.isFailure(decoded)) return null
+      return {
+        symbol,
+        weight,
+        exitPlan: decoded.success,
+        notionalMicros,
+        openRiskMicros,
+        requiredBuyingPowerMicros: collateralMicros,
+      }
+    }
+
+    const buyFees = yield* calculateSessionFees(
+      [{ symbol, side: 'buy', quantityAtoms, notionalMicros }],
+      observation.protocol.executionModel,
+      1_000_000n,
+      cryptoMaximumTakerFeeBps,
+      feeAt,
+    ).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: `Installed setup long fees failed for ${symbol}`, cause }),
+      ),
+    )
+    const acquisitionCostMicros = notionalMicros + buyFees.cashMicros
+    const stopValue = yield* jevExitLimitValue({
+      protocol: observation.protocol,
+      feeAt,
+      symbol,
+      quantityAtoms,
+      limitPriceMicros: stopLimit,
+    }).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: `Installed setup long stop value failed for ${symbol}`, cause }),
+      ),
+    )
+    const targetValue = yield* jevExitLimitValue({
+      protocol: observation.protocol,
+      feeAt,
+      symbol,
+      quantityAtoms,
+      limitPriceMicros: takeProfit,
+    }).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: `Installed setup long target value failed for ${symbol}`, cause }),
+      ),
+    )
+    const estimatedStopNetMicros = stopValue.conservativeNetMicros
+    const estimatedTargetNetMicros = targetValue.conservativeNetMicros
+    if (
+      acquisitionCostMicros <= 0n ||
+      estimatedStopNetMicros <= 0n ||
+      estimatedStopNetMicros >= acquisitionCostMicros ||
+      estimatedTargetNetMicros <= acquisitionCostMicros
+    ) {
+      return null
+    }
+    const decoded = Schema.decodeUnknownResult(
+      JevFundedExitPlanSchema,
+      strictParseOptions,
+    )({
+      schemaVersion: 'bayn.jev-funded-exit-plan.v4',
+      levels: {
+        schemaVersion: 'bayn.jev-strategy-exit-plan.v4',
+        rule: 'source-anchored-complete-plan',
+        proposalId: candidate.proposalHash,
+        source,
+        symbol,
+        sourceStartAt: observation.snapshot.manifest.rangeStartAt,
+        sourceEndAt: observation.snapshot.manifest.rangeEndAt,
+        maximumHoldingMinutes: candidate.maximumHoldingMinutes,
+        maximumEntryPriceMicros: entryLimit.toString(),
+        stopPriceMicros: stop.toString(),
+        stopLimitPriceMicros: stopLimit.toString(),
+        profitLimitPriceMicros: takeProfit.toString(),
+      },
+      maximumQuantityAtoms: quantityAtoms.toString(),
+      acquisitionCostMicros: acquisitionCostMicros.toString(),
+      estimatedStopNetMicros: estimatedStopNetMicros.toString(),
+      estimatedTargetNetMicros: estimatedTargetNetMicros.toString(),
+    })
+    if (Result.isFailure(decoded)) return null
+    return {
+      symbol,
+      weight,
+      exitPlan: decoded.success,
+      notionalMicros,
+      openRiskMicros,
+      requiredBuyingPowerMicros: acquisitionCostMicros,
+    }
+  })
+
 export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
     readonly protocol: JevProtocolMaterial
@@ -691,7 +971,7 @@ export const selectJevEntryCandidates = (
     readonly status: JevCandidatePlanStatus
     readonly reason?: string
   }[],
-  options?: JevEntryDecisionOptions,
+  options?: InternalSelectJevEntryOptions,
 ) =>
   Result.gen(function* () {
     const xenon = isJevProtocolV58(observation.protocol)
@@ -882,6 +1162,159 @@ export const selectJevEntryCandidates = (
     const WEIGHT_SCALE = 1_000_000_000n
     if (xenonV59) {
       if (equityMicros <= 0n) return yield* unavailable('Xenon requires a funded account')
+      const activePolicy = options?.servingPolicy ?? incumbentXenonServingPolicy
+      if (activePolicy.hasWorkflowSetups) {
+        const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
+        const installedRequests = inferences.filter(
+          (entry) =>
+            entry.inference.handoff.disposition.status === 'READY' &&
+            requests.some(
+              (request) => request.symbol === entry.symbol && request.status === JevCandidatePlanStatus.Requested,
+            ),
+        )
+        const installedCandidateEntries =
+          options?.installedSetupCandidates ?? new Map<string, SetupCandidateNumericalContext>()
+        const hasIncumbentRequests = requests.some(
+          (request) => request.status === JevCandidatePlanStatus.Requested && !installedCandidateEntries.has(request.symbol),
+        )
+        const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
+        const selected: {
+          readonly symbol: string
+          readonly weight: number
+          readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
+        }[] = []
+        let usedPositions = heldSymbols.size
+        let runningGrossMicros = remainingGrossMicros
+        let runningBuyingPowerMicros = buyingPowerMicros
+        let runningOpenRiskMicros = remainingOpenRiskMicros
+        let runningHeldNetMicros = heldNetMicros
+        const clusterCounts = new Map(heldClusterDirectionCounts)
+
+        if (hasIncumbentRequests) {
+          const signalOptions = pickJevTradingSignalOptions(options)
+          const xenonOptions =
+            options?.legacyXenonPlan === true
+              ? { graceMinutes: 2 as const, ...signalOptions }
+              : yield* resolveXenonV59LiveSignalOptions(observation, undefined, signalOptions)
+          const plan = yield* evaluateXenonPlanWithFullBasket(observation, xenonOptions)
+          const requestedPlan = isPaperXenonV60OrNewerProtocol(observation.protocol)
+            ? {
+                ...plan,
+                featureContexts: plan.featureContexts.filter(
+                  ({ order }) =>
+                    !installedCandidateEntries.has(order.symbol) &&
+                    requests.some(
+                      (request) => request.symbol === order.symbol && request.status === JevCandidatePlanStatus.Requested,
+                    ),
+                ),
+              }
+            : plan
+          const incumbentSelected = yield* selectFundedXenonBasket(
+            observation,
+            capacity,
+            requestedPlan,
+            (symbol) => {
+              if (installedCandidateEntries.has(symbol)) return undefined
+              const inf = inferenceBySymbol.get(symbol)
+              if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED')
+                return undefined
+              return {
+                request: inf.handoff.disposition.jevRequest as V59XenonJevRequest,
+                rawResponse: inf.jev.inference.response,
+                requestHash: inf.jev.inference.requestHash,
+                responseHash: inf.jev.inference.responseHash,
+              }
+            },
+            options?.featureFlags === undefined ? undefined : { featureFlags: options.featureFlags },
+          )
+          Object.assign(entryPlanRejections, incumbentSelected.entryPlanRejections)
+          for (const entry of incumbentSelected.selected) {
+            selected.push(entry)
+            usedPositions += 1
+          }
+        }
+
+        for (const [symbol, candidate] of installedCandidateEntries.entries()) {
+          if (
+            !requests.some(
+              (request) => request.symbol === symbol && request.status === JevCandidatePlanStatus.Requested,
+            )
+          ) {
+            continue
+          }
+          const inf = inferenceBySymbol.get(symbol) ?? installedRequests.find((e) => e.symbol === symbol)?.inference
+          if (inf === undefined || inf.handoff.disposition.status !== 'READY' || inf.jev.status !== 'RECEIVED') {
+            entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+            continue
+          }
+          const setupResult = lookupSetupById(activePolicy, candidate.setupId)
+          if (
+            Result.isFailure(setupResult) ||
+            setupResult.success.workflow === undefined ||
+            setupResult.success.ref.versionHash !== candidate.setupVersionHash ||
+            activePolicy.policyVersionHash !== candidate.policyVersionHash ||
+            setupResult.success.tags?.includes(candidate.tag) !== true
+          ) {
+            entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+            continue
+          }
+          const workflow = setupResult.success.workflow
+          const facts = yield* workflow.decodeEntryFacts(candidate.entryFacts)
+          const decision = workflow.interpretEntry(
+            {
+              request: inf.handoff.disposition.jevRequest,
+              response: inf.jev.inference.response,
+              requestHash: inf.jev.inference.requestHash,
+              responseHash: inf.jev.inference.responseHash,
+            },
+            facts,
+          )
+          if (!decision.admitted) {
+            entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
+            continue
+          }
+          if (heldSymbols.has(symbol) || usedPositions >= observation.protocol.maximumPositions) {
+            entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+            continue
+          }
+          const cluster = portfolioRiskClusterForSymbol(symbol)
+          if (
+            cluster !== undefined &&
+            (clusterCounts.get(`${cluster}:${candidate.side}`) ?? 0) >=
+              capacity.portfolioRiskPolicy.maxSameDirectionPerCluster
+          ) {
+            entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+            continue
+          }
+          const funded = yield* fundInstalledSetupEntry({
+            observation,
+            candidate,
+            equityMicros,
+            remainingGrossMicros: runningGrossMicros,
+            remainingBuyingPowerMicros: runningBuyingPowerMicros,
+            remainingOpenRiskMicros: runningOpenRiskMicros,
+            perOrderRiskBudgetMicros: capacity.perOrderRiskBudgetMicros,
+            maxSymbolExposureMicros: capacity.maxSymbolExposureMicros ?? capacity.maxPortfolioGrossMicros,
+            maxPortfolioNetMicros,
+            heldNetMicros: runningHeldNetMicros,
+          })
+          if (funded === null) {
+            entryPlanRejections[symbol] = 'NO_FUNDED_CANDIDATES'
+            continue
+          }
+          selected.push({ symbol: funded.symbol, weight: funded.weight, exitPlan: funded.exitPlan })
+          usedPositions += 1
+          runningGrossMicros -= funded.notionalMicros
+          runningBuyingPowerMicros -= funded.requiredBuyingPowerMicros
+          runningOpenRiskMicros -= funded.openRiskMicros
+          runningHeldNetMicros += candidate.side === 'SHORT' ? -funded.notionalMicros : funded.notionalMicros
+          if (cluster !== undefined) {
+            const key = `${cluster}:${candidate.side}`
+            clusterCounts.set(key, (clusterCounts.get(key) ?? 0) + 1)
+          }
+        }
+        return { entryPlanRejections, selected }
+      }
       const signalOptions = pickJevTradingSignalOptions(options)
       const xenonOptions =
         options?.legacyXenonPlan === true
@@ -1321,9 +1754,19 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
       if (!canonicalJsonEqualV1(resolved, history ?? { sessionClosedRoundTrips: [], sessionIncompleteSymbols: [] }))
         return yield* unavailable('Session reentry history differs from the admitted batch')
     }
-    const selectionOptions: JevEntryDecisionOptions = {
+    const installedSetupCandidates = new Map<string, SetupCandidateNumericalContext>()
+    for (const candidate of source.evidence.batchPlan.candidates) {
+      if (candidate.status !== JevCandidatePlanStatus.Requested) continue
+      const raw = candidate.request.request.numericalState['setupCandidate']
+      if (raw !== undefined) {
+        installedSetupCandidates.set(candidate.symbol, yield* decodeSetupCandidateNumericalContext(raw))
+      }
+    }
+    const selectionOptions: InternalSelectJevEntryOptions = {
       ...(isLegacyXenonBatchPlan(source.preparedPlan) ? { legacyXenonPlan: true } : {}),
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
+      ...(options?.servingPolicy === undefined ? {} : { servingPolicy: options.servingPolicy }),
+      ...(installedSetupCandidates.size === 0 ? {} : { installedSetupCandidates }),
       ...history,
     }
     const rawSelection = yield* selectJevEntryCandidates(
@@ -1348,11 +1791,9 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
                 if (candidate === undefined || candidate.status !== JevCandidatePlanStatus.Requested) {
                   return yield* unavailable('Selected setup-policy-bound symbol has no matching sealed request')
                 }
-                const xenonCandidate = candidate.request.request.numericalState['xenonCandidate']
-                const requestBinding =
-                  typeof xenonCandidate === 'object' && xenonCandidate !== null && 'setupBinding' in xenonCandidate
-                    ? (xenonCandidate['setupBinding'] as JevSetupProposalBinding | undefined)
-                    : undefined
+                const requestBinding = extractSetupBindingFromNumericalState(
+                  candidate.request.request.numericalState,
+                )
                 if (requestBinding === undefined) {
                   return yield* unavailable('Selected setup-policy-bound request is missing setupBinding')
                 }

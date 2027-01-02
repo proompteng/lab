@@ -23,6 +23,7 @@ import {
   decodePreparedEntryInferenceCompletion,
   isAuthenticatedEntryInferenceCompletion,
 } from './entry-inference-evidence'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 
 const RequestBindingSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-evaluation-request.v3'),
@@ -239,6 +240,7 @@ const sealJevEvaluationReceipt = (
   request: JevEvaluationRequest,
   material: typeof ReceiptEnvelopeMaterialSchema.Type,
   prepared?: PreparedEntryInferenceSource,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
     if (
@@ -256,7 +258,10 @@ const sealJevEvaluationReceipt = (
       const completion = authenticated
         ? material.outcome.completion
         : yield* (() => {
-            const source = entrySource(request)
+            const source = {
+              ...entrySource(request),
+              ...(servingPolicy === undefined ? {} : { servingPolicy }),
+            }
             const preparedInput =
               prepared ??
               (isFrozenEvidence(request) ? preparedEvaluationRequestByRequestSlot.get(request)?.input : undefined)
@@ -319,14 +324,19 @@ export const makeJevEvaluationReceipt = (request: JevEvaluationRequest, input: u
   )
 }
 
-const decodeReceipt = (request: JevEvaluationRequest, input: unknown, prepared?: PreparedEntryInferenceSource) => {
+const decodeReceipt = (
+  request: JevEvaluationRequest,
+  input: unknown,
+  prepared?: PreparedEntryInferenceSource,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) => {
   if (isVerifiedJevEvaluationReceipt(request.requestId, input)) return Result.succeed(input)
   return Result.gen(function* () {
     const { receiptHash, ...material } = yield* Schema.decodeUnknownResult(
       ReceiptEnvelopeSchema,
       strictParseOptions,
     )(input)
-    const receipt = yield* sealJevEvaluationReceipt(request, material, prepared)
+    const receipt = yield* sealJevEvaluationReceipt(request, material, prepared, servingPolicy)
     if (receipt.receiptHash !== receiptHash) return yield* invalid('Stored entry receipt identity differs')
     return receipt
   }).pipe(
@@ -334,12 +344,19 @@ const decodeReceipt = (request: JevEvaluationRequest, input: unknown, prepared?:
   )
 }
 
-export const decodeJevEvaluationReceipt = (request: JevEvaluationRequest, input: unknown) =>
-  decodeReceipt(request, input)
+export const decodeJevEvaluationReceipt = (
+  request: JevEvaluationRequest,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) => decodeReceipt(request, input, undefined, servingPolicy)
 
-export const decodePreparedJevEvaluationReceipt = (prepared: PreparedJevEvaluationRequest, input: unknown) =>
+export const decodePreparedJevEvaluationReceipt = (
+  prepared: PreparedJevEvaluationRequest,
+  input: unknown,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
   isPreparedJevEvaluationRequest(prepared)
-    ? decodeReceipt(prepared.request, input, prepared.input)
+    ? decodeReceipt(prepared.request, input, prepared.input, servingPolicy)
     : invalid('Stored entry receipt is malformed or does not reproduce')
 
 export const entryInferenceAvailableAt = (

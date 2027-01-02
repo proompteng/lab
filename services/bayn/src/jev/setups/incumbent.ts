@@ -1,7 +1,7 @@
 import { Result } from 'effect'
 
 import { XENON_ORDER_TAGS, type XenonOrderTag } from '../../strategy/xenon-intraday-core/signals'
-import type { JevRequest } from '../contract'
+import { JevContractError, type JevRequest } from '../contract'
 import {
   buildJevExitAdviceRequest,
   evaluateJevExitAdviceResponse,
@@ -96,18 +96,21 @@ export const defaultExitAdviceJevRule: ExitAdviceJevRule = Object.freeze(exitAdv
 
 export const openingDirectionalSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...openingDirectionalSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(openingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
 
 export const openingPairSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...openingPairSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(openingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
 
 export const rollingSetup: IncumbentXenonSetupDefinition = Object.freeze({
   ...rollingSetupSpec,
+  workflow: undefined,
   entry: makeXenonEntryRule(rollingAdmissionModeFor),
   exit: defaultExitAdviceJevRule,
 })
@@ -142,12 +145,17 @@ const defaultExitControls: ExitControlsForPosition = Object.freeze({
  * - For non-Xenon legacy/chart Jev positions (no `tag`), returns the explicit default exit-advice controls.
  */
 export const resolveExitControlsForExitPlanSource = (source: unknown): ExitControlsForPosition => {
-  if (typeof source === 'object' && source !== null && 'tag' in source) {
-    const tag = (source as { readonly tag?: unknown }).tag
-    if (typeof tag === 'string') {
-      const resolved = lookupSetupByTag(incumbentXenonServingPolicy, tag)
-      if (Result.isFailure(resolved)) throw resolved.failure
-      return { management: resolved.success.management, exit: resolved.success.exit }
+  if (typeof source === 'object' && source !== null) {
+    if ('setup' in source && (source as { readonly setup?: unknown }).setup === 'INSTALLED_SETUP') {
+      throw new JevContractError({ message: 'Installed setup exit controls require an explicit servingPolicy' })
+    }
+    if ('tag' in source) {
+      const tag = (source as { readonly tag?: unknown }).tag
+      if (typeof tag === 'string') {
+        const resolved = lookupSetupByTag(incumbentXenonServingPolicy, tag)
+        if (Result.isFailure(resolved)) throw resolved.failure
+        return { management: resolved.success.management, exit: resolved.success.exit }
+      }
     }
   }
   return defaultExitControls

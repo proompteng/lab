@@ -46,11 +46,15 @@ import { evaluateIntradayRegimeFlipExit, IntradayRegimeSide } from './intraday-r
 import { intradayRegimePolicyForProtocol } from './v47-equity-policy'
 import { computeSnapshotBreadth } from './v55-gates'
 
-import { resolveExitControlsForExitPlanSource } from './setups/incumbent'
+import { incumbentXenonServingPolicy, resolveExitControlsForExitPlanSource } from './setups/incumbent'
+import { lookupSetupById } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import {
   JevExitAdviceEvidenceSchema,
   JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS,
+  SetupExitAdviceEvidenceSchema,
   verifyJevExitAdviceTrigger,
+  verifySetupExitAdviceTrigger,
 } from './exit-advice'
 
 export enum JevExitReason {
@@ -85,7 +89,7 @@ const TriggerSchema = Schema.Union([
     reason: Schema.Literal(JevExitReason.JevExitAdvice),
     manifest: JevObservationSchema.fields.manifest,
     rows: JevObservationSchema.fields.rows,
-    advice: JevExitAdviceEvidenceSchema,
+    advice: Schema.Union([JevExitAdviceEvidenceSchema, SetupExitAdviceEvidenceSchema]),
   }),
 ])
 
@@ -623,7 +627,10 @@ export const oppositeAlphaBandCrossed = (
     return isShortExitPlan(plan) ? bar.close > upperBand : bar.close < lowerBand
   })
 
-export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(evidence: Evidence) =>
+export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMaterial>(
+  evidence: Evidence,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) =>
   Result.gen(function* () {
     const { protocol, trigger } = evidence
     const { portfolio, position, entryPlan, now, exitAt } = yield* validateJevPositionEvidence(evidence)
@@ -673,6 +680,79 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
         const firstFill = portfolio.entryFills.find((fill) => fill.symbol === position.symbol)
         const { inferenceValidityMs } = protocol
         const { advice } = trigger
+        if (advice.schemaVersion === 'bayn.jev-setup-exit-advice.v1') {
+          const source = entryPlan.levels.source
+          if (
+            protocol.schemaVersion === undefined ||
+            !isPaperXenonV60OrNewerProtocol({ schemaVersion: protocol.schemaVersion }) ||
+            protocol.decisionDelaySeconds === undefined ||
+            inferenceValidityMs === undefined ||
+            firstFill === undefined ||
+            portfolio.exitRequestedAt !== null ||
+            evidence.symbol !== position.symbol ||
+            !('setup' in source) ||
+            source.setup !== 'INSTALLED_SETUP' ||
+            source.setupId !== advice.setupId ||
+            source.setupVersionHash !== advice.setupVersionHash ||
+            source.policyVersionHash !== advice.policyVersionHash
+          ) {
+            return yield* invalid('Setup exit advice differs from the active position')
+          }
+          const activePolicy = options?.servingPolicy ?? incumbentXenonServingPolicy
+          const setupResult = lookupSetupById(activePolicy, source.setupId)
+          if (
+            Result.isFailure(setupResult) ||
+            setupResult.success.workflow === undefined ||
+            setupResult.success.ref.versionHash !== source.setupVersionHash ||
+            activePolicy.policyVersionHash !== source.policyVersionHash ||
+            setupResult.success.tags?.includes(source.tag) !== true
+          ) {
+            return yield* invalid('Setup exit advice setup is not registered in the active serving policy')
+          }
+          const { quote, snapshot, ask, bid } = yield* verifiedPositionQuote(
+            { ...evidence, symbol: position.symbol, ...(short ? { positionSide: 'SHORT' as const } : {}) },
+            trigger,
+          )
+          const { calendar } = snapshot.manifest
+          const phase = xenonPhaseCloseAtMs(protocol, entryPlan, calendar, evidence.sessionDate)
+          const mandatoryAt = Math.min(Date.parse(exitAt), phase ?? Infinity)
+          const price = short ? ask : bid
+          if (
+            !validXenonPlanHoldForSession(protocol, entryPlan, calendar, evidence.sessionDate) ||
+            mandatoryAt - Date.parse(advice.factsObservedAt) < JEV_EXIT_ADVICE_MIN_REMAINING_HOLD_MS ||
+            now >= mandatoryAt ||
+            jevProtectiveStopCrossed(price, entryPlan.levels, portfolio) ||
+            (yield* jevProfitTargetCrossed(portfolio, price, position.symbol))
+          ) {
+            return yield* invalid('Setup discretionary exit no longer matches the executable quote or holding window')
+          }
+          yield* verifySetupExitAdviceTrigger({
+            cycleId: evidence.cycleId,
+            entryDecisionHash: portfolio.entryDecisionHash,
+            symbol: position.symbol,
+            positionSide: short ? 'SHORT' : 'LONG',
+            setupId: source.setupId,
+            setupVersionHash: source.setupVersionHash,
+            policyVersionHash: source.policyVersionHash,
+            firstFillOccurredAt: firstFill.occurredAt,
+            exitObservedAt: evidence.observedAt,
+            decisionDelaySeconds: protocol.decisionDelaySeconds,
+            inferenceValidityMs,
+            advice,
+            workflow: setupResult.success.workflow,
+          })
+          const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
+          const inferenceDeadlineMs = Date.parse(advice.factsObservedAt) + inferenceValidityMs
+          commitDeadlineAt = new Date(
+            Math.min(
+              quoteDeadlineMs,
+              inferenceDeadlineMs,
+              mandatoryAt,
+              jevBrokerEvidenceFreshUntilMs(portfolio.brokerState),
+            ),
+          ).toISOString()
+          break
+        }
         const { facts } = advice
         if (
           protocol.schemaVersion === undefined ||
@@ -716,7 +796,7 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
           exitObservedAt: evidence.observedAt,
           decisionDelaySeconds: protocol.decisionDelaySeconds,
           inferenceValidityMs,
-          advice: trigger.advice,
+          advice,
           exitRule: exitControls.exit,
         })
         const quoteDeadlineMs = Date.parse(quote.eventAt) + protocol.maximumQuoteAgeMs
@@ -786,12 +866,15 @@ export const deriveJevExitTargetMaterial = <Evidence extends JevExitEvidenceMate
     }
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev exit evidence does not reproduce', cause })))
 
-export const decideJevExit = (input: unknown) =>
+export const decideJevExit = (
+  input: unknown,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) =>
   Schema.decodeUnknownResult(
     JevExitEvidenceSchema,
     strictParseOptions,
   )(input).pipe(
-    Result.flatMap((evidence) => deriveJevExitTargetMaterial(evidence)),
+    Result.flatMap((evidence) => deriveJevExitTargetMaterial(evidence, options)),
     Result.mapError((cause) => new JevContractError({ message: 'Jev exit evidence does not reproduce', cause })),
   )
 

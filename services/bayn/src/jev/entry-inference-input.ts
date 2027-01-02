@@ -11,6 +11,8 @@ import {
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { validateInstalledSetupCandidateEntryInput } from './setup-candidate'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { validateV59XenonEntryInput } from './v59-xenon-candidate-request'
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
@@ -137,7 +139,10 @@ export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: 
   )
 }
 
-const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
+const verifyEntryInferenceBindings = (
+  value: EntryInferenceMaterial,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+) =>
   Result.gen(function* () {
     const task = value.numericalState['task']
     if (
@@ -154,7 +159,11 @@ const verifyEntryInferenceBindings = (value: EntryInferenceMaterial) =>
     if (usesXenonJevSystemOneFilter(value.protocol)) {
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
-      yield* validateV59XenonEntryInput(value)
+      if (value.numericalState['setupCandidate'] !== undefined) {
+        yield* validateInstalledSetupCandidateEntryInput(value)
+      } else {
+        yield* validateV59XenonEntryInput(value, servingPolicy)
+      }
     } else if (hasCompositeEntryProtocol(value.protocol)) {
       yield* compositeEntryContext(value.numericalState)
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
@@ -295,8 +304,12 @@ export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInp
 
 const decodeEntryInferenceInput = Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)
 
-export const prepareEntryInferenceInput = (input: unknown) => {
-  if (isFrozenEvidence(input)) {
+export const prepareEntryInferenceInput = (
+  input: unknown,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) => {
+  const servingPolicy = options?.servingPolicy
+  if (servingPolicy === undefined && isFrozenEvidence(input)) {
     const existing = preparedEntryInferenceByInputSlot.get(input)
     if (isPreparedEntryInferenceInput(existing) && existing.input === input) return Result.succeed(existing)
   }
@@ -321,7 +334,7 @@ export const prepareEntryInferenceInput = (input: unknown) => {
     preparedEntryInferenceByInputSlot.attach(detached, sealed)
     const frozenDetached = freezeEvidence(detached)
     attachVerifiedFrozenCanonicalBytes(frozenDetached, Buffer.from(prepared.body, 'utf8'), prepared.requestHash)
-    yield* verifyEntryInferenceBindings(frozenDetached)
+    yield* verifyEntryInferenceBindings(frozenDetached, servingPolicy)
     preparedEntryInferenceInputFlag.mark(sealed)
     preparedEntryInferenceSourceFlag.mark(sealed)
     return freezeEvidence(sealed)

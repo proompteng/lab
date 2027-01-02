@@ -7,21 +7,37 @@ import { currentEquityUniverse, sp100EntrySymbols } from '../../../strategy/intr
 import { XENON_ORDER_TAGS } from '../../../strategy/xenon-intraday-core/signals'
 import { operationalReliabilityPolicy } from '../../../system-assessment/operational-period'
 import { JevAcceptanceVersion } from '../../acceptance'
-import type { JevRequest } from '../../contract'
+import { JevContractError, type JevRequest } from '../../contract'
 import {
   compileServingPolicy,
   defaultExitAdviceManagementRule,
   incumbentXenonServingPolicy,
   type AnySetupDefinition,
+  type CandidateSelectionExclusion,
   type CompiledServingPolicy,
+  type DispatchedEntryDecision,
+  type DispatchedExitDecision,
+  type DispatchedSetupProposalLeg,
+  type ProposalBatch,
   type SessionSchedule,
   type SetupDefinition,
+  type SetupManagementCheckpointInput,
+  type SetupManagementCheckpointResult,
+  type SetupProposalContext,
+  type SetupProposalEvaluation,
   type SetupVersion,
+  type SetupWorkflowAdapter,
+  type VerifiedAnswer,
 } from '../index'
 import {
   OPENING_RANGE_FIRST_COMPLETED_MINUTE,
   OPENING_RANGE_MINUTES,
   OPENING_RANGE_TAGS,
+  evaluateFrozenRangeReentryCheckpoint,
+  evaluateOpeningRangeBreakout,
+  toOpeningRangeProposalBatches,
+  type FrozenOpeningRange,
+  type OpeningRangeBar,
   type OpeningRangeBreakoutParameters,
   type OpeningRangeEntryFacts,
   type OpeningRangeManagementFacts,
@@ -97,6 +113,214 @@ const OPENING_RANGE_BEHAVIOR_MATERIAL = Object.freeze({
   mandatoryProtection: 'SHARED_BAYN_EXIT_AND_DEADLINES',
 })
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isDecimalString = (value: unknown): value is string => typeof value === 'string' && /^[0-9]+$/.test(value)
+
+const isPositiveDecimalString = (value: unknown): value is string =>
+  typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+
+const verifyFrozenOpeningRange = (raw: unknown): Result.Result<FrozenOpeningRange, JevContractError> => {
+  if (!isRecord(raw)) {
+    return Result.fail(new JevContractError({ message: 'Invalid ORB frozenRange payload' }))
+  }
+  const { symbol, sessionDate, windowStartAt, windowEndAt, open, high, low, close, barCount, rangeHash } = raw
+  if (
+    typeof symbol !== 'string' ||
+    typeof sessionDate !== 'string' ||
+    typeof windowStartAt !== 'string' ||
+    typeof windowEndAt !== 'string' ||
+    !isFiniteNumber(open) ||
+    !isFiniteNumber(high) ||
+    !isFiniteNumber(low) ||
+    !isFiniteNumber(close) ||
+    barCount !== OPENING_RANGE_MINUTES ||
+    typeof rangeHash !== 'string'
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB frozenRange fields' }))
+  }
+  const material = { symbol, sessionDate, windowStartAt, windowEndAt, open, high, low, close, barCount }
+  const hashed = canonicalHashV1Result(material)
+  if (Result.isFailure(hashed) || hashed.success !== rangeHash) {
+    return Result.fail(new JevContractError({ message: 'ORB frozenRange hash does not reproduce' }))
+  }
+  return Result.succeed(freezeEvidence({ ...material, rangeHash }) as FrozenOpeningRange)
+}
+
+const isOpeningRangeBar = (raw: unknown): raw is OpeningRangeBar =>
+  isRecord(raw) &&
+  typeof raw['symbol'] === 'string' &&
+  typeof raw['eventAt'] === 'string' &&
+  typeof raw['ingestedAt'] === 'string' &&
+  (raw['channel'] === 'bars' || raw['channel'] === 'updatedBars') &&
+  typeof raw['final'] === 'boolean' &&
+  isFiniteNumber(raw['open']) &&
+  isFiniteNumber(raw['high']) &&
+  isFiniteNumber(raw['low']) &&
+  isFiniteNumber(raw['close']) &&
+  isFiniteNumber(raw['volume'])
+
+const serializeEntryFacts = (facts: OpeningRangeEntryFacts): Record<string, unknown> => ({
+  ...facts,
+  bracketMicros: {
+    entryLimitPriceMicros: facts.bracketMicros.entryLimitPriceMicros.toString(),
+    stopPriceMicros: facts.bracketMicros.stopPriceMicros.toString(),
+    stopLimitPriceMicros: facts.bracketMicros.stopLimitPriceMicros.toString(),
+    safetyTakeProfitPriceMicros:
+      facts.bracketMicros.safetyTakeProfitPriceMicros === null
+        ? null
+        : facts.bracketMicros.safetyTakeProfitPriceMicros.toString(),
+    stopDistanceBps: facts.bracketMicros.stopDistanceBps,
+  },
+})
+
+const decodeOrbEntryFacts = (raw: unknown): Result.Result<OpeningRangeEntryFacts, JevContractError> => {
+  if (!isRecord(raw)) {
+    return Result.fail(new JevContractError({ message: 'Invalid ORB entryFacts payload' }))
+  }
+  const frozenRangeResult = verifyFrozenOpeningRange(raw['frozenRange'])
+  if (Result.isFailure(frozenRangeResult)) return Result.fail(frozenRangeResult.failure)
+  const rawBars = raw['confirmationBars']
+  const rawBracket = raw['bracketMicros']
+  if (
+    typeof raw['symbol'] !== 'string' ||
+    (raw['direction'] !== 'LONG' && raw['direction'] !== 'SHORT') ||
+    typeof raw['sessionDate'] !== 'string' ||
+    typeof raw['observedAt'] !== 'string' ||
+    typeof raw['windowEndAt'] !== 'string' ||
+    !Array.isArray(rawBars) ||
+    rawBars.length !== 2 ||
+    !isOpeningRangeBar(rawBars[0]) ||
+    !isOpeningRangeBar(rawBars[1]) ||
+    !isFiniteNumber(raw['consecutiveBreakoutBars']) ||
+    !isFiniteNumber(raw['latestClose']) ||
+    !isFiniteNumber(raw['extensionBeyondRangeBps']) ||
+    !isFiniteNumber(raw['rangeWidthBps']) ||
+    !isFiniteNumber(raw['spreadBps']) ||
+    (raw['volumeRatioBucket'] !== 'LOW' &&
+      raw['volumeRatioBucket'] !== 'NORMAL' &&
+      raw['volumeRatioBucket'] !== 'ELEVATED') ||
+    (raw['sessionWindowBucket'] !== 'OPENING_BREAKOUT' &&
+      raw['sessionWindowBucket'] !== 'MIDDAY' &&
+      raw['sessionWindowBucket'] !== 'LATE_SESSION') ||
+    !isFiniteNumber(raw['priorClosedRoundTrips']) ||
+    !isRecord(rawBracket) ||
+    !isPositiveDecimalString(rawBracket['entryLimitPriceMicros']) ||
+    !isPositiveDecimalString(rawBracket['stopPriceMicros']) ||
+    !isPositiveDecimalString(rawBracket['stopLimitPriceMicros']) ||
+    !(rawBracket['safetyTakeProfitPriceMicros'] === null || isPositiveDecimalString(rawBracket['safetyTakeProfitPriceMicros'])) ||
+    !isFiniteNumber(rawBracket['stopDistanceBps']) ||
+    typeof raw['maximumHoldExitAt'] !== 'string' ||
+    typeof raw['sessionFlattenAt'] !== 'string'
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB entryFacts fields' }))
+  }
+  return Result.succeed(
+    freezeEvidence({
+      symbol: raw['symbol'],
+      direction: raw['direction'],
+      sessionDate: raw['sessionDate'] as OpeningRangeEntryFacts['sessionDate'],
+      observedAt: raw['observedAt'],
+      windowEndAt: raw['windowEndAt'],
+      frozenRange: frozenRangeResult.success,
+      confirmationBars: [rawBars[0], rawBars[1]] as const,
+      consecutiveBreakoutBars: raw['consecutiveBreakoutBars'],
+      latestClose: raw['latestClose'],
+      extensionBeyondRangeBps: raw['extensionBeyondRangeBps'],
+      rangeWidthBps: raw['rangeWidthBps'],
+      spreadBps: raw['spreadBps'],
+      volumeRatioBucket: raw['volumeRatioBucket'],
+      sessionWindowBucket: raw['sessionWindowBucket'],
+      priorClosedRoundTrips: raw['priorClosedRoundTrips'],
+      bracketMicros: {
+        entryLimitPriceMicros: BigInt(rawBracket['entryLimitPriceMicros']),
+        stopPriceMicros: BigInt(rawBracket['stopPriceMicros']),
+        stopLimitPriceMicros: BigInt(rawBracket['stopLimitPriceMicros']),
+        safetyTakeProfitPriceMicros:
+          rawBracket['safetyTakeProfitPriceMicros'] === null
+            ? null
+            : BigInt(rawBracket['safetyTakeProfitPriceMicros']),
+        stopDistanceBps: rawBracket['stopDistanceBps'],
+      },
+      maximumHoldExitAt: raw['maximumHoldExitAt'],
+      sessionFlattenAt: raw['sessionFlattenAt'],
+    }) as unknown as OpeningRangeEntryFacts,
+  )
+}
+
+const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManagementFacts, JevContractError> => {
+  if (!isRecord(raw)) {
+    return Result.fail(new JevContractError({ message: 'Invalid ORB managementFacts payload' }))
+  }
+  const frozenRangeResult = verifyFrozenOpeningRange(raw['frozenRange'])
+  if (Result.isFailure(frozenRangeResult)) return Result.fail(frozenRangeResult.failure)
+  if (
+    typeof raw['symbol'] !== 'string' ||
+    (raw['direction'] !== 'LONG' && raw['direction'] !== 'SHORT') ||
+    typeof raw['observedAt'] !== 'string' ||
+    typeof raw['checkpointMinuteEndAt'] !== 'string' ||
+    !isFiniteNumber(raw['checkpointClose']) ||
+    (raw['rangePosture'] !== 'RETURNED_INSIDE_RANGE' && raw['rangePosture'] !== 'BROKEN_THROUGH_RANGE') ||
+    (raw['depthInsideRangeBucket'] !== 'SHALLOW_EDGE' &&
+      raw['depthInsideRangeBucket'] !== 'MID_BAND' &&
+      raw['depthInsideRangeBucket'] !== 'DEEP_OPPOSITE_HALF' &&
+      raw['depthInsideRangeBucket'] !== 'BEYOND_OPPOSITE_EDGE') ||
+    (raw['unrealizedPosture'] !== 'PROFITABLE' &&
+      raw['unrealizedPosture'] !== 'FLAT' &&
+      raw['unrealizedPosture'] !== 'ADVERSE') ||
+    (raw['spreadCondition'] !== 'TIGHT' &&
+      raw['spreadCondition'] !== 'NORMAL' &&
+      raw['spreadCondition'] !== 'WIDE') ||
+    (raw['holdStage'] !== 'EARLY' && raw['holdStage'] !== 'MID' && raw['holdStage'] !== 'LATE')
+  ) {
+    return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts fields' }))
+  }
+  return Result.succeed(
+    freezeEvidence({
+      symbol: raw['symbol'],
+      direction: raw['direction'],
+      observedAt: raw['observedAt'],
+      checkpointMinuteEndAt: raw['checkpointMinuteEndAt'],
+      frozenRange: frozenRangeResult.success,
+      checkpointClose: raw['checkpointClose'],
+      rangePosture: raw['rangePosture'],
+      depthInsideRangeBucket: raw['depthInsideRangeBucket'],
+      unrealizedPosture: raw['unrealizedPosture'],
+      spreadCondition: raw['spreadCondition'],
+      holdStage: raw['holdStage'],
+    }) as unknown as OpeningRangeManagementFacts,
+  )
+}
+
+const mapExclusionCategory = (reason: string): CandidateSelectionExclusion['category'] => {
+  switch (reason) {
+    case 'MISSING_OPENING_RANGE_BAR':
+    case 'DEGENERATE_OPENING_RANGE':
+    case 'MISSING_CONFIRMATION_BAR':
+    case 'STALE_OR_MISSING_QUOTE':
+      return 'MISSING_DATA'
+    case 'NO_CONFIRMED_BREAKOUT':
+    case 'EQUALITY_RESET':
+      return 'NO_SIGNAL'
+    case 'OCCUPIED_SYMBOL':
+    case 'MAX_POSITIONS_REACHED':
+      return 'OCCUPIED_SYMBOL'
+    case 'INSUFFICIENT_FUNDING':
+      return 'FUNDING_REJECTION'
+    case 'MARKET_PAUSE':
+    case 'SHORT_NOT_ELIGIBLE':
+    case 'REENTRY_BLOCKED':
+    case 'WIDE_SPREAD':
+    case 'INVALID_BRACKET':
+      return 'EXECUTION_CONSTRAINT'
+    default:
+      return 'UNKNOWN'
+  }
+}
+
 /**
  * Constructs a generic typed `SetupDefinition` for the research-only opening-range breakout strategy.
  * Never registered in `incumbentXenonServingPolicy`.
@@ -157,6 +381,190 @@ export const createOpeningRangeBreakoutSetup = (
     versionHash,
   })
 
+  const workflow: SetupWorkflowAdapter<OpeningRangeEntryFacts, OpeningRangeManagementFacts> = freezeEvidence({
+    managementPolicyHash: ref.versionHash,
+    propose: (context: SetupProposalContext): SetupProposalEvaluation => {
+      const candidateSymbols = params.candidateSymbols.filter(
+        (symbol) => context.candidateSymbols.includes(symbol) && !context.excludedSymbols.has(symbol),
+      )
+      const equityUsd = isDecimalString(context.equityMicros)
+        ? Math.floor(Number(BigInt(context.equityMicros)) / 1_000_000)
+        : 0
+      const targetOrderNotionalUsd = Math.max(0, Math.min(10_000, Math.floor(equityUsd * 0.25)))
+      const decisionDelaySeconds = (
+        params.decisionDelaySeconds >= context.decisionDelaySeconds
+          ? params.decisionDelaySeconds
+          : context.decisionDelaySeconds
+      ) as 1 | 2
+      const effectiveParams: OpeningRangeBreakoutParameters = {
+        ...params,
+        candidateSymbols,
+        decisionDelaySeconds,
+      }
+      const evaluation = evaluateOpeningRangeBreakout(ref, effectiveParams, {
+        sessionDate: context.sessionDate,
+        observedAt: context.observedAt,
+        calendar: context.calendar,
+        bars: context.bars,
+        latestQuotes: context.latestQuotes,
+        reentry: {
+          sessionClosedRoundTrips: context.sessionClosedRoundTrips,
+          sessionIncompleteSymbols: context.sessionIncompleteSymbols,
+          ...(context.reentryPolicy === undefined ? {} : { policy: context.reentryPolicy }),
+        },
+        funding: {
+          availableBuyingPowerMicros: context.availableBuyingPowerMicros,
+          minimumOrderNotionalMicros: context.minimumOrderNotionalMicros,
+          targetOrderNotionalUsd,
+          maxConcurrentPositions: context.maxConcurrentPositions,
+          occupiedSymbols: context.occupiedSymbols,
+          shortEligibleSymbols: context.shortEligibleSymbols,
+        },
+      })
+      const exclusions: CandidateSelectionExclusion[] = evaluation.exclusions.map((entry) => ({
+        symbol: entry.symbol,
+        side: null,
+        setupFamily: OPENING_RANGE_BREAKOUT_FAMILY,
+        originatingMinute: OPENING_RANGE_FIRST_COMPLETED_MINUTE,
+        signalMinute: null,
+        category: mapExclusionCategory(entry.reason),
+        stage: entry.reason,
+        detail: entry.detail,
+      }))
+      if (evaluation.kind !== 'PROPOSAL') {
+        return { batches: [], exclusions }
+      }
+      const rawBatches = toOpeningRangeProposalBatches(evaluation, 50)
+      const batches: ProposalBatch<DispatchedSetupProposalLeg>[] = rawBatches
+        .map((batch) => ({
+          kind: 'PROPOSAL' as const,
+          setupRef: batch.setupRef,
+          groupKey: batch.groupKey,
+          priority: batch.priority,
+          requiresCompletePair: batch.requiresCompletePair,
+          legs: batch.legs.flatMap((proposal): DispatchedSetupProposalLeg[] => {
+            if (proposal.bracketMicros.safetyTakeProfitPriceMicros === null) return []
+            const bracketMicros = {
+              entryLimitPriceMicros: proposal.bracketMicros.entryLimitPriceMicros.toString(),
+              stopPriceMicros: proposal.bracketMicros.stopPriceMicros.toString(),
+              stopLimitPriceMicros: proposal.bracketMicros.stopLimitPriceMicros.toString(),
+              takeProfitPriceMicros: proposal.bracketMicros.safetyTakeProfitPriceMicros.toString(),
+              stopDistanceBps: proposal.bracketMicros.stopDistanceBps,
+              takeProfitBps: Math.round(params.profitTargetBps),
+            }
+            const proposalHash = hashCanonical('orbProposal', {
+              schemaVersion: 'bayn.orb-proposal.v1',
+              setupVersionHash: ref.versionHash,
+              symbol: proposal.symbol,
+              side: proposal.side,
+              tag: proposal.tag,
+              rangeHash: proposal.facts.frozenRange.rangeHash,
+              notionalMicros: proposal.notionalMicros.toString(),
+              bracketMicros,
+            })
+            return [
+              {
+                setupRef: proposal.setupRef,
+                symbol: proposal.symbol,
+                side: proposal.side,
+                role: proposal.role,
+                tag: proposal.tag,
+                proposalHash,
+                notionalMicros: proposal.notionalMicros.toString(),
+                maximumHoldingMinutes: params.maximumHoldingMinutes,
+                bracketMicros,
+                entryFacts: serializeEntryFacts(proposal.facts),
+                positionSourceMeta: { frozenRange: proposal.facts.frozenRange },
+              },
+            ]
+          }),
+        }))
+        .filter((batch) => batch.legs.length > 0)
+      return { batches, exclusions }
+    },
+    decodeEntryFacts: decodeOrbEntryFacts,
+    presentEntry: (facts: OpeningRangeEntryFacts) =>
+      entryRule.present(facts).pipe(
+        Result.flatMap((built) =>
+          canonicalHashV1Result({
+            schemaVersion: 'bayn.orb-entry-binding.v1',
+            setupVersionHash: ref.versionHash,
+            rangeHash: facts.frozenRange.rangeHash,
+            requestHash: built.requestHash,
+          }).pipe(
+            Result.mapError((cause) => new JevContractError({ message: 'Failed to hash ORB entry binding', cause })),
+            Result.map((bindingHash) => ({
+              request: built.request,
+              requestHash: built.requestHash,
+              bindingHash,
+            })),
+          ),
+        ),
+      ),
+    interpretEntry: (
+      answer: VerifiedAnswer<JevRequest, unknown>,
+      facts: OpeningRangeEntryFacts,
+    ): DispatchedEntryDecision => {
+      const judgment = entryRule.interpret(answer, facts)
+      return {
+        admitted: judgment.decision === 'APPROVE',
+        reason: judgment.reason,
+        ...(judgment.decision === 'ABSTAIN' ? { detail: judgment.detail } : {}),
+        requestHash: judgment.requestHash,
+        responseHash: judgment.responseHash,
+      }
+    },
+    evaluateManagementCheckpoint: (
+      input: SetupManagementCheckpointInput,
+    ): SetupManagementCheckpointResult<OpeningRangeManagementFacts> => {
+      const frozenRangeResult = verifyFrozenOpeningRange(input.positionSourceMeta?.['frozenRange'])
+      if (Result.isFailure(frozenRangeResult)) {
+        return { kind: 'UNAVAILABLE', detail: frozenRangeResult.failure.message }
+      }
+      const checkpoint = evaluateFrozenRangeReentryCheckpoint({
+        frozenRange: frozenRangeResult.success,
+        direction: input.direction,
+        openedAt: input.openedAt,
+        fillPriceMicros: input.fillPriceMicros,
+        maximumHoldExitAt: input.maximumHoldExitAt,
+        maximumQuoteAgeMs: input.maximumQuoteAgeMs,
+        decisionDelaySeconds: input.decisionDelaySeconds,
+        observedAt: input.observedAt,
+        calendar: input.calendar,
+        bars: input.bars,
+        quote: input.quote,
+      })
+      if (checkpoint.kind === 'HOLD_OUTSIDE_RANGE') return { kind: 'HOLD' }
+      if (checkpoint.kind === 'UNAVAILABLE') return checkpoint
+      const hashed = canonicalHashV1Result(checkpoint.facts)
+      if (Result.isFailure(hashed)) {
+        return { kind: 'UNAVAILABLE', detail: 'Failed to hash ORB management checkpoint facts' }
+      }
+      return {
+        kind: 'CHECKPOINT',
+        checkpointMinuteEndAt: checkpoint.facts.checkpointMinuteEndAt,
+        facts: checkpoint.facts,
+        factsHash: hashed.success,
+      }
+    },
+    decodeManagementFacts: decodeOrbManagementFacts,
+    presentManagementExit: (facts: OpeningRangeManagementFacts) =>
+      exitRule.present(facts).pipe(Result.map((built) => ({ request: built.request, requestHash: built.requestHash }))),
+    interpretManagementExit: (
+      answer: VerifiedAnswer<JevRequest, unknown>,
+      facts: OpeningRangeManagementFacts,
+    ): DispatchedExitDecision => {
+      const judgment = exitRule.interpret(answer, facts)
+      return {
+        action: judgment.decision,
+        reason: judgment.reason,
+        ...(judgment.decision === 'HOLD' ? { detail: judgment.detail } : {}),
+        requestHash: judgment.requestHash,
+        responseHash: judgment.responseHash,
+      }
+    },
+  })
+
   return freezeEvidence({
     ref,
     priority: 50,
@@ -174,6 +582,7 @@ export const createOpeningRangeBreakoutSetup = (
     entry: entryRule,
     management: defaultExitAdviceManagementRule,
     exit: exitRule,
+    workflow,
   })
 }
 

@@ -1,0 +1,1196 @@
+import { describe, expect, test } from 'bun:test'
+import { zstdDecompressSync } from 'node:zlib'
+import { Effect, Layer, Logger, Redacted, Result } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
+
+import { canonicalHashV1Result } from '../../hash'
+import { IntradaySnapshotPurpose, type IntradayMarketDataService } from '../../market-data/intraday/model'
+import { persistIntradayRecordRows } from '../../market-data/intraday/verification'
+import { quantityScale } from '../../quantity'
+import { reconciledStateHash } from '../../reconciliation/broker-model'
+import { activeStrategyName } from '../../strategy'
+import { isShortExitPlan, type FundedEntryExitPlan } from '../../strategy/funded-exit-plan'
+import { makeIntradayMomentumTestSnapshot } from '../../strategy/intraday-momentum/test-support'
+import { XENON_ORDER_TAGS } from '../../strategy/xenon-intraday-core/signals'
+import { streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
+import { utcInstantFromEpochMillis } from '../../time'
+import { JevBatchPlanVersion, JevCandidatePlanStatus } from '../batch'
+import { JevBatchStore, evaluateAdmittedJevBatch } from '../batch-evaluation'
+import { JevClientLive } from '../client'
+import { jevModel } from '../contract'
+import { decideJevEntry, prepareJevDecisionEvidence } from '../decision'
+import { entryInferenceFixtureLayer } from '../entry-inference.test-support'
+import { JevEvaluationStore, makeJevDispatch } from '../evaluation'
+import { decideJevExit, JevExitReason } from '../exit'
+import {
+  JevExitAdviceStore,
+  type JevExitAdvicePositionHistory,
+  type JevExitAdviceStoreRecordOutcomeInput,
+} from '../exit-advice'
+import {
+  executeJevPositionExitConsultation,
+  makeJevExitContextLoader,
+  prepareJevPositionExitConsultation,
+} from '../exit-consultation'
+import { decideJevPositionHold, type JevPositionHold } from '../hold'
+import { nativeJevCycleDraft, nativeJevFixture } from '../native.test-support'
+import { JevPurpose } from '../portfolio'
+import {
+  activeJevProtocolDocument,
+  candidateJevProtocolV60OrderFlowDocument,
+  decodeJevProtocol,
+  type JevProtocol,
+} from '../protocol'
+import { jevPricingQuery } from '../runtime'
+import {
+  prepareJevTradingSignalBatch,
+  reproduceJevTradingSignalBatch,
+  type JevTradingSignalOptions,
+} from '../trading-signals'
+import { makeV59Response } from '../v59-xenon-cutover.test-support'
+import { V59XenonJevRequestSchema } from '../v59-xenon-jev-questions'
+import { makeObservedEntryFixture, xenonTestSession } from '../xenon-observed.test-support'
+import { OBSERVED_ON_FLAGS } from '../xenon-risk.test-support'
+import { makeJevObservation, ownJevObservation } from '../observation'
+import { decodeJevPortfolio } from '../portfolio'
+import { v59SessionFixture } from '../v59-xenon-cutover.test-support'
+import { xenonOpeningPortfolioAt } from '../native.test-support'
+import { Schema } from 'effect'
+import {
+  compileServingPolicy,
+  incumbentXenonServingPolicy,
+  type AnySetupDefinition,
+  type CompiledServingPolicy,
+} from './index'
+import {
+  OPENING_RANGE_BREAKOUT_FAMILY,
+  OPENING_RANGE_BREAKOUT_SETUP_ID,
+  compileResearchOpeningRangePolicy,
+  createOpeningRangeBreakoutSetup,
+  openingRangeBreakoutRegistration,
+  openingRangeBreakoutSetup,
+} from './opening-range-breakout/registration'
+
+const authorityGenerationHash = 'b'.repeat(64)
+const decodeXenonWire = Schema.decodeUnknownSync(V59XenonJevRequestSchema)
+
+const makeOrbEntryWirePayload = (
+  wireRequest: Record<string, unknown>,
+  mode: 'APPROVE' | 'ABSTAIN' | 'VETO',
+) => {
+  const questions = wireRequest['questions'] as Record<string, { type: string; criteria?: readonly unknown[] }>
+  const scoreQuestion = questions['orb_directional_conviction']
+  const legend = Object.fromEntries((scoreQuestion?.criteria ?? []).map((desc, idx) => [String(idx), desc]))
+  const probs =
+    mode === 'APPROVE'
+      ? { '0': 0, '1': 0.05, '2': 0.1, '3': 0.35, '4': 0.5 }
+      : { '0': 0.3, '1': 0.4, '2': 0.2, '3': 0.1, '4': 0 }
+  const score = Object.entries(probs).reduce((acc, [k, v]) => acc + Number(k) * v, 0)
+  return {
+    model: jevModel,
+    answers: {
+      orb_evidence_identifiable: { type: 'noul', noul: mode === 'ABSTAIN' ? 0.35 : 0.9 },
+      orb_breakout_structure: {
+        type: 'choice',
+        choice: mode === 'APPROVE' ? 'clean_expansion' : 'choppy_rejection',
+        confidence: 0.85,
+        probabilities:
+          mode === 'APPROVE'
+            ? { clean_expansion: 0.75, orderly_followthrough: 0.15, choppy_rejection: 0.05, exhausted_extension: 0.05 }
+            : { clean_expansion: 0.1, orderly_followthrough: 0.1, choppy_rejection: 0.7, exhausted_extension: 0.1 },
+      },
+      orb_directional_conviction: {
+        type: 'score',
+        score,
+        confidence: 0.85,
+        probabilities: probs,
+        legend,
+      },
+      orb_false_breakout_risk: { type: 'noul', noul: mode === 'VETO' ? 0.85 : 0.15 },
+    },
+    usage: { input_tokens: 320, output_tokens: 24 },
+  }
+}
+
+const makeOrbExitWirePayload = (mode: 'EXIT' | 'HOLD') => ({
+  model: jevModel,
+  answers: {
+    orb_exit_evidence_identifiable: { type: 'noul', noul: 0.92 },
+    orb_reentry_posture: {
+      type: 'choice',
+      choice: mode === 'EXIT' ? 'failed_breakout' : 'shallow_retest',
+      confidence: 0.88,
+      probabilities:
+        mode === 'EXIT'
+          ? { failed_breakout: 0.78, shallow_retest: 0.12, stalled_inside_band: 0.1 }
+          : { failed_breakout: 0.12, shallow_retest: 0.76, stalled_inside_band: 0.12 },
+    },
+    orb_range_failure_confirmed: { type: 'noul', noul: mode === 'EXIT' ? 0.86 : 0.2 },
+  },
+  usage: { input_tokens: 240, output_tokens: 18 },
+})
+
+const decompressWireBody = (request: {
+  readonly body: { readonly _tag: string; readonly body?: Uint8Array }
+  readonly headers: Readonly<Record<string, string | undefined>>
+}): string => {
+  if (request.body._tag !== 'Uint8Array' || request.body.body === undefined) {
+    throw new Error('Expected Uint8Array HTTP wire body')
+  }
+  const bytes =
+    request.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(request.body.body) : request.body.body
+  return Buffer.from(bytes).toString('utf8')
+}
+
+const makeMockHttpClientLayer = (handler: (parsed: Record<string, unknown>, rawJson: string) => Response) => {
+  const captured: Record<string, unknown>[] = []
+  const http = HttpClient.make((request) =>
+    Effect.sync(() => {
+      const json = decompressWireBody(request as never)
+      const parsed = JSON.parse(json) as Record<string, unknown>
+      captured.push(parsed)
+      return HttpClientResponse.fromWeb(request, handler(parsed, json))
+    }),
+  )
+  return {
+    captured,
+    layer: Layer.succeed(HttpClient.HttpClient, http),
+  }
+}
+
+const makeInMemoryAdviceStore = () => {
+  let historyReads = 0
+  let claimCalls = 0
+  const claimedKeys = new Set<string>()
+  const claims: { readonly checkpointMinuteEndAt: string; readonly symbol: string; readonly requestId: string }[] = []
+  const recorded: JevExitAdviceStoreRecordOutcomeInput[] = []
+  const store: JevExitAdviceStore['Service'] = {
+    readPositionHistory: (input): Effect.Effect<JevExitAdvicePositionHistory> =>
+      Effect.sync(() => {
+        historyReads += 1
+        const matches = claims.filter((c) => c.symbol === input.symbol)
+        const latest = matches
+          .map((c) => c.checkpointMinuteEndAt)
+          .toSorted()
+          .at(-1)
+        return {
+          evaluationCount: matches.length,
+          latestCheckpointMinuteEndAt: latest ?? null,
+        }
+      }),
+    claimRequest: (input) =>
+      Effect.sync(() => {
+        claimCalls += 1
+        const key = `${input.request.cycleId}:${input.entryDecisionHash}:${input.request.symbol}:${input.checkpointMinuteEndAt}`
+        if (claimedKeys.has(key)) return 'DUPLICATE' as const
+        claimedKeys.add(key)
+        claims.push({
+          checkpointMinuteEndAt: input.checkpointMinuteEndAt,
+          symbol: input.request.symbol,
+          requestId: input.request.requestId,
+        })
+        return 'CLAIMED' as const
+      }),
+    recordOutcome: (input) =>
+      Effect.sync(() => {
+        recorded.push(input)
+      }),
+  }
+  return {
+    store,
+    claims,
+    recorded,
+    get historyReads() {
+      return historyReads
+    },
+    get claimCalls() {
+      return claimCalls
+    },
+  }
+}
+
+type TestProtocolDocument = typeof activeJevProtocolDocument | typeof candidateJevProtocolV60OrderFlowDocument
+
+const buildOrbFixture = (options: {
+  readonly protocolDocument: TestProtocolDocument
+  readonly minute: number
+  readonly direction: 'LONG' | 'SHORT'
+  readonly breakingSymbol: string
+  readonly observedOffsetMs?: number
+}) => {
+  const { protocolDocument, minute, direction, breakingSymbol } = options
+  const observedOffsetMs = options.observedOffsetMs ?? 1_000
+  const baseObservedAt = xenonTestSession.at(minute + 1, observedOffsetMs)
+  const fixture = makeObservedEntryFixture({
+    minute,
+    protocolDocument: protocolDocument as Exclude<
+      NonNullable<Parameters<typeof makeObservedEntryFixture>[0]>['protocolDocument'],
+      undefined
+    >,
+    shortAllowed: true,
+    closeAtMinute: (symbol, t) => {
+      // OR bars t=0..14 stay cleanly bounded in [99.8, 100.2]
+      if (t <= 14) return t % 2 === 0 ? 100.05 : 99.95
+      if (symbol === breakingSymbol) {
+        return direction === 'LONG' ? 100.8 + (t - 15) * 0.1 : 99.2 - (t - 15) * 0.1
+      }
+      // Non-breaking symbol stays inside opening range
+      return 100.0
+    },
+    transformBar: (bar, t) => {
+      if (t <= 14) {
+        const close = t % 2 === 0 ? 100.05 : 99.95
+        return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000, vwap: 100.0 }
+      }
+      if (bar.symbol === breakingSymbol) {
+        const close = direction === 'LONG' ? 100.8 + (t - 15) * 0.1 : 99.2 - (t - 15) * 0.1
+        const open = direction === 'LONG' ? close - 0.15 : close + 0.15
+        return {
+          ...bar,
+          open,
+          high: Math.max(open, close) + 0.05,
+          low: Math.min(open, close) - 0.05,
+          close,
+          volume: 25_000,
+          vwap: close,
+        }
+      }
+      return { ...bar, open: 100.0, high: 100.1, low: 99.9, close: 100.0, volume: 8_000, vwap: 100.0 }
+    },
+    transformQuote: (quote, close) => ({
+      ...quote,
+      bidPrice: close - 0.01,
+      askPrice: close + 0.01,
+      bidSize: 500,
+      askSize: 500,
+      eventAt: utcInstantFromEpochMillis(Date.parse(baseObservedAt) - 200),
+      ingestedAt: utcInstantFromEpochMillis(Date.parse(baseObservedAt) - 100),
+    }),
+  })
+  return fixture
+}
+
+const buildOrbBatchWithCustomObservedAt = (options: {
+  readonly protocolDocument: TestProtocolDocument
+  readonly minute: number
+  readonly direction: 'LONG' | 'SHORT'
+  readonly breakingSymbol: string
+  readonly observedOffsetMs: number
+  readonly servingPolicy: CompiledServingPolicy<AnySetupDefinition>
+}) => {
+  const { protocolDocument, minute, direction, breakingSymbol, observedOffsetMs, servingPolicy } = options
+  const fixture = buildOrbFixture({
+    protocolDocument,
+    minute,
+    direction,
+    breakingSymbol,
+    observedOffsetMs,
+  })
+  const observedAt = xenonTestSession.at(minute + 1, observedOffsetMs)
+  if (observedOffsetMs === 1_000) {
+    const expiresAt = utcInstantFromEpochMillis(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs)
+    return {
+      fixture,
+      expiresAt,
+      batchResult: prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy,
+      }),
+    }
+  }
+  // Build a genuinely signed observation at the sub-delay observedAt timestamp.
+  const basePortfolio = xenonOpeningPortfolioAt(observedAt)
+  const accountId = basePortfolio.brokerState.account.accountId
+  const stateHash = Result.getOrThrow(
+    reconciledStateHash({
+      account: { ...basePortfolio.brokerState.account, observedAt },
+      positions: [],
+      positionsObservedAt: observedAt,
+      orders: [],
+      ordersObservedAt: observedAt,
+      accountingHash: basePortfolio.brokerState.accountingHash,
+    }),
+  )
+  const portfolio = Result.getOrThrow(
+    decodeJevPortfolio({
+      purpose: JevPurpose.Entry,
+      concurrentDisjointPositions: true,
+      brokerState: {
+        ...basePortfolio.brokerState,
+        account: { ...basePortfolio.brokerState.account, observedAt },
+        positions: [],
+        orders: [],
+        positionsObservedAt: observedAt,
+        ordersObservedAt: observedAt,
+        reconciliation: {
+          ...basePortfolio.brokerState.reconciliation,
+          expectedHash: stateHash,
+          observedHash: stateHash,
+          reconciledAt: observedAt,
+        },
+      },
+    }),
+  )
+  const adjustedQuery = { ...fixture.query, observedAt, archiveWatermarks: [] }
+  const { snapshot: adjustedSnapshot } = streamingFixtureFromRaw(
+    {
+      ...fixture.raw,
+      bars: fixture.bars,
+      quotes: fixture.quotes,
+      trades: fixture.trades,
+    },
+    adjustedQuery,
+  )
+  const session = v59SessionFixture(
+    adjustedQuery.candidateSymbols ?? adjustedQuery.universe,
+    accountId,
+    observedAt,
+    xenonTestSession.openMs,
+    true,
+    true,
+  )
+  const draft = nativeJevCycleDraft(fixture.protocol, adjustedQuery.calendar, accountId, 'a'.repeat(64))
+  const observation = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash,
+      portfolio,
+      protocol: fixture.protocol,
+      snapshot: adjustedSnapshot,
+      xenonHistory: session.xenonHistory,
+      equityShortEligibility: session.equityShortEligibility,
+    }),
+  )
+  const owned = Result.getOrThrow(ownJevObservation(observation.payload))
+  const expiresAt = utcInstantFromEpochMillis(Date.parse(observedAt) + fixture.protocol.inferenceValidityMs)
+  return {
+    fixture: { ...fixture, observedAt, owned, snapshot: adjustedSnapshot, portfolio, query: adjustedQuery },
+    expiresAt,
+    batchResult: prepareJevTradingSignalBatch(owned, expiresAt, JevBatchPlanVersion.V8, {
+      servingPolicy,
+    }),
+  }
+}
+
+const dispatchAndEvaluateEntry = async (options: {
+  readonly batch: Result.Result.Success<ReturnType<typeof prepareJevTradingSignalBatch>>
+  readonly servingPolicy: CompiledServingPolicy<AnySetupDefinition>
+  readonly entryMode: 'APPROVE' | 'ABSTAIN' | 'VETO'
+}) => {
+  const { batch, servingPolicy, entryMode } = options
+  const dispatches = batch.plan.candidates.flatMap((entry) =>
+    entry.status === JevCandidatePlanStatus.Requested
+      ? [
+          Result.getOrThrow(
+            makeJevDispatch({
+              request: entry.request,
+              claimedAt: batch.plan.observedAt,
+              servingPolicy,
+            }),
+          ),
+        ]
+      : [],
+  )
+  const mockHttp = makeMockHttpClientLayer((parsed) => {
+    const questions = parsed['questions'] as Record<string, unknown>
+    if ('orb_evidence_identifiable' in questions) {
+      return Response.json(makeOrbEntryWirePayload(parsed, entryMode))
+    }
+    return Response.json(makeV59Response(decodeXenonWire(parsed)))
+  })
+  const layer = Layer.mergeAll(
+    Logger.layer([]),
+    JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(mockHttp.layer)),
+    entryInferenceFixtureLayer,
+    Layer.succeed(JevEvaluationStore, {
+      read: () => Effect.succeed(null),
+      abandon: () => Effect.die('Unexpected abandonment'),
+      recordAll: () => Effect.succeed(new Map()),
+    }),
+    Layer.succeed(JevBatchStore, {
+      read: () => Effect.succeed(null),
+      pending: () => Effect.succeed([]),
+      begin: () => Effect.die('Already admitted'),
+      finish: () => Effect.die('Incomplete batch'),
+      complete: (plan, _obs, result) => Effect.succeed({ plan, result }),
+    }),
+  )
+  const evaluated = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(batch.plan.observedAt))
+      return yield* evaluateAdmittedJevBatch({ plan: batch.plan, result: null, dispatches }, batch)
+    }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
+  )
+  return { evaluated, capturedWire: mockHttp.captured }
+}
+
+const buildManagedHoldFromEntryTarget = (options: {
+  readonly protocolDocument: TestProtocolDocument
+  readonly protocol: JevProtocol
+  readonly symbol: string
+  readonly exitPolicy: Result.Result.Success<ReturnType<typeof decideJevEntry>>['exitPolicy']
+  readonly exitPlan: FundedEntryExitPlan
+  readonly fillAt: string
+  readonly observedAt: string
+  readonly fillPrice: number
+  readonly bidPrice: number
+  readonly askPrice: number
+}) => {
+  const { protocolDocument, protocol, symbol, exitPolicy, exitPlan, fillAt, observedAt, bidPrice, askPrice } = options
+  const short = isShortExitPlan(exitPlan)
+  const accountId = 'orb-setup-dispatch-test'
+  const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, protocolDocument)
+  if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const baseSymbol = native.portfolio.entryFills[0]!.symbol
+  const basePos = native.portfolio.brokerState.positions.find((p) => p.symbol === baseSymbol)!
+  const baseFill = native.portfolio.entryFills[0]!
+  const qtyAtomsBig = BigInt(exitPlan.maximumQuantityAtoms)
+  const signedQtyAtomsBig = short ? -qtyAtomsBig : qtyAtomsBig
+  const entryMicros = short
+    ? BigInt(exitPlan.levels.minimumEntryPriceMicros)
+    : BigInt(exitPlan.levels.maximumEntryPriceMicros)
+  const priceAtoms = (entryMicros * 1_000n).toString()
+  const absCostMicros = ((qtyAtomsBig * entryMicros) / quantityScale).toString()
+  const signedCostMicros = short ? `-${absCostMicros}` : absCostMicros
+  const positions = [
+    {
+      ...basePos,
+      symbol,
+      quantityAtoms: signedQtyAtomsBig.toString(),
+      averageEntryPriceMicros: entryMicros.toString(),
+      costBasisMicros: signedCostMicros,
+      marketPriceMicros: entryMicros.toString(),
+      marketValueMicros: signedCostMicros,
+      unrealizedPnlMicros: '0',
+      observedAt,
+    },
+  ]
+  const absBaseStr = (BigInt(basePos.quantityAtoms) < 0n ? -BigInt(basePos.quantityAtoms) : BigInt(basePos.quantityAtoms)).toString()
+  const orders = native.portfolio.brokerState.orders
+    .map((order) => {
+      if (order.symbol !== baseSymbol) return { ...order, observedAt }
+      const nextSide = short ? ((order.side === 'BUY' ? 'SELL' : 'BUY') as typeof order.side) : order.side
+      const nextFilled = order.filledQuantityAtoms === absBaseStr ? qtyAtomsBig.toString() : order.filledQuantityAtoms
+      const minQty = order.status === 'CANCELED' ? BigInt(nextFilled) + quantityScale : BigInt(nextFilled)
+      const currentQty = order.quantityAtoms ?? '0'
+      const nextQty = BigInt(currentQty) > minQty ? currentQty : minQty.toString()
+      return {
+        ...order,
+        symbol,
+        side: nextSide,
+        quantityAtoms: nextQty,
+        filledQuantityAtoms: nextFilled,
+        observedAt,
+      }
+    })
+    .toSorted((a, b) => a.brokerOrderId.localeCompare(b.brokerOrderId))
+  const account = { ...native.portfolio.brokerState.account, observedAt }
+  const stateHash = Result.getOrThrow(
+    reconciledStateHash({
+      account,
+      positions,
+      positionsObservedAt: observedAt,
+      orders,
+      ordersObservedAt: observedAt,
+      accountingHash: native.portfolio.brokerState.accountingHash,
+    }),
+  )
+  const portfolio = {
+    ...native.portfolio,
+    brokerState: {
+      ...native.portfolio.brokerState,
+      account,
+      positions,
+      positionsObservedAt: observedAt,
+      orders,
+      ordersObservedAt: observedAt,
+      reconciliation: {
+        ...native.portfolio.brokerState.reconciliation,
+        expectedHash: stateHash,
+        observedHash: stateHash,
+        reconciledAt: observedAt,
+      },
+    },
+    entryFills: [
+      {
+        ...baseFill,
+        symbol,
+        side: short ? ('SELL' as const) : ('BUY' as const),
+        quantityAtoms: qtyAtomsBig.toString(),
+        priceAtoms,
+        feeMicros: '0',
+        occurredAt: fillAt,
+      },
+    ],
+    exitPolicy,
+  }
+  const cycle = nativeJevCycleDraft(protocol, xenonTestSession.calendar, accountId, authorityGenerationHash)
+  const pricingQuery = Result.getOrThrow(
+    jevPricingQuery(
+      { identity: cycle.identity, window: cycle.window },
+      protocol,
+      xenonTestSession.calendar,
+      observedAt,
+      [symbol],
+      IntradaySnapshotPurpose.Liquidation,
+    ),
+  )
+  const raw = makeIntradayMomentumTestSnapshot(protocol, { ...pricingQuery, archiveWatermarks: [] }, { [symbol]: 0 })
+  const quotes = raw.quotes.map((q) => ({
+    ...q,
+    bidPrice,
+    askPrice,
+    bidSize: 500,
+    askSize: 500,
+    eventAt: utcInstantFromEpochMillis(Date.parse(observedAt) - 200),
+    ingestedAt: utcInstantFromEpochMillis(Date.parse(observedAt) - 100),
+  }))
+  const { snapshot } = streamingFixtureFromRaw({ ...raw, quotes }, pricingQuery)
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  const holdResult = decideJevPositionHold({
+    cycleId: cycle.identity.cycleId,
+    sessionDate: cycle.identity.executionSessionDate,
+    protocol,
+    portfolio,
+    observedAt,
+    symbol,
+    authorityGenerationHash,
+    source: { manifest: snapshot.manifest, rows },
+  })
+  return {
+    cycle: { ...cycle, state: 'ACTIVE' as const } as unknown as Parameters<
+      typeof prepareJevPositionExitConsultation
+    >[0]['cycle'],
+    holdResult,
+    portfolio,
+    snapshot,
+    rows,
+  }
+}
+
+const makeOrbManagementMarketData = (options: {
+  readonly protocol: JevProtocol
+  readonly symbol: string
+  readonly direction: 'LONG' | 'SHORT'
+  readonly postFillClose: number
+  readonly lateRevisionBar?: { readonly minute: number; readonly high: number; readonly low: number }
+  readonly quotePrice: number
+  readonly onLoad?: () => void
+}): IntradayMarketDataService => ({
+  check: Effect.void,
+  verifyReference: () => Effect.die(new Error('unexpected verifyReference')),
+  loadSnapshot: (query) =>
+    Effect.sync(() => {
+      options.onLoad?.()
+      const raw = makeIntradayMomentumTestSnapshot(options.protocol, { ...query, archiveWatermarks: [] }, { [options.symbol]: 0 })
+      const openMs = xenonTestSession.openMs
+      const bars = raw.bars.map((bar) => {
+        const t = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)
+        if (t <= 14) {
+          const close = t % 2 === 0 ? 100.05 : 99.95
+          if (options.lateRevisionBar !== undefined && t === options.lateRevisionBar.minute) {
+            return {
+              ...bar,
+              open: 100.0,
+              high: options.lateRevisionBar.high,
+              low: options.lateRevisionBar.low,
+              close,
+              volume: 10_000,
+              channel: 'updatedBars' as const,
+              ingestedAt: query.observedAt,
+            }
+          }
+          return { ...bar, open: 100.0, high: 100.2, low: 99.8, close, volume: 10_000 }
+        }
+        if (t <= 16) {
+          const close = options.direction === 'LONG' ? 100.8 + (t - 15) * 0.1 : 99.2 - (t - 15) * 0.1
+          const open = options.direction === 'LONG' ? close - 0.15 : close + 0.15
+          return {
+            ...bar,
+            open,
+            high: Math.max(open, close) + 0.05,
+            low: Math.min(open, close) - 0.05,
+            close,
+            volume: 25_000,
+          }
+        }
+        const close = options.postFillClose
+        return { ...bar, open: close, high: close + 0.05, low: close - 0.05, close, volume: 15_000 }
+      })
+      const quotes = raw.quotes.map((q) => ({
+        ...q,
+        bidPrice: options.quotePrice - 0.01,
+        askPrice: options.quotePrice + 0.01,
+        bidSize: 500,
+        askSize: 500,
+        eventAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 200),
+        ingestedAt: utcInstantFromEpochMillis(Date.parse(query.observedAt) - 100),
+      }))
+      return streamingFixtureFromRaw({ ...raw, bars, quotes }, query).snapshot
+    }),
+})
+
+describe('installed strategy setup dispatch via the shared incumbent public workflow', () => {
+  test('opening-range breakout remains research-only and absent from incumbent serving policy', () => {
+    expect(openingRangeBreakoutRegistration.servingStatus).toBe('RESEARCH_ONLY')
+    expect(openingRangeBreakoutRegistration.grantsLiveCapitalAuthority).toBe(false)
+    expect(activeStrategyName).toBe('jev')
+    expect(incumbentXenonServingPolicy.hasWorkflowSetups).toBe(false)
+    expect(incumbentXenonServingPolicy.setupById.has(OPENING_RANGE_BREAKOUT_SETUP_ID)).toBe(false)
+  })
+
+  for (const protocolCase of [
+    { name: 'v61 (active)', document: activeJevProtocolDocument, expectsBinding: true },
+    { name: 'v60 (order-flow)', document: candidateJevProtocolV60OrderFlowDocument, expectsBinding: false },
+  ] as const) {
+    for (const direction of ['LONG', 'SHORT'] as const) {
+      test(`dispatches ${direction} opening-range setup end-to-end on ${protocolCase.name}`, async () => {
+        const protocol = Result.getOrThrow(decodeJevProtocol(protocolCase.document))
+        const orbSetup = createOpeningRangeBreakoutSetup({
+          candidateSymbols: ['AAPL', 'MSFT'],
+          protectiveStopBps: 120,
+          profitTargetBps: 240,
+        })
+        const servingPolicy = compileResearchOpeningRangePolicy({ includeIncumbent: false, setup: orbSetup })
+        expect(servingPolicy.hasWorkflowSetups).toBe(true)
+
+        const breakingSymbol = 'AAPL'
+        const nonBreakingSymbol = 'MSFT'
+
+        // 1. Causal proposal timing: minute 15 (only 1 post-OR bar) produces 0 requests.
+        const tooEarly = buildOrbBatchWithCustomObservedAt({
+          protocolDocument: protocolCase.document,
+          minute: 15,
+          direction,
+          breakingSymbol,
+          observedOffsetMs: 1_000,
+          servingPolicy,
+        })
+        const tooEarlyBatch = Result.getOrThrow(tooEarly.batchResult)
+        expect(tooEarlyBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toHaveLength(
+          0,
+        )
+
+        // 2. Minute 16 at 1ms before decision delay is rejected at the causal snapshot boundary (0 requests possible).
+        expect(() =>
+          buildOrbBatchWithCustomObservedAt({
+            protocolDocument: protocolCase.document,
+            minute: 16,
+            direction,
+            breakingSymbol,
+            observedOffsetMs: 999,
+            servingPolicy,
+          }),
+        ).toThrow(/archive watermark|decision delay|observation/i)
+
+        // 3. Minute 16 at decision delay requests ONLY the breaking symbol.
+        const ready = buildOrbBatchWithCustomObservedAt({
+          protocolDocument: protocolCase.document,
+          minute: 16,
+          direction,
+          breakingSymbol,
+          observedOffsetMs: 1_000,
+          servingPolicy,
+        })
+        const batch = Result.getOrThrow(ready.batchResult)
+        const requested = batch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)
+        expect(requested.map((c) => c.symbol)).toEqual([breakingSymbol])
+        expect(requested.some((c) => c.symbol === nonBreakingSymbol)).toBe(false)
+
+        // Cold reproduction with the same policy reproduces batchId and questionSetHash identically.
+        const reproduced = Result.getOrThrow(
+          reproduceJevTradingSignalBatch(ready.fixture.observation.payload, batch.plan, { servingPolicy }),
+        )
+        expect(reproduced.batchId).toBe(batch.plan.batchId)
+        expect(reproduced.questionSetHash).toBe(batch.plan.questionSetHash)
+
+        // Cold reproduction with incumbentXenonServingPolicy fails closed.
+        const coldWithoutOrb = reproduceJevTradingSignalBatch(ready.fixture.observation.payload, batch.plan, {
+          servingPolicy: incumbentXenonServingPolicy,
+        })
+        expect(Result.isFailure(coldWithoutOrb)).toBe(true)
+
+        // 4. Real Jev wire dispatch through makeJevDispatch + evaluateAdmittedJevBatch + JevClientLive.
+        const approveRun = await dispatchAndEvaluateEntry({ batch, servingPolicy, entryMode: 'APPROVE' })
+        expect(approveRun.capturedWire).toHaveLength(1)
+        const entryQuestions = Object.keys(approveRun.capturedWire[0]!['questions'] as Record<string, unknown>).sort()
+        expect(entryQuestions).toEqual([
+          'orb_breakout_structure',
+          'orb_directional_conviction',
+          'orb_evidence_identifiable',
+          'orb_false_breakout_risk',
+        ])
+
+        const decisionEvidence = Result.getOrThrow(
+          prepareJevDecisionEvidence(batch, approveRun.evaluated.result!, batch.plan.observedAt),
+        )
+        const entryTarget = Result.getOrThrow(decideJevEntry(decisionEvidence, { servingPolicy }))
+        expect(entryTarget.schemaVersion).toBe('bayn.jev-entry-target.v7')
+        expect(entryTarget.selectedSymbols).toEqual([breakingSymbol])
+        const exitPlan = entryTarget.exitPolicy.plans[breakingSymbol]!
+        expect(exitPlan).toBeDefined()
+        expect(isShortExitPlan(exitPlan)).toBe(direction === 'SHORT')
+        expect(exitPlan.levels.source.setup).toBe('INSTALLED_SETUP')
+        if (exitPlan.levels.source.setup === 'INSTALLED_SETUP') {
+          expect(exitPlan.levels.source.setupId).toBe(OPENING_RANGE_BREAKOUT_SETUP_ID)
+          expect(exitPlan.levels.source.setupFamily).toBe(OPENING_RANGE_BREAKOUT_FAMILY)
+          expect(exitPlan.levels.source.policyVersionHash).toBe(servingPolicy.policyVersionHash)
+          expect(exitPlan.levels.source.meta?.['frozenRange']).toBeDefined()
+        }
+        if (protocolCase.expectsBinding) {
+          const setupCandidate =
+            requested[0]!.status === JevCandidatePlanStatus.Requested
+              ? (requested[0]!.request.request.numericalState['setupCandidate'] as
+                  | { readonly setupBinding?: { readonly compiledServingPolicyHash?: string } }
+                  | undefined)
+              : undefined
+          expect(setupCandidate?.setupBinding?.compiledServingPolicyHash).toBe(servingPolicy.policyVersionHash)
+        }
+
+        // 5. Jev ABSTAIN / VETO rejects the candidate cleanly.
+        for (const rejectMode of ['ABSTAIN', 'VETO'] as const) {
+          const rejectedRun = await dispatchAndEvaluateEntry({ batch, servingPolicy, entryMode: rejectMode })
+          const rejectedEvidence = Result.getOrThrow(
+            prepareJevDecisionEvidence(batch, rejectedRun.evaluated.result!, batch.plan.observedAt),
+          )
+          const rejectedTarget = Result.getOrThrow(decideJevEntry(rejectedEvidence, { servingPolicy }))
+          expect(rejectedTarget.selectedSymbols).toEqual([])
+          expect(rejectedTarget.entryPlanRejections[breakingSymbol]).toBe('UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS')
+        }
+
+        // 6. Post-entry management & exit verification from the funded exitPlan.
+        const fillAt = xenonTestSession.at(17, 2_000)
+        const fillPrice = direction === 'LONG' ? 100.9 : 99.1
+        const holdBeforeFirstMin = buildManagedHoldFromEntryTarget({
+          protocolDocument: protocolCase.document,
+          protocol,
+          symbol: breakingSymbol,
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: xenonTestSession.at(18, 1_000),
+          fillPrice,
+          bidPrice: fillPrice - 0.01,
+          askPrice: fillPrice + 0.01,
+        })
+        const holdPosition = Result.getOrThrow(holdBeforeFirstMin.holdResult)
+        expect(holdPosition.validUntil > holdPosition.evidence.observedAt).toBe(true)
+
+        const outsidePrice = direction === 'LONG' ? 101.0 : 99.0
+        const insidePrice = 100.0
+        const earlyStore = makeInMemoryAdviceStore()
+        const earlyHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+        const earlyLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(earlyHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, earlyStore.store),
+        )
+        const earlyMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+        })
+        const earlyConsult = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(xenonTestSession.at(18, 1_000)))
+            return yield* prepareJevPositionExitConsultation({
+              hold: holdPosition,
+              cycle: holdBeforeFirstMin.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: earlyMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(earlyMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+          }).pipe(Effect.provide(earlyLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(earlyConsult).toBeUndefined()
+        expect(earlyHttp.captured).toHaveLength(0)
+
+        // Post-fill bar outside frozen range (even with a late updatedBars revision trying to widen OR).
+        const checkpoint1At = xenonTestSession.at(19, 1_000)
+        const holdOutside = buildManagedHoldFromEntryTarget({
+          protocolDocument: protocolCase.document,
+          protocol,
+          symbol: breakingSymbol,
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: checkpoint1At,
+          fillPrice,
+          bidPrice: outsidePrice - 0.01,
+          askPrice: outsidePrice + 0.01,
+        })
+        const outsideHold = Result.getOrThrow(holdOutside.holdResult) as JevPositionHold
+        const outsideHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+        const outsideLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(outsideHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, makeInMemoryAdviceStore().store),
+        )
+        let outsideContextLoads = 0
+        const outsideMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: outsidePrice,
+          lateRevisionBar: { minute: 5, high: 105.0, low: 95.0 },
+          quotePrice: outsidePrice,
+          onLoad: () => {
+            outsideContextLoads += 1
+          },
+        })
+        const outsideConsult = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            return yield* prepareJevPositionExitConsultation({
+              hold: outsideHold,
+              cycle: holdOutside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: outsideMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(outsideMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+          }).pipe(Effect.provide(outsideLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(outsideContextLoads).toBe(1)
+        expect(outsideConsult).toBeUndefined()
+        expect(outsideHttp.captured).toHaveLength(0)
+
+        // Inside frozen range: Jev HOLD records HOLD and returns undefined.
+        const holdInside = buildManagedHoldFromEntryTarget({
+          protocolDocument: protocolCase.document,
+          protocol,
+          symbol: breakingSymbol,
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: checkpoint1At,
+          fillPrice,
+          bidPrice: insidePrice - 0.01,
+          askPrice: insidePrice + 0.01,
+        })
+        const insideHold = Result.getOrThrow(holdInside.holdResult) as JevPositionHold
+        const holdStore = makeInMemoryAdviceStore()
+        const holdHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('HOLD')))
+        const holdLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(holdHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, holdStore.store),
+        )
+        const holdMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+        })
+        const holdOutcome = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            const prepared = yield* prepareJevPositionExitConsultation({
+              hold: insideHold,
+              cycle: holdInside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: holdMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(holdMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+            expect(prepared).toBeDefined()
+            return yield* executeJevPositionExitConsultation(prepared!)
+          }).pipe(Effect.provide(holdLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(holdOutcome).toBeUndefined()
+        expect(holdHttp.captured).toHaveLength(1)
+        expect(Object.keys(holdHttp.captured[0]!['questions'] as Record<string, unknown>).sort()).toEqual([
+          'orb_exit_evidence_identifiable',
+          'orb_range_failure_confirmed',
+          'orb_reentry_posture',
+        ])
+        expect(holdStore.recorded[0]?.action).toBe('HOLD')
+
+        // Inside frozen range: Jev EXIT produces a real JevExitTarget reproducible cold via decideJevExit.
+        const exitStore = makeInMemoryAdviceStore()
+        const exitHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+        const exitLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(exitHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, exitStore.store),
+        )
+        const exitMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+        })
+        const exitTarget = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            const prepared = yield* prepareJevPositionExitConsultation({
+              hold: insideHold,
+              cycle: holdInside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: exitMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(exitMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+            expect(prepared).toBeDefined()
+            return yield* executeJevPositionExitConsultation(prepared!)
+          }).pipe(Effect.provide(exitLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(exitTarget).toBeDefined()
+        expect(exitTarget!.schemaVersion).toBe('bayn.jev-exit-target.v5')
+        expect(exitTarget!.reason).toBe(JevExitReason.JevExitAdvice)
+        expect(exitTarget!.targetWeights[breakingSymbol]).toBe(0)
+        expect(exitStore.recorded[0]?.action).toBe('EXIT')
+
+        const coldExit = Result.getOrThrow(decideJevExit(exitTarget!.evidence, { servingPolicy }))
+        expect(coldExit.reason).toBe(JevExitReason.JevExitAdvice)
+        expect(coldExit.targetWeights[breakingSymbol]).toBe(0)
+
+        // Removing ORB from the serving policy makes it disappear with zero hot-path overhead.
+        const policyWithoutOrb = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
+          requiredTags: XENON_ORDER_TAGS,
+        })
+        expect(policyWithoutOrb.hasWorkflowSetups).toBe(false)
+        expect(policyWithoutOrb.policyVersionHash).toBe(incumbentXenonServingPolicy.policyVersionHash)
+
+        const coldExitWithoutOrb = decideJevExit(exitTarget!.evidence, { servingPolicy: policyWithoutOrb })
+        expect(Result.isFailure(coldExitWithoutOrb)).toBe(true)
+
+        const removedStore = makeInMemoryAdviceStore()
+        let removedContextLoads = 0
+        const removedHttp = makeMockHttpClientLayer(() => Response.json(makeOrbExitWirePayload('EXIT')))
+        const removedLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(removedHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, removedStore.store),
+        )
+        const removedMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+          onLoad: () => {
+            removedContextLoads += 1
+          },
+        })
+        const removedConsult = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            return yield* prepareJevPositionExitConsultation({
+              hold: insideHold,
+              cycle: holdInside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: removedMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(removedMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy: policyWithoutOrb,
+            })
+          }).pipe(Effect.provide(removedLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(removedConsult).toBeUndefined()
+        expect(removedStore.historyReads).toBe(0)
+        expect(removedContextLoads).toBe(0)
+        expect(removedHttp.captured).toHaveLength(0)
+
+        // Jev HTTP 503 fails closed to HOLD without breaking mandatory exits.
+        const failStore = makeInMemoryAdviceStore()
+        const failHttp = makeMockHttpClientLayer(
+          () => new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 }),
+        )
+        const failLayer = Layer.mergeAll(
+          Logger.layer([]),
+          JevClientLive(Redacted.make('test-key'), 10_000).pipe(Layer.provide(failHttp.layer)),
+          Layer.succeed(JevExitAdviceStore, failStore.store),
+        )
+        const failMarketData = makeOrbManagementMarketData({
+          protocol,
+          symbol: breakingSymbol,
+          direction,
+          postFillClose: insidePrice,
+          quotePrice: insidePrice,
+        })
+        const failOutcome = await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(Date.parse(checkpoint1At))
+            const prepared = yield* prepareJevPositionExitConsultation({
+              hold: insideHold,
+              cycle: holdInside.cycle,
+              calendar: xenonTestSession.calendar,
+              marketData: failMarketData,
+              loadContextSnapshot: makeJevExitContextLoader(failMarketData),
+              beforeMs: Date.parse(xenonTestSession.at(40, 0)),
+              servingPolicy,
+            })
+            expect(prepared).toBeDefined()
+            return yield* executeJevPositionExitConsultation(prepared!)
+          }).pipe(Effect.provide(failLayer), Effect.provide(TestClock.layer())),
+        )
+        expect(failOutcome).toBeUndefined()
+        expect(failStore.recorded[0]?.action).toBe('HOLD')
+
+        // Mandatory ProtectiveStop and MaximumHold exits work independently without Jev.
+        const stopTriggerPrice =
+          direction === 'LONG'
+            ? Number(exitPlan.levels.stopPriceMicros) / 1_000_000 - 0.1
+            : Number(exitPlan.levels.stopPriceMicros) / 1_000_000 + 0.1
+        const stopHold = buildManagedHoldFromEntryTarget({
+          protocolDocument: protocolCase.document,
+          protocol,
+          symbol: breakingSymbol,
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: checkpoint1At,
+          fillPrice,
+          bidPrice: stopTriggerPrice - 0.01,
+          askPrice: stopTriggerPrice + 0.01,
+        })
+        const stopExit = Result.getOrThrow(
+          decideJevExit({
+            cycleId: stopHold.cycle.identity.cycleId,
+            sessionDate: stopHold.cycle.identity.executionSessionDate,
+            protocol,
+            portfolio: stopHold.portfolio,
+            observedAt: checkpoint1At,
+            symbol: breakingSymbol,
+            trigger: {
+              reason: JevExitReason.ProtectiveStop,
+              manifest: stopHold.snapshot.manifest,
+              rows: stopHold.rows,
+            },
+          }),
+        )
+        expect(stopExit.reason).toBe(JevExitReason.ProtectiveStop)
+        expect(stopExit.targetWeights[breakingSymbol]).toBe(0)
+
+        const maxHoldAt = xenonTestSession.at(17 + exitPlan.levels.maximumHoldingMinutes, 5_000)
+        const maxHold = buildManagedHoldFromEntryTarget({
+          protocolDocument: protocolCase.document,
+          protocol,
+          symbol: breakingSymbol,
+          exitPolicy: entryTarget.exitPolicy,
+          exitPlan,
+          fillAt,
+          observedAt: maxHoldAt,
+          fillPrice,
+          bidPrice: outsidePrice - 0.01,
+          askPrice: outsidePrice + 0.01,
+        })
+        const maxHoldExit = Result.getOrThrow(
+          decideJevExit({
+            cycleId: maxHold.cycle.identity.cycleId,
+            sessionDate: maxHold.cycle.identity.executionSessionDate,
+            protocol,
+            portfolio: maxHold.portfolio,
+            observedAt: maxHoldAt,
+            symbol: breakingSymbol,
+            trigger: {
+              reason: JevExitReason.MaximumHold,
+            },
+          }),
+        )
+        expect(maxHoldExit.reason).toBe(JevExitReason.MaximumHold)
+        expect(maxHoldExit.targetWeights[breakingSymbol]).toBe(0)
+      })
+    }
+  }
+
+  test('combined policy prioritizes incumbent on overlap, admits ORB on disjoint symbol, and evaluates once per cut', () => {
+    let proposeCalls = 0
+    const baseOrb = createOpeningRangeBreakoutSetup({ candidateSymbols: ['AMD', 'MSFT', 'AAPL'] })
+    const instrumentedOrb: AnySetupDefinition = {
+      ...baseOrb,
+      workflow: {
+        ...baseOrb.workflow!,
+        propose(context) {
+          proposeCalls += 1
+          return baseOrb.workflow!.propose(context)
+        },
+      },
+    }
+    const combinedPolicy = compileServingPolicy<AnySetupDefinition>(
+      [...incumbentXenonServingPolicy.setups, instrumentedOrb],
+      {
+        requiredTags: [...XENON_ORDER_TAGS, ...baseOrb.tags],
+        maxAdmittedGroupsPerBatch: 4,
+        maxAdmittedLegsPerBatch: 12,
+      },
+    )
+    const fixture = buildOrbFixture({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 29,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+    })
+    const expiresAt = utcInstantFromEpochMillis(Date.parse(fixture.observedAt) + fixture.protocol.inferenceValidityMs)
+    const batch = Result.getOrThrow(
+      prepareJevTradingSignalBatch(fixture.owned, expiresAt, JevBatchPlanVersion.V8, {
+        servingPolicy: combinedPolicy,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    )
+    expect(proposeCalls).toBe(1)
+    const requestedSymbols = batch.plan.candidates
+      .filter((c) => c.status === JevCandidatePlanStatus.Requested)
+      .map((c) => c.symbol)
+    expect(requestedSymbols).toContain('AAPL')
+    const aapl = batch.plan.candidates.find((c) => c.symbol === 'AAPL' && c.status === JevCandidatePlanStatus.Requested)
+    expect(
+      aapl?.status === JevCandidatePlanStatus.Requested &&
+        aapl.request.request.numericalState['setupCandidate'] !== undefined,
+    ).toBe(true)
+  })
+
+  test('removing ORB restores bit-for-bit incumbent parity and zero ORB proposals', () => {
+    const policyWithoutOrb = compileServingPolicy([...incumbentXenonServingPolicy.setups], {
+      requiredTags: XENON_ORDER_TAGS,
+    })
+    expect(policyWithoutOrb.hasWorkflowSetups).toBe(false)
+    expect(policyWithoutOrb.policyVersionHash).toBe(incumbentXenonServingPolicy.policyVersionHash)
+
+    // ORB breakout cut produces 0 requests when ORB is removed from the policy.
+    const orbCut = buildOrbBatchWithCustomObservedAt({
+      protocolDocument: activeJevProtocolDocument,
+      minute: 16,
+      direction: 'LONG',
+      breakingSymbol: 'AAPL',
+      observedOffsetMs: 1_000,
+      servingPolicy: policyWithoutOrb,
+    })
+    const orbBatch = Result.getOrThrow(orbCut.batchResult)
+    expect(orbBatch.plan.candidates.filter((c) => c.status === JevCandidatePlanStatus.Requested)).toHaveLength(0)
+
+    // Incumbent fixture produces identical batchId, questionSetHash, and candidates.
+    const incumbentFixture = makeObservedEntryFixture()
+    const expiresAt = utcInstantFromEpochMillis(
+      Date.parse(incumbentFixture.observedAt) + incumbentFixture.protocol.inferenceValidityMs,
+    )
+    const optionsList: readonly (JevTradingSignalOptions | undefined)[] = [
+      undefined,
+      { servingPolicy: incumbentXenonServingPolicy },
+      { servingPolicy: policyWithoutOrb },
+    ]
+    const results = optionsList.map((opts) =>
+      Result.getOrThrow(prepareJevTradingSignalBatch(incumbentFixture.owned, expiresAt, JevBatchPlanVersion.V8, opts)),
+    )
+    const baseline = results[0]!
+    for (const current of results.slice(1)) {
+      expect(current.plan.batchId).toBe(baseline.plan.batchId)
+      expect(current.plan.questionSetHash).toBe(baseline.plan.questionSetHash)
+      expect(Result.getOrThrow(canonicalHashV1Result(current.plan.candidates))).toBe(
+        Result.getOrThrow(canonicalHashV1Result(baseline.plan.candidates)),
+      )
+    }
+    // Keep default setup identity asserted.
+    expect(openingRangeBreakoutSetup.ref.setupId).toBe(OPENING_RANGE_BREAKOUT_SETUP_ID)
+  })
+})

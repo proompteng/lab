@@ -280,6 +280,15 @@ const buildPolicySchedulePair = (
         }
       }
       if (rollingOrigin !== null) {
+        for (const { setup, minute: fixedMinute } of fixedCandidates) {
+          if (fixedMinute !== rollingOrigin) continue
+          if (
+            matchesSetupAtMinute(setup, minute, grace, totalMinutes, boundV60Session, false) === rollingOrigin &&
+            !rollingDueIds.includes(setup.ref.setupId)
+          ) {
+            rollingDueIds.push(setup.ref.setupId)
+          }
+        }
         return Object.freeze({ originatingMinute: rollingOrigin, dueSetupIds: Object.freeze(rollingDueIds) })
       }
     }

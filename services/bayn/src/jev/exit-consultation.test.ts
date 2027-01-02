@@ -2258,7 +2258,12 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
     if (recovered?.evidence.trigger.reason !== JevExitReason.JevExitAdvice) {
       throw new Error('expected JevExitAdvice trigger')
     }
-    expect(recovered.evidence.trigger.advice.checkpointMinuteEndAt).toBe('2026-09-04T14:47:00.000Z')
+    const advice = recovered.evidence.trigger.advice
+    expect(advice.checkpointMinuteEndAt).toBe('2026-09-04T14:47:00.000Z')
+    expect(advice.schemaVersion).toBe('bayn.jev-exit-advice.v1')
+    if (advice.schemaVersion !== 'bayn.jev-exit-advice.v1') {
+      throw new Error('Expected incumbent exit advice')
+    }
     expect(
       Result.isSuccess(
         verifyJevExitAdviceTrigger({
@@ -2270,7 +2275,7 @@ describe('Jev exit consultation causality, churn suppression, and boundary isola
           exitObservedAt: recovered.observedAt,
           decisionDelaySeconds: v60.decisionDelaySeconds,
           inferenceValidityMs: v60.inferenceValidityMs,
-          advice: recovered.evidence.trigger.advice,
+          advice,
         }),
       ),
     ).toBe(true)

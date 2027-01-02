@@ -20,6 +20,7 @@ import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
 import { JevSetupProposalBindingSchema, hashXenonSetupProposal, verifyJevSetupProposalBinding } from './setup-binding'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xenon-evidence'
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
@@ -131,6 +132,7 @@ type XenonEvidenceInput = Pick<EntryInferenceMaterial, 'protocol' | 'chartSource
 const extractXenonChartParameters = (
   input: XenonEvidenceInput,
   v60Geometry: 'v60_focused' | 'v60' = 'v60_focused',
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ): Result.Result<
   {
     readonly context: XenonV59CandidateNumericalContext
@@ -278,17 +280,21 @@ const extractXenonChartParameters = (
         typeof session['observedAt'] === 'string'
           ? session['observedAt']
           : undefined
-      yield* verifyJevSetupProposalBinding(context.setupBinding, {
-        protocolHash,
-        proposalHash,
-        questionSetHash: v60OrderFlowXenonJevPolicyHash,
-        symbol: input.chartSource.symbol,
-        side: context.side,
-        groupTag: context.tag,
-        ...(observedAt === undefined ? {} : { availableAt: observedAt }),
-        requestId: null,
-        batchId: null,
-      })
+      yield* verifyJevSetupProposalBinding(
+        context.setupBinding,
+        {
+          protocolHash,
+          proposalHash,
+          questionSetHash: v60OrderFlowXenonJevPolicyHash,
+          symbol: input.chartSource.symbol,
+          side: context.side,
+          groupTag: context.tag,
+          ...(observedAt === undefined ? {} : { availableAt: observedAt }),
+          requestId: null,
+          batchId: null,
+        },
+        servingPolicy,
+      )
     } else if (context.setupBinding !== undefined) {
       return yield* Result.fail(
         new JevContractError({ message: 'Setup proposal binding requires a setup-policy-bound protocol' }),
@@ -480,13 +486,24 @@ export const prewarmV59XenonChartBatch = (inputs: readonly unknown[]) => {
  * split-scale projection layout, state byte budget, and jaggedness rule enforced by
  * `buildV59XenonJevRequestFromEntryInput`.
  */
-export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Result<void, JevContractError> => {
+export const validateV59XenonEntryInput = (
+  input: XenonEvidenceInput,
+  servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
+): Result.Result<void, JevContractError> => {
   const frozen = isFrozenEvidence(input)
-  if (frozen && (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))) {
+  if (
+    servingPolicy === undefined &&
+    frozen &&
+    (frozenValidatedV59Inputs.has(input) || frozenBuiltV59Requests.has(input))
+  ) {
     return Result.void
   }
   return Result.gen(function* () {
-    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(input, 'v60_focused')
+    const { context, bars, chartInput, questionSet } = yield* extractXenonChartParameters(
+      input,
+      'v60_focused',
+      servingPolicy,
+    )
     yield* validateXenonCandidateChart(bars, chartInput)
     const projection = computeAnnotatedChartProjection(bars, chartInput)
     const chartScaleLayout = chartScaleLayoutForProjection(projection, true)
@@ -496,7 +513,7 @@ export const validateV59XenonEntryInput = (input: XenonEvidenceInput): Result.Re
       signalMinute: context.signalMinute,
       ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
     })
-    if (frozen) {
+    if (servingPolicy === undefined && frozen) {
       frozenValidatedV59Inputs.add(input)
     }
   })

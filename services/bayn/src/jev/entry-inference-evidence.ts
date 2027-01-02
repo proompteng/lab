@@ -8,6 +8,7 @@ import {
 } from './v59-xenon-candidate-request'
 import { incumbentXenonEntryPolicy } from './setups/incumbent-entry'
 import { lookupSetupByTag } from './setups/registry'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import {
   ChartStageInferenceSchema,
@@ -31,6 +32,7 @@ import {
   JevFailure,
   JevInferenceSchema,
   JevRequestSchema,
+  type JevRequest,
   JevResponseSchema,
   prepareJevRequest,
 } from './contract'
@@ -43,6 +45,7 @@ import {
 import {
   deriveEntryDispositionForChart,
   hasFeasibleEntrySource,
+  presentInstalledSetupEntryRequest,
   type EntryHandoffMaterial,
   type EntryInferenceCompletion,
   type EntryStageTransition,
@@ -181,6 +184,7 @@ type EntrySource = {
   readonly input: EntryInferenceInput
   readonly observedAt: string
   readonly expiresAt: string
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
 }
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
@@ -274,7 +278,9 @@ const verifyXenonV59HandoffAgainstBuilt = (
   source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
   input: unknown,
   inputHash: string,
-  built: BuiltV59XenonCandidateRequest,
+  built: Pick<BuiltV59XenonCandidateRequest, 'chartHash' | 'jevRequestHash'> & {
+    readonly jevRequest: JevRequest
+  },
 ) =>
   Result.gen(function* () {
     const maybeReady =
@@ -362,6 +368,10 @@ const decodeXenonV59EntryHandoff = (
 ) =>
   Result.gen(function* () {
     if (isAuthenticatedXenonV59EntryHandoff(source, inputHash, input)) return input
+    if (source.input.numericalState['setupCandidate'] !== undefined) {
+      const built = yield* presentInstalledSetupEntryRequest(source.input, source.servingPolicy)
+      return yield* verifyXenonV59HandoffAgainstBuilt(source, input, inputHash, built)
+    }
     const rawXenonCandidate = source.input.numericalState['xenonCandidate']
     const built =
       typeof rawXenonCandidate === 'object' &&

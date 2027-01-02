@@ -163,6 +163,7 @@ const verifiedStopSuccessor = (context: Extract<typeof Base.Type, { purpose: Jev
 const validPlanHold = (plan: FundedEntryExitPlan, limit: number) => {
   const { source, maximumHoldingMinutes } = plan.levels
   if (isIntradayAlphaExitPlan(plan)) return maximumHoldingMinutes <= limit
+  if ('setup' in source && source.setup === 'INSTALLED_SETUP') return maximumHoldingMinutes <= limit
   if ('setup' in source && source.setup === 'XENON_V2D') {
     return limit === xenon.maximumHoldingMinutes && maximumHoldingMinutes <= xenonWaveBaseHoldMinutes(source.tag)
   }

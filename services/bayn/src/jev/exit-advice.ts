@@ -39,7 +39,8 @@ import {
   type JevRequest,
 } from './contract'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
-import { jevSignalIntervalMs } from './observation-query'
+import { jevSignalIntervalMs, jevSignalWindowEndMs } from './observation-query'
+import type { SetupWorkflowAdapter } from './setups/types'
 import type { JevManagedPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocol } from './protocol'
@@ -229,6 +230,39 @@ export const JevExitAdviceEvidenceSchema = Schema.Struct({
   decision: JevExitAdviceDecisionSchema,
 })
 export type JevExitAdviceEvidence = typeof JevExitAdviceEvidenceSchema.Type
+
+export const JEV_SETUP_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION = 'bayn.jev-setup-exit-advice.v1' as const
+
+export const SetupExitAdviceEvidenceSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(JEV_SETUP_EXIT_ADVICE_EVIDENCE_SCHEMA_VERSION),
+  cycleId: Sha256Schema,
+  entryDecisionHash: Sha256Schema,
+  authorityGenerationHash: Sha256Schema,
+  symbol: SymbolSchema,
+  positionSide: DirectionSchema,
+  setupId: StrictNonEmptyStringSchema,
+  setupVersionHash: Sha256Schema,
+  policyVersionHash: Sha256Schema,
+  factsObservedAt: UtcInstantSchema,
+  checkpointMinuteEndAt: UtcInstantSchema,
+  contextSnapshotId: Schema.NullOr(Sha256Schema),
+  facts: Schema.Json,
+  factsHash: Sha256Schema,
+  request: JevRequestSchema,
+  requestHash: Sha256Schema,
+  requestId: Sha256Schema,
+  inference: JevInferenceSchema,
+  receiptHash: Sha256Schema,
+  policyHash: Sha256Schema,
+  decision: Schema.Struct({
+    action: Schema.Literal('EXIT'),
+    subreason: Schema.Literal('FAILED_THESIS'),
+    reason: StrictNonEmptyStringSchema,
+    requestHash: Sha256Schema,
+    responseHash: Sha256Schema,
+  }),
+})
+export type SetupExitAdviceEvidence = typeof SetupExitAdviceEvidenceSchema.Type
 
 export const JevExitAdviceEvaluationRequestSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-evaluation-request.v1'),
@@ -1407,19 +1441,24 @@ export const makeJevExitAdviceEvaluationRequest = (input: {
   readonly expiresAt: string
   readonly requestHash: string
   readonly request: JevRequest
+  readonly validateRequest?: (request: JevRequest) => Result.Result<void, JevContractError>
 }): Result.Result<JevExitAdviceEvaluationRequest, JevContractError> =>
   Result.gen(function* () {
     const prepared = yield* prepareJevRequest(input.request)
     if (prepared.requestHash !== input.requestHash || prepared.request.model !== jevModel) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice request hash or model mismatch' }))
     }
-    const issues = lintJevExitAdviceRequest(prepared.request)
-    if (issues.length > 0) {
-      return yield* Result.fail(
-        new JevContractError({
-          message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
-        }),
-      )
+    if (input.validateRequest !== undefined) {
+      yield* input.validateRequest(prepared.request)
+    } else {
+      const issues = lintJevExitAdviceRequest(prepared.request)
+      if (issues.length > 0) {
+        return yield* Result.fail(
+          new JevContractError({
+            message: `Exit advice request failed validation: ${issues.map((i) => `${i.code}@${i.path}`).join(', ')}`,
+          }),
+        )
+      }
     }
     const lifetime = Date.parse(input.expiresAt) - Date.parse(input.observedAt)
     if (!Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 10_000) {
@@ -1727,6 +1766,152 @@ export const verifyJevExitAdviceTrigger = (input: {
           })
     if (reevaluated.action !== 'EXIT' || !canonicalJsonEqualV1(reevaluated, advice.decision)) {
       return yield* Result.fail(new JevContractError({ message: 'Exit advice decision does not reproduce as EXIT' }))
+    }
+    return true as const
+  })
+
+/** Pure deterministic replay verifier for `JevExitReason.JevExitAdvice` produced by an installed setup workflow. */
+export const verifySetupExitAdviceTrigger = (input: {
+  readonly cycleId: string
+  readonly entryDecisionHash: string
+  readonly symbol: string
+  readonly positionSide: 'LONG' | 'SHORT'
+  readonly setupId: string
+  readonly setupVersionHash: string
+  readonly policyVersionHash: string
+  readonly firstFillOccurredAt: string
+  readonly exitObservedAt: string
+  readonly decisionDelaySeconds: 1 | 2
+  readonly inferenceValidityMs: number
+  readonly advice: SetupExitAdviceEvidence
+  readonly workflow: SetupWorkflowAdapter<unknown, unknown>
+}): Result.Result<true, JevContractError> =>
+  Result.gen(function* () {
+    const { advice, workflow } = input
+    if (
+      advice.cycleId !== input.cycleId ||
+      advice.entryDecisionHash !== input.entryDecisionHash ||
+      advice.symbol !== input.symbol ||
+      advice.positionSide !== input.positionSide ||
+      advice.setupId !== input.setupId ||
+      advice.setupVersionHash !== input.setupVersionHash ||
+      advice.policyVersionHash !== input.policyVersionHash ||
+      advice.policyHash !== workflow.managementPolicyHash ||
+      advice.request.model !== jevModel ||
+      advice.decision.action !== 'EXIT'
+    ) {
+      return yield* Result.fail(new JevContractError({ message: 'Setup exit advice binding or decision mismatch' }))
+    }
+    const fillMs = parseUtcMillis(input.firstFillOccurredAt)
+    const cpMs = parseUtcMillis(advice.checkpointMinuteEndAt)
+    const t0Ms = parseUtcMillis(advice.factsObservedAt)
+    const startedMs = parseUtcMillis(advice.inference.startedAt)
+    const completedMs = parseUtcMillis(advice.inference.completedAt)
+    const t2Ms = parseUtcMillis(input.exitObservedAt)
+    const delayMs = input.decisionDelaySeconds * 1000
+    if (
+      fillMs === undefined ||
+      cpMs === undefined ||
+      t0Ms === undefined ||
+      startedMs === undefined ||
+      completedMs === undefined ||
+      t2Ms === undefined ||
+      !(
+        fillMs < cpMs &&
+        cpMs - 60_000 >= fillMs &&
+        cpMs + delayMs <= t0Ms &&
+        t0Ms <= startedMs &&
+        startedMs <= completedMs &&
+        completedMs <= t2Ms
+      ) ||
+      jevSignalWindowEndMs(t0Ms, { decisionDelaySeconds: input.decisionDelaySeconds }) !== cpMs ||
+      t2Ms - t0Ms >= input.inferenceValidityMs
+    ) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup exit advice causal timestamps are invalid or expired' }),
+      )
+    }
+    const factsHash = yield* canonicalHashV1Result(advice.facts).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash setup exit advice facts', cause })),
+    )
+    if (factsHash !== advice.factsHash) {
+      return yield* Result.fail(new JevContractError({ message: 'Setup exit advice factsHash does not reproduce' }))
+    }
+    const decodedFacts = yield* workflow.decodeManagementFacts(advice.facts)
+    const rebuilt = yield* workflow.presentManagementExit(decodedFacts)
+    if (rebuilt.requestHash !== advice.requestHash || !canonicalJsonEqualV1(rebuilt.request, advice.request)) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup exit advice request does not reproduce from facts' }),
+      )
+    }
+    const snapshotId = yield* computeJevExitAdviceSnapshotId({
+      cycleId: advice.cycleId,
+      entryDecisionHash: advice.entryDecisionHash,
+      symbol: advice.symbol,
+      checkpointMinuteEndAt: advice.checkpointMinuteEndAt,
+      contextSnapshotId: advice.contextSnapshotId,
+      factsHash,
+    })
+    const expectedRequestMaterial = {
+      schemaVersion: 'bayn.jev-evaluation-request.v1' as const,
+      cycleId: advice.cycleId,
+      authorityGenerationHash: advice.authorityGenerationHash,
+      snapshotId,
+      symbol: advice.symbol,
+      observedAt: advice.factsObservedAt,
+      expiresAt: utcInstantFromEpochMillis(t0Ms + input.inferenceValidityMs),
+      requestHash: advice.requestHash,
+      request: advice.request,
+    }
+    const expectedRequestId = yield* canonicalHashV1Result(expectedRequestMaterial).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Unable to hash expected setup exit advice request', cause }),
+      ),
+    )
+    if (expectedRequestId !== advice.requestId) {
+      return yield* Result.fail(new JevContractError({ message: 'Setup exit advice requestId does not reproduce' }))
+    }
+    const decodedResponse = yield* decodeJevResponse(advice.request, advice.inference.response)
+    const responseHash = yield* canonicalHashV1Result(decodedResponse).pipe(
+      Result.mapError((cause) => new JevContractError({ message: 'Unable to hash setup exit advice response', cause })),
+    )
+    if (advice.inference.requestHash !== advice.requestHash || advice.inference.responseHash !== responseHash) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup exit advice inference hashes do not reproduce' }),
+      )
+    }
+    const expectedReceiptMaterial = {
+      schemaVersion: 'bayn.jev-evaluation-receipt.v1' as const,
+      requestId: advice.requestId,
+      startedAt: advice.inference.startedAt,
+      completedAt: advice.inference.completedAt,
+      outcome: {
+        status: 'RECEIVED' as const,
+        inference: advice.inference,
+      },
+    }
+    const expectedReceiptHash = yield* canonicalHashV1Result(expectedReceiptMaterial).pipe(
+      Result.mapError(
+        (cause) => new JevContractError({ message: 'Unable to hash expected setup exit advice receipt', cause }),
+      ),
+    )
+    if (expectedReceiptHash !== advice.receiptHash) {
+      return yield* Result.fail(new JevContractError({ message: 'Setup exit advice receiptHash does not reproduce' }))
+    }
+    const authenticated = authenticateJevResponse(advice.requestHash, responseHash, decodedResponse)
+    const reevaluated = workflow.interpretManagementExit(
+      {
+        request: advice.request,
+        requestHash: advice.inference.requestHash,
+        responseHash: advice.inference.responseHash,
+        response: authenticated,
+      },
+      decodedFacts,
+    )
+    if (reevaluated.action !== 'EXIT' || reevaluated.reason !== advice.decision.reason) {
+      return yield* Result.fail(
+        new JevContractError({ message: 'Setup exit advice decision does not reproduce as EXIT' }),
+      )
     }
     return true as const
   })

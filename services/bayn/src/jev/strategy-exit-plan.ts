@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 
-import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { PositiveIntegerSchema, Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema, UtcInstantSchema } from '../schemas'
 import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
@@ -14,11 +14,22 @@ export const XenonEntrySourceSchema = Schema.Struct({
   targetBasis: Schema.Literal('PROTECTIVE_BRACKET'),
 })
 
+export const InstalledSetupEntrySourceSchema = Schema.Struct({
+  setup: Schema.Literal('INSTALLED_SETUP'),
+  setupId: StrictNonEmptyStringSchema,
+  setupFamily: StrictNonEmptyStringSchema,
+  setupVersionHash: Sha256Schema,
+  policyVersionHash: Sha256Schema,
+  tag: StrictNonEmptyStringSchema,
+  targetBasis: Schema.Literal('PROTECTIVE_BRACKET'),
+  meta: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
+})
+
 export const JevStrategyExitPlanSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.jev-strategy-exit-plan.v4'),
   rule: Schema.Literal('source-anchored-complete-plan'),
   proposalId: Sha256Schema,
-  source: Schema.Union([EntryProposalSchema.fields.source, XenonEntrySourceSchema]),
+  source: Schema.Union([EntryProposalSchema.fields.source, XenonEntrySourceSchema, InstalledSetupEntrySourceSchema]),
   symbol: SymbolSchema,
   sourceStartAt: UtcInstantSchema,
   sourceEndAt: UtcInstantSchema,

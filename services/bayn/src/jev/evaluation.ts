@@ -15,6 +15,7 @@ import {
 } from './evidence'
 import { usesXenonJevSystemOneFilter } from './protocol-features'
 import { type JevEvaluationEvidence, type JevResolution } from './resolution'
+import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
 
 export type JevEvaluationRecord = { readonly request: JevEvaluationRequest; readonly receipt: JevEvaluationReceipt }
@@ -35,9 +36,13 @@ export class JevEvaluationStore extends Context.Service<
 
 const dispatchFlag = createInternalFlag('bayn.jev.dispatch')
 
-export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest; readonly claimedAt: string }) =>
+export const makeJevDispatch = (input: {
+  readonly request: JevEvaluationRequest
+  readonly claimedAt: string
+  readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition>
+}) =>
   Result.gen(function* () {
-    const { claimedAt } = input
+    const { claimedAt, servingPolicy } = input
     const request =
       isPaperXenonV60OrNewerProtocol(input.request.request.protocol) &&
       !isPreparedJevEvaluationRequestObject(input.request)
@@ -49,6 +54,7 @@ export const makeJevDispatch = (input: { readonly request: JevEvaluationRequest;
       observedAt: request.observedAt,
       expiresAt: request.expiresAt,
       claimedAt,
+      ...(servingPolicy === undefined ? {} : { servingPolicy }),
     })
     const visualClaim = entry.visualClaim === null ? null : Object.freeze(entry.visualClaim)
     // Only the single-use dispatch can release the detached request and its verified chart.
@@ -118,6 +124,7 @@ export const verifyDeferredXenonDispatch = (input: {
       )
     }
     if (
+      prepared.input.numericalState['setupCandidate'] === undefined &&
       isPaperXenonV60OrNewerProtocol(prepared.input.protocol) &&
       classifyV60EntrySemantics(prepared.input) !== 'active'
     ) {
