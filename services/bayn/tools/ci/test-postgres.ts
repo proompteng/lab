@@ -49,6 +49,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/execution-controller-status-postgres.integration.test.ts',
   'src/cycle/store/integration.test.ts',
   'src/execution/intents/blocked-cycle-postgres.integration.test.ts',
+  'src/execution/intents/protection-release-postgres.integration.test.ts',
   'src/forward-performance/postgres/read.integration.test.ts',
   'src/forward-performance/postgres/alpha-decisions.integration.test.ts',
   'src/forward-performance/postgres/cycles.integration.test.ts',

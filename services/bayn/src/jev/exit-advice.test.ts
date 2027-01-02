@@ -16,6 +16,7 @@ import {
   jevExitAdvicePolicy,
   JEV_EXIT_ADVICE_CHOICE_COMPANION_NOULS,
   JEV_EXIT_ADVICE_MAX_EVALUATIONS_PER_POSITION,
+  JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS,
   JEV_EXIT_ADVICE_QUESTION_NAMES,
   JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
   jevExitAdvicePolicyHash,
@@ -31,7 +32,11 @@ import { authenticateJevResponse, decodeJevResponse, jevModel } from './contract
 import { JevPurpose } from './portfolio'
 import { JevResolutionStatus } from './resolution'
 import { nativeJevFixture } from './native.test-support'
-import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from './protocol'
+import {
+  candidateJevProtocolV60OrderFlowDocument,
+  candidateJevProtocolV61Identity,
+  decodeJevProtocol,
+} from './protocol'
 import {
   checkSingleStageStateValue,
   lintSingleStageQuestions,
@@ -281,13 +286,21 @@ describe('Jev exit advice questions and policy', () => {
   })
 
   test('computeJevExitAdviceInferenceBudgetMs clamps cleanly against protocol, hold, and broker reserves', () => {
+    expect(JEV_EXIT_ADVICE_MAX_INFERENCE_BUDGET_MS).toBe(5_500)
     expect(
       computeJevExitAdviceInferenceBudgetMs({
         protocolInferenceValidityMs: 10_000,
         remainingHoldMs: 300_000,
         brokerFreshRemainingMs: 25_000,
       }),
-    ).toBe(2_500)
+    ).toBe(5_500)
+    expect(
+      computeJevExitAdviceInferenceBudgetMs({
+        protocolInferenceValidityMs: 4_700,
+        remainingHoldMs: 300_000,
+        brokerFreshRemainingMs: 25_000,
+      }),
+    ).toBe(4_700)
     expect(
       computeJevExitAdviceInferenceBudgetMs({
         protocolInferenceValidityMs: 10_000,
@@ -302,6 +315,15 @@ describe('Jev exit advice questions and policy', () => {
         brokerFreshRemainingMs: 2_400,
       }),
     ).toBe(400)
+    // Inference budget stays outside canonical exit-advice policy and v61 protocol identity hashes.
+    expect(jevExitAdvicePolicyHash).toBe('9ec352961645f3620649009aad5b113133e2dbb410ec70d1336627c7275c51a9')
+    expect(candidateJevProtocolV61Identity).toEqual({
+      schemaVersion: 'bayn.jev.protocol.v61',
+      behaviorHash: '5391a8924c304f3efe9f8dde23cc434519dca848239d11a416bb18c86bbade43',
+      parameterHash: '737305a19b3943ef6e19dbebeadd474fa17f64855dc2beaf33eedace449da5a3',
+      equityPolicyHash: 'dcb760b786dc4da8eefc04bf1e54f9a319eccf121f96d7ded7b9f5fa49acc2e6',
+      protocolHash: '24e173bff0adce949b41a4603b266055395c6685fc8a60548d2aa53c538d366e',
+    })
   })
 
   test('computeJevExitAdviceOptionalCutoffMs takes earliest of expiry, hold reserve, and broker reserve', () => {

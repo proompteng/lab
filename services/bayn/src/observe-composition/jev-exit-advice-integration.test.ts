@@ -2212,9 +2212,9 @@ describe('Jev exit advice integration with position protection', () => {
     expect(jevCalls).toBe(1)
     expect(basketReads).toEqual(['2026-09-04T15:17:05.000Z'])
 
-    // Mandatory closeDue remains completely independent and cancels immediately without Jev call.
+    // Mandatory closeDue remains completely independent and cancels both held symbols concurrently without Jev call.
     const closing = await execPass('2026-09-04T15:17:35.000Z', true)
-    expect(closing.cancels.length).toBe(1)
+    expect(closing.cancels.length).toBe(2)
     expect(jevCalls).toBe(1)
   })
 
