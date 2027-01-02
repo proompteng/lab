@@ -18,6 +18,7 @@ import {
   parseReplicaEndpoints,
   resolveReplicaAddresses,
   TigerBeetleTransportError,
+  unresolvedReplicaPlaceholder,
   validateResolvedReplicaAddresses,
   validateResolvedReplicaEndpoint,
   type ReplicaAddressValidationError,
@@ -138,7 +139,7 @@ describe('TigerBeetle replica address decisions', () => {
         return Effect.succeed([hostname === 'replica-0.test' ? '10.0.0.1' : '10.0.0.3'])
       }),
     )
-    expect(quorum).toEqual(['10.0.0.1:3000', '10.0.0.3:3000'])
+    expect(quorum).toEqual(['10.0.0.1:3000', unresolvedReplicaPlaceholder(1), '10.0.0.3:3000'])
 
     const belowQuorum = await Effect.runPromise(
       Effect.flip(

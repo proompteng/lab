@@ -249,6 +249,16 @@ const resolveReplicaEndpoint = (
 
 export const replicaQuorumSize = (replicaCount: number): number => Math.floor(replicaCount / 2) + 1
 
+/**
+ * Non-routable loopback port-0 placeholder for a transiently unresolved cold-start replica slot.
+ * Preserves TigerBeetle's positional replica_addresses length and slot indices without colliding
+ * with any valid listening port (1..65535) or other failed slots.
+ */
+export const unresolvedReplicaPlaceholder = (slotIndex: number): string => `127.0.0.${(slotIndex % 254) + 1}:0`
+
+const replicaSlotCacheKey = (slotIndex: number, endpoint: ReplicaEndpoint): string =>
+  `${slotIndex}:${endpoint.configuredAddress.trim()}`
+
 const isTransientReplicaResolutionFailure = (error: OperationalError): boolean =>
   error instanceof TigerBeetleTransportError ||
   (error instanceof ReplicaAddressOperationalError && error.validation.reason === 'no-ipv4-address')
@@ -256,6 +266,7 @@ const isTransientReplicaResolutionFailure = (error: OperationalError): boolean =
 export const resolveReplicaAddresses = (
   configuredAddresses: readonly string[],
   resolveHostname: ResolveHostname = lookupIpv4,
+  lastKnownAddresses?: Map<string, string>,
 ): Effect.Effect<string[], OperationalError> =>
   replicaAddressBoundary(parseReplicaEndpoints(configuredAddresses)).pipe(
     Effect.flatMap((endpoints) =>
@@ -264,11 +275,11 @@ export const resolveReplicaAddresses = (
       }).pipe(
         Effect.flatMap((outcomes) =>
           Effect.gen(function* () {
-            const resolved: string[] = []
+            const liveResolved: string[] = []
             const transientFailures: OperationalError[] = []
             for (const outcome of outcomes) {
               if (Result.isSuccess(outcome)) {
-                resolved.push(outcome.success)
+                liveResolved.push(outcome.success)
                 continue
               }
               if (!isTransientReplicaResolutionFailure(outcome.failure)) {
@@ -276,10 +287,12 @@ export const resolveReplicaAddresses = (
               }
               transientFailures.push(outcome.failure)
             }
-            const validated =
-              resolved.length > 0 ? yield* replicaAddressBoundary(validateResolvedReplicaAddresses(resolved)) : []
+            const validatedLive =
+              liveResolved.length > 0
+                ? yield* replicaAddressBoundary(validateResolvedReplicaAddresses(liveResolved))
+                : []
             const quorum = replicaQuorumSize(endpoints.length)
-            if (validated.length < quorum) {
+            if (validatedLive.length < quorum) {
               const firstFailure = transientFailures[0]
               if (transientFailures.length === 1 && firstFailure !== undefined) {
                 return yield* firstFailure
@@ -288,28 +301,55 @@ export const resolveReplicaAddresses = (
               if (transportFailure !== undefined) {
                 return yield* new TigerBeetleTransportError(
                   'resolve-replica-addresses',
-                  `resolved ${validated.length} of ${endpoints.length} TigerBeetle replicas (quorum requires ${quorum})`,
+                  `resolved ${validatedLive.length} of ${endpoints.length} TigerBeetle replicas (quorum requires ${quorum})`,
                   transportFailure,
                 )
               }
               if (firstFailure !== undefined) {
                 return yield* firstFailure
               }
-              return yield* replicaAddressBoundary(validateResolvedReplicaAddresses(validated))
+              return yield* replicaAddressBoundary(validateResolvedReplicaAddresses(validatedLive))
             }
-            if (validated.length < endpoints.length) {
+            const usedAddresses = new Set<string>(validatedLive)
+            const positionalAddresses: string[] = []
+            const reusedCachedSlots: number[] = []
+            const placeholderSlots: number[] = []
+            for (let index = 0; index < endpoints.length; index += 1) {
+              const endpoint = endpoints[index]!
+              const outcome = outcomes[index]!
+              const cacheKey = replicaSlotCacheKey(index, endpoint)
+              if (Result.isSuccess(outcome)) {
+                lastKnownAddresses?.set(cacheKey, outcome.success)
+                positionalAddresses.push(outcome.success)
+                continue
+              }
+              const cached = lastKnownAddresses?.get(cacheKey)
+              if (cached !== undefined && !usedAddresses.has(cached)) {
+                usedAddresses.add(cached)
+                reusedCachedSlots.push(index)
+                positionalAddresses.push(cached)
+              } else {
+                const placeholder = unresolvedReplicaPlaceholder(index)
+                usedAddresses.add(placeholder)
+                placeholderSlots.push(index)
+                positionalAddresses.push(placeholder)
+              }
+            }
+            if (validatedLive.length < endpoints.length) {
               yield* Effect.logWarning('TigerBeetle replica DNS resolved with quorum').pipe(
                 Effect.annotateLogs({
                   component: 'journal',
                   operation: 'resolve-replica-addresses',
-                  resolved: validated.length,
+                  resolved: validatedLive.length,
                   configured: endpoints.length,
                   quorum,
-                  unresolved: endpoints.length - validated.length,
+                  unresolved: endpoints.length - validatedLive.length,
+                  reusedCachedSlots,
+                  placeholderSlots,
                 }),
               )
             }
-            return validated
+            return positionalAddresses
           }),
         ),
       ),
@@ -382,9 +422,13 @@ const adaptTigerBeetleClient = (client: TigerBeetleNodeClient): TigerBeetleClien
   destroy: () => client.destroy(),
 })
 
-const defaultDependencies: JournalDependencies = {
-  createClient: (options) => adaptTigerBeetleClient(createClient(options)),
-  resolveReplicaAddresses,
+const makeDefaultDependencies = (): JournalDependencies => {
+  const lastKnownAddresses = new Map<string, string>()
+  return {
+    createClient: (options) => adaptTigerBeetleClient(createClient(options)),
+    resolveReplicaAddresses: (configuredAddresses) =>
+      resolveReplicaAddresses(configuredAddresses, lookupIpv4, lastKnownAddresses),
+  }
 }
 
 export interface TigerBeetleRequestClient {
@@ -563,7 +607,7 @@ const tigerBeetleRequest = <A>(
 
 export const makeTigerBeetleRequestClient = (
   config: Pick<RuntimeConfig, 'operationTimeoutMs' | 'tigerBeetle'>,
-  dependencies: JournalDependencies = defaultDependencies,
+  dependencies: JournalDependencies = makeDefaultDependencies(),
 ) =>
   Effect.gen(function* () {
     let generation = 0

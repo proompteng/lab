@@ -12,6 +12,7 @@ import {
   resolveReplicaAddresses,
   tigerBeetleConsecutiveTimeoutRotationThreshold,
   TigerBeetleTransportError,
+  unresolvedReplicaPlaceholder,
   type TigerBeetleClient,
 } from './tigerbeetle-client'
 
@@ -38,13 +39,14 @@ describe('TigerBeetle 2-of-3 DNS quorum resolution', () => {
     expect(replicaQuorumSize(6)).toBe(4)
   })
 
-  test('succeeds when 2 of 3 headless replicas resolve and 1 pod is restarting (DNS error or empty A record)', async () => {
+  test('preserves full positional replica slots when 2 of 3 headless replicas resolve on cold start and reconnect', async () => {
     const configured = [
       'ledger-0.ledger-headless.bayn.svc.cluster.local:3000',
       'ledger-1.ledger-headless.bayn.svc.cluster.local:3000',
       'ledger-2.ledger-headless.bayn.svc.cluster.local:3000',
     ] as const
 
+    // Cold start with middle replica 1 failing DNS: preserves length 3 with ip0 at [0], placeholder at [1], ip2 at [2].
     const withDnsError = await Effect.runPromise(
       resolveReplicaAddresses(configured, (hostname) => {
         if (hostname.startsWith('ledger-1.')) {
@@ -53,8 +55,9 @@ describe('TigerBeetle 2-of-3 DNS quorum resolution', () => {
         return Effect.succeed([hostname.startsWith('ledger-0.') ? '10.244.1.10' : '10.244.1.12'])
       }),
     )
-    expect(withDnsError).toEqual(['10.244.1.10:3000', '10.244.1.12:3000'])
+    expect(withDnsError).toEqual(['10.244.1.10:3000', unresolvedReplicaPlaceholder(1), '10.244.1.12:3000'])
 
+    // Cold start with replica 2 returning IPv6-only: preserves length 3 with placeholder at [2].
     const withMissingIpv4 = await Effect.runPromise(
       resolveReplicaAddresses(configured, (hostname) => {
         if (hostname.startsWith('ledger-2.')) {
@@ -63,7 +66,72 @@ describe('TigerBeetle 2-of-3 DNS quorum resolution', () => {
         return Effect.succeed([hostname.startsWith('ledger-0.') ? '10.244.1.10' : '10.244.1.11'])
       }),
     )
-    expect(withMissingIpv4).toEqual(['10.244.1.10:3000', '10.244.1.11:3000'])
+    expect(withMissingIpv4).toEqual(['10.244.1.10:3000', '10.244.1.11:3000', unresolvedReplicaPlaceholder(2)])
+
+    // Warm cache: initial healthy resolution caches all 3 slots; losing replica 1 reuses its cached IP at [1];
+    // when replica 1 recovers with a new Pod IP, [1] updates to the fresh IP.
+    const cache = new Map<string, string>()
+    const initial = await Effect.runPromise(
+      resolveReplicaAddresses(
+        configured,
+        (hostname) =>
+          Effect.succeed([
+            hostname.startsWith('ledger-0.')
+              ? '10.244.1.10'
+              : hostname.startsWith('ledger-1.')
+                ? '10.244.1.11'
+                : '10.244.1.12',
+          ]),
+        cache,
+      ),
+    )
+    expect(initial).toEqual(['10.244.1.10:3000', '10.244.1.11:3000', '10.244.1.12:3000'])
+
+    const degradedWithCache = await Effect.runPromise(
+      resolveReplicaAddresses(
+        configured,
+        (hostname) => {
+          if (hostname.startsWith('ledger-1.')) {
+            return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', `ENOTFOUND ${hostname}`))
+          }
+          return Effect.succeed([hostname.startsWith('ledger-0.') ? '10.244.1.10' : '10.244.1.12'])
+        },
+        cache,
+      ),
+    )
+    expect(degradedWithCache).toEqual(['10.244.1.10:3000', '10.244.1.11:3000', '10.244.1.12:3000'])
+
+    // If Kubernetes reassigns replica 1's old IP to replica 2 while replica 1 is unresolved, fall back to placeholder instead of duplicating.
+    const reassignedIp = await Effect.runPromise(
+      resolveReplicaAddresses(
+        configured,
+        (hostname) => {
+          if (hostname.startsWith('ledger-1.')) {
+            return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', `ENOTFOUND ${hostname}`))
+          }
+          return Effect.succeed([hostname.startsWith('ledger-0.') ? '10.244.1.10' : '10.244.1.11'])
+        },
+        cache,
+      ),
+    )
+    expect(reassignedIp).toEqual(['10.244.1.10:3000', unresolvedReplicaPlaceholder(1), '10.244.1.11:3000'])
+
+    // Once replica 1 returns with a new IP, slot 1 resolves back to the fresh IP.
+    const recovered = await Effect.runPromise(
+      resolveReplicaAddresses(
+        configured,
+        (hostname) =>
+          Effect.succeed([
+            hostname.startsWith('ledger-0.')
+              ? '10.244.1.10'
+              : hostname.startsWith('ledger-1.')
+                ? '10.244.1.21'
+                : '10.244.1.11',
+          ]),
+        cache,
+      ),
+    )
+    expect(recovered).toEqual(['10.244.1.10:3000', '10.244.1.21:3000', '10.244.1.11:3000'])
   })
 
   test('fails when fewer than quorum (1 of 3) replicas resolve', async () => {
@@ -224,6 +292,7 @@ describe('TigerBeetle request client lifecycle', () => {
       },
     })
     let resolvePass = 0
+    const lastKnownAddresses = new Map<string, string>()
 
     await Effect.runPromise(
       Effect.scoped(
@@ -244,14 +313,19 @@ describe('TigerBeetle request client lifecycle', () => {
               },
               resolveReplicaAddresses: (addresses) => {
                 resolvePass += 1
-                // Second connect simulates pod ledger-1 restarting while quorum (2 of 3) stays up.
-                return resolveReplicaAddresses(addresses, (hostname) => {
-                  if (resolvePass === 2 && hostname === 'ledger-1.test') {
-                    return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', 'ENOTFOUND'))
-                  }
-                  const octet = hostname === 'ledger-0.test' ? 1 : hostname === 'ledger-1.test' ? 2 : 3
-                  return Effect.succeed([`10.244.0.${octet}`])
-                })
+                // Second connect simulates pod ledger-1 restarting while quorum (2 of 3) stays up;
+                // slot 1 preserves its last known IP rather than shifting slot 2 into index 1.
+                return resolveReplicaAddresses(
+                  addresses,
+                  (hostname) => {
+                    if (resolvePass === 2 && hostname === 'ledger-1.test') {
+                      return Effect.fail(new TigerBeetleTransportError('resolve-replica-addresses', 'ENOTFOUND'))
+                    }
+                    const octet = hostname === 'ledger-0.test' ? 1 : hostname === 'ledger-1.test' ? 2 : 3
+                    return Effect.succeed([`10.244.0.${octet}`])
+                  },
+                  lastKnownAddresses,
+                )
               },
             },
           )
@@ -269,11 +343,11 @@ describe('TigerBeetle request client lifecycle', () => {
           expect(tb.generation()).toBe(1)
           expect(seenReplicaLists).toHaveLength(1)
 
-          // Next request reconnects cleanly with 2-of-3 quorum addresses.
+          // Next request reconnects cleanly with full 3-slot positional addresses (reusing cached slot 1).
           expect(yield* tb.request('recovered-read', (active) => active.lookupAccounts([1n]))).toEqual([])
           expect(seenReplicaLists).toEqual([
             ['10.244.0.1:3000', '10.244.0.2:3000', '10.244.0.3:3000'],
-            ['10.244.0.1:3000', '10.244.0.3:3000'],
+            ['10.244.0.1:3000', '10.244.0.2:3000', '10.244.0.3:3000'],
           ])
         }),
       ),
