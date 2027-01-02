@@ -511,6 +511,7 @@ export const makeAccountingPhaseReader = (
     feeAccounting: BrokerFeeAccounting,
     cashSettlements: CashSettlementAccounting,
     fingerprints: ReconciliationTableFingerprints,
+    be30CommandsFp = '',
   ): Effect.Effect<PreparedAccountingPhase, ReconciliationStoreError> =>
     runStore(
       'reconcile',
@@ -581,7 +582,7 @@ export const makeAccountingPhaseReader = (
           }
         }
 
-        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}`
+        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}|${be30CommandsFp}`
         let childExpectations: readonly IntentExpectation[]
         if (cache.children !== undefined && cache.children.key === childrenKey && !cache.children.hasNonUniform) {
           childExpectations = cache.children.expectations

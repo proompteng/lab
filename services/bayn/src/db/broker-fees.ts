@@ -210,7 +210,7 @@ export interface PreparedBrokerFeeState {
   readonly pending: PendingBrokerFeePostings
 }
 
-const emptyPendingBrokerFeePostings: PendingBrokerFeePostings = {
+export const emptyPendingBrokerFeePostings: PendingBrokerFeePostings = {
   accruals: [],
   activities: [],
   corrections: [],

@@ -16,6 +16,7 @@ import { withObservedStage } from '../telemetry'
 import { retainAccountCashReporting } from './account-baseline'
 import {
   acknowledgePostedBrokerFeePlans,
+  emptyPendingBrokerFeePostings,
   hasPendingBrokerFeePostings,
   postPendingBrokerFeePlans,
   prepareFeeActivitiesTracked,
@@ -32,11 +33,7 @@ import {
   type PendingCashSettlementPlan,
 } from './cash-settlements'
 import { postgresWallClock, type DatabaseClock } from './clock'
-import {
-  CurrentDeferredFillLedgerPost,
-  recordAccountingReceiptsInTransaction,
-  type DeferredFillLedgerScope,
-} from './execution-store/accounting'
+import { CurrentDeferredFillLedgerPost, recordAccountingReceiptsInTransaction } from './execution-store/accounting'
 import { prepareObservedCashFeesTracked, prepareObservedCoinFeesTracked } from './fee-accruals'
 import { readPendingPostedCashFeeCount } from './fee-posting'
 import { readIntentBindings } from './intent-bindings'
@@ -79,6 +76,7 @@ export {
 } from './reconciliation/types'
 
 const MAX_RECOVERY_ATTEMPTS = 2
+const MAX_POST_PASSES = 3
 const MAX_CAS_RETRIES = 2
 
 const CasMetadataRowSchema = Schema.Tuple([
@@ -89,6 +87,7 @@ const CasMetadataRowSchema = Schema.Tuple([
     authority_kill_state: Schema.NullOr(Schema.String),
     authority_reason: Schema.NullOr(Schema.String),
     latest_reconciliation_id: Schema.NullOr(Schema.String),
+    be30_commands_fp: Schema.String,
   }),
 ])
 const decodeCasMetadata = Schema.decodeUnknownEffect(CasMetadataRowSchema)
@@ -101,6 +100,7 @@ interface ReconciliationCasState {
   readonly authorityKillState: string | null
   readonly authorityReason: string | null
   readonly latestReconciliationId: string | null
+  readonly be30CommandsFp: string
 }
 
 const reconciliationCasMatches = (left: ReconciliationCasState, right: ReconciliationCasState): boolean =>
@@ -124,7 +124,8 @@ const reconciliationCasMatches = (left: ReconciliationCasState, right: Reconcili
   left.authorityEffective === right.authorityEffective &&
   left.authorityKillState === right.authorityKillState &&
   left.authorityReason === right.authorityReason &&
-  left.latestReconciliationId === right.latestReconciliationId
+  left.latestReconciliationId === right.latestReconciliationId &&
+  left.be30CommandsFp === right.be30CommandsFp
 
 const readReconciliationCasState = (
   sql: PgClient.PgClient,
@@ -136,6 +137,17 @@ const readReconciliationCasState = (
     Effect.gen(function* () {
       const fingerprints = reusedFingerprints ?? (yield* readReconciliationFingerprints(sql, accountId))
       const [meta] = yield* sql`
+        WITH be30_source AS (
+          SELECT string_agg(t.oid::text || ':' || t.xmin::text || ':' || t.ctid::text, ',' ORDER BY t.oid) AS stamp
+          FROM pg_catalog.pg_trigger t
+          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+          WHERE c.relnamespace = 'public'::regnamespace
+            AND c.relname = 'jev_be30_commands'
+            AND t.tgname IN ('reconciliation_rev_insert', 'reconciliation_rev_delete',
+                             'reconciliation_rev_update', 'reconciliation_rev_truncate')
+            AND t.tgenabled IN ('O', 'A')
+          HAVING count(*) = 4
+        )
         SELECT
           authority.generation_hash AS authority_generation_hash,
           authority.version::text AS authority_version,
@@ -148,7 +160,23 @@ const readReconciliationCasState = (
             WHERE r.account_id = ${accountId}
             ORDER BY r.reconciled_at DESC, r.reconciliation_id COLLATE "C" DESC
             LIMIT 1
-          ) AS latest_reconciliation_id
+          ) AS latest_reconciliation_id,
+          CASE
+            WHEN to_regclass('pg_temp.jev_be30_commands') IS NULL
+              AND EXISTS (SELECT 1 FROM be30_source)
+            THEN (SELECT stamp FROM be30_source) || ':' ||
+              COALESCE(
+                (SELECT revision FROM public.reconciliation_account_revisions
+                 WHERE table_name = 'jev_be30_commands' AND account_id = ${accountId}),
+                0
+              )::text || ':' ||
+              COALESCE(
+                (SELECT revision FROM public.reconciliation_account_revisions
+                 WHERE table_name = 'jev_be30_commands' AND account_id = ''),
+                0
+              )::text
+            ELSE gen_random_uuid()::text
+          END AS be30_commands_fp
         FROM (SELECT true AS singleton) AS anchor
         LEFT JOIN authority_state AS authority ON authority.singleton = anchor.singleton
       `.pipe(Effect.flatMap(decodeCasMetadata))
@@ -160,6 +188,7 @@ const readReconciliationCasState = (
         authorityKillState: meta.authority_kill_state,
         authorityReason: meta.authority_reason,
         latestReconciliationId: meta.latest_reconciliation_id,
+        be30CommandsFp: meta.be30_commands_fp,
       }
     }),
   )
@@ -276,6 +305,7 @@ export const makeReconciliation = (
         readonly pendingFills: readonly PreparedAccounting[]
         readonly pendingCash: readonly PendingCashSettlementPlan[]
         readonly pendingFees: PendingBrokerFeePostings
+        readonly prepareSettlementsAndFeesAfterFillReceipts: boolean
       }
     | {
         readonly _tag: 'ReadyToVerify'
@@ -285,6 +315,41 @@ export const makeReconciliation = (
         readonly preparedAccounting: PreparedAccountingPhase
         readonly cas: ReconciliationCasState
       }
+
+  const prepareSettlementsAndFees = (
+    accountId: string,
+    snapshot: BrokerSnapshot,
+    initialFp: ReconciliationTableFingerprints | undefined,
+  ): Effect.Effect<ReconciliationTableFingerprints | undefined, ReconciliationStoreError> =>
+    runStore(
+      'reconcile',
+      Effect.gen(function* () {
+        const openingCash = openingCashFromFingerprints(initialFp)
+        const mutatedSettlements = yield* prepareCashSettlementsTracked(sql, snapshot, config.tigerBeetle, initialFp)
+        const mutatedCoinFees = yield* prepareObservedCoinFeesTracked(
+          sql,
+          snapshot,
+          config.tigerBeetle,
+          mutatedSettlements ? undefined : initialFp,
+        )
+        const activeFpBeforeFees = mutatedSettlements || mutatedCoinFees ? undefined : initialFp
+        const mutatedFeeActivities = yield* prepareFeeActivitiesTracked(
+          sql,
+          accountId,
+          snapshot.fees,
+          config.tigerBeetle,
+          { openingCash, fingerprints: activeFpBeforeFees },
+        )
+        const activeFpBeforeCashFees =
+          mutatedSettlements || mutatedCoinFees || mutatedFeeActivities ? undefined : initialFp
+        const mutatedCashFees = yield* prepareObservedCashFeesTracked(sql, snapshot, config.tigerBeetle, {
+          openingCash,
+          fingerprints: activeFpBeforeCashFees,
+          useDirectCashDeltaQuery: true,
+        })
+        return mutatedSettlements || mutatedCoinFees || mutatedFeeActivities || mutatedCashFees ? undefined : initialFp
+      }),
+    )
 
   const readVerificationPrep = (
     accountId: string,
@@ -315,12 +380,13 @@ export const makeReconciliation = (
           pendingFills,
           pendingCash: cashState.pending,
           pendingFees: feeState.pending,
+          prepareSettlementsAndFeesAfterFillReceipts: false,
         }
       }
-      const preparedAccounting = yield* accountingPhase
-        .readPhase(snapshot, feeState.accounting, cashState.accounting, fingerprints)
-        .pipe(withObservedStage('bayn.reconciliation.accounting-verify'))
       const cas = yield* readReconciliationCasState(sql, accountId, fingerprints)
+      const preparedAccounting = yield* accountingPhase
+        .readPhase(snapshot, feeState.accounting, cashState.accounting, fingerprints, cas.be30CommandsFp)
+        .pipe(withObservedStage('bayn.reconciliation.accounting-verify'))
       return {
         _tag: 'ReadyToVerify',
         snapshot,
@@ -347,6 +413,7 @@ export const makeReconciliation = (
             readonly _tag: 'Prepared'
             readonly snapshot: BrokerSnapshot
             readonly pendingFills: readonly PreparedAccounting[]
+            readonly needsSettlementAndFeePrep: boolean
             readonly inline: boolean
             readonly fingerprints?: ReconciliationTableFingerprints | undefined
           }
@@ -370,64 +437,43 @@ export const makeReconciliation = (
           }
           const currentTx = yield* Effect.serviceOption(sql.transactionService)
           const deferredFills: PreparedAccounting[] = []
-          const deferredScope: DeferredFillLedgerScope = {
-            transaction: currentTx,
-            accountId,
-            defer: (items) => {
-              deferredFills.push(...items)
-            },
-          }
-          const { ledgerPostingRequired, ...snapshot } = yield* ingestSnapshot.pipe(
-            Effect.provideService(CurrentDeferredFillLedgerPost, deferredScope),
-          )
+          const ingestWithDeferral = Option.isSome(currentTx)
+            ? ingestSnapshot.pipe(
+                Effect.provideService(CurrentDeferredFillLedgerPost, {
+                  transaction: currentTx.value,
+                  accountId,
+                  defer: (items) => {
+                    deferredFills.push(...items)
+                  },
+                }),
+              )
+            : ingestSnapshot
+          const { ledgerPostingRequired, ...snapshot } = yield* ingestWithDeferral
           if (snapshot.account.accountId !== accountId)
             return yield* storeError('reconcile', 'invariant', 'Reconciliation snapshot account binding changed')
           if (snapshot.fees.some(({ evidence }) => evidence.observedAt > snapshot.reconciledAt))
             return yield* storeError('reconcile', 'invariant', 'Broker fee evidence postdates the reconciliation cut')
-          const inline = !ledgerPostingRequired && deferredFills.length === 0
+          const hasDeferredFills = deferredFills.length > 0
+          const inline = !ledgerPostingRequired && !hasDeferredFills
           const reusedFingerprints = yield* runStore(
             'reconcile',
             Effect.gen(function* () {
               yield* retainAccountCashReporting(sql, snapshot)
               yield* verifyPositionSource(sql, snapshot)
+              // When fills were deferred in TX 1, accounting_receipts do not exist yet.
+              // bayn_cash_settlement_source_guard requires retained accounting_receipts, and fee
+              // accruals/activities depend on cash settlement deltas, so defer all 4 prepare*
+              // steps until TX 2 immediately after fill receipts are committed.
+              if (hasDeferredFills) return undefined
               const initialFp = inline ? yield* readReconciliationFingerprints(sql, accountId) : undefined
-              const openingCash = openingCashFromFingerprints(initialFp)
-              const mutatedSettlements = yield* prepareCashSettlementsTracked(
-                sql,
-                snapshot,
-                config.tigerBeetle,
-                initialFp,
-              )
-              const mutatedCoinFees = yield* prepareObservedCoinFeesTracked(
-                sql,
-                snapshot,
-                config.tigerBeetle,
-                mutatedSettlements ? undefined : initialFp,
-              )
-              const activeFpBeforeFees = mutatedSettlements || mutatedCoinFees ? undefined : initialFp
-              const mutatedFeeActivities = yield* prepareFeeActivitiesTracked(
-                sql,
-                accountId,
-                snapshot.fees,
-                config.tigerBeetle,
-                { openingCash, fingerprints: activeFpBeforeFees },
-              )
-              const activeFpBeforeCashFees =
-                mutatedSettlements || mutatedCoinFees || mutatedFeeActivities ? undefined : initialFp
-              const mutatedCashFees = yield* prepareObservedCashFeesTracked(sql, snapshot, config.tigerBeetle, {
-                openingCash,
-                fingerprints: activeFpBeforeCashFees,
-                useDirectCashDeltaQuery: true,
-              })
-              return mutatedSettlements || mutatedCoinFees || mutatedFeeActivities || mutatedCashFees
-                ? undefined
-                : initialFp
+              return yield* prepareSettlementsAndFees(accountId, snapshot, initialFp)
             }),
           )
           return {
             _tag: 'Prepared',
             snapshot,
             pendingFills: deferredFills,
+            needsSettlementAndFeePrep: hasDeferredFills,
             inline,
             fingerprints: reusedFingerprints,
           }
@@ -436,7 +482,7 @@ export const makeReconciliation = (
         const finalizePreparation = (
           prepared: PrepPhase,
         ): Effect.Effect<PrepPhase, ReconciliationStoreError> | undefined =>
-          prepared._tag === 'Prepared'
+          prepared._tag === 'Prepared' && !prepared.needsSettlementAndFeePrep
             ? readVerificationPrep(
                 accountId,
                 prepared.snapshot,
@@ -471,18 +517,27 @@ export const makeReconciliation = (
           continue
         }
         if (phase._tag === 'Prepared') {
-          prepResult = yield* runFenced(
-            Effect.gen(function* () {
-              yield* acquireAccountLock(accountId)
-              return yield* readVerificationPrep(
-                accountId,
-                phase.snapshot,
-                phase.pendingFills,
-                phase.fingerprints,
-                phase.inline,
+          prepResult = phase.needsSettlementAndFeePrep
+            ? {
+                _tag: 'NeedsPosting',
+                snapshot: phase.snapshot,
+                pendingFills: phase.pendingFills,
+                pendingCash: [],
+                pendingFees: emptyPendingBrokerFeePostings,
+                prepareSettlementsAndFeesAfterFillReceipts: true,
+              }
+            : yield* runFenced(
+                Effect.gen(function* () {
+                  yield* acquireAccountLock(accountId)
+                  return yield* readVerificationPrep(
+                    accountId,
+                    phase.snapshot,
+                    phase.pendingFills,
+                    undefined,
+                    phase.inline,
+                  )
+                }),
               )
-            }),
-          )
         } else {
           prepResult = phase
         }
@@ -501,7 +556,7 @@ export const makeReconciliation = (
       ): Effect.Effect<Extract<VerificationPrepResult, { readonly _tag: 'ReadyToVerify' }>, ReconciliationStoreError> =>
         Effect.gen(function* () {
           let state: VerificationPrepResult = initial
-          for (let postAttempt = 0; postAttempt <= MAX_CAS_RETRIES; postAttempt += 1) {
+          for (let postAttempt = 0; postAttempt <= MAX_POST_PASSES; postAttempt += 1) {
             if (state._tag === 'ReadyToVerify') return state
             const pending = state
             // Unlocked Step 2 (no WriterFence, no open PostgreSQL transaction).
@@ -530,11 +585,14 @@ export const makeReconciliation = (
                 }
                 yield* markCashSettlementsPosted(sql, accountId, postedCashIds)
                 yield* acknowledgePostedBrokerFeePlans(sql, accountId, pending.pendingFees)
+                if (pending.prepareSettlementsAndFeesAfterFillReceipts) {
+                  yield* prepareSettlementsAndFees(accountId, snapshot, undefined)
+                }
                 return yield* readVerificationPrep(accountId, snapshot, [], undefined, false)
               }),
             )
+            if (state._tag === 'ReadyToVerify') return state
           }
-          if (state._tag === 'ReadyToVerify') return state
           return yield* storeError(
             'reconcile',
             'preparation-contention',

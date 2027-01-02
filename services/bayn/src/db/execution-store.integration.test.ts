@@ -5562,6 +5562,256 @@ describePostgres('PostgreSQL execution persistence', () => {
         expect(yield* sql<{ count: number }>`SELECT count(*)::int AS count FROM reconciliations`).toEqual([
           { count: beforeCount },
         ])
+
+        // 4. Concurrent jev_be30_commands insert (without touching intents or orders) during unlocked verifyAccount triggers CAS retry.
+        const be30IntentId = hash('unlocked-be30-drift-intent')
+        const be30GenHash = hash('unlocked-tb-cas-generation')
+        yield* sql`ALTER TABLE intents DISABLE TRIGGER USER`
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id, decision_hash, policy_hash,
+            account_id, client_order_id, symbol, side, order_type, time_in_force, quantity_atoms,
+            notional_limit_micros, limit_price_micros, protection, state, created_at, updated_at
+          ) VALUES (
+            ${be30IntentId}, 'bayn.execution-intent.v5', ${be30GenHash}, 'jev',
+            ${hash('unlocked-be30-cycle')}, ${hash('unlocked-be30-decision')}, ${hash('unlocked-be30-policy')},
+            ${accountId}, 'be30-drift-client', 'NVDA', 'BUY', 'LIMIT', 'DAY',
+            1000000000, 100000000, 100000000,
+            ${sql.json({
+              _tag: 'Bracket',
+              stopPriceMicros: '90000000',
+              stopLimitPriceMicros: '89000000',
+              profitLimitPriceMicros: '110000000',
+            })}, 'PLANNED', ${occurredAt}, ${occurredAt}
+          )
+        `
+        yield* sql`ALTER TABLE intents ENABLE TRIGGER USER`
+        let be30VerifyAttempts = 0
+        journalControl.verifyAccount = Effect.gen(function* () {
+          be30VerifyAttempts += 1
+          yield* fence.check.pipe(
+            Effect.mapError((cause) =>
+              operationalError({ component: 'journal', operation: 'verify', message: 'fence held', cause }),
+            ),
+          )
+          if (be30VerifyAttempts === 1) {
+            const be30Command = {
+              schemaVersion: 'bayn.jev-be30.v1',
+              intentId: be30IntentId,
+              accountId,
+              requestHash: hash('be30-drift-req'),
+              replacementClientOrderId: 'be30-replacement-client',
+              parentBrokerOrderId: 'be30-parent-order',
+              stopPriceMicros: '95000000',
+              stopLimitPriceMicros: '94000000',
+              validUntil: '2026-08-28T15:00:00.000Z',
+              snapshot: {
+                protection: {
+                  identity: {
+                    brokerOrderId: 'be30-replaced-stop-order',
+                  },
+                },
+              },
+            }
+            yield* sql`
+              INSERT INTO jev_be30_commands (intent_id, account_id, command_hash, command, admitted_at)
+              VALUES (
+                ${be30IntentId}, ${accountId}, ${Result.getOrThrow(canonicalHashV1Result(be30Command))}, ${sql.json(be30Command)},
+                '2026-08-28T14:35:00.000Z'::timestamptz
+              )
+            `.pipe(
+              Effect.mapError((cause) =>
+                operationalError({ component: 'journal', operation: 'verify', message: 'be30 insert failed', cause }),
+              ),
+            )
+          }
+          return true
+        })
+        const afterBe30Drift = yield* reconciliation.reconcile(accountId, feeCut('2026-08-28T14:35:00.000Z'))
+        expect(be30VerifyAttempts).toBe(2)
+        expect(afterBe30Drift.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      }),
+    )
+  })
+
+  test('defers sub-quantum cash settlement and fee prep until fill receipts commit so bayn_cash_settlement_source_guard passes and converges EXACT', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const events = yield* BrokerEventStore
+        const accounting = yield* FillAccountingStore
+        const valuations = yield* ValuationStore
+        const reconciliation = yield* ReconciliationStore
+
+        const openAt = '2026-08-28T14:00:00.000Z'
+        const openBase = flatAccountEvent()
+        const openAcct = { ...openBase.account, observedAt: openAt }
+        const openReceipt = yield* events.ingest({
+          ...openBase,
+          sourceEventId: 'subquantum-open',
+          contentHash: Result.getOrThrow(
+            canonicalHashV1Result({ sourceEventId: 'subquantum-open', account: openAcct }),
+          ),
+          occurredAt: openAt,
+          observedAt: openAt,
+          account: openAcct,
+        })
+        yield* reconciliation.retainCashReporting({
+          account: openAcct,
+          accountEventId: openReceipt.eventId,
+          cashReportingQuantumMicros: '10000',
+        })
+
+        // Brand-new sub-quantum BTC/USD fill: cashDelta = -100_004_900 micros, rounding delta = +4_900 micros -> cash = 900_000_000.
+        const fillAt = '2026-08-28T14:31:00.000Z'
+        const baseFill = fillEvent('subquantum-btc-buy', OrderSide.Buy, '1000000000', '100004900')
+        const fill = { ...baseFill.fill, symbol: 'BTC/USD', feeMicros: '0', occurredAt: fillAt }
+        const fillTs = Result.getOrThrow(sourceTimestamp(fillAt))
+        const fillInput: FillEventInput = {
+          ...baseFill,
+          fill,
+          occurredAt: fillAt,
+          observedAt: fillAt,
+          sourceTimestamp: fillTs,
+          contentHash: Result.getOrThrow(canonicalHashV1Result({ fill, timestamp: fillTs })),
+        }
+
+        const postWitnesses: Array<{
+          readonly txs: number
+          readonly receipts: number
+          readonly settlements: number
+          readonly postedSettlements: number
+        }> = []
+        journalControl.beforePost = Effect.gen(function* () {
+          yield* fence.check.pipe(
+            Effect.mapError((cause) =>
+              operationalError({ component: 'journal', operation: 'post', message: 'fence held during post', cause }),
+            ),
+          )
+          const [counts] = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const observer = yield* sql.reserve
+              return yield* observer.executeValues(
+                `SELECT
+                  (SELECT count(*)::int FROM accounting_transactions WHERE account_id = $1),
+                  (SELECT count(*)::int FROM accounting_receipts),
+                  (SELECT count(*)::int FROM broker_cash_settlements WHERE account_id = $1),
+                  (SELECT count(*)::int FROM broker_cash_settlements WHERE account_id = $1 AND posted_at IS NOT NULL)`,
+                [accountId],
+              )
+            }),
+          ).pipe(
+            Effect.mapError((cause) =>
+              operationalError({ component: 'journal', operation: 'post', message: 'observer failed', cause }),
+            ),
+          )
+          postWitnesses.push({
+            txs: Number(counts?.[0] ?? 0),
+            receipts: Number(counts?.[1] ?? 0),
+            settlements: Number(counts?.[2] ?? 0),
+            postedSettlements: Number(counts?.[3] ?? 0),
+          })
+        })
+        let verifySawFenceFree = false
+        journalControl.verifyAccount = fence.check.pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              verifySawFenceFree = true
+            }),
+          ),
+          Effect.as(true),
+          Effect.mapError((cause) =>
+            operationalError({ component: 'journal', operation: 'verify', message: 'fence held during verify', cause }),
+          ),
+        )
+
+        const cutAt = '2026-08-28T14:32:00.000Z'
+        const result = yield* reconciliation.reconcile(
+          accountId,
+          Effect.gen(function* () {
+            const cutAcct = {
+              ...openAcct,
+              cashMicros: '900000000',
+              equityMicros: '1000004900',
+              buyingPowerMicros: '900000000',
+              observedAt: cutAt,
+            }
+            const acctReceipt = yield* events.ingest({
+              ...openBase,
+              sourceEventId: 'subquantum-cut-account',
+              contentHash: Result.getOrThrow(
+                canonicalHashV1Result({ sourceEventId: 'subquantum-cut-account', account: cutAcct }),
+              ),
+              occurredAt: cutAt,
+              observedAt: cutAt,
+              account: cutAcct,
+            })
+            yield* reconciliation.retainCashReporting({
+              account: cutAcct,
+              accountEventId: acctReceipt.eventId,
+              cashReportingQuantumMicros: '10000',
+            })
+            yield* accounting.accountMany([fillInput])
+            const posHash = hash('subquantum-cut-pos')
+            const posInput = {
+              ...positionEvent(posHash, 'BTC/USD', '1000000000', '100004900'),
+              sourceEventId: `position:${posHash}:${cutAt}:BTC/USD`,
+              occurredAt: cutAt,
+              observedAt: cutAt,
+              position: {
+                schemaVersion: 'bayn.position.v2' as const,
+                accountId,
+                symbol: 'BTC/USD',
+                quantityAtoms: '1000000000',
+                averageEntryPriceMicros: '100004900',
+                costBasisMicros: '100004900',
+                marketPriceMicros: '100004900',
+                marketValueMicros: '100004900',
+                unrealizedPnlMicros: '0',
+                observedAt: cutAt,
+              },
+            }
+            posInput.contentHash = Result.getOrThrow(
+              canonicalHashV1Result({ sourceHash: posHash, position: posInput.position }),
+            )
+            const posSnap = yield* events.ingestPositions({
+              ...positionSnapshot(posHash, [posInput]),
+              observedAt: cutAt,
+            })
+            const valuation = yield* valuations.value({
+              accountEventId: acctReceipt.eventId,
+              positionSnapshotId: posSnap.snapshotId,
+            })
+            return {
+              account: cutAcct,
+              cashReportingQuantumMicros: '10000' as const,
+              positions: [posInput.position],
+              positionsObservedAt: cutAt,
+              positionSnapshotId: posSnap.snapshotId,
+              accountEventId: acctReceipt.eventId,
+              orders: [],
+              ordersObservedAt: cutAt,
+              fills: [fill],
+              fees: [],
+              valuation,
+              reconciledAt: cutAt,
+              ledgerPostingRequired: true,
+            }
+          }),
+        )
+
+        expect(result.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(verifySawFenceFree).toBe(true)
+        // Post #1 (fill): TX 1 committed accounting_transactions; no receipts or cash settlements yet.
+        // Post #2 (cash settlement): TX 2 committed accounting_receipts and broker_cash_settlements (passing trigger).
+        expect(postWitnesses).toEqual([
+          { txs: 1, receipts: 0, settlements: 0, postedSettlements: 0 },
+          { txs: 1, receipts: 1, settlements: 1, postedSettlements: 0 },
+        ])
+        expect(yield* readCashSettlements(sql, accountId)).toMatchObject([
+          { rounding_delta_micros: '4900', posted: true },
+        ])
       }),
     )
   })

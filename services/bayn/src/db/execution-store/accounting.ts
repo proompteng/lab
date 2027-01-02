@@ -58,7 +58,7 @@ const compareEconomicKey = (left: EconomicKey, right: EconomicKey): number => {
 }
 
 export interface DeferredFillLedgerScope {
-  readonly transaction: Option.Option<unknown>
+  readonly transaction: unknown
   readonly accountId: string
   readonly defer: (items: readonly PreparedAccounting[]) => void
 }
@@ -655,11 +655,9 @@ export const makeAccountingInterpreter = (
             const deferredScope = yield* CurrentDeferredFillLedgerPost
             const matchesDeferredScope =
               deferredScope !== undefined &&
-              deferredScope.accountId === first.accountId &&
-              ((Option.isSome(currentTx) &&
-                Option.isSome(deferredScope.transaction) &&
-                currentTx.value === deferredScope.transaction.value) ||
-                (Option.isNone(currentTx) && Option.isNone(deferredScope.transaction)))
+              Option.isSome(currentTx) &&
+              currentTx.value === deferredScope.transaction &&
+              deferredScope.accountId === first.accountId
             if (Option.isSome(currentTx) && !matchesDeferredScope) {
               return yield* failExecutionStore(
                 'account',

@@ -83,6 +83,7 @@ interface MockDbState {
   authorityVersion: string
   authorityKillState: string
   latestReconciliationId: string | null
+  be30CommandsFp: string
   openingCashMicros: string
   pendingPosting: boolean
   cashSettlementPosted: boolean
@@ -93,6 +94,7 @@ interface MockDbState {
   committedTxInsertBatches: number
   uncommittedTxInsertBatches: number
   receiptInsertBatches: number
+  settlementPrepSawReceipts: boolean[]
   reconciliationInserts: number
   feeActivity?: Observed<FeeActivity>
   cashSettlementRecord?: Record<string, unknown>
@@ -120,6 +122,7 @@ const makeTrackedHarness = (initial: Partial<MockDbState> = {}) => {
     authorityVersion: '1',
     authorityKillState: 'CLEAR',
     latestReconciliationId: null,
+    be30CommandsFp: 'be30:1',
     openingCashMicros: '1000000000',
     pendingPosting: false,
     cashSettlementPosted: true,
@@ -130,6 +133,7 @@ const makeTrackedHarness = (initial: Partial<MockDbState> = {}) => {
     committedTxInsertBatches: 0,
     uncommittedTxInsertBatches: 0,
     receiptInsertBatches: 0,
+    settlementPrepSawReceipts: [],
     reconciliationInserts: 0,
     ...initial,
   }
@@ -201,6 +205,7 @@ const makeTrackedHarness = (initial: Partial<MockDbState> = {}) => {
             authority_kill_state: state.authorityKillState,
             authority_reason: state.authorityKillState === 'ACTIVE' ? 'drift' : null,
             latest_reconciliation_id: state.latestReconciliationId,
+            be30_commands_fp: state.be30CommandsFp,
           },
         ])
       }
@@ -218,6 +223,7 @@ const makeTrackedHarness = (initial: Partial<MockDbState> = {}) => {
       }
 
       if (query.includes('FROM accounting_transactions t') && query.includes('broker_cash_settlements')) {
+        state.settlementPrepSawReceipts.push(state.receiptInsertBatches > 0)
         return Effect.succeed([])
       }
 
@@ -664,6 +670,23 @@ describe('TigerBeetle WriterFence decoupling and fingerprint CAS unit proofs', (
     expect(authorityDrift.verifyFenceDepths).toEqual([0, 0])
     expect(authorityDrift.state.reconciliationInserts).toBe(1)
 
+    // Case 2b: single drift on jev_be30_commands revision -> retries unlocked verifyAccount cleanly.
+    const be30Drift = makeTrackedHarness()
+    be30Drift.setOnVerify((attempt) => {
+      if (attempt === 1) {
+        be30Drift.state.be30CommandsFp = 'be30:2'
+      }
+    })
+    const afterBe30Drift = await Effect.runPromise(
+      be30Drift.reconciliation.reconcile(
+        accountId,
+        Effect.succeed({ ...makeBaseSnapshot(), ledgerPostingRequired: false }),
+      ),
+    )
+    expect(afterBe30Drift.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+    expect(be30Drift.verifyFenceDepths).toEqual([0, 0])
+    expect(be30Drift.state.reconciliationInserts).toBe(1)
+
     // Case 3: persistent drift across all retries -> returns preparation-contention and NEVER writes a reconciliation.
     const persistentDrift = makeTrackedHarness()
     persistentDrift.setOnVerify((attempt) => {
@@ -797,6 +820,8 @@ describe('TigerBeetle WriterFence decoupling and fingerprint CAS unit proofs', (
     expect(result.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
     // TX 1 committed accounting_transactions BEFORE journal.post ran!
     expect(harness.committedAtPost).toEqual([1])
+    // Settlement/fee preparation was deferred until TX 2 AFTER accounting_receipts committed!
+    expect(harness.state.settlementPrepSawReceipts).toEqual([true])
     // Zero TigerBeetle RPCs occurred while holding WriterFence!
     expect(harness.postFenceDepths).toEqual([0])
     expect(harness.verifyFenceDepths).toEqual([0])
