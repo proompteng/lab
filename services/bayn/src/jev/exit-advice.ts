@@ -295,9 +295,28 @@ export const JevExitAdviceEvaluationReceiptSchema = Schema.Struct({
 })
 export type JevExitAdviceEvaluationReceipt = typeof JevExitAdviceEvaluationReceiptSchema.Type
 
+export type JevExitAdviceRecordedExitActionStatus =
+  | 'PENDING'
+  | 'PROTECTION_CANCEL_ACCEPTED'
+  | 'CLOSING_INTENT_COMMITTED'
+
+export interface JevExitAdviceRecordedExit {
+  readonly request: JevExitAdviceEvaluationRequest
+  readonly receipt: JevExitAdviceEvaluationReceipt
+  readonly entryDecisionHash: string
+  readonly checkpointMinuteEndAt: string
+  readonly contextSnapshotId: string | null
+  readonly facts: JevExitAdviceFacts
+  readonly factsHash: string
+  readonly policyHash: string
+  readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER'
+  readonly actionStatus: JevExitAdviceRecordedExitActionStatus
+}
+
 export interface JevExitAdvicePositionHistory {
   readonly evaluationCount: number
   readonly latestCheckpointMinuteEndAt: string | null
+  readonly pendingExit?: JevExitAdviceRecordedExit
 }
 
 export interface JevExitAdviceStoreRecordOutcomeInput {
@@ -310,6 +329,8 @@ export interface JevExitAdviceStoreRecordOutcomeInput {
   readonly policyHash: string
   readonly action: 'HOLD' | 'EXIT'
   readonly subreason: 'FAILED_THESIS' | 'PROTECT_WINNER' | null
+  readonly contextSnapshotId?: string | null
+  readonly facts?: JevExitAdviceFacts
 }
 
 export class JevExitAdviceStore extends Context.Service<
@@ -320,11 +341,15 @@ export class JevExitAdviceStore extends Context.Service<
       readonly entryDecisionHash: string
       readonly symbol: string
       readonly checkpointMinuteEndAt?: string
+      readonly observedAt?: string
+      readonly protectionCancelTarget?: { readonly intentId: string; readonly brokerOrderId: string }
+      readonly timeoutMs?: number
     }) => Effect.Effect<JevExitAdvicePositionHistory, OperationalError>
     readonly claimRequest: (input: {
       readonly request: JevExitAdviceEvaluationRequest
       readonly entryDecisionHash: string
       readonly checkpointMinuteEndAt: string
+      readonly timeoutMs?: number
     }) => Effect.Effect<'CLAIMED' | 'DUPLICATE', OperationalError>
     readonly recordOutcome: (input: JevExitAdviceStoreRecordOutcomeInput) => Effect.Effect<void, OperationalError>
   }
@@ -1791,6 +1816,17 @@ export const computeJevExitAdviceSnapshotId = (input: {
     contextSnapshotId: input.contextSnapshotId,
     factsHash: input.factsHash,
   }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Unable to hash exit advice snapshot', cause })))
+
+export const computeJevExitAdviceOptionalCutoffMs = (input: {
+  readonly expiresAtMs: number
+  readonly safetyDeadlineMs: number
+  readonly holdValidUntilMs: number
+}): number =>
+  Math.min(
+    input.expiresAtMs,
+    input.safetyDeadlineMs - JEV_EXIT_ADVICE_HOLD_SAFETY_RESERVE_MS,
+    input.holdValidUntilMs - JEV_EXIT_ADVICE_BROKER_SAFETY_RESERVE_MS,
+  )
 
 export const computeJevExitAdviceInferenceBudgetMs = (input: {
   readonly protocolInferenceValidityMs: number
