@@ -79,6 +79,10 @@ export const ActiveExecutionStages = Context.Reference<Map<symbol, ActiveExecuti
   { defaultValue: () => undefined },
 )
 
+export const OtlpMetricsExportActive = Context.Reference<boolean>('bayn/OtlpMetricsExportActive', {
+  defaultValue: () => false,
+})
+
 const operationDuration = Metric.histogram('bayn_operation_duration_seconds', {
   description: 'Inclusive wall time of a named operation, including failures and interruptions.',
   // The native OTLP exporter expects the final bucket to be the unbounded overflow bucket.
@@ -230,6 +234,7 @@ const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) => {
 
 const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
   Layer.mergeAll(
+    Layer.succeed(OtlpMetricsExportActive, true),
     OtlpMetrics.layer({
       url: endpoint,
       resource: {

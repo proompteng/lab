@@ -21,6 +21,7 @@ import {
 import { OtlpExporter, PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
+import { baynRuntimeLayer } from './index'
 import {
   ExecutionStageTimings,
   type ExecutionStageTiming,
@@ -30,6 +31,7 @@ import {
   makeTelemetryRuntimeLayer,
   ObservedStageOutcome,
   observedStageOutcomeAttribute,
+  OtlpMetricsExportActive,
   telemetryRuntimeConfig,
   traceResourceAttributes,
   withObservedSpan,
@@ -535,6 +537,79 @@ describe('Bayn telemetry', () => {
         'succeeded',
       ])
         expect(body.includes(Buffer.from(field)), field).toBe(true)
+      expect(bodies).toHaveLength(1)
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
+      )
+    }
+  })
+
+  test('bayn entrypoint runtime exports OTLP metrics when configured and stays a safe no-op when unset', async () => {
+    const bodies: Buffer[] = []
+    const server = createServer((request, response) => {
+      const chunks: Uint8Array[] = []
+      request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
+      request.on('end', () => {
+        expect(request.url).toBe('/otlp/v1/metrics')
+        bodies.push(Buffer.concat(chunks))
+        response.writeHead(200).end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('metrics test server did not bind TCP')
+    try {
+      const configuredActive = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.adjust('1 second').pipe(withObservedStage('bayn.postgres.commit'))
+          return yield* OtlpMetricsExportActive
+        }).pipe(
+          Effect.provide(baynRuntimeLayer),
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({
+              BAYN_CODE_REVISION: 'source-bayn-test',
+              POD_NAMESPACE: 'bayn',
+              HOSTNAME: 'bayn-api-0',
+              OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: `http://127.0.0.1:${address.port}/otlp/v1/metrics`,
+            }),
+          ),
+          Effect.provide(TestClock.layer()),
+          Effect.provideService(Metric.MetricRegistry, new Map()),
+        ),
+      )
+      expect(configuredActive).toBe(true)
+      expect(bodies).toHaveLength(1)
+      const body = Buffer.concat(bodies)
+      for (const field of [
+        'bayn_operation_duration_seconds',
+        'bayn_telemetry_heartbeat_timestamp_seconds',
+        'bayn_runtime_process_resident_memory_bytes',
+        'bayn_runtime_memory_bytes',
+        'bayn-api-0',
+        'source-bayn-test',
+      ])
+        expect(body.includes(Buffer.from(field)), field).toBe(true)
+
+      const disabledActive = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* withObservedStage('bayn.postgres.commit')(Effect.void)
+          return yield* OtlpMetricsExportActive
+        }).pipe(
+          Effect.provide(baynRuntimeLayer),
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({
+              BAYN_CODE_REVISION: 'source-bayn-test',
+              POD_NAMESPACE: 'bayn',
+              HOSTNAME: 'bayn-api-0',
+            }),
+          ),
+          Effect.provideService(Metric.MetricRegistry, new Map()),
+        ),
+      )
+      expect(disabledActive).toBe(false)
       expect(bodies).toHaveLength(1)
     } finally {
       await new Promise<void>((resolve, reject) =>

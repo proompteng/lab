@@ -340,6 +340,34 @@ describe('Bayn cycle operations alert contract', () => {
       ],
       ports: [{ port: 'http', protocol: 'TCP' }],
     })
+    expect(bayn?.spec.egress).toContainEqual({
+      to: [
+        {
+          namespaceSelector: {
+            matchLabels: { 'kubernetes.io/metadata.name': 'observability' },
+          },
+          podSelector: {
+            matchLabels: {
+              'app.kubernetes.io/instance': 'observability-mimir',
+              'app.kubernetes.io/name': 'mimir',
+              'app.kubernetes.io/component': 'gateway',
+            },
+          },
+        },
+      ],
+      ports: [{ port: 8080, protocol: 'TCP' }],
+    })
+    const baynDeployment = YAML.parse(readRepoFile('argocd/applications/bayn/deployment.yaml')) as Record<string, any>
+    const baynEnv = new Map<string, string | undefined>(
+      baynDeployment.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
+        entry.name,
+        entry.value,
+      ]),
+    )
+    expect(baynEnv.get('NODE_OPTIONS')).toBe('--max-old-space-size=4096 --max-semi-space-size=32')
+    expect(baynEnv.get('OTEL_EXPORTER_OTLP_METRICS_ENDPOINT')).toBe(
+      'http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics',
+    )
 
     const dashboardConfigMap = YAML.parse(
       readRepoFile('argocd/applications/observability/bayn-cycle-operations-dashboard-configmap.yaml'),

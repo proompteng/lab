@@ -71,6 +71,8 @@ spec:
               value: ee60493eb5a9b5f8572e868b6ff31c17675501a3
             - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
               value: http://bayn-telemetry.bayn.svc.cluster.local:4318/v1/traces
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics
             - name: RESTATE_INGRESS_ORIGIN
               value: http://restate.restate.svc.cluster.local:8080
             - name: BAYN_GLITCHTIP_DSN
@@ -180,6 +182,10 @@ spec:
               value: "7001"
             - name: NODE_ENV
               value: production
+            # Cap main V8 heap inside the 6 GiB limit, leaving 2 GiB headroom for native buffers,
+            # TigerBeetle, V8 off-heap memory, and bounded verification workers.
+            - name: NODE_OPTIONS
+              value: --max-old-space-size=4096 --max-semi-space-size=32
             - name: VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:
