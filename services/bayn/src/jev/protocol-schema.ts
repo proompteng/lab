@@ -92,6 +92,7 @@ import { incumbentJevServingPolicy } from './serving-policy'
 import { v59XenonJevCompletePolicyHash, v59XenonJevPolicyHash } from './v59-xenon-features'
 import { v60OrderFlowXenonJevPolicyHash, v60XenonJevPolicyHash, type XenonQuestionSetVersion } from './v59-xenon-prompt'
 import { v62PortfolioRiskPolicy, v62RiskPolicyBundle, v62RiskPolicyHash } from './v62-risk-policy'
+import { v62XenonJevPolicyHash } from './v62-xenon-prompt'
 
 export const hashCompositeQuestions = (instructions: string) =>
   canonicalHashV1Result({
@@ -339,9 +340,15 @@ interface XenonPolicyIdentity {
   readonly equityPolicyHash?: string
 }
 
+export type XenonRuntimeQuestionSetVersion = XenonQuestionSetVersion | 'v62'
+
+export const isDormantV62XenonProtocol = (protocol: XenonPolicyIdentity): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v62' && protocol.equityPolicyHash === v62EquityPolicyHash
+
 export const usesXenonCompletedOrderFlow = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v60' && protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash)
+  (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash) ||
+  isDormantV62XenonProtocol(protocol)
 
 export const xenonQuestionSetForProtocol = (protocol: XenonPolicyIdentity): XenonQuestionSetVersion =>
   usesXenonCompletedOrderFlow(protocol)
@@ -350,12 +357,27 @@ export const xenonQuestionSetForProtocol = (protocol: XenonPolicyIdentity): Xeno
       ? 'v60'
       : 'v59'
 
+export const xenonRuntimeQuestionSetForProtocol = (protocol: XenonPolicyIdentity): XenonRuntimeQuestionSetVersion =>
+  isDormantV62XenonProtocol(protocol) ? 'v62' : xenonQuestionSetForProtocol(protocol)
+
+export const xenonEntryQuestionPolicyHashForProtocol = (protocol: XenonPolicyIdentity): string => {
+  const questionSet = xenonRuntimeQuestionSetForProtocol(protocol)
+  return questionSet === 'v62'
+    ? v62XenonJevPolicyHash
+    : questionSet === 'v60_order_flow'
+      ? v60OrderFlowXenonJevPolicyHash
+      : questionSet === 'v60'
+        ? v60XenonJevPolicyHash
+        : v59XenonJevPolicyHash
+}
+
 export const usesReconciledXenonBaskets = (protocol: XenonPolicyIdentity): boolean =>
   (protocol.schemaVersion === 'bayn.jev.protocol.v59' && protocol.equityPolicyHash === v59EquityPolicyHash) ||
   (protocol.schemaVersion === 'bayn.jev.protocol.v60' &&
     (protocol.equityPolicyHash === v60EquityPolicyHash ||
       protocol.equityPolicyHash === v60OrderFlowEquityPolicyHash)) ||
-  (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash)
+  (protocol.schemaVersion === 'bayn.jev.protocol.v61' && protocol.equityPolicyHash === v61EquityPolicyHash) ||
+  isDormantV62XenonProtocol(protocol)
 
 export const usesXenonVetoes = (protocol: XenonPolicyIdentity): boolean =>
   usesReconciledXenonBaskets(protocol) ||

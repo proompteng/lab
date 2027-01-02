@@ -11,7 +11,7 @@ import {
   hasVerifiedStopProtocol,
   usesXenonJevSystemOneFilter,
 } from '../jev/protocol-features'
-import { xenonQuestionSetForProtocol } from '../jev/protocol-schema'
+import { isDormantV62XenonProtocol, xenonRuntimeQuestionSetForProtocol } from '../jev/protocol-schema'
 import {
   buildV59XenonQuestions,
   buildV60OrderFlowXenonQuestions,
@@ -22,6 +22,7 @@ import {
   v60XenonJevPolicyHash,
   v60XenonQuestionSetFingerprint,
 } from '../jev/v59-xenon-jev-questions'
+import { buildV62XenonQuestions, v62XenonJevPolicyHash, v62XenonQuestionSetFingerprint } from '../jev/v62-xenon-prompt'
 import { decisionsModel } from '../jev/decisions'
 import { EntryAblationPolicySchema, entryAblationStrategyIdentity } from '../jev/entry-ablation-policy'
 import { entryJudgmentPolicy } from '../jev/entry-questions'
@@ -326,8 +327,26 @@ export const researchStrategyPolicyMaterial = (binding: ResearchStrategyBinding)
 }
 
 const exactStrategyPolicyPrompts = (binding: ResearchStrategyBinding) => {
-  if (binding.engine === ResearchStrategyEngine.Jev && usesXenonJevSystemOneFilter(binding.parameters)) {
-    const questionSet = xenonQuestionSetForProtocol(binding.parameters)
+  if (
+    binding.engine === ResearchStrategyEngine.Jev &&
+    (usesXenonJevSystemOneFilter(binding.parameters) || isDormantV62XenonProtocol(binding.parameters))
+  ) {
+    const questionSet = xenonRuntimeQuestionSetForProtocol(binding.parameters)
+    if (questionSet === 'v62') {
+      return {
+        schemaVersion: 'bayn.xenon-exact-prompts.v1' as const,
+        questionSet,
+        model: binding.parameters.model,
+        policyHash: v62XenonJevPolicyHash,
+        questionSetFingerprint: v62XenonQuestionSetFingerprint,
+        variants: {
+          LONG_CHART_ONLY: buildV62XenonQuestions('LONG', 'CHART_ONLY', false),
+          SHORT_CHART_ONLY: buildV62XenonQuestions('SHORT', 'CHART_ONLY', false),
+          LONG_CHART_WITH_OBSERVED_MARKET: buildV62XenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET', false),
+          SHORT_CHART_WITH_OBSERVED_MARKET: buildV62XenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET', false),
+        },
+      }
+    }
     if (questionSet === 'v60_order_flow') {
       return {
         schemaVersion: 'bayn.xenon-exact-prompts.v1' as const,

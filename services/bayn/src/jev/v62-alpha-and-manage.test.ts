@@ -3,8 +3,10 @@ import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { IntradayBar, IntradayTrade } from '../market-data/intraday/model'
 import { incorporateMarketRecord, type StreamingProjection } from '../market-data/streaming/projection'
+import { reproduceStreamingSnapshot } from '../market-data/streaming/replay'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { regularEquitySessions } from '../market-hours'
 import { retainedIntradayExecutionModel } from '../strategy/intraday-market'
@@ -25,7 +27,14 @@ import {
   type XenonPlannedEnterOrder,
 } from '../strategy/xenon-intraday-core/signals'
 import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
+import { jevBatchQuestionSetHash } from './batch'
 import { jevModel, type JevRequest } from './contract'
+import { decodeStagedEntryHandoff, decodeXenonEntryHandoff, verifyEntryCompletion } from './entry-inference-evidence'
+import {
+  prepareEntryInferenceInput,
+  verifyEntryInferenceSource,
+  type EntryInferenceMaterial,
+} from './entry-inference-input'
 import { buildJevExitAdviceEvidenceState, extractJevExitAdviceMarketEvidence } from './exit-advice-evidence'
 import { evaluateJevExitAdviceResponse } from './exit-advice'
 import {
@@ -44,17 +53,27 @@ import {
   type JevProtocolMaterial,
 } from './protocol'
 import { isJevProtocolV62OrNewer } from './protocol-features'
+import { isRegisteredJevProtocolVersion } from './protocol-registry'
+import { v61EquityPolicyHash, v62EquityPolicyHash } from './protocol-schema'
 import { incumbentJevServingPolicy } from './serving-policy'
+import { incumbentXenonEntryPolicy, type IncumbentXenonEntrySetup } from './setups/incumbent-entry'
+import { lookupSetupByTag } from './setups/registry'
 import {
   checkSingleStageStateValue,
   lintSingleStageQuestions,
   type SingleStageJaggednessLintIssue,
 } from './single-stage-kernel'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { xenonV59RequestFromObservation, xenonV59RequestMaterialFromObservation } from './trading-signals'
 import { v52CandidateSymbols, v60PortfolioRiskPolicy } from './v47-equity-policy'
+import { buildV59XenonJevRequestFromEntryInput, validateV59XenonEntryInput } from './v59-xenon-candidate-request'
 import { makeV59Response, v59SessionFixture } from './v59-xenon-cutover.test-support'
 import { evaluateV59XenonJevFilter, warmV62MinuteOneFeaturesFromPriorSession } from './v59-xenon-filter'
-import { V59_XENON_QUESTION_NAMES } from './v59-xenon-prompt'
+import {
+  buildV60OrderFlowXenonQuestions,
+  V59_XENON_QUESTION_NAMES,
+  v60OrderFlowXenonJevPolicyHash,
+} from './v59-xenon-prompt'
 import {
   buildV62ExitAdviceQuestions,
   classifyV62ActionableZone,
@@ -83,7 +102,13 @@ import {
   V60_P2_MIN_ALLOCATION_WEIGHT_MICROS,
   V62_P2_OVEREXTENSION_POLICY,
 } from './xenon-economics'
-import { makeXenonFeatureInputs, sampleXenonChart } from './xenon-observed.test-support'
+import {
+  makeObservedEntryFixture,
+  makeXenonFeatureInputs,
+  sampleXenonChart,
+  type StreamingFixtureCut,
+  type StreamingFixtureQuery,
+} from './xenon-observed.test-support'
 import { computeCausalAtr14BpsFromSnapshotBars, fundXenonEntry, priceXenonEntry } from './xenon-orders'
 import {
   buildPeerContextIndex,
@@ -97,8 +122,9 @@ import {
   evaluateV62OpeningQuoteCorroboration,
   evaluateXenonPlanWithFullBasket,
   observedRollingContinuationRejection,
+  xenonEntryOrdersWithFeatures,
 } from './xenon-signals'
-import { WebullTapeContextSchema } from './xenon-webull-tape'
+import { UNAVAILABLE_WEBULL_TAPE_CONTEXT, WebullTapeContextSchema } from './xenon-webull-tape'
 
 const PINNED_V61_SERVING_POLICY_HASH = '36c77ef11436cbefdbcbfd7cda1bca1490c07a914e1e4ecae4c1b39a04bc0095'
 const PINNED_V61_BEHAVIOR_HASH = '5391a8924c304f3efe9f8dde23cc434519dca848239d11a416bb18c86bbade43'
@@ -2007,5 +2033,415 @@ describe('Wave 3A dormant bayn.jev.protocol.v62 alpha, P2 correlation, MANAGE po
       expect(fundedV62Vol.exitPlan.levels.stopPriceMicros).toBe(fundedV61.exitPlan.levels.stopPriceMicros)
       expect(fundedV62Vol.exitPlan.levels.stopLimitPriceMicros).toBe(pricedV62Vol.stopLimitPriceMicros.toString())
     }
+  })
+
+  test('10. end-to-end dormant v62 ENTRY wires buildV62XenonJevRequestCompact, v62 fingerprints, Webull MQTT observations, handoff/completion replay, and batch sealing while leaving active v61 byte-identical', () => {
+    const trustedV62Protocol = Object.freeze({
+      ...v61Protocol,
+      schemaVersion: DORMANT_V62_SCHEMA_VERSION,
+      equityPolicyHash: v62EquityPolicyHash,
+    })
+    const trustedV62ProtocolMaterial = trustedV62Protocol as unknown as JevProtocolMaterial
+
+    const attachWebullMqtt =
+      (symbols: readonly string[]) =>
+      (cut: StreamingFixtureCut, ctx: { readonly query: StreamingFixtureQuery; readonly observedAt: string }) => {
+        const observedAtMs = Date.parse(ctx.observedAt)
+        const b1Start = Math.floor((observedAtMs - 15_000) / 5_000) * 5_000
+        const b2Start = b1Start + 5_000
+        const source = cut.projection.sources.get(ctx.query.universeId)
+        if (source === undefined) throw new Error('Missing fixture source')
+        const universe = { ...source, topics: { ...source.topics, webullBars: WEBULL_TOPIC } }
+
+        let projection: StreamingFixtureCut['projection'] = {
+          ...cut.projection,
+          webull: { ...cut.projection.webull, topic: WEBULL_TOPIC },
+        }
+        let offset = 0
+        for (const symbol of symbols) {
+          const iexQuote = cut.projection.quotes.get(symbol)?.value
+          const bid = iexQuote?.bidPrice ?? 100
+          const ask = iexQuote?.askPrice ?? 100.1
+          const tickTs1 = b1Start + 1_000
+          const tickTs2 = b2Start + 1_200
+          const quoteTs = observedAtMs - 600
+          projection = incorporateMarketRecord(
+            projection,
+            makeWebullMqttRecord({
+              offset: String(offset++),
+              topic: 'tick',
+              symbol,
+              providerMessageAtMs: tickTs1,
+              receivedAtMs: tickTs1 + 40,
+              price: ask.toFixed(2),
+              volume: '200',
+              side: 'B',
+            }),
+            universe,
+            tickTs1 + 90,
+          )
+          projection = incorporateMarketRecord(
+            projection,
+            makeWebullMqttRecord({
+              offset: String(offset++),
+              topic: 'tick',
+              symbol,
+              providerMessageAtMs: tickTs2,
+              receivedAtMs: tickTs2 + 45,
+              price: (ask + 0.02).toFixed(2),
+              volume: '150',
+              side: 'G',
+            }),
+            universe,
+            tickTs2 + 95,
+          )
+          projection = incorporateMarketRecord(
+            projection,
+            makeWebullMqttRecord({
+              offset: String(offset++),
+              topic: 'quote',
+              symbol,
+              providerMessageAtMs: quoteTs,
+              receivedAtMs: quoteTs + 35,
+              bid: [bid.toFixed(2), '400'],
+              ask: [ask.toFixed(2), '100'],
+            }),
+            universe,
+            quoteTs + 75,
+          )
+        }
+
+        return {
+          ...cut,
+          projection,
+          positions: [...cut.positions, { topic: WEBULL_TOPIC, partition: 0, offset: String(offset) }].toSorted(
+            (a, b) => a.topic.localeCompare(b.topic),
+          ),
+          bootstrap: {
+            ...cut.bootstrap,
+            partitions: [
+              ...cut.bootstrap.partitions,
+              { topic: WEBULL_TOPIC, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: String(offset) },
+            ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+          },
+        }
+      }
+
+    // Build BOTH Webull-observed and non-Webull fixtures under active v61 so we verify exact parity and real MQTT replay.
+    const webullFixture = makeObservedEntryFixture({
+      minute: 180,
+      protocolDocument: candidateJevProtocolV61Document as never,
+      patchCut: attachWebullMqtt(['AMD', 'MSFT']),
+    })
+    const rows = Result.getOrThrow(persistIntradayRecordRows(webullFixture.snapshot))
+    const replayedSnapshot = Result.getOrThrow(reproduceStreamingSnapshot(webullFixture.snapshot.manifest, rows))
+    expect(replayedSnapshot.manifest).toEqual(webullFixture.snapshot.manifest)
+
+    const noWebullFixture = makeObservedEntryFixture({
+      minute: 180,
+      protocolDocument: candidateJevProtocolV61Document as never,
+    })
+
+    const v61Verified = webullFixture.owned.verified
+    const v62Obs = {
+      ...v61Verified,
+      protocol: trustedV62ProtocolMaterial,
+    }
+    const v62NoWebullObs = {
+      ...noWebullFixture.owned.verified,
+      protocol: trustedV62ProtocolMaterial,
+    }
+
+    const v61Contexts = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(v61Verified, { graceMinutes: 2, featureFlags: OBSERVED_ON_FLAGS }),
+    )
+    const amdCtx = v61Contexts.find((c) => c.order.symbol === 'AMD')
+    if (amdCtx === undefined) throw new Error('Expected AMD candidate context in fixture')
+    const side = amdCtx.order.side
+    const expiresAt = new Date(Date.parse(v61Verified.observedAt) + v61Protocol.inferenceValidityMs).toISOString()
+    const requestOptions = {
+      companionContexts: v61Contexts,
+      featureFlags: OBSERVED_ON_FLAGS,
+      expiresAt,
+    }
+
+    // 1. Construct real entry material for active v61 AND dormant v62 (with & without Webull MQTT).
+    const v61Entry = Result.getOrThrow(xenonV59RequestFromObservation(v61Verified, amdCtx, requestOptions))
+    const v62Entry = Result.getOrThrow(xenonV59RequestMaterialFromObservation(v62Obs, amdCtx, requestOptions))
+    const v62NoWebullCtx = Result.getOrThrow(
+      xenonEntryOrdersWithFeatures(noWebullFixture.owned.verified, {
+        graceMinutes: 2,
+        featureFlags: OBSERVED_ON_FLAGS,
+      }),
+    ).find((c) => c.order.symbol === 'AMD')
+    if (v62NoWebullCtx === undefined) throw new Error('Expected AMD candidate context in no-Webull fixture')
+    const v62NoWebullEntry = Result.getOrThrow(
+      xenonV59RequestMaterialFromObservation(v62NoWebullObs, v62NoWebullCtx, {
+        companionContexts: [v62NoWebullCtx],
+        featureFlags: OBSERVED_ON_FLAGS,
+        expiresAt: new Date(
+          Date.parse(noWebullFixture.owned.verified.observedAt) + v61Protocol.inferenceValidityMs,
+        ).toISOString(),
+      }),
+    )
+
+    // 2. Dormant v62 remains unregistered & rejected by live prepareEntryInferenceInput, while verify/validate succeed.
+    expect(isRegisteredJevProtocolVersion(DORMANT_V62_SCHEMA_VERSION)).toBe(false)
+    expect(Result.isFailure(prepareEntryInferenceInput(v62Entry.input))).toBe(true)
+    expect(Result.isSuccess(verifyEntryInferenceSource(v62Entry.input))).toBe(true)
+    expect(Result.isSuccess(validateV59XenonEntryInput(v62Entry.input))).toBe(true)
+    expect(Result.isSuccess(validateV59XenonEntryInput(v62NoWebullEntry.input))).toBe(true)
+
+    // 3. Build via public buildV59XenonJevRequestFromEntryInput AND incumbentXenonEntryPolicy setup presenter.
+    const v61Built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v61Entry.input))
+    const v62Built = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v62Entry.input))
+    const v62NoWebullBuilt = Result.getOrThrow(buildV59XenonJevRequestFromEntryInput(v62NoWebullEntry.input))
+    const setup = Result.getOrThrow(
+      lookupSetupByTag(incumbentXenonEntryPolicy, amdCtx.order.tag),
+    ) as IncumbentXenonEntrySetup
+    const v62SetupBuilt = Result.getOrThrow(setup.entry.present(v62Entry.input, incumbentXenonEntryPolicy))
+
+    // Active v61 stays byte-identical with v60_order_flow policy hash and questions.
+    expect(v61Built.policyHash).toBe(v60OrderFlowXenonJevPolicyHash)
+    expect(v61Built.jevRequest.questions).toEqual(buildV60OrderFlowXenonQuestions(side, 'CHART_WITH_OBSERVED_MARKET'))
+    expect(v61Built.jevRequest.questions[V59_XENON_QUESTION_NAMES.adverseReversal]!.instructions.inspect).not.toContain(
+      '`candidate.webullTape`',
+    )
+
+    // Dormant v62 uses v62XenonJevPolicyHash, buildV62XenonQuestions, real Webull MQTT tape, and passes lint.
+    expect(v62Built.policyHash).toBe(v62XenonJevPolicyHash)
+    expect(v62Built.policyHash).not.toBe(v60OrderFlowXenonJevPolicyHash)
+    expect(v62SetupBuilt.jevRequestHash).toBe(v62Built.jevRequestHash)
+    expect(v62SetupBuilt.policyHash).toBe(v62XenonJevPolicyHash)
+    expect(v62Built.jevRequest.questions).toEqual(buildV62XenonQuestions(side, 'CHART_WITH_OBSERVED_MARKET'))
+    expect(v62Built.jevRequest.questions[V59_XENON_QUESTION_NAMES.adverseReversal]!.instructions.inspect).toContain(
+      '`candidate.webullTape`',
+    )
+    expect(v62Built.jevRequest.questions[V59_XENON_QUESTION_NAMES.brokenTape]!.instructions.inspect).toContain(
+      '`candidate.webullTape`',
+    )
+    expect(v62Built.jevRequest.state.candidate.webullTape).toEqual({
+      tapeCoverage: 'MULTI_BUCKET',
+      aggressorFlow: side === 'LONG' ? 'FAVORABLE' : 'ADVERSE',
+      latestPrintVsIexQuote: side === 'LONG' ? 'FAVORABLE_BEYOND_IEX_QUOTE' : 'ADVERSE_BEYOND_IEX_QUOTE',
+      depthBalance: side === 'LONG' ? 'FAVORABLE_HEAVY' : 'ADVERSE_HEAVY',
+    })
+    expect(v62NoWebullBuilt.jevRequest.state.candidate.webullTape).toEqual(UNAVAILABLE_WEBULL_TAPE_CONTEXT)
+    expect(lintV62XenonJevRequest(v62Built.jevRequest)).toEqual([])
+    expect(lintV62XenonJevRequest(v62NoWebullBuilt.jevRequest)).toEqual([])
+    expect(matchesV62XenonQuestionsForDirection(v62Built.jevRequest, side)).toBe(true)
+    expect(matchesV62XenonQuestionsForDirection(v62NoWebullBuilt.jevRequest, side)).toBe(true)
+
+    // Exact hash parity with direct buildV62XenonJevRequestCompact on the rendered chart asset.
+    const assetKey = v62Built.jevRequest.state.chart
+    const assetEntry = v62Built.jevRequest.assets[assetKey]!
+    const directCompact = Result.getOrThrow(
+      buildV62XenonJevRequestCompact({
+        features: v62Built.context.featureInputs,
+        pngBase64: assetEntry.data_base64,
+        signalMinute: v62Built.context.signalMinute,
+        ...(v62Built.jevRequest.state.legend.price_scale_layout === undefined
+          ? {}
+          : {
+              chartScaleLayout: {
+                mode: 'split_bracket_inset' as const,
+                stopInMainPane: v62Built.jevRequest.state.legend.crimson_dashed_line.includes('in both left'),
+                targetInMainPane: v62Built.jevRequest.state.legend.emerald_dashed_line.includes('in both left'),
+              },
+            }),
+      }),
+    )
+    expect(directCompact.requestHash).toBe(v62Built.jevRequestHash)
+
+    // 4. Cold handoff & completion replay verification via decodeXenonEntryHandoff, decodeStagedEntryHandoff, verifyEntryCompletion.
+    const requestId = 'a'.repeat(64)
+    const handoffMaterial = {
+      schemaVersion: 'bayn.entry-handoff.v6' as const,
+      requestId,
+      inputHash: v62Entry.requestHash,
+      visualRequestHash: v62Built.chartHash,
+      recordedAt: v61Verified.observedAt,
+      disposition: {
+        status: 'READY' as const,
+        jevRequest: JSON.parse(JSON.stringify(v62Built.jevRequest)) as JevRequest,
+        jevRequestHash: v62Built.jevRequestHash,
+      },
+    }
+    const v62Handoff = {
+      ...handoffMaterial,
+      handoffHash: Result.getOrThrow(canonicalHashV1Result(handoffMaterial)),
+    }
+    const handoffSource = {
+      requestId,
+      input: v62Entry.input,
+      observedAt: v61Verified.observedAt,
+      expiresAt,
+    }
+    const decodedHandoff = Result.getOrThrow(decodeXenonEntryHandoff(handoffSource, v62Handoff))
+    expect(decodedHandoff.handoffHash).toBe(v62Handoff.handoffHash)
+
+    const stagedDecoded = Result.getOrThrow(
+      decodeStagedEntryHandoff(
+        handoffSource,
+        v62Handoff,
+        v62Entry.requestHash,
+        () => {
+          throw new Error('unexpected box fallback')
+        },
+        {} as never,
+      ),
+    )
+    expect(stagedDecoded.handoffHash).toBe(v62Handoff.handoffHash)
+
+    const v62Response = makeV59Response(v62Built.jevRequest)
+    const v62ResponseHash = Result.getOrThrow(canonicalHashV1Result(v62Response))
+    const verifiedCompletion = Result.getOrThrow(
+      verifyEntryCompletion(
+        { expiresAt, input: v62Entry.input },
+        {
+          completedAt: v61Verified.observedAt,
+          jev: {
+            status: 'RECEIVED',
+            inference: {
+              requestHash: v62Built.jevRequestHash,
+              responseHash: v62ResponseHash,
+              response: v62Response as never,
+              startedAt: v61Verified.observedAt,
+              completedAt: v61Verified.observedAt,
+            },
+          },
+        },
+        decodedHandoff,
+      ),
+    )
+    expect(verifiedCompletion.jev.status).toBe('RECEIVED')
+
+    // Tamper rejections: v61 questions in v62 handoff, forged visualRequestHash, tampered webullTapeEvidence/featureInputs.webullTape, cross-paired/forged equityPolicyHash, wrong setupBinding.questionSetHash.
+    const swappedQMaterial = {
+      ...handoffMaterial,
+      disposition: {
+        status: 'READY' as const,
+        jevRequest: JSON.parse(JSON.stringify(v61Built.jevRequest)) as JevRequest,
+        jevRequestHash: v61Built.jevRequestHash,
+      },
+    }
+    const swappedQHandoff = {
+      ...swappedQMaterial,
+      handoffHash: Result.getOrThrow(canonicalHashV1Result(swappedQMaterial)),
+    }
+    expect(Result.isFailure(decodeXenonEntryHandoff(handoffSource, swappedQHandoff))).toBe(true)
+
+    const forgedChartMaterial = {
+      ...handoffMaterial,
+      visualRequestHash: v61Built.chartHash,
+    }
+    const forgedChartHandoff = {
+      ...forgedChartMaterial,
+      handoffHash: Result.getOrThrow(canonicalHashV1Result(forgedChartMaterial)),
+    }
+    expect(Result.isFailure(decodeXenonEntryHandoff(handoffSource, forgedChartHandoff))).toBe(true)
+
+    const tamperedWebullEv = structuredClone(v62Entry.input) as Record<string, unknown>
+    const candState = (tamperedWebullEv['numericalState'] as Record<string, unknown>)['candidate'] as Record<
+      string,
+      unknown
+    >
+    ;(candState['webullTapeEvidence'] as Record<string, unknown>)['symbol'] = 'MSFT'
+    expect(Result.isFailure(validateV59XenonEntryInput(tamperedWebullEv as unknown as EntryInferenceMaterial))).toBe(
+      true,
+    )
+    expect(
+      Result.isFailure(buildV59XenonJevRequestFromEntryInput(tamperedWebullEv as unknown as EntryInferenceMaterial)),
+    ).toBe(true)
+
+    const tamperedWebullCtx = structuredClone(v62Entry.input) as Record<string, unknown>
+    const xCand = (tamperedWebullCtx['numericalState'] as Record<string, unknown>)['xenonCandidate'] as Record<
+      string,
+      unknown
+    >
+    ;(xCand['featureInputs'] as Record<string, unknown>)['webullTape'] = UNAVAILABLE_WEBULL_TAPE_CONTEXT
+    expect(Result.isFailure(validateV59XenonEntryInput(tamperedWebullCtx as unknown as EntryInferenceMaterial))).toBe(
+      true,
+    )
+
+    const crossPairedV62 = {
+      ...v62Entry.input,
+      protocol: { ...trustedV62ProtocolMaterial, equityPolicyHash: v61EquityPolicyHash },
+    }
+    expect(Result.isFailure(verifyEntryInferenceSource(crossPairedV62))).toBe(true)
+    expect(Result.isFailure(validateV59XenonEntryInput(crossPairedV62))).toBe(true)
+    expect(Result.isFailure(decodeXenonEntryHandoff({ ...handoffSource, input: crossPairedV62 }, v62Handoff))).toBe(
+      true,
+    )
+
+    const forgedV62 = {
+      ...v62Entry.input,
+      protocol: { ...trustedV62ProtocolMaterial, equityPolicyHash: 'e'.repeat(64) },
+    }
+    expect(Result.isFailure(verifyEntryInferenceSource(forgedV62))).toBe(true)
+    expect(Result.isFailure(validateV59XenonEntryInput(forgedV62))).toBe(true)
+
+    const wrongSetupQuestionSet = structuredClone(v62Entry.input) as Record<string, unknown>
+    const wrongBinding = (
+      (wrongSetupQuestionSet['numericalState'] as Record<string, unknown>)['xenonCandidate'] as Record<string, unknown>
+    )['setupBinding'] as Record<string, unknown>
+    wrongBinding['questionSetHash'] = v60OrderFlowXenonJevPolicyHash
+    expect(
+      Result.isFailure(validateV59XenonEntryInput(wrongSetupQuestionSet as unknown as EntryInferenceMaterial)),
+    ).toBe(true)
+
+    // 5. Filter evaluation & cross-protocol rejections.
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: trustedV62ProtocolMaterial,
+        request: v62Built.jevRequest,
+        rawResponse: v62Response,
+        symbol: 'AMD',
+        tag: amdCtx.order.tag,
+        side,
+      }).admitted,
+    ).toBe(true)
+    expect(
+      setup.entry.interpret(
+        { request: v62Built.jevRequest, response: v62Response },
+        { protocol: trustedV62ProtocolMaterial, symbol: 'AMD', tag: amdCtx.order.tag, side },
+      ).admitted,
+    ).toBe(true)
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: trustedV62ProtocolMaterial,
+        request: v61Built.jevRequest,
+        rawResponse: makeV59Response(v61Built.jevRequest),
+        symbol: 'AMD',
+        tag: amdCtx.order.tag,
+        side,
+      }).admitted,
+    ).toBe(false)
+    expect(
+      evaluateV59XenonJevFilter({
+        protocol: v61Protocol,
+        request: v62Built.jevRequest,
+        rawResponse: v62Response,
+        symbol: 'AMD',
+        tag: amdCtx.order.tag,
+        side,
+      }).admitted,
+    ).toBe(false)
+
+    // 6. Batch question-set hash seals v62 distinctly and rejects mixed v61+v62 or v61 questionSetHash bindings.
+    const v61Candidate = { symbol: 'AMD', request: { request: v61Entry.input } }
+    const v62Candidate = { symbol: 'AMD', request: { request: v62Entry.input } }
+    const v61BatchHash = Result.getOrThrow(jevBatchQuestionSetHash([v61Candidate]))
+    const v62BatchHash = Result.getOrThrow(jevBatchQuestionSetHash([v62Candidate]))
+    expect(v62BatchHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(v62BatchHash).not.toBe(v61BatchHash)
+    expect(Result.isFailure(jevBatchQuestionSetHash([v61Candidate, v62Candidate]))).toBe(true)
+    expect(
+      Result.isFailure(
+        jevBatchQuestionSetHash([
+          { symbol: 'AMD', request: { request: wrongSetupQuestionSet as unknown as EntryInferenceMaterial } },
+        ]),
+      ),
+    ).toBe(true)
   })
 })

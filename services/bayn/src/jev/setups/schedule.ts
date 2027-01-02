@@ -1,6 +1,6 @@
 import type { MarketCalendarSession } from '../../broker/alpaca/model'
 import { utcInstantFromEpochMillis } from '../../time'
-import { usesRollingXenon, usesXenonExecutionParityV2 } from '../protocol-features'
+import { isJevProtocolV62OrNewer, usesRollingXenon, usesXenonExecutionParityV2 } from '../protocol-features'
 import { isPaperXenonV60OrNewerProtocol } from '../xenon-rolling-flags'
 import type {
   AnySetupDefinition,
@@ -227,6 +227,9 @@ const isMinuteAllowedByRollingOnly = (setup: AnySetupDefinition, minute: number,
 
 const protocolVariantIndex = (protocol: SetupProtocolIdentity | undefined): number => {
   if (protocol === undefined) return 0
+  if (isJevProtocolV62OrNewer(protocol)) {
+    return (protocol.entryMaxMinutesFromOpen === undefined ? 4 : 0) | 2 | 1
+  }
   return (
     (usesRollingXenon(protocol) ? 4 : 0) |
     (isPaperXenonV60OrNewerProtocol(protocol) ? 2 : 0) |

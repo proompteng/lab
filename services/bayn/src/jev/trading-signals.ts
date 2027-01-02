@@ -16,6 +16,7 @@ import {
   isJevProtocolV58,
   isJevProtocolV59,
   isJevProtocolV60OrNewer,
+  isJevProtocolV62OrNewer,
   usesSetupPolicyBinding,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
@@ -33,8 +34,9 @@ import {
 } from './setup-binding'
 import type { SetupCandidateNumericalContext } from './setup-candidate'
 import { v60OrderFlowXenonJevPolicyHash } from './v59-xenon-prompt'
+import { v62XenonJevPolicyHash } from './v62-xenon-prompt'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
-import { usesXenonVetoes } from './protocol-schema'
+import { isDormantV62XenonProtocol, usesXenonVetoes } from './protocol-schema'
 import { maximumUnverifiedGap, type XenonHistory } from './xenon-history'
 import {
   evaluateXenonPlanWithFullBasket,
@@ -134,7 +136,12 @@ import { canonicalHashV1Result } from '../hash'
 import { quantityFromNumber } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
-import { EntryAblationSelection, prepareEntryInferenceInput } from './entry-inference-input'
+import {
+  EntryAblationSelection,
+  prepareEntryInferenceInput,
+  verifyEntryInferenceSource,
+  type EntryInferenceMaterial,
+} from './entry-inference-input'
 import { instrumentMarket, MarketKind } from '../instruments'
 import {
   JevBatchPlanSchema,
@@ -161,7 +168,6 @@ import {
   hasShortBidDepthGateProtocol,
   type JevProtocol,
   type JevProtocolMaterial,
-  type RetainedVisualJevProtocolSchema,
 } from './protocol'
 import {
   buildV60EntryExecutionContext,
@@ -818,8 +824,8 @@ export const commonMomentumPrices = (
   })
 
 interface TradingSignalSource {
-  readonly protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type
-  readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>>
+  readonly protocol: JevProtocolMaterial
+  readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>> | undefined
   readonly portfolio: JevPortfolio
 }
 
@@ -871,15 +877,17 @@ const indexedRequestMaterial = (
       askMicros: candidate.prices.ask,
       capitalMicros: native.portfolio.brokerState.account.equityMicros,
     })
-    const cooldownSides = hasPostStopCooldownProtocol(native.protocol)
-      ? symbolPostStopCooldownSides(
-          native.portfolio.sessionStoppedSides,
-          symbol,
-          postStopCooldownWindowForProtocol(native.protocol, snapshot.manifest.observedAt),
-        )
-      : []
+    const isV62 = isDormantV62XenonProtocol(native.protocol)
+    const cooldownSides =
+      hasPostStopCooldownProtocol(native.protocol) || isV62
+        ? symbolPostStopCooldownSides(
+            native.portfolio.sessionStoppedSides,
+            symbol,
+            postStopCooldownWindowForProtocol(native.protocol, snapshot.manifest.observedAt),
+          )
+        : []
     const shortEligible =
-      hasEquityShortProtocol(native.protocol) &&
+      (hasEquityShortProtocol(native.protocol) || isV62) &&
       !cooldownSides.includes('SHORT') &&
       equityClockSession(
         snapshot.manifest.observedAt,
@@ -891,9 +899,9 @@ const indexedRequestMaterial = (
         symbol,
         snapshot.manifest.observedAt,
       )
-    const composite = hasCompositeEntryProtocol(native.protocol)
+    const composite = hasCompositeEntryProtocol(native.protocol) || isV62
     const displayedBidQuantityAtoms =
-      composite || (hasShortBidDepthGateProtocol(native.protocol) && shortEligible)
+      composite || ((hasShortBidDepthGateProtocol(native.protocol) || isV62) && shortEligible)
         ? (yield* quantityFromNumber(candidate.state.quote.bidSize).pipe(
             Result.mapError(
               (cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause }),
@@ -916,7 +924,7 @@ const indexedRequestMaterial = (
           })
         : undefined
     const tradeAnchoredContext =
-      (usesTimedAlphaFilter(native.protocol) || usesXenonExecutionParityV2(native.protocol)) &&
+      (usesTimedAlphaFilter(native.protocol) || usesXenonExecutionParityV2(native.protocol) || isV62) &&
       instrumentMarket(symbol) === MarketKind.Equity &&
       latestQuote !== undefined &&
       latestTrade !== undefined &&
@@ -1089,7 +1097,10 @@ const hasOpeningHistoryForSymbol = (
 }
 
 export const usesObservedP2 = (observation: XenonLiveSignalObservation, options?: JevTradingSignalOptions) => {
-  if (!isPaperXenonV60OrNewerProtocol(observation.protocol) || options?.featureFlags?.xenonObservedRanking !== true)
+  if (
+    (!isPaperXenonV60OrNewerProtocol(observation.protocol) && !isDormantV62XenonProtocol(observation.protocol)) ||
+    options?.featureFlags?.xenonObservedRanking !== true
+  )
     return false
   const window = xenonDecisionWindow(observation.snapshot.manifest, observation.protocol, 2)
   return (
@@ -1266,7 +1277,7 @@ export const resolveXenonV59LiveSignalOptions = (
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const observedP2 = usesObservedP2(observation, options)
     const observedW1b =
-      isPaperXenonV60OrNewerProtocol(protocol) &&
+      (isPaperXenonV60OrNewerProtocol(protocol) || isDormantV62XenonProtocol(protocol)) &&
       options?.featureFlags?.xenonObservedRanking === true &&
       originatingMinute === 29
     const openNanos = observedW1b ? intradayInstantNanos(regularSession.openAt) : 0n
@@ -1461,7 +1472,8 @@ export const resolveXenonV59LiveSignalOptions = (
       graceMinutes: 2 as const,
       ...history,
       ...(options?.featureFlags === undefined ? {} : { featureFlags: options.featureFlags }),
-      ...(isPaperXenonV60OrNewerProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+      ...((isPaperXenonV60OrNewerProtocol(protocol) || isDormantV62XenonProtocol(protocol)) &&
+      options?.featureFlags?.xenonObservedRanking === true
         ? {
             peerIndexFor: (signalLookbackStartMinute: number) =>
               indexedXenonPeers(snapshot, { signalLookbackStartMinute, signalMinute }, index),
@@ -1485,7 +1497,7 @@ export const resolveXenonV59LiveSignalOptions = (
   })
 
 const openingHistoryFor = (
-  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  observation: XenonLiveSignalObservation,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
 ) => {
@@ -1498,6 +1510,86 @@ const openingHistoryFor = (
   return bars
 }
 
+type XenonEntryMaterialObservation = {
+  readonly protocol: JevProtocolMaterial
+  readonly snapshot: StrategyMarketSnapshot
+  readonly portfolio: JevPortfolio
+  readonly observedAt: string
+  readonly authorityGenerationHash: string
+  readonly contentHash: string
+  readonly equityShortEligibility?: Readonly<Record<string, EquityShortEligibility>> | undefined
+  readonly xenonHistory?: XenonHistory | undefined
+  readonly hftOfiBuckets?: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>['hftOfiBuckets']
+}
+
+const buildXenonSetupBindingContext = (
+  observation: XenonEntryMaterialObservation,
+  ctx: XenonCandidateFeatureContext,
+  options?: {
+    readonly companionContexts?: readonly XenonCandidateFeatureContext[]
+    readonly featureFlags?: BaynFeatureFlags
+    readonly expiresAt?: string
+  },
+): Result.Result<SetupBindingBuildContext | undefined, JevContractError> =>
+  Result.gen(function* () {
+    if (!usesSetupPolicyBinding(observation.protocol) && !isDormantV62XenonProtocol(observation.protocol)) {
+      return undefined
+    }
+    return {
+      protocolHash: yield* canonicalHashV1Result(observation.protocol).pipe(
+        Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
+      ),
+      expiresAt:
+        options?.expiresAt ??
+        utcInstantFromEpochMillis(Date.parse(observation.observedAt) + observation.protocol.inferenceValidityMs),
+      companionSetHash: yield* hashXenonCompanionSet(
+        (options?.companionContexts ?? [ctx]).map((entry) => ({
+          symbol: entry.order.symbol,
+          side: entry.order.side,
+          tag: entry.order.tag,
+          originatingMinute: entry.originatingMinute,
+        })),
+      ),
+      recordedFlagsHash: hashRecordedEntryFlags(
+        hasEnabledBaynFeatureFlag(options?.featureFlags)
+          ? formatRecordedEntryFeatureFlags(options.featureFlags)
+          : undefined,
+      ),
+    }
+  })
+
+/**
+ * Constructs and validates a Xenon single-stage `EntryInferenceMaterial` from a verified or
+ * dormant-v62 observation, including causal Webull Nasdaq Basic MQTT evidence when present.
+ * Leaves `prepareEntryInferenceInput` (and live admission) strictly bound to `JevProtocolSchema`.
+ */
+export const xenonV59RequestMaterialFromObservation = (
+  observation: XenonEntryMaterialObservation,
+  ctx: XenonCandidateFeatureContext,
+  options?: {
+    readonly companionContexts?: readonly XenonCandidateFeatureContext[]
+    readonly featureFlags?: BaynFeatureFlags
+    readonly expiresAt?: string
+  },
+) =>
+  Result.gen(function* () {
+    const index = signalIndexFor(observation.snapshot)
+    const setupBindingContext = yield* buildXenonSetupBindingContext(observation, ctx, options)
+    const material = yield* buildIndexedXenonEntryMaterial(
+      observation,
+      ctx,
+      index,
+      undefined,
+      'active',
+      setupBindingContext,
+    )
+    const verified = yield* verifyEntryInferenceSource(
+      material,
+      setupBindingContext?.policy === undefined ? undefined : { servingPolicy: setupBindingContext.policy },
+    )
+    return { input: material, ...verified }
+  })
+
 export const xenonV59RequestFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   ctx: XenonCandidateFeatureContext,
@@ -1509,31 +1601,7 @@ export const xenonV59RequestFromObservation = (
 ) =>
   Result.gen(function* () {
     const index = signalIndexFor(observation.snapshot)
-    const setupBindingContext: SetupBindingBuildContext | undefined = usesSetupPolicyBinding(observation.protocol)
-      ? {
-          protocolHash: yield* canonicalHashV1Result(observation.protocol).pipe(
-            Result.mapError(
-              (cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause }),
-            ),
-          ),
-          expiresAt:
-            options?.expiresAt ??
-            utcInstantFromEpochMillis(Date.parse(observation.observedAt) + observation.protocol.inferenceValidityMs),
-          companionSetHash: yield* hashXenonCompanionSet(
-            (options?.companionContexts ?? [ctx]).map((entry) => ({
-              symbol: entry.order.symbol,
-              side: entry.order.side,
-              tag: entry.order.tag,
-              originatingMinute: entry.originatingMinute,
-            })),
-          ),
-          recordedFlagsHash: hashRecordedEntryFlags(
-            hasEnabledBaynFeatureFlag(options?.featureFlags)
-              ? formatRecordedEntryFeatureFlags(options.featureFlags)
-              : undefined,
-          ),
-        }
-      : undefined
+    const setupBindingContext = yield* buildXenonSetupBindingContext(observation, ctx, options)
     return yield* indexedXenonRequest(observation, ctx, index, undefined, 'active', setupBindingContext)
   })
 
@@ -1547,8 +1615,8 @@ interface SetupBindingBuildContext {
   readonly policy?: CompiledServingPolicy<AnySetupDefinition>
 }
 
-const indexedXenonRequest = (
-  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+const buildIndexedXenonEntryMaterial = (
+  observation: XenonEntryMaterialObservation,
   ctx: XenonCandidateFeatureContext,
   index: SignalIndex,
   precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
@@ -1556,6 +1624,10 @@ const indexedXenonRequest = (
   setupBindingContext?: SetupBindingBuildContext,
 ) =>
   Result.gen(function* () {
+    if (isJevProtocolV62OrNewer(observation.protocol) && !isDormantV62XenonProtocol(observation.protocol)) {
+      return yield* unavailable('Xenon v62 entry construction requires trusted bayn.jev.protocol.v62 policy binding')
+    }
+    const isV62 = isDormantV62XenonProtocol(observation.protocol)
     const { symbol } = ctx.order
     const { snapshot } = observation
     const quote = snapshot.latestQuotes[symbol]
@@ -1569,7 +1641,7 @@ const indexedXenonRequest = (
       )
         return yield* unavailable('Observed Xenon pricing does not belong to this IEX source cut')
     }
-    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
+    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol) || isV62
     const useV60Economics = isV60 && v60SemanticsMode === 'active'
     const entryPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
     const baselineCap = entryPolicy.baselineFlatSpreadCapBps ?? 5
@@ -1827,81 +1899,101 @@ const indexedXenonRequest = (
             policyBaseHoldingMinutes: policyBaseHoldMinutes,
           })
         : undefined
-    return yield* prepareEntryInferenceInput(
-      {
-        ...material,
-        chartSource: { ...material.chartSource, bars: built.bars },
-        numericalState: {
-          ...material.numericalState,
-          ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
-          ...(v60HoldMinutes === undefined
+    return {
+      ...material,
+      chartSource: { ...material.chartSource, bars: built.bars },
+      numericalState: {
+        ...material.numericalState,
+        ...(benchmarkTechnical === undefined ? {} : { benchmarkTechnical }),
+        ...(v60HoldMinutes === undefined
+          ? {}
+          : useV60Economics
+            ? {
+                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
+                ...(v60Execution === undefined ? {} : { execution: v60Execution }),
+              }
+            : {
+                task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
+                ...(material.numericalState.entryEconomics === null
+                  ? {}
+                  : {
+                      entryEconomics: {
+                        ...material.numericalState.entryEconomics,
+                        maximumHoldingMinutes: v60HoldMinutes,
+                      },
+                    }),
+              }),
+        candidate: {
+          ...candidateState,
+          bars1m: built.bars,
+          ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
+          ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
+          ...(webullTapeEvidence === undefined ? {} : { webullTapeEvidence }),
+          ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
+            ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
+            : {}),
+        },
+        xenonCandidate: {
+          ...built.context,
+          featureInputs: { ...built.context.featureInputs, ...supplemental },
+          ...(openingHistory === undefined ? {} : { openingHistory }),
+          ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
+          ...(setupBindingContext === undefined
             ? {}
-            : useV60Economics
-              ? {
-                  task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-                  ...(v60Economics === undefined ? {} : { entryEconomics: v60Economics }),
-                  ...(v60Execution === undefined ? {} : { execution: v60Execution }),
-                }
-              : {
-                  task: { ...material.numericalState.task, horizonMinutes: v60HoldMinutes },
-                  ...(material.numericalState.entryEconomics === null
-                    ? {}
-                    : {
-                        entryEconomics: {
-                          ...material.numericalState.entryEconomics,
-                          maximumHoldingMinutes: v60HoldMinutes,
-                        },
-                      }),
-                }),
-          candidate: {
-            ...candidateState,
-            bars1m: built.bars,
-            ...(completedOrderFlow === undefined ? {} : { completedOrderFlow }),
-            ...(taSignalEvidence === undefined ? {} : { taSignalEvidence }),
-            ...(webullTapeEvidence === undefined ? {} : { webullTapeEvidence }),
-            ...(built.context.featureInputs.observedMarket?.technicalAvailability === 'MISSING'
-              ? { technicalIndicators: null, technicalAvailability: 'UNAVAILABLE' }
-              : {}),
-          },
-          xenonCandidate: {
-            ...built.context,
-            featureInputs: { ...built.context.featureInputs, ...supplemental },
-            ...(openingHistory === undefined ? {} : { openingHistory }),
-            ...(priorSessionPrices === undefined ? {} : { priorSessionPrices }),
-            ...(setupBindingContext === undefined
-              ? {}
-              : {
-                  setupBinding: makeJevSetupProposalBinding(
-                    {
-                      protocolHash: setupBindingContext.protocolHash,
-                      authorityGenerationHash: observation.authorityGenerationHash,
-                      observationHash: observation.contentHash,
-                      availableAt: snapshot.manifest.observedAt,
-                      expiresAt: setupBindingContext.expiresAt,
-                      proposalHash: yield* hashXenonSetupProposal({
-                        symbol,
-                        side: built.context.side,
-                        tag: built.context.tag,
-                        stopBps: built.context.stopBps,
-                        entryPriceMicros: built.context.entryPriceMicros,
-                        stopPriceMicros: built.context.stopPriceMicros,
-                        originatingMinute: built.context.originatingMinute,
-                        signalMinute: built.context.signalMinute,
-                        originatingBarCloseMicros: built.context.originatingBarCloseMicros,
-                      }),
-                      companionSetHash: setupBindingContext.companionSetHash,
-                      questionSetHash: v60OrderFlowXenonJevPolicyHash,
-                      recordedFlagsHash: setupBindingContext.recordedFlagsHash,
+            : {
+                setupBinding: makeJevSetupProposalBinding(
+                  {
+                    protocolHash: setupBindingContext.protocolHash,
+                    authorityGenerationHash: observation.authorityGenerationHash,
+                    observationHash: observation.contentHash,
+                    availableAt: snapshot.manifest.observedAt,
+                    expiresAt: setupBindingContext.expiresAt,
+                    proposalHash: yield* hashXenonSetupProposal({
                       symbol,
                       side: built.context.side,
-                      groupTag: built.context.tag,
-                    },
-                    setupBindingContext.policy,
-                  ),
-                }),
-          },
+                      tag: built.context.tag,
+                      stopBps: built.context.stopBps,
+                      entryPriceMicros: built.context.entryPriceMicros,
+                      stopPriceMicros: built.context.stopPriceMicros,
+                      originatingMinute: built.context.originatingMinute,
+                      signalMinute: built.context.signalMinute,
+                      originatingBarCloseMicros: built.context.originatingBarCloseMicros,
+                    }),
+                    companionSetHash: setupBindingContext.companionSetHash,
+                    questionSetHash: isV62 ? v62XenonJevPolicyHash : v60OrderFlowXenonJevPolicyHash,
+                    recordedFlagsHash: setupBindingContext.recordedFlagsHash,
+                    symbol,
+                    side: built.context.side,
+                    groupTag: built.context.tag,
+                  },
+                  setupBindingContext.policy,
+                ),
+              }),
         },
       },
+    } as EntryInferenceMaterial
+  })
+
+const indexedXenonRequest = (
+  observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
+  ctx: XenonCandidateFeatureContext,
+  index: SignalIndex,
+  precomputedOpeningHistory?: ReturnType<typeof openingHistoryFor>,
+  v60SemanticsMode: V60EntrySemanticsMode = 'active',
+  setupBindingContext?: SetupBindingBuildContext,
+) =>
+  Result.gen(function* () {
+    const material = yield* buildIndexedXenonEntryMaterial(
+      observation,
+      ctx,
+      index,
+      precomputedOpeningHistory,
+      v60SemanticsMode,
+      setupBindingContext,
+    )
+    return yield* prepareEntryInferenceInput(
+      material,
       setupBindingContext?.policy === undefined ? undefined : { servingPolicy: setupBindingContext.policy },
     )
   })
@@ -2474,10 +2566,10 @@ const batchFromObservation = (
     const xenonJevFilter =
       planVersion === JevBatchPlanVersion.V8 &&
       observation.portfolio.purpose === JevPurpose.Entry &&
-      usesXenonJevSystemOneFilter(protocol)
+      (usesXenonJevSystemOneFilter(protocol) || isDormantV62XenonProtocol(protocol))
     const activePolicy = validatedOptions?.servingPolicy ?? incumbentXenonServingPolicy
     const useInstalledWorkflowDispatch = xenonJevFilter && activePolicy.hasWorkflowSetups
-    const isV60 = isJevProtocolV60OrNewer(protocol)
+    const isV60 = isJevProtocolV60OrNewer(protocol) || isDormantV62XenonProtocol(protocol)
     const protocolHash = yield* canonicalHashV1Result(protocol).pipe(
       Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
     )
@@ -2673,12 +2765,12 @@ const batchFromObservation = (
       includePlanFeatureFlags &&
       xenonJevFilter &&
       xenonMode !== 'legacy' &&
-      isPaperXenonV60OrNewerProtocol(protocol) &&
+      (isPaperXenonV60OrNewerProtocol(protocol) || isDormantV62XenonProtocol(protocol)) &&
       hasEnabledBaynFeatureFlag(validatedOptions?.featureFlags)
         ? validatedOptions.featureFlags
         : undefined
     const recordedFlags = activeFlags === undefined ? undefined : formatRecordedEntryFeatureFlags(activeFlags)
-    const setupPolicyBound = xenonJevFilter && usesSetupPolicyBinding(protocol)
+    const setupPolicyBound = xenonJevFilter && (usesSetupPolicyBinding(protocol) || isDormantV62XenonProtocol(protocol))
     const setupBindingContext: SetupBindingBuildContext | undefined =
       setupPolicyBound && (xenonV59Contexts !== undefined || installedSetupLegs !== undefined)
         ? {
@@ -2798,7 +2890,7 @@ const batchFromObservation = (
               planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
             )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
-        if (hasPostStopCooldownProtocol(protocol)) {
+        if (hasPostStopCooldownProtocol(protocol) || isDormantV62XenonProtocol(protocol)) {
           const cooldownSides = symbolPostStopCooldownSides(
             observation.portfolio.sessionStoppedSides,
             symbol,

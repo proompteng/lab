@@ -18,7 +18,7 @@ import type { VisualBar } from './chart-evidence'
 import { JevContractError } from './contract'
 import { V60SpreadAdmissionModeSchema } from './entry-economics'
 import type { EntryInferenceMaterial } from './entry-inference-input'
-import { usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
+import { isJevProtocolV62OrNewer, usesSetupPolicyBinding, usesXenonJevSystemOneFilter } from './protocol-features'
 import { JevSetupProposalBindingSchema, hashXenonSetupProposal, verifyJevSetupProposalBinding } from './setup-binding'
 import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
@@ -26,7 +26,13 @@ import { matchesObservedXenonEvidence, matchesV60EntrySemantics } from './v60-xe
 import { XenonMarketContextAnySchema, isMarketContextWithBenchmarkTechnical } from './xenon-market-context'
 import { XenonTapeContextAnySchema, isTapeContextWithOrderFlow } from './xenon-tape-context'
 import { ObservedMarketSchema } from './xenon-observed-market'
-import { usesReconciledXenonBaskets, usesXenonVetoes, xenonQuestionSetForProtocol } from './protocol-schema'
+import {
+  isDormantV62XenonProtocol,
+  usesReconciledXenonBaskets,
+  usesXenonVetoes,
+  xenonRuntimeQuestionSetForProtocol,
+  type XenonRuntimeQuestionSetVersion,
+} from './protocol-schema'
 import {
   PriorSessionPricesSchema,
   ClosingBarsSchema,
@@ -49,8 +55,12 @@ import {
   buildV59XenonJevRequestCompact,
   validateV59XenonJevStateCompact,
   type V59XenonJevRequest,
-  type XenonQuestionSetVersion,
 } from './v59-xenon-prompt'
+import {
+  buildV62XenonJevRequestCompact,
+  v62XenonJevPolicyHash,
+  validateV62XenonJevStateCompact,
+} from './v62-xenon-prompt'
 
 export const XenonV59CandidateNumericalContextSchema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.xenon-v59-candidate-context.v1'),
@@ -139,19 +149,29 @@ const extractXenonChartParameters = (
     readonly context: XenonV59CandidateNumericalContext
     readonly bars: readonly VisualBar[]
     readonly chartInput: XenonCandidateChartInput
-    readonly questionSet: XenonQuestionSetVersion
+    readonly questionSet: XenonRuntimeQuestionSetVersion
   },
   JevContractError
 > =>
   Result.gen(function* () {
-    if (!usesXenonJevSystemOneFilter(input.protocol)) {
+    const isV62Protocol = isJevProtocolV62OrNewer(input.protocol)
+    const isV62 = isDormantV62XenonProtocol(input.protocol)
+    if (isV62Protocol && !isV62) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Xenon v62 question set requires trusted bayn.jev.protocol.v62 policy binding',
+        }),
+      )
+    }
+    if (!usesXenonJevSystemOneFilter(input.protocol) && !isV62) {
       return yield* Result.fail(
         new JevContractError({ message: 'Xenon v59 single-stage builder requires bayn.jev.protocol.v59' }),
       )
     }
-    const questionSet = xenonQuestionSetForProtocol(input.protocol)
+    const questionSet = xenonRuntimeQuestionSetForProtocol(input.protocol)
+    const expectsOrderFlow = questionSet === 'v60_order_flow' || questionSet === 'v62'
     if (
-      (questionSet === 'v60' || questionSet === 'v60_order_flow') &&
+      (questionSet === 'v60' || expectsOrderFlow) &&
       !('equityPolicyHash' in input.protocol && usesReconciledXenonBaskets(input.protocol))
     ) {
       return yield* Result.fail(
@@ -167,7 +187,6 @@ const extractXenonChartParameters = (
       ),
     )
     if (context.featureInputs.tapeContext !== undefined) {
-      const expectsOrderFlow = questionSet === 'v60_order_flow'
       if (isTapeContextWithOrderFlow(context.featureInputs.tapeContext) !== expectsOrderFlow) {
         return yield* Result.fail(
           new JevContractError({ message: `Xenon ${questionSet} rejects incompatible tapeContext schema` }),
@@ -175,22 +194,21 @@ const extractXenonChartParameters = (
       }
     }
     if (context.featureInputs.marketContext !== undefined) {
-      const expectsOrderFlow = questionSet === 'v60_order_flow'
       if (isMarketContextWithBenchmarkTechnical(context.featureInputs.marketContext) !== expectsOrderFlow) {
         return yield* Result.fail(
           new JevContractError({ message: `Xenon ${questionSet} rejects incompatible marketContext schema` }),
         )
       }
     }
-    if (context.featureInputs.taSignals !== undefined && questionSet !== 'v60_order_flow') {
+    if (context.featureInputs.taSignals !== undefined && !expectsOrderFlow) {
       return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects taSignals context` }))
     }
-    if (context.featureInputs.webullTape !== undefined && questionSet !== 'v60_order_flow') {
+    if (context.featureInputs.webullTape !== undefined && !expectsOrderFlow) {
       return yield* Result.fail(new JevContractError({ message: `Xenon ${questionSet} rejects webullTape context` }))
     }
     if (
       context.priorSessionPrices !== undefined &&
-      (questionSet !== 'v60_order_flow' ||
+      (!expectsOrderFlow ||
         context.featureInputs.observedMarket === undefined ||
         (context.openingHistory !== undefined &&
           context.openingHistory.at(-1)?.[4] !== context.priorSessionPrices.close))
@@ -199,7 +217,11 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Prior session prices require consistent observed opening evidence' }),
       )
     }
-    if (context.featureInputs.observedMarket !== undefined && !isPaperXenonV60OrNewerProtocol(input.protocol)) {
+    if (
+      context.featureInputs.observedMarket !== undefined &&
+      !isPaperXenonV60OrNewerProtocol(input.protocol) &&
+      !isV62
+    ) {
       return yield* Result.fail(
         new JevContractError({ message: 'Observed market facts require bayn.jev.protocol.v60 PAPER or newer' }),
       )
@@ -254,8 +276,8 @@ const extractXenonChartParameters = (
         new JevContractError({ message: 'Xenon v59 lookback minutes are invalid for signalMinute' }),
       )
     }
-    const v60Chart = isPaperXenonV60OrNewerProtocol(input.protocol)
-    const requiresSetupBinding = usesSetupPolicyBinding(input.protocol)
+    const v60Chart = isPaperXenonV60OrNewerProtocol(input.protocol) || isV62
+    const requiresSetupBinding = usesSetupPolicyBinding(input.protocol) || isV62
     if (requiresSetupBinding) {
       const protocolHash = yield* canonicalHashV1Result(input.protocol).pipe(
         Result.mapError(
@@ -286,7 +308,7 @@ const extractXenonChartParameters = (
         {
           protocolHash,
           proposalHash,
-          questionSetHash: v60OrderFlowXenonJevPolicyHash,
+          questionSetHash: questionSet === 'v62' ? v62XenonJevPolicyHash : v60OrderFlowXenonJevPolicyHash,
           symbol: input.chartSource.symbol,
           side: context.side,
           groupTag: context.tag,
@@ -508,12 +530,20 @@ export const validateV59XenonEntryInput = (
     yield* validateXenonCandidateChart(bars, chartInput)
     const projection = computeAnnotatedChartProjection(bars, chartInput)
     const chartScaleLayout = chartScaleLayoutForProjection(projection, true)
-    yield* validateV59XenonJevStateCompact({
-      features: context.featureInputs,
-      questionSet,
-      signalMinute: context.signalMinute,
-      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
-    })
+    if (questionSet === 'v62') {
+      yield* validateV62XenonJevStateCompact({
+        features: context.featureInputs,
+        signalMinute: context.signalMinute,
+        ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+      })
+    } else {
+      yield* validateV59XenonJevStateCompact({
+        features: context.featureInputs,
+        questionSet,
+        signalMinute: context.signalMinute,
+        ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+      })
+    }
     if (defaultPolicy && frozen) {
       frozenValidatedV59Inputs.add(input)
     }
@@ -546,28 +576,42 @@ const buildXenonJevRequestFromEntryInputWithGeometry = (
     const rendered = yield* renderXenonCandidateChart(bars, chartInput)
     const features: XenonFeatureInputs = context.featureInputs
     const chartScaleLayout = chartScaleLayoutForProjection(rendered.projection, includeSplitScaleLegend)
-    const prepared = yield* buildV59XenonJevRequestCompact({
-      features,
-      pngBase64: rendered.dataBase64,
-      pngHash: rendered.pngHash,
-      verifiedChart: rendered,
-      questionSet,
-      signalMinute: context.signalMinute,
-      ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
-    })
+    const prepared =
+      questionSet === 'v62'
+        ? yield* buildV62XenonJevRequestCompact({
+            features,
+            pngBase64: rendered.dataBase64,
+            pngHash: rendered.pngHash,
+            verifiedChart: rendered,
+            signalMinute: context.signalMinute,
+            ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+          })
+        : yield* buildV59XenonJevRequestCompact({
+            features,
+            pngBase64: rendered.dataBase64,
+            pngHash: rendered.pngHash,
+            verifiedChart: rendered,
+            questionSet,
+            signalMinute: context.signalMinute,
+            ...(chartScaleLayout === undefined ? {} : { chartScaleLayout }),
+          })
     const policyHash =
-      questionSet === 'v60_order_flow'
-        ? v60OrderFlowXenonJevPolicyHash
-        : questionSet === 'v60'
-          ? v60XenonJevPolicyHash
-          : v59XenonJevPolicyHash
+      questionSet === 'v62'
+        ? v62XenonJevPolicyHash
+        : questionSet === 'v60_order_flow'
+          ? v60OrderFlowXenonJevPolicyHash
+          : questionSet === 'v60'
+            ? v60XenonJevPolicyHash
+            : v59XenonJevPolicyHash
     const chartHash = yield* canonicalHashV1Result({
       schemaVersion:
-        questionSet === 'v60_order_flow'
-          ? 'bayn.xenon-v60-order-flow-chart-binding.v1'
-          : questionSet === 'v60'
-            ? 'bayn.xenon-v60-chart-binding.v1'
-            : 'bayn.xenon-v59-chart-binding.v1',
+        questionSet === 'v62'
+          ? 'bayn.xenon-v62-chart-binding.v1'
+          : questionSet === 'v60_order_flow'
+            ? 'bayn.xenon-v60-order-flow-chart-binding.v1'
+            : questionSet === 'v60'
+              ? 'bayn.xenon-v60-chart-binding.v1'
+              : 'bayn.xenon-v59-chart-binding.v1',
       pngHash: rendered.pngHash,
       policyHash,
       assetKey: prepared.assetKey,

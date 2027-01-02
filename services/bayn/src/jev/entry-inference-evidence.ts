@@ -1,5 +1,6 @@
 import { types } from 'node:util'
-import { hasBoxChartProtocol, usesXenonJevSystemOneFilter } from './protocol-features'
+import { hasBoxChartProtocol, isJevProtocolV62OrNewer, usesXenonJevSystemOneFilter } from './protocol-features'
+import { isDormantV62XenonProtocol } from './protocol-schema'
 import {
   buildRetainedV60FocusedLegacyLegendXenonJevRequestFromEntryInput,
   buildRetainedV60XenonJevRequestFromEntryInput,
@@ -56,6 +57,7 @@ import type { JevEvaluationRequest } from './evidence'
 import {
   isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
+  verifyEntryInferenceSource,
   type PreparedEntryInferenceSource,
   type EntryInferenceInput,
   type EntryInferenceMaterial,
@@ -195,7 +197,9 @@ export const decodeEntryHandoff = (source: EntrySource, input: unknown) =>
       source.input,
       source.servingPolicy === undefined ? undefined : { servingPolicy: source.servingPolicy },
     )
-    if (usesXenonJevSystemOneFilter(prepared.input.protocol))
+    if (isJevProtocolV62OrNewer(prepared.input.protocol) && !isDormantV62XenonProtocol(prepared.input.protocol))
+      return yield* invalid('Xenon v62 handoff verification requires trusted bayn.jev.protocol.v62 policy binding')
+    if (usesXenonJevSystemOneFilter(prepared.input.protocol) || isDormantV62XenonProtocol(prepared.input.protocol))
       return yield* decodeXenonV59EntryHandoff({ ...source, input: prepared.input }, input, prepared.requestHash)
     return yield* decodeBoxEntryHandoff(
       { ...source, input: prepared.input },
@@ -203,6 +207,28 @@ export const decodeEntryHandoff = (source: EntrySource, input: unknown) =>
       prepared.requestHash,
       makeEntryJudgmentRequest,
     )
+  })
+
+/**
+ * Verifies a Xenon single-stage handoff against an already-materialized `EntryInferenceMaterial`,
+ * including dormant `bayn.jev.protocol.v62` bound to `v62EquityPolicyHash`, without activating v62
+ * inside `JevProtocolSchema` or `prepareEntryInferenceInput`.
+ */
+export const decodeXenonEntryHandoff = (
+  source: Omit<EntrySource, 'input'> & { readonly input: EntryInferenceMaterial },
+  input: unknown,
+) =>
+  Result.gen(function* () {
+    const { protocol } = source.input
+    if (isJevProtocolV62OrNewer(protocol) && !isDormantV62XenonProtocol(protocol))
+      return yield* invalid('Xenon v62 handoff verification requires trusted bayn.jev.protocol.v62 policy binding')
+    if (!usesXenonJevSystemOneFilter(protocol) && !isDormantV62XenonProtocol(protocol))
+      return yield* invalid('Xenon entry handoff requires a Xenon System One protocol')
+    const verified = yield* verifyEntryInferenceSource(
+      source.input,
+      source.servingPolicy === undefined ? undefined : { servingPolicy: source.servingPolicy },
+    )
+    return yield* decodeXenonV59EntryHandoff(source, input, verified.requestHash)
   })
 
 const XenonV59ReadyHandoffEnvelopeSchema = Schema.Struct({
@@ -502,7 +528,9 @@ export const decodeStagedEntryHandoff = (
   stages: ChartCheckpointCodecs & Pick<ChartStageCodecs, 'stagedChartAssessments'>,
 ) =>
   Result.gen(function* () {
-    if (usesXenonJevSystemOneFilter(source.input.protocol))
+    if (isJevProtocolV62OrNewer(source.input.protocol) && !isDormantV62XenonProtocol(source.input.protocol))
+      return yield* invalid('Xenon v62 handoff verification requires trusted bayn.jev.protocol.v62 policy binding')
+    if (usesXenonJevSystemOneFilter(source.input.protocol) || isDormantV62XenonProtocol(source.input.protocol))
       return yield* decodeXenonV59EntryHandoff(source, input, inputHash)
     if (hasBoxChartProtocol(source.input.protocol))
       return yield* decodeBoxEntryHandoff(source, input, inputHash, prepareJudgments)
@@ -775,14 +803,17 @@ const decodeEntryCompletion = (source: EntrySource, input: unknown, prepared?: P
         source.input,
         source.servingPolicy === undefined ? undefined : { servingPolicy: source.servingPolicy },
       ))
-    const handoff = usesXenonJevSystemOneFilter(request.input.protocol)
-      ? yield* decodeXenonV59EntryHandoff({ ...source, input: request.input }, rawHandoff, request.requestHash)
-      : yield* decodeBoxEntryHandoff(
-          { ...source, input: request.input },
-          rawHandoff,
-          request.requestHash,
-          makeEntryJudgmentRequest,
-        )
+    if (isJevProtocolV62OrNewer(request.input.protocol) && !isDormantV62XenonProtocol(request.input.protocol))
+      return yield* invalid('Xenon v62 completion verification requires trusted bayn.jev.protocol.v62 policy binding')
+    const handoff =
+      usesXenonJevSystemOneFilter(request.input.protocol) || isDormantV62XenonProtocol(request.input.protocol)
+        ? yield* decodeXenonV59EntryHandoff({ ...source, input: request.input }, rawHandoff, request.requestHash)
+        : yield* decodeBoxEntryHandoff(
+            { ...source, input: request.input },
+            rawHandoff,
+            request.requestHash,
+            makeEntryJudgmentRequest,
+          )
     const verified = yield* verifyEntryCompletion(source, completion, handoff)
     return authenticateEntryInferenceCompletion(
       {

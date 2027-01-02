@@ -7,10 +7,12 @@ import {
   hasEquityShortProtocol,
   hasRiskSymmetryProtocol,
   hasCompositeEntryProtocol,
+  isJevProtocolV62OrNewer,
   usesTimedAlphaFilter,
   usesXenonExecutionParityV2,
   usesXenonJevSystemOneFilter,
 } from './protocol-features'
+import { isDormantV62XenonProtocol } from './protocol-schema'
 import { validateInstalledSetupCandidateEntryInput } from './setup-candidate'
 import { incumbentXenonPolicyDescriptor } from './setups/incumbent-policy'
 import type { AnySetupDefinition, CompiledServingPolicy } from './setups/types'
@@ -133,7 +135,7 @@ export const compositeEntryContext = (state: EntryInferenceMaterial['numericalSt
   decodeCompositeEntryContext(state)
 
 export const matchesEntryObservation = (input: EntryInferenceInput, observedAt: string) => {
-  if (!isPaperXenonV60OrNewerProtocol(input.protocol)) return true
+  if (!isPaperXenonV60OrNewerProtocol(input.protocol) && !isDormantV62XenonProtocol(input.protocol)) return true
   const session = input.numericalState['session']
   return (
     typeof session === 'object' && session !== null && 'observedAt' in session && session['observedAt'] === observedAt
@@ -145,6 +147,14 @@ const verifyEntryInferenceBindings = (
   servingPolicy?: CompiledServingPolicy<AnySetupDefinition>,
 ) =>
   Result.gen(function* () {
+    if (isJevProtocolV62OrNewer(value.protocol) && !isDormantV62XenonProtocol(value.protocol)) {
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Xenon v62 entry inference requires trusted bayn.jev.protocol.v62 policy binding',
+        }),
+      )
+    }
+    const isV62 = isDormantV62XenonProtocol(value.protocol)
     const task = value.numericalState['task']
     if (
       value.numericalState['schemaVersion'] !== value.protocol.inputDefinition ||
@@ -157,7 +167,7 @@ const verifyEntryInferenceBindings = (
         new JevContractError({ message: 'Entry inference input violates its protocol task binding' }),
       )
     const source = yield* decodeChartSource(value.chartSource)
-    if (usesXenonJevSystemOneFilter(value.protocol)) {
+    if (usesXenonJevSystemOneFilter(value.protocol) || isV62) {
       if (instrumentMarket(source.symbol) !== MarketKind.Equity)
         return yield* Result.fail(new JevContractError({ message: 'Xenon v59 entry evidence requires a US equity' }))
       if (value.numericalState['setupCandidate'] !== undefined) {
@@ -174,7 +184,8 @@ const verifyEntryInferenceBindings = (
     const session = yield* decodeSessionWindowEnd(value.numericalState['session'])
     if (
       (value.funding.displayedBidQuantityAtoms !== undefined || value.funding.postStopCooldownSides !== undefined) &&
-      !hasPostStopCooldownProtocol(value.protocol)
+      !hasPostStopCooldownProtocol(value.protocol) &&
+      !isV62
     )
       return yield* Result.fail(
         new JevContractError({
@@ -184,7 +195,7 @@ const verifyEntryInferenceBindings = (
     if (value.funding.tradeAnchoredContext !== undefined) {
       const sessionMeta = yield* decodeSessionMeta(value.numericalState['session'])
       if (
-        (!usesTimedAlphaFilter(value.protocol) && !usesXenonExecutionParityV2(value.protocol)) ||
+        (!usesTimedAlphaFilter(value.protocol) && !usesXenonExecutionParityV2(value.protocol) && !isV62) ||
         instrumentMarket(source.symbol) !== MarketKind.Equity ||
         value.funding.tradeAnchoredContext.feed !== sessionMeta.feed ||
         value.funding.tradeAnchoredContext.observedAt !== sessionMeta.observedAt ||
@@ -201,8 +212,9 @@ const verifyEntryInferenceBindings = (
     if (value.funding.equityShortEligibility !== undefined) {
       const timing = yield* decodeSessionObservedAt(value.numericalState['session'])
       if (
-        !hasEquityShortProtocol(value.protocol) ||
-        (hasShortBidDepthGateProtocol(value.protocol) && value.funding.displayedBidQuantityAtoms === undefined) ||
+        (!hasEquityShortProtocol(value.protocol) && !isV62) ||
+        ((hasShortBidDepthGateProtocol(value.protocol) || isV62) &&
+          value.funding.displayedBidQuantityAtoms === undefined) ||
         equityClockSession(timing.observedAt) !== 'regular' ||
         !equityShortIsEligible(
           value.funding.equityShortEligibility,
@@ -238,7 +250,7 @@ const verifyEntryInferenceBindings = (
           }),
         )
     }
-    if (hasRiskSymmetryProtocol(value.protocol)) {
+    if (hasRiskSymmetryProtocol(value.protocol) || isV62) {
       const allowances = jevEntryPriceAllowances(value.protocol, source.symbol)
       yield* verifyEntryEconomicsAllowances(
         value.numericalState['entryEconomics'],
@@ -264,8 +276,11 @@ const encodeEntryInferenceSource = (value: EntryInferenceMaterial) =>
     return { body, requestHash }
   })
 
-export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
-  Result.flatMap(verifyEntryInferenceBindings(value), () => encodeEntryInferenceSource(value))
+export const verifyEntryInferenceSource = (
+  value: EntryInferenceMaterial,
+  options?: { readonly servingPolicy?: CompiledServingPolicy<AnySetupDefinition> },
+) =>
+  Result.flatMap(verifyEntryInferenceBindings(value, options?.servingPolicy), () => encodeEntryInferenceSource(value))
 
 const PreparedEntryInferenceInputTypeId: unique symbol = Symbol('PreparedEntryInferenceInput')
 

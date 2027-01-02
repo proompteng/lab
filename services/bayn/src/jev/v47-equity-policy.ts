@@ -27,7 +27,7 @@ import {
 import { v52BreadthRegimeUnchokedPolicy } from './intraday-regime-policy'
 import type { PortfolioRiskPolicy } from './portfolio-risk-allocator'
 import { calOnlyV53OosFoldPolicy } from './probability-calibration'
-import { hasCompositeEntryProtocol } from './protocol-features'
+import { hasCompositeEntryProtocol, isJevProtocolV62OrNewer } from './protocol-features'
 import {
   jevProtocolDescriptor,
   type JevAlphaFilterProfile,
@@ -256,7 +256,9 @@ const portfolioRiskPoliciesByProfile: Readonly<Record<JevPortfolioRiskProfile, P
 export const shortLiquidityGatePolicyForProtocol = (protocol: {
   readonly schemaVersion: string
 }): ShortLiquidityGatePolicyV2 | undefined =>
-  jevProtocolDescriptor(protocol)?.capabilities.shortLiquidityGateV2 === true ? v57ShortLiquidityGatePolicy : undefined
+  jevProtocolDescriptor(protocol)?.capabilities.shortLiquidityGateV2 === true || isJevProtocolV62OrNewer(protocol)
+    ? v57ShortLiquidityGatePolicy
+    : undefined
 
 export const hftOfiGatePolicyForProtocol = (protocol: { readonly schemaVersion: string }) =>
   jevProtocolDescriptor(protocol)?.capabilities.hftOfiGate === true ? v56HftOfiGatePolicy : undefined
@@ -403,7 +405,9 @@ const tradeAnchoredEntryPoliciesByProfile: Readonly<Record<JevTradeAnchoredProfi
 export const tradeAnchoredEntryPolicyForProtocol = (protocol: {
   readonly schemaVersion: string
 }): AnyTradeAnchoredEntryPolicy =>
-  tradeAnchoredEntryPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.tradeAnchored ?? 'default']
+  isJevProtocolV62OrNewer(protocol)
+    ? v59XenonTradeAnchoredEntryPolicy
+    : tradeAnchoredEntryPoliciesByProfile[jevProtocolDescriptor(protocol)?.policyProfiles.tradeAnchored ?? 'default']
 
 export const be30Policy = Object.freeze({
   maximumHoldingMinutes: 45,
