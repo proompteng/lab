@@ -280,7 +280,7 @@ const executionMaterialIssues = (
       document.riskPolicy === undefined ||
       collarEntries.length === 0 ||
       intentTargetSymbols.length === 0 ||
-      !sameStrings(Object.keys(bySymbol), intentTargetSymbols) ||
+      !sameStrings(Object.keys(bySymbol).toSorted(), intentTargetSymbols) ||
       collarEntries.some(([, bps]) => bps > document.riskPolicy!.maxAdverseSlippageBps) ||
       document.entryLimitSlippageBps === undefined ||
       document.entryLimitSlippageBps !== Math.max(...collarEntries.map(([, bps]) => bps))

@@ -701,6 +701,21 @@ describe('per-symbol entry collar contract verification (PRRT_kwDOLkRLus7LUzuW)'
     const rebuilt = Result.getOrThrow(makeExecutionDecisionDocument(material))
     expect(rebuilt.contentHash).toBe(doc.contentHash)
 
+    // Reordered JSONB / sell-before-buy key order ({ SMH: 5, QQQ: 2 }) decodes cleanly with identical contentHash.
+    const reorderedCollars = { SMH: 5, QQQ: 2 }
+    const decodedReordered = Result.getOrThrow(
+      decodeExecutionDecisionDocument({
+        ...(wire as Record<string, unknown>),
+        entryLimitSlippageBpsBySymbol: reorderedCollars,
+      }),
+    )
+    expect(decodedReordered.contentHash).toBe(doc.contentHash)
+    expect(decodedReordered.entryLimitSlippageBpsBySymbol).toEqual({ QQQ: 2, SMH: 5 })
+    const rebuiltReordered = Result.getOrThrow(
+      makeExecutionDecisionDocument({ ...material, entryLimitSlippageBpsBySymbol: reorderedCollars }),
+    )
+    expect(rebuiltReordered.contentHash).toBe(doc.contentHash)
+
     // -0 inside entryLimitSlippageBpsBySymbol normalizes canonically to 0 without mutating caller.
     const { executionInput: zeroInput } = await makeTwoLegAlphaExecutionInput({ QQQ: 0, SMH: 5 })
     const zeroDoc = await Effect.runPromise(constructExecutionDecision(zeroInput))

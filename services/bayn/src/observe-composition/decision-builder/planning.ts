@@ -813,10 +813,10 @@ export function buildCompiledCycleDecision<R>(
       entryLimitSlippageBpsBySymbol === undefined || targetPlan.intentTargets.length === 0
         ? undefined
         : Object.fromEntries(
-            targetPlan.intentTargets.map((target) => [
-              target.symbol,
-              entryLimitSlippageBpsBySymbol[target.symbol] ?? entryLimitSlippageBps,
-            ]),
+            targetPlan.intentTargets
+              .map((target) => target.symbol)
+              .toSorted()
+              .map((symbol) => [symbol, entryLimitSlippageBpsBySymbol[symbol] ?? entryLimitSlippageBps]),
           )
     const persistedEntryLimitSlippageBps =
       persistedEntryLimitSlippageBpsBySymbol === undefined
