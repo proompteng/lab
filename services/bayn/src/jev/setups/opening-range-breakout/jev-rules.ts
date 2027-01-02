@@ -1,7 +1,17 @@
-import { Result } from 'effect'
+import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../../../hash'
 import { freezeEvidence } from '../../../immutable-evidence'
+import { strictParseOptions } from '../../../schemas'
+import { parseUtcMillis } from '../../../time'
+import {
+  XENON_CHART_MAX_STOP_BPS,
+  XENON_CHART_MIN_STOP_BPS,
+  computeXenonBoundedExcursionPrice,
+  renderXenonCandidateChart,
+  type AnnotatedChartProjection,
+} from '../../annotated-chart-renderer'
+import type { VisualBar } from '../../chart-evidence'
 import {
   JevContractError,
   isVerifiedJevResponse,
@@ -10,19 +20,33 @@ import {
   type JevRequest,
   type JevResponse,
 } from '../../contract'
-import { JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION } from '../../exit-advice-policy'
 import {
+  JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN,
+  JEV_EXIT_ADVICE_CHART_ASSET_PREFIX,
+  JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
+} from '../../exit-advice-policy'
+import {
+  SINGLE_STAGE_MAX_STATE_BYTES,
+  SingleStageChartLegendSchema,
   checkSingleStageStateValue,
   decodeSingleStageJevResponse,
   lintSingleStageQuestions,
   roundUnitToMicros,
   shrinkScoreToMicros,
+  type SingleStageChartLegend,
   type SingleStageJaggednessLintIssue,
   type SingleStageJevResponse,
   type SingleStageQuestion,
 } from '../../single-stage-kernel'
 import type { JevRule, ReviewedQuestions, VerifiedAnswer } from '../types'
-import type { OpeningRangeBreakoutParameters, OpeningRangeEntryFacts, OpeningRangeManagementFacts } from './breakout'
+import type {
+  OpeningRangeBreakoutParameters,
+  OpeningRangeEntryFacts,
+  OpeningRangeManagementFacts,
+  OpeningRangeOrderFlowEvidence,
+  OpeningRangeRvolEvidence,
+  OpeningRangeVwapEvidence,
+} from './breakout'
 
 export const ORB_ENTRY_QUESTION_NAMES = Object.freeze({
   evidenceIdentifiable: 'orb_evidence_identifiable',
@@ -104,6 +128,10 @@ export type OpeningRangeExitJudgment =
       readonly responseHash: string
     }
 
+const MINUTE_MS = 60_000
+const POSITIVE_DECIMAL_PATTERN = /^[1-9][0-9]*$/
+const decodeChartLegend = Schema.decodeUnknownResult(SingleStageChartLegendSchema, strictParseOptions)
+
 const assertLintClean = (
   label: string,
   questions: Readonly<Record<string, SingleStageQuestion>>,
@@ -129,42 +157,42 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
     [ORB_ENTRY_QUESTION_NAMES.evidenceIdentifiable]: {
       type: 'noul',
       instructions: {
-        question: 'Is the opening range breakout evidence identifiable from the supplied state?',
-        inspect: ['symbol_token', 'direction', 'extension_bucket', 'range_width_bucket'],
-        focus: 'Check state completeness for breakout conviction.',
+        question: 'Is the opening range breakout evidence identifiable from the supplied chart with market context?',
+        inspect: ['chart', 'opening_range', 'vwap', 'order_flow'],
+        focus: 'Check chart readability, opening range posture, VWAP posture, order flow availability.',
       },
       criteria: {
-        true: 'Breakout posture shows coherent directional evidence suitable for grading',
-        false: 'Breakout posture appears ambiguous with conflicting tape cues',
+        true: 'Chart candles, opening range posture, VWAP posture, and order flow give coherent breakout evidence',
+        false: 'Breakout evidence appears unreadable, missing, or contradictory across chart and tape cues',
       },
     },
     [ORB_ENTRY_QUESTION_NAMES.breakoutStructure]: {
       type: 'choice',
       instructions: {
         question: 'Which structural class best fits this opening range breakout?',
-        inspect: ['direction', 'extension_bucket', 'volume_bucket', 'spread_condition'],
-        focus: 'Classify breakout quality from the semantic state fields.',
+        inspect: ['chart', 'opening_range', 'vwap', 'rvol'],
+        focus: 'Classify breakout structure using chart candles, range geometry, VWAP posture, relative volume.',
       },
       criteria: {
         clean_expansion: {
-          what: 'Strong directional push supported by firm volume with tight spread',
-          not_for: 'Thin tape drift or stretched whipsaw move',
-          examples: ['Elevated volume paired with tight spread on moderate extension'],
+          what: 'Strong directional candle expansion on favorable VWAP posture backed by elevated relative volume with tight spread',
+          not_for: 'Thin tape drift or stretched whipsaw move stalling away from VWAP',
+          examples: ['Elevated relative volume paired with favorable VWAP posture and clean breakout candles'],
         },
         orderly_followthrough: {
-          what: 'Steady breakout progress supported by normal participation',
-          not_for: 'Explosive spike or erratic rejection pattern',
-          examples: ['Normal volume with measured extension outside the range'],
+          what: 'Steady breakout progress respecting favorable VWAP posture on normal participation',
+          not_for: 'Explosive climactic spike or erratic rejection pattern',
+          examples: ['Normal relative volume with measured breakout candles holding outside the range'],
         },
         choppy_rejection: {
-          what: 'Weak followthrough showing thin volume with wide spread friction',
-          not_for: 'Firm institutional expansion',
-          examples: ['Low volume with wide spread near the range boundary'],
+          what: 'Weak followthrough showing thin participation with opposing wicks or wide spread friction',
+          not_for: 'Firm institutional expansion holding cleanly outside the range',
+          examples: ['Light relative volume with wide spread and opposing wick rejection near the range edge'],
         },
         exhausted_extension: {
-          what: 'Stretched extension far outside the range risking sharp snapback',
-          not_for: 'Fresh controlled breakout near the boundary',
-          examples: ['Large extension on wide spread during repeat session entry'],
+          what: 'Stretched extension far outside the opening range risking sharp snapback',
+          not_for: 'Fresh controlled breakout near the opening range boundary',
+          examples: ['Overextended breakout candle on wide spread during repeat session entry'],
         },
       },
     },
@@ -172,29 +200,31 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       type: 'score',
       instructions: {
         question: 'What conviction level does this opening range breakout merit?',
-        inspect: ['extension_bucket', 'volume_bucket', 'spread_condition', 'session_window'],
-        focus: 'Grade conviction along the five defined levels.',
+        inspect: ['chart', 'vwap', 'order_flow', 'rvol'],
+        focus: 'Grade conviction from chart momentum, VWAP alignment, order flow balance, relative volume.',
       },
       criteria: [
         {
-          what: 'Very weak conviction with severe friction against entry',
-          examples: ['Low volume with wide spread on stretched move'],
+          what: 'Very weak conviction with adverse VWAP posture, opposing order flow, and severe friction',
+          examples: ['Dry volume with wide spread, opposing bar imbalance, and stretched rejection'],
         },
         {
-          what: 'Weak conviction with limited participation support',
-          examples: ['Low volume with normal spread during midday drift'],
+          what: 'Weak conviction with limited participation support and mixed tape cues',
+          examples: ['Light relative volume with balanced flow during midday drift'],
         },
         {
-          what: 'Neutral conviction lacking strong confirmation',
-          examples: ['Normal volume with moderate spread'],
+          what: 'Neutral conviction lacking decisive volume or order flow confirmation',
+          examples: ['Normal relative volume with flat VWAP posture and moderate spread'],
         },
         {
-          what: 'Firm conviction backed by orderly participation',
-          examples: ['Normal volume with tight spread during opening breakout'],
+          what: 'Firm conviction backed by favorable VWAP posture and orderly participation',
+          examples: ['Normal to elevated relative volume with favorable bar imbalance during opening breakout'],
         },
         {
-          what: 'High conviction backed by strong volume with tight execution',
-          examples: ['Elevated volume with tight spread on measured extension'],
+          what: 'High conviction backed by surging relative volume, favorable VWAP alignment, and strong order flow',
+          examples: [
+            'Surging relative volume with strong favorable bar imbalance, tight spread, and clean chart expansion',
+          ],
         },
       ],
     },
@@ -202,12 +232,12 @@ export const OPENING_RANGE_ENTRY_QUESTIONS = assertLintClean(
       type: 'noul',
       instructions: {
         question: 'Does this opening range breakout carry elevated false breakout risk?',
-        inspect: ['extension_bucket', 'volume_bucket', 'spread_condition', 'reentry_state'],
-        focus: 'Flag trap risk using execution friction with participation clues.',
+        inspect: ['chart', 'opening_range', 'order_flow', 'rvol'],
+        focus: 'Flag trap risk using chart wicks, range stretch, opposing order flow, weak relative volume.',
       },
       criteria: {
-        true: 'Weak participation with stretched extension or friction indicates trap risk',
-        false: 'Firm volume with tight spread supports genuine breakout continuation',
+        true: 'Weak relative volume, opposing order flow, or stretched rejection wicks indicate trap risk',
+        false: 'Firm relative volume with supportive order flow and tight spread supports genuine continuation',
       },
     },
   },
@@ -220,37 +250,38 @@ export const OPENING_RANGE_EXIT_QUESTIONS = assertLintClean(
     [ORB_EXIT_QUESTION_NAMES.evidenceIdentifiable]: {
       type: 'noul',
       instructions: {
-        question: 'Is the range reentry evidence identifiable from the supplied state?',
-        inspect: ['range_posture', 'depth_bucket', 'unrealized_posture', 'spread_condition'],
-        focus: 'Verify the reentry state is coherent enough to judge.',
+        question: 'Is the range reentry evidence identifiable from the supplied chart with market state?',
+        inspect: ['chart', 'opening_range', 'order_flow', 'position'],
+        focus: 'Check chart readability, opening range posture, order flow availability, quote spread.',
       },
       criteria: {
-        true: 'Reentry posture shows clear structural evidence inside the frozen range',
-        false: 'Reentry posture lacks coherent signal due to wide friction',
+        true: 'Chart and reentry posture show clear structural evidence inside the frozen range',
+        false: 'Reentry posture lacks coherent signal due to unreadable data or wide quote friction',
       },
     },
     [ORB_EXIT_QUESTION_NAMES.reentryPosture]: {
       type: 'choice',
       instructions: {
         question: 'Which reentry class best fits this return into the frozen range?',
-        inspect: ['range_posture', 'depth_bucket', 'unrealized_posture', 'hold_stage'],
-        focus: 'Distinguish genuine failure from a shallow retest.',
+        inspect: ['chart', 'opening_range', 'vwap', 'rvol'],
+        focus:
+          'Distinguish genuine failure from a shallow retest using chart candles, range depth, VWAP posture, relative volume.',
       },
       criteria: {
         failed_breakout: {
-          what: 'Deep move back into the range or through the opposite boundary with adverse posture',
-          not_for: 'Brief shallow probe near the breakout boundary',
-          examples: ['Deep opposite half or beyond opposite edge with adverse posture'],
+          what: 'Deep move back into the range or through the opposite boundary with adverse VWAP posture',
+          not_for: 'Brief shallow probe near the breakout boundary on light volume',
+          examples: ['Deep opposite half penetration on elevated relative volume with adverse VWAP posture'],
         },
         shallow_retest: {
           what: 'Modest pullback near the breakout edge while preserving flat or favorable posture',
-          not_for: 'Decisive breakdown deep into the opposite half',
-          examples: ['Shallow edge return during early hold stage with tight spread'],
+          not_for: 'Decisive breakdown deep into the opposite half on surging volume',
+          examples: ['Shallow edge return on light volume during early hold stage with tight spread'],
         },
         stalled_inside_band: {
-          what: 'Mid band stagnation losing momentum without clean recovery',
-          not_for: 'Immediate shallow retest holding the boundary',
-          examples: ['Mid band return during late hold stage with flat posture'],
+          what: 'Mid band stagnation losing momentum with flat VWAP posture and fading participation',
+          not_for: 'Immediate shallow retest holding the breakout boundary',
+          examples: ['Mid band return on dry volume during late hold stage with flat posture'],
         },
       },
     },
@@ -258,12 +289,13 @@ export const OPENING_RANGE_EXIT_QUESTIONS = assertLintClean(
       type: 'noul',
       instructions: {
         question: 'Does the return into the frozen range confirm a failed breakout thesis?',
-        inspect: ['range_posture', 'depth_bucket', 'unrealized_posture', 'hold_stage'],
-        focus: 'Assess thesis failure strictly from the frozen range state.',
+        inspect: ['opening_range', 'position', 'vwap', 'order_flow'],
+        focus:
+          'Assess thesis failure from range penetration, position posture, adverse VWAP alignment, opposing order flow.',
       },
       criteria: {
-        true: 'Price penetrated deeply inside the frozen range with adverse posture confirming failure',
-        false: 'Price shows only a shallow boundary retest keeping the breakout thesis alive',
+        true: 'Deep penetration inside the frozen range with adverse VWAP posture and opposing order flow confirms failure',
+        false: 'Shallow boundary retest without strong opposing order flow keeps the breakout thesis alive',
       },
     },
   },
@@ -271,67 +303,465 @@ export const OPENING_RANGE_EXIT_QUESTIONS = assertLintClean(
 )
 
 const ENTRY_REVIEWED_QUESTIONS: ReviewedQuestions = freezeEvidence({
-  questionSetId: 'bayn.orb-entry-questions.v1',
+  questionSetId: 'bayn.orb-entry-questions.v2',
   questionNames: Object.values(ORB_ENTRY_QUESTION_NAMES),
 })
 
 const EXIT_REVIEWED_QUESTIONS: ReviewedQuestions = freezeEvidence({
-  questionSetId: 'bayn.orb-exit-questions.v1',
+  questionSetId: 'bayn.orb-exit-questions.v2',
   questionNames: Object.values(ORB_EXIT_QUESTION_NAMES),
 })
 
 const sanitizeSymbol = (symbol: string): string => symbol.replaceAll(/[^A-Za-z_]/g, '').toLowerCase() || 'equity'
 
-export const presentOpeningRangeEntryFacts = (facts: OpeningRangeEntryFacts): OpeningRangeJevState =>
-  freezeEvidence({
+const classifyRangeWidthBand = (rangeWidthBps: number | undefined): string => {
+  if (rangeWidthBps === undefined || !Number.isFinite(rangeWidthBps) || rangeWidthBps <= 0) return 'UNAVAILABLE'
+  if (rangeWidthBps < 20) return 'very_narrow'
+  if (rangeWidthBps < 40) return 'narrow'
+  if (rangeWidthBps <= 100) return 'normal'
+  if (rangeWidthBps <= 180) return 'wide'
+  return 'very_wide'
+}
+
+const classifyBreakoutDistanceBand = (extensionBps: number): string => {
+  if (!Number.isFinite(extensionBps) || extensionBps < 0) return 'UNAVAILABLE'
+  if (extensionBps < 5) return 'at_edge'
+  if (extensionBps < 15) return 'tight_breakout'
+  if (extensionBps <= 35) return 'measured_breakout'
+  if (extensionBps <= 70) return 'extended_breakout'
+  return 'overextended_breakout'
+}
+
+const classifyPenetrationBand = (penetrationBps: number | undefined): string => {
+  if (penetrationBps === undefined || !Number.isFinite(penetrationBps) || penetrationBps < 0) return 'UNAVAILABLE'
+  if (penetrationBps < 10) return 'shallow_reentry'
+  if (penetrationBps < 30) return 'moderate_reentry'
+  if (penetrationBps < 60) return 'deep_reentry'
+  return 'severe_reentry'
+}
+
+const presentVwapBlock = (vwap: OpeningRangeVwapEvidence | undefined) => {
+  if (vwap === undefined) {
+    return freezeEvidence({
+      side: 'UNAVAILABLE' as const,
+      posture: 'UNAVAILABLE' as const,
+      distance_band: 'UNAVAILABLE' as const,
+    })
+  }
+  const side = vwap.side === 'UNAVAILABLE' ? 'UNAVAILABLE' : vwap.side.toLowerCase()
+  const posture =
+    vwap.posture === 'UNAVAILABLE'
+      ? 'UNAVAILABLE'
+      : vwap.posture === 'AT_VWAP'
+        ? 'at_vwap'
+        : `${vwap.posture.toLowerCase()}_vwap`
+  const distanceBand = vwap.distanceBand === 'UNAVAILABLE' ? 'UNAVAILABLE' : vwap.distanceBand.toLowerCase()
+  return freezeEvidence({
+    side,
+    posture,
+    distance_band: distanceBand,
+  })
+}
+
+const presentOrderFlowBlock = (orderFlow: OpeningRangeOrderFlowEvidence | undefined, spreadConditionToken: string) => {
+  if (orderFlow === undefined) {
+    return freezeEvidence({
+      availability: 'UNAVAILABLE' as const,
+      bar_imbalance: 'UNAVAILABLE' as const,
+      quote_depth_balance: 'UNAVAILABLE' as const,
+      recent_bar_path: 'UNAVAILABLE' as const,
+      spread_condition: spreadConditionToken,
+    })
+  }
+  return freezeEvidence({
+    availability: orderFlow.availability === 'AVAILABLE' ? 'available' : 'UNAVAILABLE',
+    bar_imbalance:
+      orderFlow.barImbalancePosture === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.barImbalancePosture.toLowerCase(),
+    quote_depth_balance:
+      orderFlow.quoteDepthBalance === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.quoteDepthBalance.toLowerCase(),
+    recent_bar_path: orderFlow.recentBarPath === 'UNAVAILABLE' ? 'UNAVAILABLE' : orderFlow.recentBarPath.toLowerCase(),
+    spread_condition: spreadConditionToken,
+  })
+}
+
+const presentRvolBlock = (
+  rvol: OpeningRangeRvolEvidence | undefined,
+  fallbackBucket?: OpeningRangeEntryFacts['volumeRatioBucket'],
+) => {
+  const tier = rvol === undefined || rvol.rvolTier === 'UNAVAILABLE' ? 'UNAVAILABLE' : rvol.rvolTier.toLowerCase()
+  const bucketSource = rvol !== undefined && rvol.rvolTier !== 'UNAVAILABLE' ? rvol.volumeRatioBucket : fallbackBucket
+  const volumeBucket =
+    bucketSource === undefined
+      ? 'UNAVAILABLE'
+      : bucketSource === 'LOW'
+        ? 'low_volume'
+        : bucketSource === 'ELEVATED'
+          ? 'elevated_volume'
+          : 'normal_volume'
+  return freezeEvidence({
+    tier,
+    volume_bucket: volumeBucket,
+  })
+}
+
+interface RenderedOrbChartAsset {
+  readonly assetKey: string
+  readonly dataBase64: string
+  readonly legend: SingleStageChartLegend
+}
+
+const resolveLookbackBandIndices = (
+  bars: readonly VisualBar[],
+  windowEndAt: string,
+  rangeStartAt: string,
+  rangeEndAt: string,
+): { readonly startIndex: number; readonly endIndex: number; readonly highlightsOpeningRange: boolean } => {
+  const windowEndMs = parseUtcMillis(windowEndAt)
+  const rangeStartMs = parseUtcMillis(rangeStartAt)
+  const rangeEndMs = parseUtcMillis(rangeEndAt)
+  if (
+    windowEndMs !== undefined &&
+    rangeStartMs !== undefined &&
+    rangeEndMs !== undefined &&
+    rangeEndMs > rangeStartMs
+  ) {
+    const firstOrOffset = Math.round((windowEndMs - rangeStartMs) / MINUTE_MS)
+    const lastOrOffset = Math.round((windowEndMs - (rangeEndMs - MINUTE_MS)) / MINUTE_MS)
+    let startIndex = -1
+    let endIndex = -1
+    for (let i = 0; i < bars.length; i += 1) {
+      const offset = bars[i]!.minuteBeforeWindowEnd
+      if (offset <= firstOrOffset && offset >= lastOrOffset) {
+        if (startIndex === -1) startIndex = i
+        endIndex = i
+      }
+    }
+    if (startIndex !== -1 && endIndex !== -1) {
+      return { startIndex, endIndex, highlightsOpeningRange: true }
+    }
+  }
+  const fallbackStart = Math.max(0, bars.length - 2)
+  return { startIndex: fallbackStart, endIndex: bars.length - 1, highlightsOpeningRange: false }
+}
+
+const buildOrbChartLegend = (
+  purpose: 'ENTRY' | 'MANAGE',
+  projection: AnnotatedChartProjection,
+  highlightsOpeningRange: boolean,
+): SingleStageChartLegend => {
+  const refLabel = purpose === 'ENTRY' ? 'proposed entry reference price' : 'entry fill basis reference price'
+  const arrowLabel =
+    purpose === 'ENTRY'
+      ? 'right margin arrow showing breakout direction'
+      : 'right margin arrow showing held breakout direction'
+  const bandLabel = highlightsOpeningRange ? 'frozen opening range candle span' : 'recent breakout confirmation span'
+  if (projection.bracketPanel === undefined) {
+    return freezeEvidence({
+      blue_dashed_line: refLabel,
+      amber_solid_line: 'intraday session VWAP curve',
+      crimson_dashed_line: 'exact protective stop invalidation level',
+      emerald_dashed_line: 'bounded favorable excursion reference level',
+      blue_shaded_band: bandLabel,
+      directional_arrow: arrowLabel,
+    })
+  }
+  return freezeEvidence({
+    price_scale_layout:
+      'split vertical scale: left candle pane zooms into recent prices, right inset uses a separate wider full-bracket scale; vertical positions are not shared across the split',
+    right_bracket_inset:
+      'compressed full-bracket inset: diagonal callout lines and gray shaded box map the entire left pane onto the dark candle range bar, showing true proportional stop and excursion corridor distance',
+    blue_dashed_line: `${refLabel} (in both left candle pane and right bracket inset)`,
+    amber_solid_line: 'intraday session VWAP curve (left candle pane scale)',
+    crimson_dashed_line:
+      projection.stopPriceY !== null
+        ? 'exact protective stop invalidation level (in both left candle pane and right bracket inset)'
+        : 'exact protective stop invalidation level (off-scale beyond left candle pane; shown only in right bracket inset)',
+    emerald_dashed_line:
+      projection.targetPriceY !== null
+        ? 'bounded favorable excursion reference level (in both left candle pane and right bracket inset)'
+        : 'bounded favorable excursion reference level (off-scale beyond left candle pane; shown only in right bracket inset)',
+    blue_shaded_band: `${bandLabel} (left candle pane)`,
+    directional_arrow: `${arrowLabel} (right bracket inset scale)`,
+  })
+}
+
+const renderOrbChartFromWindow = (input: {
+  readonly purpose: 'ENTRY' | 'MANAGE'
+  readonly bars: readonly VisualBar[] | undefined
+  readonly vwapSeries: readonly number[] | undefined
+  readonly direction: 'LONG' | 'SHORT'
+  readonly referencePrice: number
+  readonly stopPrice: number
+  readonly stopBps: number
+  readonly windowEndAt: string
+  readonly rangeStartAt: string
+  readonly rangeEndAt: string
+}): RenderedOrbChartAsset | null => {
+  const { bars } = input
+  if (bars === undefined || bars.length === 0) return null
+  if (!Number.isFinite(input.referencePrice) || input.referencePrice <= 0) return null
+  if (!Number.isFinite(input.stopPrice) || input.stopPrice <= 0) return null
+  const clampedStopBps = Math.max(
+    XENON_CHART_MIN_STOP_BPS,
+    Math.min(XENON_CHART_MAX_STOP_BPS, Math.round(input.stopBps)),
+  )
+  const stopOrderValid =
+    input.direction === 'LONG' ? input.stopPrice < input.referencePrice : input.stopPrice > input.referencePrice
+  const effectiveStopPrice = stopOrderValid
+    ? input.stopPrice
+    : input.direction === 'LONG'
+      ? input.referencePrice * (1 - clampedStopBps / 10_000)
+      : input.referencePrice * (1 + clampedStopBps / 10_000)
+  const favorableExcursionPrice = computeXenonBoundedExcursionPrice(
+    input.referencePrice,
+    input.direction,
+    clampedStopBps,
+    1,
+  )
+  const { startIndex, endIndex, highlightsOpeningRange } = resolveLookbackBandIndices(
+    bars,
+    input.windowEndAt,
+    input.rangeStartAt,
+    input.rangeEndAt,
+  )
+  const windowMinutes = Math.min(120, Math.max(bars[0]!.minuteBeforeWindowEnd, bars.length))
+  const rendered = renderXenonCandidateChart(bars, {
+    referencePrice: input.referencePrice,
+    ...(input.vwapSeries !== undefined && input.vwapSeries.length === bars.length
+      ? { vwapSeries: input.vwapSeries }
+      : {}),
+    direction: input.direction,
+    stopPrice: effectiveStopPrice,
+    stopBps: clampedStopBps,
+    lookbackStartIndex: startIndex,
+    lookbackEndIndex: endIndex,
+    favorableExcursionPrice,
+    geometry: 'v60_focused',
+    windowMinutes,
+    lookbackStartMinuteBeforeWindowEnd: bars[startIndex]!.minuteBeforeWindowEnd,
+    lookbackEndMinuteBeforeWindowEnd: bars[endIndex]!.minuteBeforeWindowEnd,
+  })
+  if (Result.isFailure(rendered)) return null
+  const legend = buildOrbChartLegend(input.purpose, rendered.success.projection, highlightsOpeningRange)
+  if (Result.isFailure(decodeChartLegend(legend))) return null
+  return freezeEvidence({
+    assetKey: `${JEV_EXIT_ADVICE_CHART_ASSET_PREFIX}${rendered.success.pngHash}`,
+    dataBase64: rendered.success.dataBase64,
+    legend,
+  })
+}
+
+const renderOpeningRangeEntryChart = (facts: OpeningRangeEntryFacts): RenderedOrbChartAsset | null => {
+  const referencePrice = Number(facts.bracketMicros.entryLimitPriceMicros) / 1_000_000
+  const stopPrice = Number(facts.bracketMicros.stopPriceMicros) / 1_000_000
+  return renderOrbChartFromWindow({
+    purpose: 'ENTRY',
+    bars: facts.chartBars,
+    vwapSeries: facts.visibleSessionVwap,
+    direction: facts.direction,
+    referencePrice,
+    stopPrice,
+    stopBps: facts.bracketMicros.stopDistanceBps,
+    windowEndAt: facts.windowEndAt,
+    rangeStartAt: facts.frozenRange.windowStartAt,
+    rangeEndAt: facts.frozenRange.windowEndAt,
+  })
+}
+
+const renderOpeningRangeManagementChart = (facts: OpeningRangeManagementFacts): RenderedOrbChartAsset | null => {
+  const referencePrice =
+    facts.fillPriceMicros !== undefined && POSITIVE_DECIMAL_PATTERN.test(facts.fillPriceMicros)
+      ? Number(BigInt(facts.fillPriceMicros)) / 1_000_000
+      : facts.checkpointClose
+  const fallbackStopBps = Math.max(
+    XENON_CHART_MIN_STOP_BPS,
+    Math.min(XENON_CHART_MAX_STOP_BPS, Math.round(facts.stopDistanceBps ?? 60)),
+  )
+  const parsedStopPrice =
+    facts.stopPriceMicros !== undefined && POSITIVE_DECIMAL_PATTERN.test(facts.stopPriceMicros)
+      ? Number(BigInt(facts.stopPriceMicros)) / 1_000_000
+      : null
+  const hasValidParsedStop =
+    parsedStopPrice !== null &&
+    Number.isFinite(parsedStopPrice) &&
+    (facts.direction === 'LONG' ? parsedStopPrice < referencePrice : parsedStopPrice > referencePrice)
+  const stopPrice = hasValidParsedStop
+    ? parsedStopPrice
+    : facts.direction === 'LONG'
+      ? referencePrice * (1 - fallbackStopBps / 10_000)
+      : referencePrice * (1 + fallbackStopBps / 10_000)
+  const stopBps = hasValidParsedStop
+    ? Math.max(
+        XENON_CHART_MIN_STOP_BPS,
+        Math.min(
+          XENON_CHART_MAX_STOP_BPS,
+          Math.round((Math.abs(referencePrice - stopPrice) / referencePrice) * 10_000),
+        ),
+      )
+    : fallbackStopBps
+  return renderOrbChartFromWindow({
+    purpose: 'MANAGE',
+    bars: facts.chartBars,
+    vwapSeries: facts.visibleSessionVwap,
+    direction: facts.direction,
+    referencePrice,
+    stopPrice,
+    stopBps,
+    windowEndAt: facts.checkpointMinuteEndAt,
+    rangeStartAt: facts.frozenRange.windowStartAt,
+    rangeEndAt: facts.frozenRange.windowEndAt,
+  })
+}
+
+interface PresentedOpeningRangeMaterial {
+  readonly state: OpeningRangeJevState
+  readonly chartAssetKey: string | null
+  readonly assets: JevRequest['assets']
+}
+
+const presentOpeningRangeEntryMaterial = (facts: OpeningRangeEntryFacts): PresentedOpeningRangeMaterial => {
+  const renderedChart = renderOpeningRangeEntryChart(facts)
+  const spreadConditionToken =
+    facts.spreadBps <= 5 ? 'tight_spread' : facts.spreadBps <= 15 ? 'normal_spread' : 'wide_spread'
+  const sessionWindowToken =
+    facts.sessionWindowBucket === 'OPENING_BREAKOUT'
+      ? 'opening_breakout_window'
+      : facts.sessionWindowBucket === 'LATE_SESSION'
+        ? 'late_session_window'
+        : 'midday_window'
+  const state: OpeningRangeJevState = freezeEvidence({
     symbol_token: sanitizeSymbol(facts.symbol),
     direction: facts.direction === 'LONG' ? 'long_breakout' : 'short_breakout',
-    extension_bucket:
-      facts.extensionBeyondRangeBps < 10
-        ? 'tight_boundary'
-        : facts.extensionBeyondRangeBps <= 35
-          ? 'moderate_extension'
-          : 'stretched_extension',
-    range_width_bucket:
-      facts.rangeWidthBps < 30 ? 'narrow_range' : facts.rangeWidthBps <= 120 ? 'normal_range' : 'wide_range',
-    spread_condition: facts.spreadBps <= 5 ? 'tight_spread' : facts.spreadBps <= 15 ? 'normal_spread' : 'wide_spread',
-    volume_bucket:
-      facts.volumeRatioBucket === 'LOW'
-        ? 'low_volume'
-        : facts.volumeRatioBucket === 'ELEVATED'
-          ? 'elevated_volume'
-          : 'normal_volume',
-    session_window:
-      facts.sessionWindowBucket === 'OPENING_BREAKOUT'
-        ? 'opening_breakout_window'
-        : facts.sessionWindowBucket === 'LATE_SESSION'
-          ? 'late_session_window'
-          : 'midday_window',
-    reentry_state: facts.priorClosedRoundTrips > 0 ? 'repeat_session_entry' : 'fresh_session_entry',
+    chart: renderedChart === null ? ('UNAVAILABLE' as const) : renderedChart.assetKey,
+    ...(renderedChart === null ? {} : { legend: renderedChart.legend }),
+    opening_range: freezeEvidence({
+      range_state: 'frozen_opening_range' as const,
+      boundary_side: facts.direction === 'LONG' ? 'above_opening_range_high' : 'below_opening_range_low',
+      range_width_band: classifyRangeWidthBand(facts.rangeWidthBps),
+      breakout_distance_band: classifyBreakoutDistanceBand(facts.extensionBeyondRangeBps),
+      session_window: sessionWindowToken,
+      reentry_state: facts.priorClosedRoundTrips > 0 ? 'repeat_session_entry' : 'fresh_session_entry',
+    }),
+    vwap: presentVwapBlock(facts.vwapEvidence),
+    order_flow: presentOrderFlowBlock(facts.orderFlowEvidence, spreadConditionToken),
+    rvol: presentRvolBlock(facts.rvolEvidence, facts.volumeRatioBucket),
   })
+  const assets: JevRequest['assets'] =
+    renderedChart === null
+      ? undefined
+      : freezeEvidence({
+          [renderedChart.assetKey]: {
+            type: 'image' as const,
+            format: 'png' as const,
+            data_base64: renderedChart.dataBase64,
+          },
+        })
+  return {
+    state,
+    chartAssetKey: renderedChart === null ? null : renderedChart.assetKey,
+    assets,
+  }
+}
 
-export const presentOpeningRangeManagementFacts = (facts: OpeningRangeManagementFacts): OpeningRangeJevState =>
-  freezeEvidence({
+const presentOpeningRangeManagementMaterial = (facts: OpeningRangeManagementFacts): PresentedOpeningRangeMaterial => {
+  const renderedChart = renderOpeningRangeManagementChart(facts)
+  const spreadConditionToken = `${facts.spreadCondition.toLowerCase()}_spread`
+  const computedRangeWidthBps =
+    facts.rangeWidthBps ??
+    (facts.frozenRange.open > 0
+      ? Math.round(((facts.frozenRange.high - facts.frozenRange.low) / facts.frozenRange.open) * 10_000 * 100) / 100
+      : undefined)
+  const computedPenetrationBps =
+    facts.reentryPenetrationBps ??
+    (facts.direction === 'LONG' && facts.frozenRange.high > 0
+      ? Math.round(((facts.frozenRange.high - facts.checkpointClose) / facts.frozenRange.high) * 10_000 * 100) / 100
+      : facts.direction === 'SHORT' && facts.frozenRange.low > 0
+        ? Math.round(((facts.checkpointClose - facts.frozenRange.low) / facts.frozenRange.low) * 10_000 * 100) / 100
+        : undefined)
+  const state: OpeningRangeJevState = freezeEvidence({
     schemaVersion: JEV_EXIT_ADVICE_STATE_SCHEMA_VERSION,
     symbol: facts.symbol,
     task: freezeEvidence({ decisionPurpose: 'MANAGE' as const }),
-    chart: 'UNAVAILABLE' as const,
     symbol_token: sanitizeSymbol(facts.symbol),
     direction: facts.direction === 'LONG' ? 'long_breakout' : 'short_breakout',
-    range_posture: facts.rangePosture === 'RETURNED_INSIDE_RANGE' ? 'returned_inside_range' : 'broken_through_range',
-    depth_bucket: facts.depthInsideRangeBucket.toLowerCase(),
-    unrealized_posture: `${facts.unrealizedPosture.toLowerCase()}_posture`,
-    spread_condition: `${facts.spreadCondition.toLowerCase()}_spread`,
-    hold_stage: `${facts.holdStage.toLowerCase()}_hold`,
+    chart: renderedChart === null ? ('UNAVAILABLE' as const) : renderedChart.assetKey,
+    ...(renderedChart === null ? {} : { legend: renderedChart.legend }),
+    opening_range: freezeEvidence({
+      range_state: 'frozen_opening_range' as const,
+      range_posture: facts.rangePosture === 'RETURNED_INSIDE_RANGE' ? 'returned_inside_range' : 'broken_through_range',
+      depth_bucket: facts.depthInsideRangeBucket.toLowerCase(),
+      range_width_band: classifyRangeWidthBand(computedRangeWidthBps),
+      penetration_band: classifyPenetrationBand(computedPenetrationBps),
+    }),
+    position: freezeEvidence({
+      unrealized_posture: `${facts.unrealizedPosture.toLowerCase()}_posture`,
+      hold_stage: `${facts.holdStage.toLowerCase()}_hold`,
+    }),
+    vwap: presentVwapBlock(facts.vwapEvidence),
+    order_flow: presentOrderFlowBlock(facts.orderFlowEvidence, spreadConditionToken),
+    rvol: presentRvolBlock(facts.rvolEvidence),
   })
+  const assets: JevRequest['assets'] =
+    renderedChart === null
+      ? undefined
+      : freezeEvidence({
+          [renderedChart.assetKey]: {
+            type: 'image' as const,
+            format: 'png' as const,
+            data_base64: renderedChart.dataBase64,
+          },
+        })
+  return {
+    state,
+    chartAssetKey: renderedChart === null ? null : renderedChart.assetKey,
+    assets,
+  }
+}
+
+export const presentOpeningRangeEntryFacts = (facts: OpeningRangeEntryFacts): OpeningRangeJevState =>
+  presentOpeningRangeEntryMaterial(facts).state
+
+export const presentOpeningRangeManagementFacts = (facts: OpeningRangeManagementFacts): OpeningRangeJevState =>
+  presentOpeningRangeManagementMaterial(facts).state
 
 const buildOpeningRangeJevRequest = (
-  state: OpeningRangeJevState,
+  material: PresentedOpeningRangeMaterial,
   questions: Readonly<Record<string, SingleStageQuestion>>,
   label: string,
 ): Result.Result<BuiltOpeningRangeJevRequest, JevContractError> => {
+  const { state, chartAssetKey, assets } = material
+  const stateBytes = Buffer.byteLength(JSON.stringify(state), 'utf8')
+  if (stateBytes > SINGLE_STAGE_MAX_STATE_BYTES) {
+    return Result.fail(
+      new JevContractError({
+        message: `${label} state ${stateBytes} bytes exceeds ${SINGLE_STAGE_MAX_STATE_BYTES}`,
+      }),
+    )
+  }
   const stateIssues: SingleStageJaggednessLintIssue[] = []
-  checkSingleStageStateValue(state, '$.state', stateIssues, new Set<string>())
+  checkSingleStageStateValue(
+    state,
+    '$.state',
+    stateIssues,
+    new Set<string>(),
+    chartAssetKey === null ? null : { path: '$.state.chart', value: chartAssetKey },
+  )
+  const noChartValid =
+    assets === undefined && chartAssetKey === null && state['chart'] === 'UNAVAILABLE' && !('legend' in state)
+  const chartValid =
+    assets !== undefined &&
+    chartAssetKey !== null &&
+    JEV_EXIT_ADVICE_CHART_ASSET_KEY_PATTERN.test(chartAssetKey) &&
+    state['chart'] === chartAssetKey &&
+    chartAssetKey in assets &&
+    'legend' in state
+  if (!noChartValid && !chartValid) {
+    stateIssues.push({
+      code: 'assets',
+      path: '$.state.chart',
+      detail: `${label} chart/assets/legend binding is inconsistent`,
+    })
+  }
   if (stateIssues.length > 0) {
     return Result.fail(
       new JevContractError({
@@ -339,7 +769,12 @@ const buildOpeningRangeJevRequest = (
       }),
     )
   }
-  const prepared = prepareJevRequest({ model: jevModel, state, questions })
+  const prepared = prepareJevRequest({
+    model: jevModel,
+    state,
+    questions,
+    ...(assets === undefined ? {} : { assets }),
+  })
   if (Result.isFailure(prepared)) return Result.fail(prepared.failure)
   return Result.succeed(
     freezeEvidence({
@@ -358,7 +793,7 @@ type VerifyFailure = {
 
 const verifyAndDecode = (
   answer: VerifiedAnswer<JevRequest, unknown>,
-  state: OpeningRangeJevState,
+  material: PresentedOpeningRangeMaterial,
   questions: Readonly<Record<string, SingleStageQuestion>>,
   label: string,
 ): Result.Result<
@@ -369,7 +804,7 @@ const verifyAndDecode = (
   },
   VerifyFailure
 > => {
-  const expected = buildOpeningRangeJevRequest(state, questions, label)
+  const expected = buildOpeningRangeJevRequest(material, questions, label)
   if (Result.isFailure(expected)) {
     return Result.fail({ reason: 'INVALID_RESPONSE' as const, detail: expected.failure.message })
   }
@@ -452,14 +887,14 @@ export const createOpeningRangeEntryRule = (
   return freezeEvidence({
     questions: ENTRY_REVIEWED_QUESTIONS,
     present: (facts: OpeningRangeEntryFacts) =>
-      buildOpeningRangeJevRequest(presentOpeningRangeEntryFacts(facts), OPENING_RANGE_ENTRY_QUESTIONS, 'ORB entry'),
+      buildOpeningRangeJevRequest(presentOpeningRangeEntryMaterial(facts), OPENING_RANGE_ENTRY_QUESTIONS, 'ORB entry'),
     interpret: (
       answer: VerifiedAnswer<JevRequest, unknown>,
       facts: OpeningRangeEntryFacts,
     ): OpeningRangeEntryJudgment => {
       const verified = verifyAndDecode(
         answer,
-        presentOpeningRangeEntryFacts(facts),
+        presentOpeningRangeEntryMaterial(facts),
         OPENING_RANGE_ENTRY_QUESTIONS,
         'ORB entry',
       )
@@ -564,14 +999,18 @@ export const createOpeningRangeExitRule = (
   return freezeEvidence({
     questions: EXIT_REVIEWED_QUESTIONS,
     present: (facts: OpeningRangeManagementFacts) =>
-      buildOpeningRangeJevRequest(presentOpeningRangeManagementFacts(facts), OPENING_RANGE_EXIT_QUESTIONS, 'ORB exit'),
+      buildOpeningRangeJevRequest(
+        presentOpeningRangeManagementMaterial(facts),
+        OPENING_RANGE_EXIT_QUESTIONS,
+        'ORB exit',
+      ),
     interpret: (
       answer: VerifiedAnswer<JevRequest, unknown>,
       facts: OpeningRangeManagementFacts,
     ): OpeningRangeExitJudgment => {
       const verified = verifyAndDecode(
         answer,
-        presentOpeningRangeManagementFacts(facts),
+        presentOpeningRangeManagementMaterial(facts),
         OPENING_RANGE_EXIT_QUESTIONS,
         'ORB exit',
       )

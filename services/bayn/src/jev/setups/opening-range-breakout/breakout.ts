@@ -21,6 +21,8 @@ import {
   type SessionClosedRoundTrip,
   type SessionReentryPolicy,
 } from '../../session-reentry-policy'
+import type { VisualBar } from '../../chart-evidence'
+import { classifyVolumeRatioValue } from '../../xenon-observed-market'
 import type { ProposalBatch, ProposalLeg, SetupVersion } from '../types'
 
 export const OPENING_RANGE_MINUTES = 15 as const
@@ -41,6 +43,64 @@ export type DepthInsideRangeBucket = 'SHALLOW_EDGE' | 'MID_BAND' | 'DEEP_OPPOSIT
 export type UnrealizedPosture = 'PROFITABLE' | 'FLAT' | 'ADVERSE'
 export type SpreadCondition = 'TIGHT' | 'NORMAL' | 'WIDE'
 export type HoldStage = 'EARLY' | 'MID' | 'LATE'
+export type OpeningRangeVwapSide = 'ABOVE_VWAP' | 'AT_VWAP' | 'BELOW_VWAP' | 'UNAVAILABLE'
+export type OpeningRangeVwapPosture = 'FAVORABLE' | 'AT_VWAP' | 'ADVERSE' | 'UNAVAILABLE'
+export type OpeningRangeVwapDistanceBand =
+  | 'FAR_ADVERSE'
+  | 'MODERATE_ADVERSE'
+  | 'SLIGHT_ADVERSE'
+  | 'AT_VWAP'
+  | 'SLIGHT_FAVORABLE'
+  | 'MODERATE_FAVORABLE'
+  | 'FAR_FAVORABLE'
+  | 'UNAVAILABLE'
+export type OpeningRangeOrderFlowPosture =
+  | 'STRONG_FAVORABLE'
+  | 'FAVORABLE'
+  | 'BALANCED'
+  | 'ADVERSE'
+  | 'STRONG_ADVERSE'
+  | 'UNAVAILABLE'
+export type OpeningRangeQuoteDepthBalance =
+  | 'FAVORABLE_HEAVY'
+  | 'FAVORABLE_LEAN'
+  | 'BALANCED'
+  | 'ADVERSE_LEAN'
+  | 'ADVERSE_HEAVY'
+  | 'UNAVAILABLE'
+export type OpeningRangeBarDeltaPath =
+  | 'FAVORABLE_ACCELERATING'
+  | 'FAVORABLE_STEADY'
+  | 'MIXED_CHOP'
+  | 'ADVERSE_REVERSAL'
+  | 'UNAVAILABLE'
+export type OpeningRangeRvolTier = 'ZERO_VOLUME' | 'DRY' | 'LIGHT' | 'NORMAL' | 'ELEVATED' | 'SURGE' | 'UNAVAILABLE'
+
+export interface OpeningRangeVwapEvidence {
+  readonly sessionVwap: number | null
+  readonly priceVsVwapBps: number | null
+  readonly side: OpeningRangeVwapSide
+  readonly posture: OpeningRangeVwapPosture
+  readonly distanceBand: OpeningRangeVwapDistanceBand
+}
+
+export interface OpeningRangeOrderFlowEvidence {
+  readonly availability: 'AVAILABLE' | 'UNAVAILABLE'
+  readonly buyVolume: number | null
+  readonly sellVolume: number | null
+  readonly netVolumeDelta: number | null
+  readonly directionalImbalanceRatio: number | null
+  readonly barImbalancePosture: OpeningRangeOrderFlowPosture
+  readonly quoteDepthImbalanceRatio: number | null
+  readonly quoteDepthBalance: OpeningRangeQuoteDepthBalance
+  readonly recentBarPath: OpeningRangeBarDeltaPath
+}
+
+export interface OpeningRangeRvolEvidence {
+  readonly relativeVolumeRatio: number | null
+  readonly rvolTier: OpeningRangeRvolTier
+  readonly volumeRatioBucket: BreakoutVolumeRatioBucket
+}
 
 export interface OpeningRangeBar {
   readonly symbol: string
@@ -181,6 +241,11 @@ export interface OpeningRangeEntryFacts {
   readonly bracketMicros: XenonProtectiveBracketMicros
   readonly maximumHoldExitAt: string
   readonly sessionFlattenAt: string
+  readonly chartBars?: readonly VisualBar[]
+  readonly visibleSessionVwap?: readonly number[]
+  readonly vwapEvidence?: OpeningRangeVwapEvidence
+  readonly orderFlowEvidence?: OpeningRangeOrderFlowEvidence
+  readonly rvolEvidence?: OpeningRangeRvolEvidence
 }
 
 export interface OpeningRangeProposal extends ProposalLeg {
@@ -226,6 +291,16 @@ export interface OpeningRangeManagementFacts {
   readonly unrealizedPosture: UnrealizedPosture
   readonly spreadCondition: SpreadCondition
   readonly holdStage: HoldStage
+  readonly rangeWidthBps?: number
+  readonly reentryPenetrationBps?: number
+  readonly fillPriceMicros?: string
+  readonly stopPriceMicros?: string
+  readonly stopDistanceBps?: number
+  readonly chartBars?: readonly VisualBar[]
+  readonly visibleSessionVwap?: readonly number[]
+  readonly vwapEvidence?: OpeningRangeVwapEvidence
+  readonly orderFlowEvidence?: OpeningRangeOrderFlowEvidence
+  readonly rvolEvidence?: OpeningRangeRvolEvidence
 }
 
 export type OpeningRangeCheckpointResult =
@@ -319,6 +394,306 @@ export const computeQuoteSpreadBps = (quote: OpeningRangeQuote): number | null =
 }
 
 const round2 = (value: number): number => Math.round(value * 100) / 100
+const round4 = (value: number): number => Math.round(value * 10_000) / 10_000
+const round6 = (value: number): number => Math.round(value * 1_000_000) / 1_000_000
+
+const MAX_CHART_BARS = 120
+
+const extractOpeningRangeChartWindow = (
+  causalBarsByMinute: ReadonlyMap<number, OpeningRangeBar>,
+  windowEndMs: number,
+): {
+  readonly chartBars: readonly VisualBar[]
+  readonly visibleSessionVwap: readonly number[] | undefined
+  readonly sessionVwap: number | null
+} => {
+  const ordered = [...causalBarsByMinute.entries()].sort((left, right) => left[0] - right[0])
+  if (ordered.length === 0) {
+    return { chartBars: [], visibleSessionVwap: undefined, sessionVwap: null }
+  }
+
+  let cumulativePv = 0
+  let cumulativeVolume = 0
+  let cumulativeTypical = 0
+  const chartBars: VisualBar[] = []
+  const alignedVwap: number[] = []
+  let hasPositiveVolumeAtAnyVisibleBar = false
+  let allVisibleVwapPositive = true
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const [minuteStartMs, bar] = ordered[i]!
+    const typical = (bar.high + bar.low + bar.close) / 3
+    cumulativeTypical += typical
+    if (bar.volume > 0) {
+      cumulativePv += typical * bar.volume
+      cumulativeVolume += bar.volume
+    }
+    const vwapPoint = cumulativeVolume > 0 ? cumulativePv / cumulativeVolume : cumulativeTypical / (i + 1)
+
+    const diffMs = windowEndMs - minuteStartMs
+    const minuteBeforeWindowEnd = Math.round(diffMs / MINUTE_MS)
+    if (
+      diffMs % MINUTE_MS !== 0 ||
+      !Number.isInteger(minuteBeforeWindowEnd) ||
+      minuteBeforeWindowEnd < 1 ||
+      minuteBeforeWindowEnd > MAX_CHART_BARS ||
+      bar.high < Math.max(bar.open, bar.close, bar.low) ||
+      bar.low > Math.min(bar.open, bar.close)
+    ) {
+      continue
+    }
+    chartBars.push({
+      minuteBeforeWindowEnd,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+    })
+    if (cumulativeVolume > 0) hasPositiveVolumeAtAnyVisibleBar = true
+    if (Number.isFinite(vwapPoint) && vwapPoint > 0) {
+      alignedVwap.push(round6(vwapPoint))
+    } else {
+      allVisibleVwapPositive = false
+    }
+  }
+
+  const sessionVwap =
+    cumulativeVolume > 0 && Number.isFinite(cumulativePv / cumulativeVolume)
+      ? round6(cumulativePv / cumulativeVolume)
+      : null
+  const visibleSessionVwap =
+    chartBars.length > 0 &&
+    hasPositiveVolumeAtAnyVisibleBar &&
+    allVisibleVwapPositive &&
+    alignedVwap.length === chartBars.length
+      ? alignedVwap
+      : undefined
+  return { chartBars, visibleSessionVwap, sessionVwap }
+}
+
+export const computeOpeningRangeVwapEvidence = (
+  sessionVwap: number | null,
+  referencePrice: number,
+  direction: BreakoutDirection,
+): OpeningRangeVwapEvidence => {
+  if (
+    sessionVwap === null ||
+    !Number.isFinite(sessionVwap) ||
+    sessionVwap <= 0 ||
+    !Number.isFinite(referencePrice) ||
+    referencePrice <= 0
+  ) {
+    return freezeEvidence({
+      sessionVwap: null,
+      priceVsVwapBps: null,
+      side: 'UNAVAILABLE',
+      posture: 'UNAVAILABLE',
+      distanceBand: 'UNAVAILABLE',
+    })
+  }
+  const rawDiffBps = ((referencePrice - sessionVwap) / sessionVwap) * 10_000
+  const directionalDiffBps = direction === 'LONG' ? rawDiffBps : -rawDiffBps
+  if (!Number.isFinite(rawDiffBps) || !Number.isFinite(directionalDiffBps)) {
+    return freezeEvidence({
+      sessionVwap: null,
+      priceVsVwapBps: null,
+      side: 'UNAVAILABLE',
+      posture: 'UNAVAILABLE',
+      distanceBand: 'UNAVAILABLE',
+    })
+  }
+  const side: OpeningRangeVwapSide =
+    Math.abs(rawDiffBps) <= 4 ? 'AT_VWAP' : rawDiffBps > 0 ? 'ABOVE_VWAP' : 'BELOW_VWAP'
+  const posture: OpeningRangeVwapPosture =
+    Math.abs(directionalDiffBps) <= 4 ? 'AT_VWAP' : directionalDiffBps > 0 ? 'FAVORABLE' : 'ADVERSE'
+  const distanceBand: OpeningRangeVwapDistanceBand =
+    Math.abs(directionalDiffBps) <= 4
+      ? 'AT_VWAP'
+      : directionalDiffBps > 40
+        ? 'FAR_FAVORABLE'
+        : directionalDiffBps > 15
+          ? 'MODERATE_FAVORABLE'
+          : directionalDiffBps > 4
+            ? 'SLIGHT_FAVORABLE'
+            : directionalDiffBps < -40
+              ? 'FAR_ADVERSE'
+              : directionalDiffBps < -15
+                ? 'MODERATE_ADVERSE'
+                : 'SLIGHT_ADVERSE'
+  return freezeEvidence({
+    sessionVwap,
+    priceVsVwapBps: round2(directionalDiffBps),
+    side,
+    posture,
+    distanceBand,
+  })
+}
+
+export const computeOpeningRangeOrderFlowEvidence = (
+  recentBars: readonly OpeningRangeBar[],
+  quote: OpeningRangeQuote | undefined,
+  direction: BreakoutDirection,
+): OpeningRangeOrderFlowEvidence => {
+  const dir = direction === 'LONG' ? 1 : -1
+  let buyVolumeSum = 0
+  let sellVolumeSum = 0
+  let totalVolume = 0
+  for (const bar of recentBars) {
+    if (!Number.isFinite(bar.volume) || bar.volume <= 0) continue
+    const span = bar.high - bar.low
+    const buyFraction =
+      span > 0
+        ? Math.max(0, Math.min(1, (bar.close - bar.low) / span))
+        : bar.close > bar.open
+          ? 1
+          : bar.close < bar.open
+            ? 0
+            : 0.5
+    buyVolumeSum += bar.volume * buyFraction
+    sellVolumeSum += bar.volume * (1 - buyFraction)
+    totalVolume += bar.volume
+  }
+
+  let buyVolume: number | null = null
+  let sellVolume: number | null = null
+  let netVolumeDelta: number | null = null
+  let directionalImbalanceRatio: number | null = null
+  let barImbalancePosture: OpeningRangeOrderFlowPosture = 'UNAVAILABLE'
+  if (totalVolume > 0) {
+    buyVolume = round2(buyVolumeSum)
+    sellVolume = round2(sellVolumeSum)
+    netVolumeDelta = round2(buyVolumeSum - sellVolumeSum)
+    const directional = dir * ((buyVolumeSum - sellVolumeSum) / totalVolume)
+    directionalImbalanceRatio = round4(directional)
+    barImbalancePosture =
+      directional >= 0.5
+        ? 'STRONG_FAVORABLE'
+        : directional >= 0.15
+          ? 'FAVORABLE'
+          : directional > -0.15
+            ? 'BALANCED'
+            : directional > -0.5
+              ? 'ADVERSE'
+              : 'STRONG_ADVERSE'
+  }
+
+  let quoteDepthImbalanceRatio: number | null = null
+  let quoteDepthBalance: OpeningRangeQuoteDepthBalance = 'UNAVAILABLE'
+  if (
+    quote !== undefined &&
+    Number.isFinite(quote.bidPrice) &&
+    Number.isFinite(quote.askPrice) &&
+    Number.isFinite(quote.bidSize) &&
+    Number.isFinite(quote.askSize) &&
+    quote.bidPrice > 0 &&
+    quote.askPrice >= quote.bidPrice &&
+    quote.bidSize > 0 &&
+    quote.askSize > 0
+  ) {
+    const bidNotional = quote.bidPrice * quote.bidSize
+    const askNotional = quote.askPrice * quote.askSize
+    const totalNotional = bidNotional + askNotional
+    if (Number.isFinite(totalNotional) && totalNotional > 0) {
+      const aligned = dir * ((bidNotional - askNotional) / totalNotional)
+      quoteDepthImbalanceRatio = round4(aligned)
+      quoteDepthBalance =
+        aligned >= 0.5
+          ? 'FAVORABLE_HEAVY'
+          : aligned >= 0.15
+            ? 'FAVORABLE_LEAN'
+            : aligned > -0.15
+              ? 'BALANCED'
+              : aligned > -0.5
+                ? 'ADVERSE_LEAN'
+                : 'ADVERSE_HEAVY'
+    }
+  }
+
+  let recentBarPath: OpeningRangeBarDeltaPath = 'UNAVAILABLE'
+  if (recentBars.length >= 2) {
+    const first = recentBars[0]!
+    const prev = recentBars.at(-2)!
+    const last = recentBars.at(-1)!
+    const firstBody = dir * (first.close - first.open)
+    const lastBody = dir * (last.close - last.open)
+    const lastMove = dir * (last.close - prev.close)
+    if (lastBody > 0 && lastMove > 0 && (firstBody >= 0 || lastBody > Math.abs(firstBody))) {
+      recentBarPath = lastBody > firstBody && firstBody > 0 ? 'FAVORABLE_ACCELERATING' : 'FAVORABLE_STEADY'
+    } else if (lastBody < 0 && lastMove < 0) {
+      recentBarPath = 'ADVERSE_REVERSAL'
+    } else {
+      recentBarPath = 'MIXED_CHOP'
+    }
+  } else if (recentBars.length === 1) {
+    const only = recentBars[0]!
+    const body = dir * (only.close - only.open)
+    recentBarPath = body > 0 ? 'FAVORABLE_STEADY' : body < 0 ? 'ADVERSE_REVERSAL' : 'MIXED_CHOP'
+  }
+
+  const availability =
+    barImbalancePosture !== 'UNAVAILABLE' || quoteDepthBalance !== 'UNAVAILABLE' ? 'AVAILABLE' : 'UNAVAILABLE'
+
+  return freezeEvidence({
+    availability,
+    buyVolume,
+    sellVolume,
+    netVolumeDelta,
+    directionalImbalanceRatio,
+    barImbalancePosture,
+    quoteDepthImbalanceRatio,
+    quoteDepthBalance,
+    recentBarPath,
+  })
+}
+
+const computeOpeningRangeRvolEvidence = (
+  causalBarsByMinute: ReadonlyMap<number, OpeningRangeBar>,
+  recentBars: readonly OpeningRangeBar[],
+  sessionOpenMs: number,
+): OpeningRangeRvolEvidence => {
+  if (recentBars.length === 0) {
+    return freezeEvidence({ relativeVolumeRatio: null, rvolTier: 'UNAVAILABLE', volumeRatioBucket: 'NORMAL' })
+  }
+  let orCount = 0
+  let orVolume = 0
+  for (let m = 0; m < OPENING_RANGE_MINUTES; m += 1) {
+    const orBar = causalBarsByMinute.get(sessionOpenMs + m * MINUTE_MS)
+    if (orBar !== undefined) {
+      orCount += 1
+      orVolume += orBar.volume
+    }
+  }
+  let baselineAvg = 0
+  if (orCount === OPENING_RANGE_MINUTES && orVolume > 0) {
+    baselineAvg = orVolume / OPENING_RANGE_MINUTES
+  } else {
+    const earliestRecentMs = parseUtcMillis(recentBars[0]!.eventAt) ?? Number.POSITIVE_INFINITY
+    let priorSum = 0
+    let priorCount = 0
+    for (const [minuteStartMs, bar] of causalBarsByMinute) {
+      if (minuteStartMs < earliestRecentMs && Number.isFinite(bar.volume) && bar.volume >= 0) {
+        priorSum += bar.volume
+        priorCount += 1
+      }
+    }
+    if (priorCount >= 3 && priorSum > 0) {
+      baselineAvg = priorSum / priorCount
+    }
+  }
+  if (baselineAvg <= 0) {
+    return freezeEvidence({ relativeVolumeRatio: null, rvolTier: 'UNAVAILABLE', volumeRatioBucket: 'NORMAL' })
+  }
+  const recentAvg = recentBars.reduce((sum, bar) => sum + bar.volume, 0) / recentBars.length
+  const ratio = recentAvg / baselineAvg
+  if (!Number.isFinite(ratio) || ratio < 0) {
+    return freezeEvidence({ relativeVolumeRatio: null, rvolTier: 'UNAVAILABLE', volumeRatioBucket: 'NORMAL' })
+  }
+  const relativeVolumeRatio = round2(ratio)
+  const rvolTier = classifyVolumeRatioValue(ratio)
+  const volumeRatioBucket: BreakoutVolumeRatioBucket = ratio >= 1.25 ? 'ELEVATED' : ratio < 0.75 ? 'LOW' : 'NORMAL'
+  return freezeEvidence({ relativeVolumeRatio, rvolTier, volumeRatioBucket })
+}
 
 /** Computes and freezes the exact 15 completed exchange minutes opening range (bars 0..14). */
 export const computeCausalOpeningRange = (
@@ -498,23 +873,6 @@ const evaluateBreakoutStreak = (input: {
     reason: 'NO_CONFIRMED_BREAKOUT',
     detail: `No two consecutive strict closes outside [${openingRange.low}, ${openingRange.high}]`,
   })
-}
-
-const classifyVolumeRatioBucket = (
-  causalBarsByMinute: ReadonlyMap<number, OpeningRangeBar>,
-  confirmationBars: readonly [OpeningRangeBar, OpeningRangeBar],
-  sessionOpenMs: number,
-): BreakoutVolumeRatioBucket => {
-  let orVolume = 0
-  for (let m = 0; m < OPENING_RANGE_MINUTES; m += 1) {
-    orVolume += causalBarsByMinute.get(sessionOpenMs + m * MINUTE_MS)?.volume ?? 0
-  }
-  const avgOrVolume = orVolume / OPENING_RANGE_MINUTES
-  if (avgOrVolume <= 0) return 'NORMAL'
-  const ratio = (confirmationBars[0].volume + confirmationBars[1].volume) / 2 / avgOrVolume
-  if (ratio >= 1.25) return 'ELEVATED'
-  if (ratio < 0.75) return 'LOW'
-  return 'NORMAL'
 }
 
 const classifySessionWindowBucket = (
@@ -783,6 +1141,18 @@ export const evaluateOpeningRangeBreakout = (
         ? round2(((confirmation.latestClose - frozenRange.high) / frozenRange.high) * 10_000)
         : round2(((frozenRange.low - confirmation.latestClose) / frozenRange.low) * 10_000)
     const priorClosedRoundTrips = input.reentry.sessionClosedRoundTrips.filter((trip) => trip.symbol === symbol).length
+    const chartWindow = extractOpeningRangeChartWindow(causalBars, windowEndMs)
+    const vwapEvidence = computeOpeningRangeVwapEvidence(
+      chartWindow.sessionVwap,
+      confirmation.latestClose,
+      confirmation.direction,
+    )
+    const orderFlowEvidence = computeOpeningRangeOrderFlowEvidence(
+      confirmation.confirmationBars,
+      quote,
+      confirmation.direction,
+    )
+    const rvolEvidence = computeOpeningRangeRvolEvidence(causalBars, confirmation.confirmationBars, openMs)
 
     proposals.push({
       setupRef,
@@ -807,12 +1177,17 @@ export const evaluateOpeningRangeBreakout = (
         extensionBeyondRangeBps,
         rangeWidthBps,
         spreadBps: round2(spreadBps),
-        volumeRatioBucket: classifyVolumeRatioBucket(causalBars, confirmation.confirmationBars, openMs),
+        volumeRatioBucket: rvolEvidence.volumeRatioBucket,
         sessionWindowBucket: classifySessionWindowBucket(windowEndMs, openMs, closeMs),
         priorClosedRoundTrips,
         bracketMicros,
         maximumHoldExitAt,
         sessionFlattenAt,
+        chartBars: chartWindow.chartBars,
+        ...(chartWindow.visibleSessionVwap === undefined ? {} : { visibleSessionVwap: chartWindow.visibleSessionVwap }),
+        vwapEvidence,
+        orderFlowEvidence,
+        rvolEvidence,
       },
     })
     remainingPositionSlots -= 1
@@ -883,6 +1258,8 @@ export const evaluateFrozenRangeReentryCheckpoint = (input: {
   readonly direction: BreakoutDirection
   readonly openedAt: string
   readonly fillPriceMicros: string
+  readonly stopPriceMicros?: string
+  readonly stopDistanceBps?: number
   readonly maximumHoldExitAt: string
   readonly maximumQuoteAgeMs: number
   readonly decisionDelaySeconds: 1 | 2
@@ -954,6 +1331,20 @@ export const evaluateFrozenRangeReentryCheckpoint = (input: {
   const totalHold = maxHoldMs - openedAtMs
   const progress = totalHold > 0 ? (observedAtMs - openedAtMs) / totalHold : 1
   const holdStage: HoldStage = progress < 0.33 ? 'EARLY' : progress < 0.66 ? 'MID' : 'LATE'
+  const rangeWidthBps = round2(((input.frozenRange.high - input.frozenRange.low) / input.frozenRange.open) * 10_000)
+  const reentryPenetrationBps =
+    input.direction === 'LONG'
+      ? round2(((input.frozenRange.high - bar.close) / input.frozenRange.high) * 10_000)
+      : round2(((bar.close - input.frozenRange.low) / input.frozenRange.low) * 10_000)
+  const chartWindow = extractOpeningRangeChartWindow(causalBars, checkpointMinuteEndMs)
+  const recentCheckpointBars: OpeningRangeBar[] = []
+  for (let offset = 2; offset >= 0; offset -= 1) {
+    const recentBar = causalBars.get(checkpointBarStartMs - offset * MINUTE_MS)
+    if (recentBar !== undefined) recentCheckpointBars.push(recentBar)
+  }
+  const vwapEvidence = computeOpeningRangeVwapEvidence(chartWindow.sessionVwap, bar.close, input.direction)
+  const orderFlowEvidence = computeOpeningRangeOrderFlowEvidence(recentCheckpointBars, input.quote, input.direction)
+  const rvolEvidence = computeOpeningRangeRvolEvidence(causalBars, recentCheckpointBars, sessionResult.success.openMs)
 
   return freezeEvidence({
     kind: 'CHECKPOINT',
@@ -969,6 +1360,16 @@ export const evaluateFrozenRangeReentryCheckpoint = (input: {
       unrealizedPosture,
       spreadCondition,
       holdStage,
+      rangeWidthBps,
+      reentryPenetrationBps,
+      fillPriceMicros: input.fillPriceMicros,
+      ...(input.stopPriceMicros === undefined ? {} : { stopPriceMicros: input.stopPriceMicros }),
+      ...(input.stopDistanceBps === undefined ? {} : { stopDistanceBps: input.stopDistanceBps }),
+      chartBars: chartWindow.chartBars,
+      ...(chartWindow.visibleSessionVwap === undefined ? {} : { visibleSessionVwap: chartWindow.visibleSessionVwap }),
+      vwapEvidence,
+      orderFlowEvidence,
+      rvolEvidence,
     },
   })
 }
