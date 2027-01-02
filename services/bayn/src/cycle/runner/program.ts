@@ -235,11 +235,23 @@ export const discoverAutonomousCyclePass = <R>(
             }),
           ),
         )
-      recoveredBlockedCycle = Option.isNone(prior)
-        ? canRearmUnusedCycle(effectiveExisting.value, candidate, hours, executionSession, observedAt)
-        : prior.value.mode === Authority.Execution &&
-          prior.value.contentHash === effectiveExisting.value.bindings.decisionHash &&
-          prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash
+      if (Option.isNone(prior)) {
+        recoveredBlockedCycle = canRearmUnusedCycle(
+          effectiveExisting.value,
+          candidate,
+          hours,
+          executionSession,
+          observedAt,
+        )
+      } else if (
+        prior.value.mode === Authority.Execution &&
+        prior.value.contentHash === effectiveExisting.value.bindings.decisionHash
+      ) {
+        recoveredBlockedCycle =
+          prior.value.bindings.authorityGenerationHash !== context.authorityGenerationHash ||
+          (context.canRearmSameGenerationBlockedCycle !== undefined &&
+            (yield* context.canRearmSameGenerationBlockedCycle(effectiveExisting.value, prior.value)))
+      }
     }
     const entryAttemptOrdinal = Option.isSome(effectiveExisting)
       ? nextIntradayEntryAttemptOrdinal(

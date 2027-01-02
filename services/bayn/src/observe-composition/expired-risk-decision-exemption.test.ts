@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { Effect, Result, Schema } from 'effect'
+import { Effect, Option, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerRead } from '../broker/alpaca/model'
@@ -32,7 +32,10 @@ import {
 } from '../testing/execution-stores.test-support'
 import { utcInstantFromEpochMillis } from '../time'
 import { executePreparedMutationCycleStep } from './execution-cycle/bound-execution'
-import { terminalizeBlockedExecutionCycle } from './execution-cycle/recovery-pass'
+import {
+  canRearmZeroExposureExpiredBlockedCycle,
+  terminalizeBlockedExecutionCycle,
+} from './execution-cycle/recovery-pass'
 import {
   acceptedSubmit,
   accountId,
@@ -480,5 +483,171 @@ describe('two-site ExpiredRiskDecision and ExecutionWindowExpired zero-exposure 
       staleRestrictions,
     )
     expect(staleRestrictions).toHaveLength(1)
+  })
+
+  test('canRearmZeroExposureExpiredBlockedCycle allows same-generation rearm strictly for zero-exposure pre-transmit expiry', async () => {
+    const fixture = await executionLifecycleFixture()
+    const observedAt = utcInstantFromEpochMillis(Date.parse(fixture.document.createdAt) + 500)
+    const blockedCycle = Schema.decodeUnknownSync(AutonomousCycleSchema)({
+      ...fixture.boundCycle,
+      state: CycleState.Blocked,
+      terminalAt: observedAt,
+      terminalReason: CycleTerminalReason.Risk,
+      stateVersion: fixture.boundCycle.stateVersion + 1,
+      updatedAt: observedAt,
+    })
+    const terminalRejectedRecord = storedIntent(
+      fixture.intent,
+      IntentState.Terminal,
+      observedAt,
+      TerminalOutcome.Rejected,
+    )
+    const checkRearm = (opts: {
+      readonly cycle?: typeof blockedCycle
+      readonly document?: ExecutionDecisionDocument
+      readonly intents?: Map<string, ReturnType<typeof storedIntent>>
+      readonly latestSubmits?: Map<string, MutationEvent>
+      readonly latestCancels?: Map<string, MutationEvent>
+      readonly positions?: readonly Position[]
+      readonly orders?: readonly Order[]
+    }) =>
+      Effect.runPromise(
+        canRearmZeroExposureExpiredBlockedCycle(
+          opts.cycle ?? blockedCycle,
+          opts.document ?? fixture.document,
+          reconciliationResultAt(observedAt, 0, 0, opts.positions ?? [], opts.orders ?? []),
+        ).pipe(
+          Effect.provideService(
+            IntentStore,
+            intentStoreFixture({
+              read: (intentId) => Effect.succeed(Option.fromUndefinedOr(opts.intents?.get(intentId))),
+            }),
+          ),
+          withFixtureMutationStore({
+            latest: (intentId, operation) =>
+              Effect.succeed(
+                operation === MutationOperation.Cancel
+                  ? opts.latestCancels?.get(intentId)
+                  : opts.latestSubmits?.get(intentId),
+              ),
+          }),
+        ),
+      )
+
+    const baseIntents = new Map([[fixture.intent.intentId, terminalRejectedRecord]])
+    // 1. Both pre-transmit expiry reasons with zero exposure rearm on the same authority generation.
+    for (const reason of [SubmissionDenialReason.ExpiredRiskDecision, SubmissionDenialReason.ExecutionWindowExpired]) {
+      expect(
+        await checkRearm({
+          intents: baseIntents,
+          latestSubmits: new Map([
+            [fixture.intent.intentId, deniedSubmitEvent(fixture.intent, observedAt, reason, 'a')],
+          ]),
+        }),
+      ).toBe(true)
+    }
+
+    // 2. Non-expiry SubmitDenied fails closed.
+    expect(
+      await checkRearm({
+        intents: baseIntents,
+        latestSubmits: new Map([
+          [
+            fixture.intent.intentId,
+            deniedSubmitEvent(fixture.intent, observedAt, SubmissionDenialReason.BrokerStateStale, 'b'),
+          ],
+        ]),
+      }),
+    ).toBe(false)
+
+    // 3. Open broker position in target symbol fails closed.
+    const expiredSubmits = new Map([
+      [
+        fixture.intent.intentId,
+        deniedSubmitEvent(fixture.intent, observedAt, SubmissionDenialReason.ExpiredRiskDecision, 'c'),
+      ],
+    ])
+    const openPosition: Position = {
+      schemaVersion: 'bayn.position.v2',
+      accountId,
+      symbol: fixture.intent.symbol,
+      quantityAtoms: '1000000000',
+      averageEntryPriceMicros: '100000000',
+      costBasisMicros: '100000000',
+      marketPriceMicros: '100000000',
+      marketValueMicros: '100000000',
+      unrealizedPnlMicros: '0',
+      observedAt,
+    }
+    expect(
+      await checkRearm({
+        intents: baseIntents,
+        latestSubmits: expiredSubmits,
+        positions: [openPosition],
+      }),
+    ).toBe(false)
+
+    // 4. Close-only decision fails closed.
+    const closeOnlyDoc: ExecutionDecisionDocument = {
+      ...fixture.document,
+      deltaRisk: fixture.document.deltaRisk.map((risk) =>
+        risk.facts === undefined
+          ? risk
+          : { ...risk, facts: { ...risk.facts, state: { ...risk.facts.state, closeOnly: true } } },
+      ),
+    }
+    expect(
+      await checkRearm({
+        document: closeOnlyDoc,
+        intents: baseIntents,
+        latestSubmits: expiredSubmits,
+      }),
+    ).toBe(false)
+
+    // 5. Non-BLOCKED_RISK terminal reason fails closed.
+    expect(
+      await checkRearm({
+        cycle: { ...blockedCycle, terminalReason: CycleTerminalReason.Authority },
+        intents: baseIntents,
+        latestSubmits: expiredSubmits,
+      }),
+    ).toBe(false)
+
+    // 6. Multi-leg basket: 1 filled leg + 1 expired leg fails closed; 1 expired leg + 1 untouched terminalized leg rearms.
+    const { leg1, leg2, document: twoLegDoc } = await makeTwoLegEntryFixture()
+    const twoLegBlocked = Schema.decodeUnknownSync(AutonomousCycleSchema)({
+      ...blockedCycle,
+      bindings: { ...blockedCycle.bindings, decisionHash: twoLegDoc.contentHash },
+    })
+    const leg1FilledRecord = storedIntent(leg1, IntentState.Terminal, observedAt, TerminalOutcome.Filled)
+    const leg2DeniedRecord = storedIntent(leg2, IntentState.Terminal, observedAt, TerminalOutcome.Rejected)
+    const leg2DeniedSubmit = deniedSubmitEvent(leg2, observedAt, SubmissionDenialReason.ExpiredRiskDecision, 'd')
+    expect(
+      await checkRearm({
+        cycle: twoLegBlocked,
+        document: twoLegDoc,
+        intents: new Map([
+          [leg1.intentId, leg1FilledRecord],
+          [leg2.intentId, leg2DeniedRecord],
+        ]),
+        latestSubmits: new Map([
+          [leg1.intentId, acceptedSubmit(leg1, 'ord-leg1-filled', observedAt)],
+          [leg2.intentId, leg2DeniedSubmit],
+        ]),
+      }),
+    ).toBe(false)
+
+    const leg1UntouchedExpiredRecord = storedIntent(leg1, IntentState.Terminal, observedAt, TerminalOutcome.Expired)
+    expect(
+      await checkRearm({
+        cycle: twoLegBlocked,
+        document: twoLegDoc,
+        intents: new Map([
+          [leg1.intentId, leg1UntouchedExpiredRecord],
+          [leg2.intentId, leg2DeniedRecord],
+        ]),
+        latestSubmits: new Map([[leg2.intentId, leg2DeniedSubmit]]),
+      }),
+    ).toBe(true)
   })
 })
