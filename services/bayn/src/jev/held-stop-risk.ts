@@ -5,11 +5,23 @@ import { quantityScale } from '../quantity'
 import { absolute, divideUp } from '../risk/account-protection'
 import { jevExitLimitValue } from './liquidation-economics'
 import type { JevProtocolMaterial } from './protocol'
+import { isJevProtocolV62OrNewer } from './protocol-features'
 import { shortCoverCostMicros } from './short-entry'
+import { netOpposingStopRiskMicros } from './v62-risk-policy'
 
 export interface StopExitCosts {
   readonly protocol: JevProtocolMaterial
   readonly feeAt: string
+  /** Optional protocol version override used by dormant v62 callers prior to registry cutover. */
+  readonly protocolSchemaVersion?: string
+}
+
+export interface HeldStopRiskBreakdown {
+  readonly longRiskMicros: bigint
+  readonly shortRiskMicros: bigint
+  readonly grossRiskMicros: bigint
+  readonly nettedRiskMicros: bigint
+  readonly effectiveRiskMicros: bigint
 }
 
 type ProtectionOrder = Pick<
@@ -114,26 +126,46 @@ const heldLoss = (
   return covered === absolute(quantity) ? divideUp(loss, quantityScale) : null
 }
 
-export const heldStopRisk = (
+export const heldStopRiskBreakdown = (
   positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
   openOrders: readonly ProtectionOrder[],
   costs: StopExitCosts | undefined,
-): Result.Result<bigint, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> => {
+): Result.Result<HeldStopRiskBreakdown, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> => {
   const outstanding = new Map<string, ProtectionOrder>()
   for (const order of openOrders) {
     if (outstanding.has(order.brokerOrderId))
       return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: order.symbol })
     outstanding.set(order.brokerOrderId, order)
   }
-  let total = 0n
+  let longRiskMicros = 0n
+  let shortRiskMicros = 0n
   for (const position of positions) {
     const loss = heldLoss(position, outstanding, costs)
     if (loss === null) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: position.symbol })
-    total += loss
+    if (BigInt(position.quantityAtoms) < 0n) {
+      shortRiskMicros += loss
+    } else {
+      longRiskMicros += loss
+    }
   }
   // An opening root can fill without a current position. Its loss is unknown
   // until its protection is reconciled, even when buying power is sufficient.
   const unverified = outstanding.values().next().value
   if (unverified !== undefined) return Result.fail({ _tag: 'EntryProtectionUnverified', symbol: unverified.symbol })
-  return Result.succeed(total)
+  const netted = netOpposingStopRiskMicros({ longRiskMicros, shortRiskMicros })
+  const isV62 = costs !== undefined && isJevProtocolV62OrNewer(costs.protocolSchemaVersion ?? costs.protocol)
+  return Result.succeed({
+    longRiskMicros,
+    shortRiskMicros,
+    grossRiskMicros: netted.grossRiskMicros,
+    nettedRiskMicros: netted.nettedRiskMicros,
+    effectiveRiskMicros: isV62 ? netted.nettedRiskMicros : netted.grossRiskMicros,
+  })
 }
+
+export const heldStopRisk = (
+  positions: readonly Pick<Position, 'symbol' | 'quantityAtoms' | 'marketPriceMicros'>[],
+  openOrders: readonly ProtectionOrder[],
+  costs: StopExitCosts | undefined,
+): Result.Result<bigint, { readonly _tag: 'EntryProtectionUnverified'; readonly symbol: string }> =>
+  Result.map(heldStopRiskBreakdown(positions, openOrders, costs), (breakdown) => breakdown.effectiveRiskMicros)
