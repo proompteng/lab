@@ -29,6 +29,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/explicit-limit-migration.integration.test.ts',
   'src/db/explicit-limit-decision-migration.integration.test.ts',
   'src/db/risk-valuation-query.integration.test.ts',
+  'src/db/reconciliation/v62-committed-entry-readback.integration.test.ts',
   'src/db/continuous-cash-spot.integration.test.ts',
   'src/db/available-history-migration.integration.test.ts',
   'src/db/jev-management-migration.integration.test.ts',
