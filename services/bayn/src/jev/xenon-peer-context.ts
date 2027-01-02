@@ -29,6 +29,17 @@ export const PEER_CONTEXT_CONFIG = Object.freeze({
   crowdedCorrelationAtLeast: 0.5,
 })
 
+/**
+ * Dormant `bayn.jev.protocol.v62` cross-cluster peer correlation policy:
+ * Same-cluster legs remain strictly capped at 1 leg per cluster, while distinct-cluster
+ * legs (Semi / Megacap / ETF) use a higher correlation threshold so trending-session
+ * market beta (0.50-0.79) does not collapse diversified P2 baskets to 1 leg.
+ */
+export const V62_PEER_CONTEXT_CONFIG = Object.freeze({
+  ...PEER_CONTEXT_CONFIG,
+  crossClusterCrowdedCorrelationAtLeast: 0.8,
+})
+
 const MINUTE_NANOS = 60_000_000_000n
 const MS_TO_NANOS = 1_000_000n
 const EPS = 1e-12

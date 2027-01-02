@@ -5,18 +5,20 @@ import { Result, Schema } from 'effect'
 import { BrokerEnvironment } from '../broker/identity'
 import type { Order } from '../execution/contracts'
 import { normalizedProtectionActivity } from '../execution/reconciled-protection-orders'
-import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
-import { intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
+import type { IntradayBar, IntradayQuote, IntradayTrade } from '../market-data/intraday/model'
+import { compareIntradayInstants, intradayInstantNanos, isCanonicalIntradaySecond } from '../market-data/intraday/time'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { quantityScale } from '../quantity'
 import { isUtcSourceTimestamp } from '../schemas'
-import { scaledNumber } from '../strategy/execution-model/fixed-point'
+import { equityFeeScheduleAt } from '../strategy/execution-model/fees'
+import { priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import {
   computeObservedAtr10Bps,
   evaluateObservedP2LegEconomics,
   observedP2ContinuationRejection,
   type ObservedP2ExclusionCategory,
+  type ObservedP2FeeContext,
   type ObservedP2LegEconomicsRejectionKind,
   type ObservedP2SelectionExclusion,
 } from '../strategy/xenon-intraday-core/observed-ranking'
@@ -34,7 +36,7 @@ import {
   XENON_TRIPLE_RISK_MULTIPLIER,
   type XenonRiskMultiplier,
 } from '../strategy/xenon-intraday-core/policy'
-import { usesRollingXenon } from './protocol-features'
+import { isJevProtocolV62OrNewer, usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
@@ -42,6 +44,7 @@ import {
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
   type XenonObservedTechnicalCompleteness,
+  type XenonOpeningCorroboration,
   type XenonOpenPosition,
   type XenonOrderSide,
   type XenonPlannedEnterOrder,
@@ -53,6 +56,8 @@ import { heldStopRisk } from './held-stop-risk'
 import { isTerminalJevOrder, JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
+import { evaluateTradeAnchoredQuoteAnchor } from './trade-anchored-entry'
+import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
 import { computeObservedTechnicalCompleteness } from './xenon-observed-market'
 import {
   defaultSessionReentryPolicy,
@@ -64,11 +69,17 @@ import {
   type SessionReentryFeeModel,
   type SessionReentrySourceOptions,
 } from './session-reentry-policy'
-import { portfolioRiskPolicyForProtocol, v52CandidateSymbols } from './v47-equity-policy'
+import {
+  portfolioRiskPolicyForProtocol,
+  v52CandidateSymbols,
+  v59XenonTradeAnchoredEntryPolicy,
+} from './v47-equity-policy'
+import { v62PortfolioRiskPolicyForRiskScale } from './v62-risk-policy'
 import { preferIndependentXenonLegs } from './xenon-concentration'
 import type { XenonExposurePreference } from '../strategy/xenon-intraday-core/observed-ranking'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 import type { PeerContextIndex } from './xenon-peer-context'
+import { buildObservedWebullTapeEvidenceFromManifest } from './xenon-webull-tape'
 import {
   selectRollingSlotAlternative,
   type RollingSlotAlternativeResult,
@@ -122,10 +133,14 @@ interface XenonObservation {
       readonly delayClass?: StrategyMarketSnapshot['manifest']['delayClass']
       readonly universeId?: StrategyMarketSnapshot['manifest']['universeId']
       readonly universeSymbolHash?: StrategyMarketSnapshot['manifest']['universeSymbolHash']
-      readonly streaming?: Pick<StrategyMarketSnapshot['manifest']['streaming'], 'technical'>
+      readonly streaming?: Pick<StrategyMarketSnapshot['manifest']['streaming'], 'technical'> & {
+        readonly webull?: StrategyMarketSnapshot['manifest']['streaming']['webull']
+      }
     }
     readonly bars: readonly Bar[]
     readonly latestQuotes?: Readonly<Record<string, ObservedSnapshotQuote>>
+    readonly trades?: readonly (Pick<IntradayTrade, 'symbol' | 'price' | 'size' | 'eventAt'> &
+      Partial<Pick<IntradayTrade, 'ingestedAt'>>)[]
   }
   readonly portfolio?: {
     readonly purpose?: JevPortfolio['purpose']
@@ -166,10 +181,15 @@ export const effectiveXenonRiskMultiplier = (
   protocol: Parameters<typeof resolveXenonRiskScaleSelection>[0] | undefined,
   featureFlags: BaynFeatureFlags | undefined,
   environment?: BrokerEnvironment,
-): XenonRiskMultiplier =>
-  protocol === undefined || (environment !== undefined && environment !== BrokerEnvironment.Sandbox)
-    ? XENON_BASE_RISK_MULTIPLIER
-    : resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
+): XenonRiskMultiplier => {
+  if (protocol === undefined || (environment !== undefined && environment !== BrokerEnvironment.Sandbox)) {
+    return XENON_BASE_RISK_MULTIPLIER
+  }
+  if (isJevProtocolV62OrNewer(protocol)) {
+    return featureFlags?.xenonTripleRisk === true ? XENON_TRIPLE_RISK_MULTIPLIER : XENON_BASE_RISK_MULTIPLIER
+  }
+  return resolveXenonRiskScaleSelection(protocol, featureFlags?.xenonTripleRisk).targetScaleFactor
+}
 
 export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly graceMinutes?: XenonGraceMinutes
@@ -222,7 +242,11 @@ export const originatingXenonDecisionMinute = (
   totalMinutes?: number,
   schedule?: CompiledSessionSchedule,
 ): number | null => {
-  const compiled = schedule ?? compileSetupSchedule(incumbentXenonServingPolicy, protocol)
+  const scheduleProtocol =
+    protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+      ? { ...protocol, schemaVersion: 'bayn.jev.protocol.v61' }
+      : protocol
+  const compiled = schedule ?? compileSetupSchedule(incumbentXenonServingPolicy, scheduleProtocol)
   return compiled.originatingMinuteFor(minute, totalMinutes, graceMinutes)?.originatingMinute ?? null
 }
 
@@ -269,14 +293,16 @@ const verifiedPriorWindowProtectedSymbols = (input: {
   if (
     !rollingEntry ||
     protocol === undefined ||
-    !isPaperXenonV60OrNewerProtocol(protocol) ||
+    (!isPaperXenonV60OrNewerProtocol(protocol) && !isJevProtocolV62OrNewer(protocol)) ||
     portfolio.purpose !== JevPurpose.Entry ||
     portfolio.concurrentDisjointPositions !== true ||
     portfolio.brokerState.orders === undefined
   ) {
     return null
   }
-  const riskPolicy = portfolioRiskPolicyForProtocol(protocol, tripleRisk)
+  const riskPolicy = isJevProtocolV62OrNewer(protocol)
+    ? v62PortfolioRiskPolicyForRiskScale(tripleRisk)
+    : portfolioRiskPolicyForProtocol(protocol, tripleRisk)
   if (openBrokerPositions.length >= riskPolicy.maxConcurrentPositions) return null
   if (openBrokerPositions.some((position) => !symbolIndexByName.has(position.symbol))) return null
   const activeOrders = portfolio.brokerState.orders.filter(
@@ -487,6 +513,245 @@ const extractObservedQuote = (
   }
 }
 
+const V62_OPENING_WEBULL_MAX_SPREAD_BPS = 25
+
+/**
+ * Pure, strictly causal `09:31 ET` opening liquidity corroboration for dormant `bayn.jev.protocol.v62`.
+ * Replaces single-venue IEX `2.5-4.1 bp` / `$10k` TOB hard rejection with trade-tape corroboration
+ * aligned with `v59XenonTradeAnchoredEntryPolicy` and/or verified Webull Nasdaq Basic MQTT evidence.
+ * Enforces zero lookahead, freshness ceilings, sparse-symbol exclusion, and `<= 250 bp` IEX sanity cap.
+ */
+export const evaluateV62OpeningQuoteCorroboration = (input: {
+  readonly symbol: string
+  readonly feed: string | undefined
+  readonly observedAt: string
+  readonly sessionOpenAt: string
+  readonly sessionCloseAt: string
+  readonly bar: Bar | undefined
+  readonly quote: ObservedSnapshotQuote | undefined
+  readonly observedQuote: XenonObservedQuote | null
+  readonly trades?: readonly (Pick<IntradayTrade, 'symbol' | 'price' | 'size' | 'eventAt'> &
+    Partial<Pick<IntradayTrade, 'ingestedAt'>>)[]
+  readonly snapshot?: XenonObservation['snapshot']
+  readonly excluded: boolean
+  readonly maximumQuoteAgeMs?: number
+}): XenonOpeningCorroboration => {
+  const uncorroborated = (halfSpreadBps = Number.POSITIVE_INFINITY): XenonOpeningCorroboration => ({
+    corroborated: false,
+    effectiveHalfSpreadBps: halfSpreadBps,
+    effectiveLongTobUsd: 0,
+    effectiveShortTobUsd: 0,
+    source: 'UNCORROBORATED',
+  })
+
+  const { symbol, feed, observedAt, sessionOpenAt, sessionCloseAt, bar, quote, observedQuote, excluded } = input
+  const tradePolicy = v59XenonTradeAnchoredEntryPolicy
+  if (
+    excluded ||
+    quote === undefined ||
+    observedQuote === null ||
+    bar === undefined ||
+    !isValidObservedBar(bar) ||
+    !tradePolicy.megaCapAdvTierSymbols.includes(symbol) ||
+    tradePolicy.excludedSparseSymbols.includes(symbol)
+  ) {
+    return uncorroborated(observedQuote === null ? Number.POSITIVE_INFINITY : observedQuote.spreadBps * 0.5)
+  }
+
+  const effectiveFeed = feed ?? tradePolicy.feed
+  if (effectiveFeed !== tradePolicy.feed) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+
+  const prior1mVolumeShares = Number.isFinite(bar.volume) && bar.volume > 0 ? BigInt(Math.floor(bar.volume)) : 0n
+  if (prior1mVolumeShares < BigInt(tradePolicy.minimumPrior1mVolumeSharesForBypass)) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+
+  const bidMicrosResult = priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+  const askMicrosResult = priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+  if (Result.isFailure(bidMicrosResult) || Result.isFailure(askMicrosResult)) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+  const bidMicros = bidMicrosResult.success
+  const askMicros = askMicrosResult.success
+  if (
+    bidMicros <= 0n ||
+    askMicros < bidMicros ||
+    (askMicros - bidMicros) * 20_000n > BigInt(tradePolicy.maximumDisplayedIexSpreadBps) * (askMicros + bidMicros)
+  ) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+
+  const barCloseMicros = usdToMicros(bar.close)
+  const observedNanos = parseUtcNanos(observedAt)
+  const sessionOpenNanos = parseUtcNanos(sessionOpenAt)
+  if (observedNanos === null || sessionOpenNanos === null) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+
+  // 1. Causal IEX trade-tape corroboration via v59XenonTradeAnchoredEntryPolicy.
+  let latestTrade:
+    | (Pick<IntradayTrade, 'symbol' | 'price' | 'size' | 'eventAt'> & Partial<Pick<IntradayTrade, 'ingestedAt'>>)
+    | undefined
+  for (const trade of input.trades ?? []) {
+    if (trade.symbol !== symbol) continue
+    const eventNanos = parseUtcNanos(trade.eventAt)
+    if (eventNanos === null || eventNanos > observedNanos || eventNanos < sessionOpenNanos) continue
+    if (trade.ingestedAt !== undefined) {
+      const ingestedNanos = parseUtcNanos(trade.ingestedAt)
+      if (ingestedNanos === null || ingestedNanos > observedNanos || ingestedNanos < eventNanos) continue
+    }
+    if (latestTrade === undefined || compareIntradayInstants(latestTrade.eventAt, trade.eventAt) <= 0) {
+      latestTrade = trade
+    }
+  }
+
+  let tradeCorroborated = false
+  if (latestTrade !== undefined) {
+    const tradeMicrosResult = priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
+    if (Result.isSuccess(tradeMicrosResult)) {
+      const snapshotHasFullTrades =
+        input.snapshot !== undefined &&
+        Array.isArray(input.snapshot.trades) &&
+        input.snapshot.trades.every(
+          (t) =>
+            'sourceTopic' in t &&
+            'sourcePartition' in t &&
+            'sourceOffset' in t &&
+            typeof t.sourceTopic === 'string' &&
+            typeof t.sourcePartition === 'number' &&
+            typeof t.sourceOffset === 'string',
+        )
+      const bucketResult = snapshotHasFullTrades
+        ? trailing5sTradeBucketForSymbol(input.snapshot as unknown as StrategyMarketSnapshot, symbol, {
+            evaluatedAt: observedAt,
+            maximumAgeMs: tradePolicy.maximumTradeAgeMs,
+          })
+        : Result.succeed(undefined)
+      const trailing5sTradeBucket = Result.isSuccess(bucketResult) ? bucketResult.success : undefined
+      const anchorDecision = evaluateTradeAnchoredQuoteAnchor({
+        policy: tradePolicy,
+        observation: {
+          symbol,
+          feed: effectiveFeed,
+          observedAt,
+          quote: {
+            bidPriceMicros: bidMicros.toString(),
+            askPriceMicros: askMicros.toString(),
+            eventAt: quote.eventAt,
+            ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+          },
+          freshTrade: {
+            priceMicros: tradeMicrosResult.success.toString(),
+            eventAt: latestTrade.eventAt,
+            ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+          },
+          completedBarClosePriceMicros: barCloseMicros.toString(),
+          prior1mVolumeShares: prior1mVolumeShares.toString(),
+          ...(trailing5sTradeBucket === undefined ? {} : { trailing5sTradeBucket }),
+        },
+      })
+      tradeCorroborated = anchorDecision.admitted
+    }
+  }
+
+  // 2. Causal Webull Nasdaq Basic MQTT corroboration (strict zero-lookahead via buildObservedWebullTapeEvidenceFromManifest).
+  let webullCorroborated = false
+  let webullHalfSpreadBps: number | undefined
+  let webullAskNotionalUsd = 0
+  let webullBidNotionalUsd = 0
+  const manifestWebull = input.snapshot?.manifest.streaming?.webull
+  if (manifestWebull?.mqtt !== undefined) {
+    const freshAgeMs =
+      input.snapshot?.manifest.maximumQuoteAgeMs ?? input.maximumQuoteAgeMs ?? tradePolicy.maximumQuoteAgeMs
+    const snapshotObservedAt = input.snapshot?.manifest.observedAt
+    const snapshotObservedNanos = snapshotObservedAt === undefined ? null : parseUtcNanos(snapshotObservedAt)
+    const snapshotCausal = snapshotObservedNanos === null || snapshotObservedNanos <= observedNanos
+    const webullEvidenceResult = snapshotCausal
+      ? buildObservedWebullTapeEvidenceFromManifest({
+          feed: effectiveFeed,
+          symbol,
+          sessionOpenAt,
+          sessionCloseAt,
+          observedAt: snapshotObservedAt ?? observedAt,
+          maximumFreshAgeMs: freshAgeMs,
+          manifestWebull,
+        })
+      : Result.succeed(undefined)
+    if (Result.isSuccess(webullEvidenceResult) && webullEvidenceResult.success !== undefined) {
+      const ev = webullEvidenceResult.success
+      const maxDriftBps = tradePolicy.maximumTradeToBarCloseDriftBps
+      if (
+        ev.latestQuote !== null &&
+        ev.latestQuote.bidPrice !== null &&
+        ev.latestQuote.askPrice !== null &&
+        ev.latestQuote.bidSize !== null &&
+        ev.latestQuote.askSize !== null
+      ) {
+        const wBid = Number(ev.latestQuote.bidPrice)
+        const wAsk = Number(ev.latestQuote.askPrice)
+        const wBidSz = Number(ev.latestQuote.bidSize)
+        const wAskSz = Number(ev.latestQuote.askSize)
+        if (
+          Number.isFinite(wBid) &&
+          Number.isFinite(wAsk) &&
+          Number.isFinite(wBidSz) &&
+          Number.isFinite(wAskSz) &&
+          wBid > 0 &&
+          wAsk >= wBid &&
+          wBidSz > 0 &&
+          wAskSz > 0
+        ) {
+          const wMid = 0.5 * (wBid + wAsk)
+          const wSpreadBps = ((wAsk - wBid) / wMid) * 10_000
+          const wDriftBps = (Math.abs(wMid - bar.close) / bar.close) * 10_000
+          if (wSpreadBps <= V62_OPENING_WEBULL_MAX_SPREAD_BPS && wDriftBps <= maxDriftBps) {
+            webullCorroborated = true
+            webullHalfSpreadBps = wSpreadBps * 0.5
+            webullBidNotionalUsd = wBid * wBidSz
+            webullAskNotionalUsd = wAsk * wAskSz
+          }
+        }
+      }
+      if (!webullCorroborated && ev.latestTick !== null) {
+        const tickPx = Number(ev.latestTick.price)
+        if (Number.isFinite(tickPx) && tickPx > 0) {
+          const tickDriftBps = (Math.abs(tickPx - bar.close) / bar.close) * 10_000
+          if (tickDriftBps <= maxDriftBps) {
+            webullCorroborated = true
+          }
+        }
+      }
+    }
+  }
+
+  if (!tradeCorroborated && !webullCorroborated) {
+    return uncorroborated(observedQuote.spreadBps * 0.5)
+  }
+
+  const barDollarVolumeProxy = bar.close * bar.volume * 0.05
+  const effectiveHalfSpreadBps =
+    webullHalfSpreadBps !== undefined
+      ? Math.min(observedQuote.spreadBps * 0.5, Math.max(webullHalfSpreadBps, 0.2))
+      : Math.min(observedQuote.spreadBps * 0.5, tradePolicy.maximumEntryLimitOffsetBps * 0.5)
+  const effectiveLongTobUsd = Math.max(observedQuote.askNotionalUsd, webullAskNotionalUsd, barDollarVolumeProxy)
+  const effectiveShortTobUsd = Math.max(observedQuote.bidNotionalUsd, webullBidNotionalUsd, barDollarVolumeProxy)
+  const source: XenonOpeningCorroboration['source'] =
+    tradeCorroborated && webullCorroborated
+      ? 'TRADE_AND_WEBULL'
+      : tradeCorroborated
+        ? 'IEX_TRADE_TAPE'
+        : 'WEBULL_NASDAQ_BASIC'
+  return {
+    corroborated: true,
+    effectiveHalfSpreadBps,
+    effectiveLongTobUsd,
+    effectiveShortTobUsd,
+    source,
+  }
+}
+
 const isFullIntradayBar = (bar: Bar): bar is IntradayBar =>
   bar.provider !== undefined &&
   bar.universeId !== undefined &&
@@ -673,6 +938,9 @@ export const rollingCloseRejection = (
   return undefined
 }
 
+const observedP2ReferenceNotionalUsd = (symbol: string): number =>
+  portfolioRiskClusterForSymbol(symbol) === 'BROAD_INDEX' ? policy.etfCapUsd : policy.p2EquityCapUsd
+
 export const observedRollingContinuationRejection = (input: {
   readonly symbol: string
   readonly side: XenonOrderSide
@@ -758,6 +1026,18 @@ export const observedRollingContinuationRejection = (input: {
     }
     if (valid) atrBps = computeObservedAtr10Bps(ranges, policy.atrLookbackSessions)
   }
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  let v62FeeContext: ObservedP2FeeContext | undefined
+  if (isV62) {
+    if (protocol.executionModel === undefined) {
+      return `Xenon target ${symbol} lacks a verified regulatory fee schedule during grace`
+    }
+    v62FeeContext = {
+      feeModel: protocol.executionModel,
+      feeAt: manifest.rangeEndAt,
+      referenceNotionalUsd: observedP2ReferenceNotionalUsd(symbol),
+    }
+  }
   return observedP2ContinuationRejection({
     symbol,
     side,
@@ -766,6 +1046,7 @@ export const observedRollingContinuationRejection = (input: {
     quote,
     windowStats,
     atrBps,
+    ...(v62FeeContext === undefined ? {} : { feeContext: v62FeeContext }),
     ...(totalMinutes === undefined
       ? {}
       : {
@@ -887,10 +1168,13 @@ export const evaluateXenonPlanWithFullBasket = (
     histRanges.push(ranges)
     histDvols.push(dollarVolumes)
   }
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  const isV60OrNewer = isPaperXenonV60OrNewerProtocol(protocol) || isV62
+  let v62FeeContext: ObservedP2FeeContext | undefined
   const riskMultiplier = effectiveXenonRiskMultiplier(protocol, options?.featureFlags)
   const planner = new XenonIntradayCorePlanner(policy, {
     riskMultiplier,
-    ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useStopLimitBracketRiskCapForP2: true } : {}),
+    ...(isV60OrNewer ? { useStopLimitBracketRiskCapForP2: true } : {}),
   })
   planner.importHistory({ histCloses, histRanges, histDvols, lastSymbols: v52CandidateSymbols })
   planner.onSessionStart({
@@ -923,7 +1207,9 @@ export const evaluateXenonPlanWithFullBasket = (
   }
 
   const rollingEntry =
-    protocol !== undefined && usesRollingXenon(protocol) && isRollingXenonMinute(originatingMinute, totalMinutes)
+    protocol !== undefined &&
+    (usesRollingXenon(protocol) || isV62) &&
+    isRollingXenonMinute(originatingMinute, totalMinutes)
   const priorProtectedSymbols = verifiedPriorWindowProtectedSymbols({
     protocol,
     portfolio,
@@ -939,9 +1225,20 @@ export const evaluateXenonPlanWithFullBasket = (
           .map(({ symbol, side }) => ({ symbol, side }))
       : []
   const phaseTwo = rollingEntry || originatingMinute === policy.p2MidEntryMinute
-  const observedRankingEnabled =
-    isPaperXenonV60OrNewerProtocol(protocol) && options?.featureFlags?.xenonObservedRanking === true
+  const observedRankingEnabled = isV60OrNewer && options?.featureFlags?.xenonObservedRanking === true
   const observedP2Active = phaseTwo && observedRankingEnabled
+  if (isV62 && observedP2Active) {
+    if (protocol.executionModel === undefined) {
+      return invalid('Xenon v62 observed P2 ranking requires a verified execution fee model')
+    }
+    const feeScheduleResult = equityFeeScheduleAt(protocol.executionModel, manifest.rangeEndAt)
+    if (Result.isFailure(feeScheduleResult)) {
+      return invalid(
+        `Xenon v62 observed P2 ranking lacks a verified regulatory fee schedule for ${manifest.rangeEndAt}`,
+      )
+    }
+    v62FeeContext = { feeModel: protocol.executionModel, feeAt: manifest.rangeEndAt }
+  }
   const observedOpeningActive = !phaseTwo && observedRankingEnabled
   const cutoffNanos = observedRankingEnabled ? parseUtcNanos(reentryCutoffAt) : null
   const rangeEndNanos = observedRankingEnabled ? parseUtcNanos(manifest.rangeEndAt) : null
@@ -1068,7 +1365,10 @@ export const evaluateXenonPlanWithFullBasket = (
                     peers,
                     originatingMinute,
                     phaseTwo,
-                    portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
+                    isV62
+                      ? v62PortfolioRiskPolicyForRiskScale(riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER)
+                      : portfolioRiskPolicyForProtocol(protocol, riskMultiplier === XENON_TRIPLE_RISK_MULTIPLIER),
+                    ...(isV62 ? [protocol] : []),
                   )
           }
           const effectiveHeld = priorProtectedExposures.length === 0 ? held : [...priorProtectedExposures, ...held]
@@ -1174,10 +1474,34 @@ export const evaluateXenonPlanWithFullBasket = (
           positions.filter((position) => pinnedSymbols.has(position.symbol)).map(({ symbol, side }) => [symbol, side]),
         )
       : undefined
+  const observedOpeningCorroboration: readonly (XenonOpeningCorroboration | null)[] | undefined =
+    isV62 && observedOpeningActive && originatingMinute === 1 && observedQuotes !== undefined
+      ? (() => {
+          const excludedSymbols = new Set((manifest.candidateExclusions ?? []).map((entry) => entry.symbol))
+          const effectiveMaxQuoteAgeMs = manifest.maximumQuoteAgeMs ?? protocol?.maximumQuoteAgeMs
+          return symbols.map(({ symbol }, idx) =>
+            evaluateV62OpeningQuoteCorroboration({
+              symbol,
+              feed: manifest.feed,
+              observedAt: reentryCutoffAt,
+              sessionOpenAt: window.success.session.openAt,
+              sessionCloseAt: window.success.session.closeAt,
+              bar: bySymbol.get(symbol)?.get(originatingMinute),
+              quote: latestQuotes?.[symbol],
+              observedQuote: observedQuotes[idx] ?? null,
+              ...(snapshot.trades === undefined ? {} : { trades: snapshot.trades }),
+              snapshot,
+              excluded: excludedSymbols.has(symbol),
+              ...(effectiveMaxQuoteAgeMs === undefined ? {} : { maximumQuoteAgeMs: effectiveMaxQuoteAgeMs }),
+            }),
+          )
+        })()
+      : undefined
   const observedOpeningInput =
     observedOpeningActive && observedQuotes !== undefined
       ? {
           observedOpeningQuotes: observedQuotes,
+          ...(observedOpeningCorroboration === undefined ? {} : { observedOpeningCorroboration }),
           ...(pinnedSides === undefined ? {} : { pinnedSides }),
         }
       : {}
@@ -1187,6 +1511,7 @@ export const evaluateXenonPlanWithFullBasket = (
           readonly quotes: readonly (XenonObservedQuote | null)[]
           readonly windowStats: readonly (XenonObservedBarWindowStats | null)[]
           readonly technicalCompleteness: readonly (XenonObservedTechnicalCompleteness | null)[]
+          readonly feeContext?: ObservedP2FeeContext
         }
       | undefined
     if (observedP2Active && observedQuotes !== undefined) {
@@ -1203,7 +1528,12 @@ export const evaluateXenonPlanWithFullBasket = (
         minute,
         observedAt: reentryCutoffAt,
       })
-      observedRankingInput = { quotes: observedQuotes, windowStats, technicalCompleteness }
+      observedRankingInput = {
+        quotes: observedQuotes,
+        windowStats,
+        technicalCompleteness,
+        ...(v62FeeContext === undefined ? {} : { feeContext: v62FeeContext }),
+      }
     }
     const p2Current = current(originatingMinute)
     const c150 = closes(signalLookbackStartMinute)
@@ -1222,7 +1552,7 @@ export const evaluateXenonPlanWithFullBasket = (
     if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
     if (rollingSlotError !== undefined) return Result.fail(rollingSlotError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
-    if (rollingEntry && isPaperXenonV60OrNewerProtocol(protocol) && minute > originatingMinute) {
+    if (rollingEntry && isV60OrNewer && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
       // to confirm again on this completed bar before requesting an answer.
       if (observedP2Active) {
@@ -1241,6 +1571,14 @@ export const evaluateXenonPlanWithFullBasket = (
               windowStats:
                 bars === undefined ? null : extractObservedWindowStats(bars, signalLookbackStartMinute, minute),
               atrBps: symbolIndex === undefined ? undefined : observedAtr10Bps[symbolIndex],
+              ...(v62FeeContext === undefined
+                ? {}
+                : {
+                    feeContext: {
+                      ...v62FeeContext,
+                      referenceNotionalUsd: observedP2ReferenceNotionalUsd(order.symbol),
+                    },
+                  }),
               remainingHoldMinutes: effectiveXenonHoldMinutes({
                 tag: order.tag,
                 effectiveMinute: minute,
@@ -1291,7 +1629,7 @@ export const evaluateXenonPlanWithFullBasket = (
     if (originatingMinute === 1) {
       fullOriginatingOrders = first
       orders = remainingReconciledBasketOrders(first)
-      if (protocol !== undefined && usesReconciledXenonBaskets(protocol) && graceMinutes > 0) {
+      if (protocol !== undefined && (usesReconciledXenonBaskets(protocol) || isV62) && graceMinutes > 0) {
         // Only one order can be submitted per decision. The last tick can complete a pair but cannot start one.
         const lastTick = minute === originatingMinute + graceMinutes
         if (first.some((order) => order.tag.startsWith('F3_W1A_'))) {
@@ -1377,7 +1715,7 @@ export const evaluateXenonPlanWithFullBasket = (
           ...w1bCur29,
           positions,
           closes0to29,
-          ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+          ...(isV60OrNewer ? { useBar0ScoresForW1bDrop: true as const } : {}),
           ...w1bExecutionEligibility,
           ...observedOpeningInput,
         })
@@ -1402,7 +1740,7 @@ export const evaluateXenonPlanWithFullBasket = (
               ...w1bCur29,
               positions: preWindowPositions,
               closes0to29,
-              ...(isPaperXenonV60OrNewerProtocol(protocol) ? { useBar0ScoresForW1bDrop: true as const } : {}),
+              ...(isV60OrNewer ? { useBar0ScoresForW1bDrop: true as const } : {}),
               ...w1bExecutionEligibility,
               ...observedOpeningInput,
             })
@@ -1428,7 +1766,7 @@ export const evaluateXenonPlanWithFullBasket = (
     orders = orders.filter(admitsOrder)
   }
 
-  if (isPaperXenonV60OrNewerProtocol(protocol)) {
+  if (isV60OrNewer) {
     const clampOrderHold = (list: readonly XenonPlannedOrder[]): readonly XenonPlannedOrder[] =>
       list.flatMap((order): readonly XenonPlannedOrder[] => {
         if (order.action !== 'ENTER') return [order]
@@ -1778,6 +2116,23 @@ export const evaluateObservedP2SubmitEconomics = (input: {
     effectiveMaxQuoteAgeMs,
     false,
   )
+  const isV62 = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
+  let submitV62FeeContext: ObservedP2FeeContext | undefined
+  if (isV62) {
+    if (protocol.executionModel === undefined) {
+      return {
+        admitted: false,
+        category: 'contract',
+        kind: 'INVALID_FEE_SCHEDULE',
+        message: `Xenon target ${symbol} lacks a verified execution fee model`,
+      }
+    }
+    submitV62FeeContext = {
+      feeModel: protocol.executionModel,
+      feeAt: pricingManifest.observedAt,
+      referenceNotionalUsd: observedP2ReferenceNotionalUsd(symbol),
+    }
+  }
   const evaluation = evaluateObservedP2LegEconomics({
     symbol,
     side,
@@ -1785,6 +2140,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
     endClose: endBar.close,
     quote: observedQuote,
     atrBps,
+    ...(submitV62FeeContext === undefined ? {} : { feeContext: submitV62FeeContext }),
     remainingHoldMinutes: effectiveXenonHoldMinutes({
       tag: 'P2_MID_SEMI',
       effectiveMinute: minute,
@@ -1795,7 +2151,7 @@ export const evaluateObservedP2SubmitEconomics = (input: {
   if (!evaluation.admitted) {
     return {
       admitted: false,
-      category: 'ineligible',
+      category: evaluation.kind === 'INVALID_FEE_SCHEDULE' ? 'contract' : 'ineligible',
       kind: evaluation.kind,
       message: evaluation.reason,
     }

@@ -7,6 +7,7 @@ import { hftOfiBucketsForSnapshot, type StrategyMarketSnapshot } from '../market
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { utcInstantFromEpochMillis } from '../time'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
+import { isJevProtocolV62OrNewer, type ProtocolVersionInput } from './protocol-features'
 import { matchesObservedIexSource, signalPriceMicros, type IexSource } from './signal-window'
 import { TRAILING_5S_TRADE_BUCKET_MAX_AGE_MS } from './trade-anchored-entry'
 import { trailing5sTradeBucketForSymbol } from './trade-anchored-snapshot'
@@ -50,6 +51,12 @@ import {
   TapeContextWithOrderFlowSchema,
   UNAVAILABLE_TAPE_CONTEXT_WITH_ORDER_FLOW,
 } from './xenon-tape-context'
+import {
+  buildObservedWebullTapeEvidenceFromManifest,
+  classifyWebullTapeContext,
+  UNAVAILABLE_WEBULL_TAPE_CONTEXT,
+  type XenonWebullTapeContext,
+} from './xenon-webull-tape'
 
 export const JevExitAdviceVwapPostureSchema = Schema.Literals(['FAVORABLE', 'AT_VWAP', 'ADVERSE', 'UNAVAILABLE'])
 export type JevExitAdviceVwapPosture = typeof JevExitAdviceVwapPostureSchema.Type
@@ -832,9 +839,12 @@ export interface JevExitAdviceExtractedEvidence {
   readonly technicalEvidence: JevExitAdviceTechnicalEvidence
   readonly orderFlowEvidence: JevExitAdviceOrderFlowEvidence
   readonly marketEvidence: JevExitAdviceMarketEvidence
+  /** Causal Webull Nasdaq Basic MQTT tape/depth summary; strictly populated only for dormant `v62+` protocols. */
+  readonly webullTape?: XenonWebullTapeContext
 }
 
 export const extractJevExitAdviceMarketEvidence = (input: {
+  readonly protocol?: ProtocolVersionInput
   readonly contextSnapshot: StrategyMarketSnapshot
   readonly currentSnapshot?: StrategyMarketSnapshot | undefined
   readonly symbol: string
@@ -854,6 +864,7 @@ export const extractJevExitAdviceMarketEvidence = (input: {
   readonly windowEndMs: number
 }): JevExitAdviceExtractedEvidence => {
   const {
+    protocol,
     contextSnapshot,
     currentSnapshot,
     symbol,
@@ -872,6 +883,7 @@ export const extractJevExitAdviceMarketEvidence = (input: {
     latestTrade,
     windowEndMs,
   } = input
+  const includeV62WebullMqtt = protocol !== undefined && isJevProtocolV62OrNewer(protocol)
   const manifest = contextSnapshot.manifest as Partial<StrategyMarketSnapshot['manifest']>
   const alignedWindowEndMs = Math.floor(Math.min(observedMs, windowEndMs) / MINUTE_MS) * MINUTE_MS
   const alignedWindowEndAt = utcInstantFromEpochMillis(alignedWindowEndMs)
@@ -1229,6 +1241,41 @@ export const extractJevExitAdviceMarketEvidence = (input: {
     }
   }
 
+  let webullTape: XenonWebullTapeContext | undefined
+  if (includeV62WebullMqtt) {
+    webullTape = UNAVAILABLE_WEBULL_TAPE_CONTEXT
+    if (
+      !symbolExcluded &&
+      snapshotNotLookahead &&
+      manifest.feed === 'iex' &&
+      regularSession !== undefined &&
+      streaming?.webull !== undefined
+    ) {
+      const snapshotFreshAgeMs = manifest.maximumQuoteAgeMs ?? maximumQuoteAgeMs
+      const snapshotFreshAtEvaluation =
+        manifestObservedMs === undefined ||
+        (observedMs >= manifestObservedMs && observedMs - manifestObservedMs <= maximumQuoteAgeMs)
+      if (snapshotFreshAgeMs <= maximumQuoteAgeMs && snapshotFreshAtEvaluation) {
+        const mqttEvidence = buildObservedWebullTapeEvidenceFromManifest({
+          feed: manifest.feed,
+          symbol,
+          sessionOpenAt: regularSession.openAt,
+          sessionCloseAt: regularSession.closeAt,
+          observedAt: typeof manifest.observedAt === 'string' ? manifest.observedAt : observedAt,
+          maximumFreshAgeMs: snapshotFreshAgeMs,
+          manifestWebull: streaming.webull,
+        })
+        if (Result.isSuccess(mqttEvidence) && mqttEvidence.success !== undefined) {
+          webullTape = classifyWebullTapeContext({
+            evidence: mqttEvidence.success,
+            side: positionSide,
+            iexQuote: { bid: quote.bidPrice, ask: quote.askPrice },
+          })
+        }
+      }
+    }
+  }
+
   return {
     vwapPosture,
     recentBarMomentum: classifyAlignedMomentum(postFillBars, positionSide, endBarMs),
@@ -1238,6 +1285,7 @@ export const extractJevExitAdviceMarketEvidence = (input: {
     technicalEvidence,
     orderFlowEvidence,
     marketEvidence,
+    ...(webullTape === undefined ? {} : { webullTape }),
   }
 }
 
@@ -1255,6 +1303,7 @@ export const buildJevExitAdviceEvidenceState = (facts: {
   readonly technicalEvidence: JevExitAdviceTechnicalEvidence
   readonly orderFlowEvidence: JevExitAdviceOrderFlowEvidence
   readonly marketEvidence: JevExitAdviceMarketEvidence
+  readonly webullTape?: XenonWebullTapeContext
 }) => ({
   tape: {
     vwapPosture: facts.vwapPosture,
@@ -1304,4 +1353,5 @@ export const buildJevExitAdviceEvidenceState = (facts: {
     crossVenueBarDirection: facts.marketEvidence.crossVenueBarDirection,
     crossVenueBarAgreement: facts.marketEvidence.crossVenueBarAgreement,
   },
+  ...(facts.webullTape === undefined ? {} : { webullTape: facts.webullTape }),
 })

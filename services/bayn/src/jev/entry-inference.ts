@@ -43,6 +43,7 @@ import {
 } from './protocol-features'
 import { buildV59XenonJevRequestFromEntryInput } from './v59-xenon-candidate-request'
 import { classifyV60EntrySemantics } from './v60-xenon-evidence'
+import { isDormantV62XenonProtocol } from './protocol-schema'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import { decodeSetupCandidateNumericalContext } from './setup-candidate'
 import { incumbentXenonEntryPolicy, type IncumbentXenonEntrySetup } from './setups/incumbent-entry'
@@ -243,7 +244,7 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
           message: 'Entry inference claim is outside its original evidence window',
         }),
       )
-    if (usesXenonJevSystemOneFilter(prepared.input.protocol)) {
+    if (usesXenonJevSystemOneFilter(prepared.input.protocol) || isDormantV62XenonProtocol(prepared.input.protocol)) {
       if (prepared.input.numericalState['setupCandidate'] !== undefined) {
         const installedSetupPrepared = yield* presentInstalledSetupEntryRequest(prepared.input, claim.servingPolicy)
         return {
@@ -264,7 +265,8 @@ export const prepareClaimedEntry = (claim: EntryInferenceClaim) =>
         }
       }
       if (
-        isPaperXenonV60OrNewerProtocol(prepared.input.protocol) &&
+        (isPaperXenonV60OrNewerProtocol(prepared.input.protocol) ||
+          isDormantV62XenonProtocol(prepared.input.protocol)) &&
         classifyV60EntrySemantics(prepared.input) !== 'active'
       ) {
         return yield* Result.fail(

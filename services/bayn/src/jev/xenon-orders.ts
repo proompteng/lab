@@ -5,6 +5,7 @@ import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { equityClockSession } from '../equity-hours'
 import { OrderSide } from '../execution/contracts'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
+import type { AdaptiveStopCollarDecision } from '../execution/exit-pricing'
 import type { BaynFeatureFlags } from '../feature-flags/catalog'
 import { canonicalHashV1Result } from '../hash'
 import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
@@ -28,7 +29,7 @@ import { jevExitLimitValue } from './liquidation-economics'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import { portfolioRiskClusterForSymbol } from './portfolio-risk-allocator'
 import type { JevProtocolMaterial } from './protocol'
-import { isJevProtocolV60OrNewer } from './protocol-features'
+import { isJevProtocolV60OrNewer, isJevProtocolV62OrNewer } from './protocol-features'
 import { jevProtocolDescriptor } from './protocol-registry'
 import { resolveXenonRiskScaleSelection } from './protocol-schema'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
@@ -57,11 +58,13 @@ import {
   protectiveStopLimitSlippageBps,
   shortLiquidityGatePolicyForProtocol,
   tradeAnchoredEntryPolicyForProtocol,
+  v51ProtectiveStopLimitSlippageBps,
   v58SafetyTakeProfitBps,
   v59XenonTradeAnchoredEntryPolicy,
   XENON_V59_GRACE_ANTI_CHASE_MAX_DRIFT_BPS,
   XENON_V59_TRADE_ANCHORED_ENTRY_OFFSET_BPS,
 } from './v47-equity-policy'
+import { computeV62AdaptiveStopCollar, displayedSpreadBpsFromQuoteMicros } from './v62-risk-policy'
 import { cappedMicros, xenonPaperEntryLimits } from './xenon-capital'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
 import {
@@ -109,6 +112,8 @@ export interface XenonFundingOptions {
   readonly featureFlags?: BaynFeatureFlags
   readonly remainingOpenRiskMicros?: bigint
   readonly buyingPowerMicros?: bigint
+  /** Optional explicit ATR14 (in bps) override for dormant `v62` adaptive stop-limit collar origination. */
+  readonly atr14Bps?: number
 }
 
 export type XenonFundingObservation = {
@@ -125,9 +130,57 @@ export type FundedXenonEntry = {
   readonly exitPlan: JevFundedExitPlan | ShortFundedExitPlan
   readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision
   readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision
+  readonly adaptiveStopCollar?: AdaptiveStopCollarDecision
   readonly perOrderMaxShares?: bigint
   readonly touchPriceMicros?: bigint
   readonly conservativeEconomics?: ConservativeXenonEntryEconomics
+}
+
+/**
+ * Computes strictly causal trailing ATR14 (in bps, up to 14 completed bars ending at `lastBarEventAt`)
+ * for dormant `bayn.jev.protocol.v62` protective stop-limit collar origination.
+ */
+export const computeCausalAtr14BpsFromSnapshotBars = (
+  bars: readonly StrategyMarketSnapshot['bars'][number][],
+  symbol: string,
+  lastBarEventAt: string,
+): number => {
+  const cutoffMs = Date.parse(lastBarEventAt)
+  if (!Number.isFinite(cutoffMs)) return 0
+  const eligible = bars
+    .filter((bar) => {
+      if (bar.symbol !== symbol || !bar.final) return false
+      const barMs = Date.parse(bar.eventAt)
+      return (
+        Number.isFinite(barMs) &&
+        barMs <= cutoffMs &&
+        Number.isFinite(bar.high) &&
+        Number.isFinite(bar.low) &&
+        Number.isFinite(bar.close) &&
+        bar.low > 0 &&
+        bar.close > 0 &&
+        bar.high >= bar.low
+      )
+    })
+    .toSorted((a, b) => compareIntradayInstants(a.eventAt, b.eventAt))
+  if (eligible.length === 0) return 0
+  const startIdx = Math.max(0, eligible.length - 14)
+  let sumTrBps = 0
+  let count = 0
+  for (let i = startIdx; i < eligible.length; i++) {
+    const cur = eligible[i]!
+    const prev = i > 0 ? eligible[i - 1] : undefined
+    const tr =
+      prev !== undefined && Number.isFinite(prev.close) && prev.close > 0
+        ? Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close))
+        : cur.high - cur.low
+    const trBps = (tr / cur.close) * 10_000
+    if (Number.isFinite(trBps) && trBps >= 0) {
+      sumTrBps += trBps
+      count += 1
+    }
+  }
+  return count > 0 ? Math.ceil(sumTrBps / count) : 0
 }
 
 export const evaluateXenonGraceAntiChaseGuard = (input: {
@@ -274,12 +327,16 @@ export const priceXenonEntry = (input: {
   readonly minute: number
   readonly originatingMinute: number
   readonly options?:
-    | Pick<XenonFundingOptions, 'shortLiquidityGatePolicy' | 'tradeAnchoredEntryPolicy' | 'graceAntiChaseMaxDriftBps'>
+    | Pick<
+        XenonFundingOptions,
+        'shortLiquidityGatePolicy' | 'tradeAnchoredEntryPolicy' | 'graceAntiChaseMaxDriftBps' | 'atr14Bps'
+      >
     | undefined
 }) =>
   Result.gen(function* () {
     const { symbol, side, protocol, snapshot, lastBar, originatingBarCloseMicros, options } = input
     const short = side === 'SHORT'
+    const isV62 = isJevProtocolV62OrNewer(protocol)
     const shortLiquidityGatePolicy = options?.shortLiquidityGatePolicy ?? defaultShortLiquidityGatePolicyV2
     const tradeAnchoredPolicy = options?.tradeAnchoredEntryPolicy ?? v59XenonTradeAnchoredEntryPolicy
 
@@ -288,12 +345,13 @@ export const priceXenonEntry = (input: {
       side,
       refPriceMicros: originatingBarCloseMicros,
       stopBps: input.stopBps,
-      stopLimitSlippageBps: protectiveStopLimitSlippageBps(protocol),
+      stopLimitSlippageBps: isV62 ? v51ProtectiveStopLimitSlippageBps : protectiveStopLimitSlippageBps(protocol),
       entryLimitSlippageBps: tradeAnchoredPolicy.maximumEntryLimitOffsetBps,
       safetyTakeProfitBps: v58SafetyTakeProfitBps,
     })
     if (bracket === null || bracket.safetyTakeProfitPriceMicros === null) return null
-    const { stopPriceMicros, stopLimitPriceMicros, safetyTakeProfitPriceMicros: target } = bracket
+    const { stopPriceMicros, safetyTakeProfitPriceMicros: target } = bracket
+    let stopLimitPriceMicros = bracket.stopLimitPriceMicros
 
     const market = yield* extractSnapshotMarketMicros({
       snapshot,
@@ -317,7 +375,26 @@ export const priceXenonEntry = (input: {
       tightFreshEntryQuoteConfirmed,
     } = market
 
-    const isV60 = isJevProtocolV60OrNewer(protocol)
+    let adaptiveStopCollar: AdaptiveStopCollarDecision | undefined
+    if (isV62) {
+      const atr14Bps =
+        options?.atr14Bps !== undefined
+          ? options.atr14Bps
+          : computeCausalAtr14BpsFromSnapshotBars(snapshot.bars, symbol, lastBar.eventAt)
+      const displayedSpreadBps = displayedSpreadBpsFromQuoteMicros(bid.toString(), ask.toString())
+      const collarResult = computeV62AdaptiveStopCollar({
+        symbol,
+        positionSide: side,
+        stopPriceMicros,
+        atr14Bps,
+        ...(displayedSpreadBps === undefined ? {} : { displayedSpreadBps }),
+      })
+      if (Result.isFailure(collarResult)) return null
+      adaptiveStopCollar = collarResult.success
+      stopLimitPriceMicros = collarResult.success.stopLimitPriceMicros
+    }
+
+    const isV60 = isJevProtocolV60OrNewer(protocol) || isV62
     const offsetBps = BigInt(tradeAnchoredPolicy.maximumEntryLimitOffsetBps)
     const quoteLimit = () =>
       short
@@ -460,6 +537,7 @@ export const priceXenonEntry = (input: {
       entry,
       stopPriceMicros,
       stopLimitPriceMicros,
+      ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
       target,
       tradeAnchoredEntryDecision,
       bid,
@@ -712,9 +790,11 @@ const sizeAndValidateV60XenonEntry = (input: {
     const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
     const maxSymbolWeightShares = (equity * maxSymbolWeightBps) / (10_000n * entry)
 
-    const riskScale = resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk)
-    const tripleRisk = riskScale.targetScaleFactor === 3
-    const paperLimits = xenonPaperEntryLimits(equity, tripleRisk)
+    const isV62 = isJevProtocolV62OrNewer(protocol)
+    const tripleRisk = isV62
+      ? options?.featureFlags?.xenonTripleRisk === true
+      : resolveXenonRiskScaleSelection(protocol, options?.featureFlags?.xenonTripleRisk).targetScaleFactor === 3
+    const paperLimits = xenonPaperEntryLimits(equity, tripleRisk, protocol)
     const perOrderRiskBudgetMicros = paperLimits.maxOrderRiskMicros
     const effectiveRiskBudgetMicros =
       options?.remainingOpenRiskMicros !== undefined && options.remainingOpenRiskMicros < perOrderRiskBudgetMicros
@@ -925,11 +1005,14 @@ export const canFundV60ObservedOrder = (input: {
     const { observation, order, priced, capacity, pinnedOrders, stage, featureFlags } = input
     const { symbol, side, bracketMicros, maxHoldMinutes } = order
     const { protocol, snapshot, portfolio } = observation
+    const isV62 = isJevProtocolV62OrNewer(protocol)
     if (
       portfolio?.purpose !== JevPurpose.Entry ||
       maxHoldMinutes > protocol.maximumHoldingMinutes ||
       priced.stopPriceMicros !== bracketMicros.stopPriceMicros ||
-      priced.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros ||
+      (isV62
+        ? priced.adaptiveStopCollar === undefined
+        : priced.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros) ||
       capacity.heldSymbols.size + 1 > protocol.maximumPositions
     )
       return false
@@ -1051,6 +1134,7 @@ const finalizeFundedBracketEntry = (input: {
   readonly v60TargetEconomics?: V60TargetEconomics | undefined
   readonly shortLiquidityGateDecision?: ShortLiquidityGateDecision | undefined
   readonly tradeAnchoredEntryDecision?: TradeAnchoredEntryDecision | undefined
+  readonly adaptiveStopCollar?: AdaptiveStopCollarDecision | undefined
   readonly perOrderMaxShares?: bigint | undefined
   readonly touchPriceMicros?: bigint | undefined
 }): Result.Result<FundedXenonEntry | null, unknown> =>
@@ -1075,12 +1159,14 @@ const finalizeFundedBracketEntry = (input: {
       v60TargetEconomics,
       shortLiquidityGateDecision,
       tradeAnchoredEntryDecision,
+      adaptiveStopCollar,
       perOrderMaxShares,
       touchPriceMicros,
     } = input
     const short = side === 'SHORT'
+    const isV60 = isJevProtocolV60OrNewer(protocol) || isJevProtocolV62OrNewer(protocol)
     const notionalMicros = shares * entry
-    const v60ShortEconomics = isJevProtocolV60OrNewer(protocol) && short ? finalizedEconomics : undefined
+    const v60ShortEconomics = isV60 && short ? finalizedEconomics : undefined
     const weightTargetMicros =
       v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros : notionalMicros
     const weightUnitMicros = v60ShortEconomics !== undefined ? v60ShortEconomics.exposureNotionalMicros / shares : entry
@@ -1142,7 +1228,7 @@ const finalizeFundedBracketEntry = (input: {
         v60TargetEconomics?.side === 'SHORT'
           ? v60TargetEconomics.profitCostMicros
           : yield* shortCoverCostMicros({ ...economics, priceMicros: target })
-      if (isJevProtocolV60OrNewer(protocol) && (proceeds >= stopCost || proceeds <= profitCost)) return null
+      if (isV60 && (proceeds >= stopCost || proceeds <= profitCost)) return null
       const exitPlan = yield* Schema.decodeUnknownResult(ShortFundedExitPlanSchema)({
         schemaVersion: 'bayn.jev-short-funded-exit-plan.v1',
         levels: {
@@ -1164,6 +1250,7 @@ const finalizeFundedBracketEntry = (input: {
         exitPlan,
         ...(shortLiquidityGateDecision === undefined ? {} : { shortLiquidityGateDecision }),
         ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
+        ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
         ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
         ...(touchPriceMicros === undefined ? {} : { touchPriceMicros }),
         ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
@@ -1180,7 +1267,7 @@ const finalizeFundedBracketEntry = (input: {
         ? v60TargetEconomics.profitExit
         : yield* jevExitLimitValue({ ...economics, limitPriceMicros: target })
     if (
-      isJevProtocolV60OrNewer(protocol) &&
+      isV60 &&
       (stop.conservativeNetMicros >= acquisitionCostMicros || profit.conservativeNetMicros <= acquisitionCostMicros)
     )
       return null
@@ -1202,6 +1289,7 @@ const finalizeFundedBracketEntry = (input: {
       weight,
       exitPlan,
       ...(tradeAnchoredEntryDecision === undefined ? {} : { tradeAnchoredEntryDecision }),
+      ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
       ...(perOrderMaxShares === undefined ? {} : { perOrderMaxShares }),
       ...(touchPriceMicros === undefined ? {} : { touchPriceMicros }),
       ...(finalizedEconomics === undefined ? {} : { conservativeEconomics: finalizedEconomics }),
@@ -1233,11 +1321,12 @@ export const fundSetupEntryOrder = (input: {
     }
     readonly state?: Readonly<Record<string, unknown>>
   }
-  readonly options?: Pick<XenonFundingOptions, 'featureFlags'> | undefined
+  readonly options?: Pick<XenonFundingOptions, 'featureFlags' | 'atr14Bps'> | undefined
 }): Result.Result<FundedXenonEntry | null, JevContractError> =>
   Result.gen(function* () {
     const { observation, capacity, setup, options } = input
     const { protocol, snapshot, portfolio } = observation
+    const isV62 = isJevProtocolV62OrNewer(protocol)
     const { observedAt, rangeStartAt, rangeEndAt, snapshotId } = snapshot.manifest
     const { symbol, side, maxHoldMinutes, bracketMicros } = setup
     if (
@@ -1271,19 +1360,12 @@ export const fundSetupEntryOrder = (input: {
     const short = side === 'SHORT'
     const entry = quantizeInstrumentPriceMicros(symbol, bracketMicros.entryLimitPriceMicros, short ? 'DOWN' : 'UP')
     const stopPriceMicros = quantizeInstrumentPriceMicros(symbol, bracketMicros.stopPriceMicros, short ? 'UP' : 'DOWN')
-    const stopLimitPriceMicros = quantizeInstrumentPriceMicros(
+    let stopLimitPriceMicros = quantizeInstrumentPriceMicros(
       symbol,
       bracketMicros.stopLimitPriceMicros,
       short ? 'UP' : 'DOWN',
     )
     const target = quantizeInstrumentPriceMicros(symbol, bracketMicros.takeProfitPriceMicros, short ? 'DOWN' : 'UP')
-    const validBracketOrdering = short
-      ? target > 0n && target < entry && entry < stopPriceMicros && stopPriceMicros <= stopLimitPriceMicros
-      : stopLimitPriceMicros > 0n &&
-        stopLimitPriceMicros <= stopPriceMicros &&
-        stopPriceMicros < entry &&
-        entry < target
-    if (!validBracketOrdering) return null
 
     const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(protocol) ?? defaultShortLiquidityGatePolicyV2
     const resolvedTradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
@@ -1299,10 +1381,38 @@ export const fundSetupEntryOrder = (input: {
     })
     if (market === null) return null
 
+    let adaptiveStopCollar: AdaptiveStopCollarDecision | undefined
+    if (isV62) {
+      const atr14Bps =
+        options?.atr14Bps !== undefined
+          ? options.atr14Bps
+          : computeCausalAtr14BpsFromSnapshotBars(snapshot.bars, symbol, lastBar.eventAt)
+      const displayedSpreadBps = displayedSpreadBpsFromQuoteMicros(market.bid.toString(), market.ask.toString())
+      const collarResult = computeV62AdaptiveStopCollar({
+        symbol,
+        positionSide: side,
+        stopPriceMicros,
+        atr14Bps,
+        ...(displayedSpreadBps === undefined ? {} : { displayedSpreadBps }),
+      })
+      if (Result.isFailure(collarResult)) return null
+      adaptiveStopCollar = collarResult.success
+      stopLimitPriceMicros = collarResult.success.stopLimitPriceMicros
+    }
+
+    const validBracketOrdering = short
+      ? target > 0n && target < entry && entry < stopPriceMicros && stopPriceMicros <= stopLimitPriceMicros
+      : stopLimitPriceMicros > 0n &&
+        stopLimitPriceMicros <= stopPriceMicros &&
+        stopPriceMicros < entry &&
+        entry < target
+    if (!validBracketOrdering) return null
+
     const priced: PricedXenonEntry = {
       entry,
       stopPriceMicros,
       stopLimitPriceMicros,
+      ...(adaptiveStopCollar === undefined ? {} : { adaptiveStopCollar }),
       target,
       tradeAnchoredEntryDecision: undefined,
       bid: market.bid,
@@ -1392,6 +1502,7 @@ export const fundSetupEntryOrder = (input: {
       finalizedEconomics: sized.finalizedEconomics,
       v60TargetEconomics: sized.targetEconomics,
       shortLiquidityGateDecision: sized.shortLiquidityGateDecision,
+      adaptiveStopCollar,
       perOrderMaxShares: sized.perOrderMaxShares,
       touchPriceMicros: sized.touchPriceMicros,
     })
@@ -1448,10 +1559,12 @@ export const fundXenonEntry = (
     let effectiveHoldMinutes = maxHoldMinutes
     let shortLiquidityGateDecision: ShortLiquidityGateDecision | undefined
     let tradeAnchoredEntryDecision: TradeAnchoredEntryDecision | undefined
+    let adaptiveStopCollar: AdaptiveStopCollarDecision | undefined
     let perOrderMaxShares: bigint | undefined
     let touchPriceMicros: bigint | undefined
     let finalizedEconomics: ConservativeXenonEntryEconomics | undefined
     let v60TargetEconomics: V60TargetEconomics | undefined
+    const isV62 = isJevProtocolV62OrNewer(protocol)
 
     if (executionParityMode === 'v58_legacy') {
       const bracket = planXenonProtectiveBracket({
@@ -1504,7 +1617,7 @@ export const fundXenonEntry = (
         : regularEquitySessions(snapshot.manifest.calendar).find((day) => day.date === snapshot.manifest.sessionDate)
       const totalMinutes =
         session === undefined ? undefined : (Date.parse(session.closeAt) - Date.parse(session.openAt)) / 60_000
-      if (isPaperXenonV60OrNewerProtocol(protocol)) {
+      if (isPaperXenonV60OrNewerProtocol(protocol) || isV62) {
         if (totalMinutes === undefined || !Number.isInteger(totalMinutes) || totalMinutes <= 0) return null
         const v60Hold = effectiveXenonHoldMinutes({ tag: order.tag, effectiveMinute, totalMinutes })
         if (v60Hold <= 0 || v60Hold > protocol.maximumHoldingMinutes || maxHoldMinutes < v60Hold) return null
@@ -1553,7 +1666,9 @@ export const fundXenonEntry = (
       if (
         priced === null ||
         priced.stopPriceMicros !== bracketMicros.stopPriceMicros ||
-        priced.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros
+        (isV62
+          ? priced.adaptiveStopCollar === undefined
+          : priced.stopLimitPriceMicros !== bracketMicros.stopLimitPriceMicros)
       )
         return null
       const {
@@ -1569,11 +1684,12 @@ export const fundXenonEntry = (
       stopLimitPriceMicros = priced.stopLimitPriceMicros
       target = priced.target
       tradeAnchoredEntryDecision = priced.tradeAnchoredEntryDecision
+      adaptiveStopCollar = priced.adaptiveStopCollar
 
       const requestedShares = order.notionalMicros / entry
       const maxSymbolWeightBps = BigInt(Math.round(protocol.maximumSymbolWeight * 10_000))
       const maxSymbolWeightShares = equity > 0n && entry > 0n ? (equity * maxSymbolWeightBps) / (10_000n * entry) : 0n
-      if (isJevProtocolV60OrNewer(protocol)) {
+      if (isJevProtocolV60OrNewer(protocol) || isV62) {
         const v60 = yield* sizeAndValidateV60XenonEntry({
           observation,
           order,
@@ -1658,6 +1774,7 @@ export const fundXenonEntry = (
       v60TargetEconomics,
       shortLiquidityGateDecision,
       tradeAnchoredEntryDecision,
+      adaptiveStopCollar,
       perOrderMaxShares,
       touchPriceMicros,
     })

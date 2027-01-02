@@ -15,6 +15,7 @@ import {
 import { v60XenonAdmissionPolicy } from '../v47-equity-policy'
 import type { XenonSessionWindow } from '../v59-xenon-features'
 import { V59_XENON_QUESTION_NAMES } from '../v59-xenon-prompt'
+import { isJevProtocolV62OrNewer } from '../protocol-features'
 import { isPaperXenonV60OrNewerProtocol } from '../xenon-rolling-flags'
 import { incumbentSetupBuilderIdentity } from './builder-identity'
 import {
@@ -223,14 +224,14 @@ const rollingParamHash = hashParam({
 })
 
 export const openingAdmissionModeFor = (protocol: SetupProtocolIdentity): IncumbentAdmissionMode =>
-  isPaperXenonV60OrNewerProtocol(protocol)
+  isPaperXenonV60OrNewerProtocol(protocol) || isJevProtocolV62OrNewer(protocol)
     ? v60XenonAdmissionPolicy.opening
     : usesRetainedV59XenonVetoes(protocol)
       ? 'VETO_ONLY'
       : 'CONVICTION'
 
 export const rollingAdmissionModeFor = (protocol: SetupProtocolIdentity): IncumbentAdmissionMode =>
-  isPaperXenonV60OrNewerProtocol(protocol)
+  isPaperXenonV60OrNewerProtocol(protocol) || isJevProtocolV62OrNewer(protocol)
     ? v60XenonAdmissionPolicy.rolling
     : usesRetainedV59XenonVetoes(protocol)
       ? 'VETO_ONLY'

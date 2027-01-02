@@ -16,6 +16,7 @@ import {
 } from '../strategy/xenon-intraday-core/signals'
 import { Result } from 'effect'
 import { isPaperXenonV60OrNewerProtocol } from './xenon-rolling-flags'
+import { isJevProtocolV62OrNewer } from './protocol-features'
 import { usesReconciledXenonBaskets, usesXenonVetoes } from './protocol-schema'
 import { incumbentXenonServingPolicy } from './setups/incumbent'
 import { requireIncumbentLeg } from './setups/incumbent-metadata'
@@ -102,7 +103,7 @@ export const fundV59Order = (
     return Result.succeed(null)
   const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(observation.protocol)
   const tradeAnchoredPolicy = tradeAnchoredEntryPolicyForProtocol(observation.protocol)
-  const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
+  const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol) || isJevProtocolV62OrNewer(observation.protocol)
   return fundXenonEntry(observation, order, capacity.availableSharesFor, {
     executionParityMode: 'v59_bundle_l1_l2t10_l3_g2',
     ...(ctx === undefined
@@ -145,10 +146,11 @@ export const selectFundedXenonBasket = (
   },
 ) =>
   Result.gen(function* () {
+    const isV62 = isJevProtocolV62OrNewer(observation.protocol)
     const { equityMicros, heldSymbols } = capacity
     const entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
     if (
-      isPaperXenonV60OrNewerProtocol(observation.protocol) &&
+      (isPaperXenonV60OrNewerProtocol(observation.protocol) || isV62) &&
       plan.fullOriginatingOrders.some((order) => order.action === 'EXIT' && order.tag === 'F3_W1B_DROP')
     ) {
       return { entryPlanRejections, selected: [] }
@@ -160,7 +162,7 @@ export const selectFundedXenonBasket = (
       const qty = BigInt(position.quantityAtoms)
       if (qty !== 0n) heldDirectionBySymbol.set(position.symbol, qty > 0n ? 'LONG' : 'SHORT')
     }
-    const reconciled = usesReconciledXenonBaskets(observation.protocol)
+    const reconciled = usesReconciledXenonBaskets(observation.protocol) || isV62
     const decisionsBySymbol: Record<string, BasketLegDecision> = {}
     // A leg excluded by the planner before inference has no Jev verdict to reject.
     const orders = reconciled
@@ -244,7 +246,7 @@ export const selectFundedXenonBasket = (
       }
     }
 
-    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol)
+    const isV60 = isPaperXenonV60OrNewerProtocol(observation.protocol) || isV62
     const heldPositionBySymbol = new Map<
       string,
       NonNullable<XenonFundingObservation['portfolio']>['brokerState']['positions'][number]
@@ -694,12 +696,25 @@ export const selectFundedXenonBasket = (
           stopDistanceBps: BigInt(order.bracketMicros.stopDistanceBps),
           compositeQualityMicros,
           horizonScaleMicros: horizonScaleMicrosFor(order),
+          ...(isV62
+            ? {
+                protocol: observation.protocol,
+                ...(Number.isFinite(ctx.atr10Bps) && ctx.atr10Bps > 0
+                  ? { atr10Bps: BigInt(Math.round(ctx.atr10Bps)) }
+                  : {}),
+              }
+            : {}),
         })
+        if (isV62 && (weight.rejectedNonPositiveEdge === true || weight.weightMicros <= 0n)) {
+          return undefined
+        }
         waterfillLegs.push({
           symbol: order.symbol,
           entryPriceMicros,
           exposurePriceMicros,
-          stopLimitPriceMicros: order.bracketMicros.stopLimitPriceMicros,
+          stopLimitPriceMicros: isV62
+            ? BigInt(probed.exitPlan.levels.stopLimitPriceMicros)
+            : order.bracketMicros.stopLimitPriceMicros,
           maxShares,
           standaloneEcon: econ,
           maxSymbolExposureMicros: maxSymbolMicros,
@@ -1219,6 +1234,7 @@ export const selectFundedXenonBasket = (
               peers: indexedXenonPeers(observation.snapshot, window),
               originatingMinute: window.originatingMinute,
               observedQuality,
+              ...(isV62 ? { protocol: observation.protocol } : {}),
             })
           : choices
       const f3ObservedContext =
