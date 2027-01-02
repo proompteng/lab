@@ -672,4 +672,63 @@ describe('candidate selection exclusion audit & reconciliation', () => {
       JEV_INFERENCE_FAILED: 1,
     })
   })
+
+  test('verifies authorized selected symbols only, blocks Excluded from selectedCount, and classifies dropped/blocked strategy selections', () => {
+    // 1) Excluded candidate cannot be counted as selected even if listed in selectedSymbols;
+    //    strategy-selected leg dropped from authorized selectedSymbols classifies as FUNDING_REJECTION/TARGET_PLAN_DROPPED.
+    const plannedAttempt = auditCandidateSelectionAttempt({
+      cycleId: 'c9',
+      rangeEndAt: '2026-12-31T15:16:00.000Z',
+      originatingMinute: 45,
+      signalMinute: 45,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: true,
+      targetPlanStatus: 'PLANNED',
+      selectedSymbols: ['NVDA', 'AAPL'],
+      strategySelectedSymbols: ['NVDA', 'AMD'],
+      candidates: [
+        {
+          status: JevCandidatePlanStatus.Excluded,
+          symbol: 'AAPL',
+          reason: JevEntryExclusion.ConcurrentPositionOccupied,
+        },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' },
+        { status: JevCandidatePlanStatus.Requested, symbol: 'AMD' },
+      ],
+    })
+    expect(plannedAttempt.selectedCount).toBe(1)
+    expect(plannedAttempt.totalChecks).toBe(3)
+    const plannedBySymbol = new Map(plannedAttempt.exclusions.map((e) => [e.symbol, e]))
+    expect(plannedBySymbol.get('AAPL')).toMatchObject({
+      category: 'OCCUPIED_SYMBOL',
+      stage: 'BATCH_PLAN_CONCURRENT_POSITION_OCCUPIED',
+    })
+    expect(plannedBySymbol.get('AMD')).toMatchObject({
+      category: 'FUNDING_REJECTION',
+      stage: 'TARGET_PLAN_DROPPED',
+    })
+
+    // 2) BLOCKED batch with strategySelectedSymbols and risk-block reason emits zero selectedCount and FUNDING_REJECTION/<reason>.
+    const blockedAttempt = auditCandidateSelectionAttempt({
+      cycleId: 'c10',
+      rangeEndAt: '2026-12-31T15:16:00.000Z',
+      originatingMinute: 45,
+      signalMinute: 45,
+      setupFamily: 'ROLLING',
+      verifiedInputsAvailable: true,
+      targetPlanStatus: 'BLOCKED',
+      targetPlanReason: 'MAX_OPEN_RISK',
+      selectedSymbols: [],
+      strategySelectedSymbols: ['NVDA'],
+      candidates: [{ status: JevCandidatePlanStatus.Requested, symbol: 'NVDA' }],
+    })
+    expect(blockedAttempt.selectedCount).toBe(0)
+    expect(blockedAttempt.exclusions).toMatchObject([
+      {
+        symbol: 'NVDA',
+        category: 'FUNDING_REJECTION',
+        stage: 'MAX_OPEN_RISK',
+      },
+    ])
+  })
 })

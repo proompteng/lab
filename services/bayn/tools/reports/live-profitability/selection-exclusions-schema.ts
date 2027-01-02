@@ -68,6 +68,7 @@ export const BatchDecisionOutcomeSchema = Schema.Struct({
   targetPlanStatus: Schema.Literals(['PLANNED', 'BLOCKED', 'NO_TRADE']),
   targetPlanReason: Schema.NullOr(StrictNonEmptyStringSchema),
   selectedSymbols: Schema.Array(SymbolSchema),
+  strategySelectedSymbols: Schema.optionalKey(Schema.Array(SymbolSchema)),
   entryPlanRejections: Schema.Record(
     SymbolSchema,
     Schema.Literals(['UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS', 'NO_FUNDED_CANDIDATES']),

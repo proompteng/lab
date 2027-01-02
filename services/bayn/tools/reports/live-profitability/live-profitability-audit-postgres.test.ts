@@ -3778,6 +3778,7 @@ test('readTimedProfitability streams saved Xenon batch plans with strict privile
 
   // 2) Privileged read streams saved batch plan + observation and produces reconciled AVAILABLE audit.
   let payloadReads = 0
+  let cycleScopedObsJoins = 0
   const privilegedSql = postgresQueryFixture(
     Object.assign(
       (parts: TemplateStringsArray) => {
@@ -3804,6 +3805,7 @@ test('readTimedProfitability streams saved Xenon batch plans with strict privile
           ])
         }
         if (q.includes('FROM jev_batch_plans p') && q.includes('LIMIT')) {
+          if (q.includes('o.cycle_id = p.cycle_id')) cycleScopedObsJoins += 1
           return Effect.succeed([
             {
               batchId: built.plan.batchId,
@@ -3814,6 +3816,7 @@ test('readTimedProfitability streams saved Xenon batch plans with strict privile
           ])
         }
         if (q.includes('FROM jev_batch_plans p') && q.includes('audit_candidate_observation_payload')) {
+          if (q.includes('o.cycle_id = p.cycle_id')) cycleScopedObsJoins += 1
           payloadReads += 1
           return Effect.succeed([
             {
@@ -3837,6 +3840,7 @@ test('readTimedProfitability streams saved Xenon batch plans with strict privile
     readTimedProfitability(privilegedSql, account, [date], BrokerEnvironment.Sandbox),
   )
   expect(payloadReads).toBe(1)
+  expect(cycleScopedObsJoins).toBe(2)
   const privReport = analyzeProfitability(Result.getOrThrow(decodeAuditInput(privileged.input)))
   const privParsed = Result.getOrThrow(Schema.decodeUnknownResult(AuditReceipt, strictParseOptions)(privReport))
   const excl = privParsed.sessions[0]?.selectionExclusions

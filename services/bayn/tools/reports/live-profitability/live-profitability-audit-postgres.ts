@@ -1144,14 +1144,20 @@ export const projectAuditDecisionRow = (
         : document.targetPlan.reason
     const selectedSymbols =
       document.dispatchable && document.targetPlan.status === 'PLANNED'
-        ? document.targetPlan.intentTargets.map((leg) => leg.symbol)
-        : [...target.selectedSymbols]
+        ? document.targetPlan.intentTargets.flatMap((leg, index) =>
+            document.orderedIntentIds[index] === undefined ? [] : [leg.symbol],
+          )
+        : []
+    const strategySelectedSymbols = [
+      ...new Set([...target.selectedSymbols, ...document.targetPlan.intentTargets.map((leg) => leg.symbol)]),
+    ]
     batchOutcomes.push([
-      target.evidence.batchPlan.batchId,
+      `${document.bindings.cycleId}:${target.evidence.batchPlan.batchId}`,
       {
         targetPlanStatus,
         targetPlanReason,
         selectedSymbols,
+        strategySelectedSymbols,
         entryPlanRejections: { ...target.entryPlanRejections },
         ...(target.featureFlags === undefined ? {} : { featureFlags: target.featureFlags }),
         ...(target.sessionClosedRoundTrips === undefined
@@ -2294,7 +2300,8 @@ const readJevBatchSelectionAudit = (
           c.strategy_protocol_hash AS "strategyProtocolHash"
         FROM jev_batch_plans p
         JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
-        LEFT JOIN intraday_candidate_observations o ON o.content_hash = p.observation_hash
+        LEFT JOIN intraday_candidate_observations o
+          ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
         WHERE c.account_id = ${account}
           AND c.execution_session_date = ${date}::date
           AND c.execution_calendar_source = 'alpaca-v2-calendar'
@@ -2344,7 +2351,8 @@ const readJevBatchSelectionAudit = (
                 END AS observation
               FROM jev_batch_plans p
               JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
-              LEFT JOIN intraday_candidate_observations o ON o.content_hash = p.observation_hash
+              LEFT JOIN intraday_candidate_observations o
+                ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
               LEFT JOIN jev_batch_results r
                 ON r.batch_id = p.batch_id
                 AND coalesce(r.completed_at, (r.payload->>'completedAt')::timestamptz) < ${endAt}
@@ -2364,7 +2372,8 @@ const readJevBatchSelectionAudit = (
                 END AS observation
               FROM jev_batch_plans p
               JOIN autonomous_cycles c ON c.cycle_id = p.cycle_id
-              LEFT JOIN intraday_candidate_observations o ON o.content_hash = p.observation_hash
+              LEFT JOIN intraday_candidate_observations o
+                ON o.content_hash = p.observation_hash AND o.cycle_id = p.cycle_id
               LEFT JOIN jev_batch_results r
                 ON r.batch_id = p.batch_id
                 AND coalesce(r.completed_at, (r.payload->>'completedAt')::timestamptz) < ${endAt}
@@ -2392,7 +2401,7 @@ const readJevBatchSelectionAudit = (
             plan: row.plan,
             result: row.result,
             observation: row.observation,
-            decision: batchOutcomes.get(row.batchId) ?? null,
+            decision: batchOutcomes.get(`${row.cycleId}:${row.batchId}`) ?? null,
           },
           ...(baseSession === undefined ? {} : { session: baseSession }),
           ...(schedule === undefined ? {} : { schedule }),

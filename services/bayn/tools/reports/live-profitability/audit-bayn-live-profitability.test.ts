@@ -226,3 +226,72 @@ test('CLI fixture mode renders candidate selection exclusions for zero-batch and
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('rejects a fixture replaying raw candidate observations under Bun before analyzing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bayn-audit-cli-obs-'))
+  try {
+    const fixturePath = join(dir, 'obs-session.json')
+    const date = '2026-12-31'
+    await writeFile(
+      fixturePath,
+      JSON.stringify({
+        schemaVersion: 'bayn.live-profitability-evidence.v3',
+        sessions: [
+          {
+            date,
+            dayStartAt: `${date}T05:00:00.000Z`,
+            asOf: `${date}T21:30:00.000Z`,
+            calendar: { openAt: `${date}T14:30:00.000Z`, closeAt: `${date}T21:00:00.000Z` },
+            expectedSession: null,
+            strategyProtocolHashes: [jevPrograms.JEV_V60.strategyProtocol],
+            openingEquityMicros: '100000000000',
+            openingPositions: [],
+            positionMarks: [],
+            reconciliation: {
+              at: `${date}T21:10:00.000Z`,
+              positionsAt: `${date}T21:09:00.000Z`,
+              exact: true,
+              coversActivity: true,
+              positionCount: 0,
+              positions: [],
+            },
+            entries: [],
+            candidateSelection: {
+              status: 'SAVED_BATCHES',
+              strategyProtocolHash: jevPrograms.JEV_V60.strategyProtocol,
+              batches: [
+                {
+                  batchId: 'a'.repeat(64),
+                  cycleId: 'b'.repeat(64),
+                  observationHash: 'c'.repeat(64),
+                  plan: {},
+                  result: null,
+                  observation: { schemaVersion: 'bayn.intraday-candidate-observation.v2' },
+                  decision: null,
+                },
+              ],
+            },
+            orders: [],
+            fills: [],
+            controller: [],
+            market: { bars: [], quotes: [] },
+            postedFeeDebitMicros: '0',
+            pendingFees: 0,
+            missingFillEvents: 0,
+            unverifiedDecisions: 0,
+          },
+        ],
+      }),
+    )
+    const failure = await Effect.runPromise(
+      runAudit(['--session', date, '--fixture', fixturePath, '--format', 'json']).pipe(
+        // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+        Effect.provide(NodeServices.layer),
+        Effect.flip,
+      ),
+    )
+    expect(failure).toMatchObject({ _tag: 'AuditUsageError', message: expect.stringContaining('shared zlib') })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

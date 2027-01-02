@@ -296,6 +296,9 @@ export const auditSavedJevBatchRecord = (input: {
           targetPlanStatus: decision.targetPlanStatus,
           targetPlanReason: decision.targetPlanReason,
           selectedSymbols: decision.selectedSymbols,
+          ...(decision.strategySelectedSymbols === undefined
+            ? {}
+            : { strategySelectedSymbols: decision.strategySelectedSymbols }),
           entryPlanRejections: decision.entryPlanRejections,
         }),
     verifiedInputsAvailable,

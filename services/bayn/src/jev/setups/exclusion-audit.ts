@@ -47,6 +47,7 @@ export interface CandidateAuditDecisionInput {
   readonly plannedOrdersBySymbol?: ReadonlyMap<string, { readonly side: XenonOrderSide; readonly tag: string }>
   readonly entryPlanRejections?: Readonly<Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'>>
   readonly selectedSymbols?: readonly string[]
+  readonly strategySelectedSymbols?: readonly string[]
   readonly targetPlanStatus?: string
   readonly targetPlanReason?: string | null
   readonly verifiedInputsAvailable: boolean
@@ -144,6 +145,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
   const resultBySymbol = new Map<string, CandidateAuditResultCandidate>()
   for (const res of input.results ?? []) resultBySymbol.set(res.symbol, res)
   const selectedSet = new Set(input.selectedSymbols ?? [])
+  const strategySelectedSet = new Set(input.strategySelectedSymbols ?? [])
   const exclusions: CandidateSelectionExclusion[] = []
   const excludedByReason = new Map<string, number>()
   let requestedCount = 0
@@ -161,7 +163,11 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       requestedCount += 1
     }
 
-    if (input.targetPlanStatus === 'PLANNED' && selectedSet.has(symbol)) {
+    if (
+      candidate.status === JevCandidatePlanStatus.Requested &&
+      input.targetPlanStatus === 'PLANNED' &&
+      selectedSet.has(symbol)
+    ) {
       selectedCount += 1
       continue
     }
@@ -269,7 +275,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
       continue
     }
 
-    if (rejection === 'NO_FUNDED_CANDIDATES' || selectedSet.has(symbol)) {
+    if (rejection === 'NO_FUNDED_CANDIDATES' || selectedSet.has(symbol) || strategySelectedSet.has(symbol)) {
       if (input.targetPlanReason === 'SUBMISSION_CUTOFF_REACHED') {
         exclusions.push(
           compactExclusion({
@@ -285,6 +291,14 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
         )
         continue
       }
+      const fallbackStage =
+        rejection === 'NO_FUNDED_CANDIDATES'
+          ? 'FUNDING_GATE'
+          : input.targetPlanStatus === 'BLOCKED'
+            ? 'RISK_BLOCK'
+            : input.targetPlanStatus === 'PLANNED'
+              ? 'TARGET_PLAN_DROPPED'
+              : 'FUNDING_GATE'
       exclusions.push(
         compactExclusion({
           symbol,
@@ -293,7 +307,7 @@ export const auditCandidateSelectionAttempt = (input: CandidateAuditDecisionInpu
           originatingMinute: input.originatingMinute,
           signalMinute: input.signalMinute,
           category: 'FUNDING_REJECTION',
-          stage: input.targetPlanReason ?? 'FUNDING_GATE',
+          stage: input.targetPlanReason ?? fallbackStage,
           detail: input.targetPlanReason ?? 'Candidate could not be funded inside portfolio limits',
         }),
       )
@@ -570,6 +584,7 @@ export interface SavedJevBatchAuditInput {
   readonly plannedOrdersBySymbol?: ReadonlyMap<string, { readonly side: XenonOrderSide; readonly tag: string }>
   readonly entryPlanRejections?: Readonly<Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'>>
   readonly selectedSymbols?: readonly string[]
+  readonly strategySelectedSymbols?: readonly string[]
   readonly targetPlanStatus?: string
   readonly targetPlanReason?: string | null
   readonly verifiedInputsAvailable: boolean
@@ -647,6 +662,7 @@ export const auditSavedJevBatchAttempt = (input: SavedJevBatchAuditInput): Candi
     ...(input.plannedOrdersBySymbol === undefined ? {} : { plannedOrdersBySymbol: input.plannedOrdersBySymbol }),
     ...(input.entryPlanRejections === undefined ? {} : { entryPlanRejections: input.entryPlanRejections }),
     ...(input.selectedSymbols === undefined ? {} : { selectedSymbols: input.selectedSymbols }),
+    ...(input.strategySelectedSymbols === undefined ? {} : { strategySelectedSymbols: input.strategySelectedSymbols }),
     ...(input.targetPlanStatus === undefined ? {} : { targetPlanStatus: input.targetPlanStatus }),
     ...(input.targetPlanReason === undefined ? {} : { targetPlanReason: input.targetPlanReason }),
     verifiedInputsAvailable: input.verifiedInputsAvailable,
