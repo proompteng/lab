@@ -40,6 +40,7 @@ import type { ObservedP2SelectionExclusion } from '../strategy/xenon-intraday-co
 import { xenonFlattenMinute, xenonP2ExitMinute } from '../strategy/xenon-intraday-core/policy'
 import type { XenonOrderTag } from '../strategy/xenon-intraday-core/signals'
 import { decodeIntradayQuoteRows, type IntradayQuoteRow } from '../market-data/intraday/rows'
+import { compareIntradayInstants } from '../market-data/intraday/time'
 import { isContinuousMarket, regularEquitySessions } from '../market-hours'
 import { OperatingCostEvidenceSchema } from '../operating-costs'
 import { quantityScale } from '../quantity'
@@ -236,7 +237,7 @@ const computeNativeExitDeadlineAt = (input: {
 }
 
 const quoteObservableAt = (quote: IntradayQuoteRow): string =>
-  quote.ingested_at > quote.event_at ? quote.ingested_at : quote.event_at
+  compareIntradayInstants(quote.ingested_at, quote.event_at) > 0 ? quote.ingested_at : quote.event_at
 
 const quoteMarkPriceNumber = (quote: IntradayQuoteRow, side: 'LONG' | 'SHORT'): number | null => {
   const price = Number(side === 'LONG' ? quote.bid_price : quote.ask_price)
@@ -250,8 +251,19 @@ const quoteEntryPriceNumber = (quote: IntradayQuoteRow, side: 'LONG' | 'SHORT'):
   return price > 0 && size > 0 ? price : null
 }
 
+const compareQuoteOffsets = (left: string, right: string): number => {
+  if (left === right) return 0
+  const leftOffset = BigInt(left)
+  const rightOffset = BigInt(right)
+  return leftOffset < rightOffset ? -1 : leftOffset > rightOffset ? 1 : 0
+}
+
 const compareQuoteRows = (a: IntradayQuoteRow, b: IntradayQuoteRow): number =>
-  compareCodePoint(a.event_at, b.event_at) || compareCodePoint(a.source_offset, b.source_offset)
+  compareIntradayInstants(a.event_at, b.event_at) ||
+  compareCodePoint(a.symbol, b.symbol) ||
+  compareCodePoint(a.source_topic, b.source_topic) ||
+  Number(a.source_partition) - Number(b.source_partition) ||
+  compareQuoteOffsets(a.source_offset, b.source_offset)
 
 const findFreshCausalQuote = (
   quotes: readonly IntradayQuoteRow[] | undefined,
@@ -363,9 +375,13 @@ type IsolatedEntryPortfolioResult = {
   readonly isolatedEquity: bigint
 }
 
+const nonNegativeMicros = (value: bigint): string => (value > 0n ? value : 0n).toString()
+
 const buildIsolatedEntryPortfolio = (input: {
   readonly basePortfolio: EntryObservationPortfolio
   readonly accountId: string
+  readonly riskPolicy: ComparisonArmRegistration['riskPolicy']
+  readonly isV60Paper: boolean
   readonly cutoffAt: string
   readonly observedAtOverride?: string
   readonly openTrades: readonly OpenReplayTrade[]
@@ -468,31 +484,36 @@ const buildIsolatedEntryPortfolio = (input: {
   const {
     protectionActivity: _sourceProtectionActivity,
     sessionStoppedSides: _sourceSessionStoppedSides,
+    entryRiskBudget: _sourceEntryRiskBudget,
     brokerState: _sourceBrokerState,
     ...basePortfolioWithoutSourceState
   } = basePortfolio
   const reboundStoppedSides = input.sessionStoppedSides
     .filter((entry) => entry.stoppedAt === undefined || entry.stoppedAt <= input.cutoffAt)
     .toSorted((a, b) => compareCodePoint(a.symbol, b.symbol) || compareCodePoint(a.side, b.side))
+  const bindEntryRiskBudget =
+    basePortfolio.entryRiskBudget !== undefined ||
+    (input.isV60Paper && input.riskPolicy.schemaVersion === 'bayn.execution-risk-policy.v8')
   const portfolioWithoutReconciledHash = {
     ...basePortfolioWithoutSourceState,
     ...(openTrades.length > 0 ? { concurrentDisjointPositions: true as const } : {}),
     ...(reboundStoppedSides.length > 0 ? { sessionStoppedSides: reboundStoppedSides } : {}),
-    ...(basePortfolio.entryRiskBudget === undefined
-      ? {}
-      : {
+    ...(bindEntryRiskBudget
+      ? {
           entryRiskBudget: {
-            ...basePortfolio.entryRiskBudget,
-            dayStartEquityMicros: input.sessionOpeningEquityMicros.toString(),
-            peakEquityMicros: nextCumulativePeak.toString(),
-            lastEquityMicros: isolatedEquity.toString(),
+            dayStartEquityMicros: nonNegativeMicros(input.sessionOpeningEquityMicros),
+            peakEquityMicros: nonNegativeMicros(nextCumulativePeak),
+            lastEquityMicros: nonNegativeMicros(isolatedEquity),
+            maxDailyLossMicros: input.riskPolicy.maxDailyLossMicros,
+            maxDrawdownMicros: input.riskPolicy.maxDrawdownMicros,
             sessionDrawdown: {
-              highWaterEquityMicros: nextSessionHighWater.toString(),
+              highWaterEquityMicros: nonNegativeMicros(nextSessionHighWater),
               maxDrawdownBpsFloor: nextSessionMaxDrawdownBpsFloor,
               priorDenial: nextSessionDrawdownPriorDenial,
             },
           },
-        }),
+        }
+      : {}),
   }
   return {
     reboundBrokerStateBase,
@@ -530,6 +551,8 @@ const rebindObservationToArm = (
     const built = buildIsolatedEntryPortfolio({
       basePortfolio,
       accountId: armReg.accountId,
+      riskPolicy: armReg.riskPolicy,
+      isV60Paper: isPaperXenonV60OrNewerProtocol(armReg.strategyBinding.parameters),
       cutoffAt: rawObservation.observedAt,
       openTrades,
       effectiveCashMicros,
@@ -1086,6 +1109,8 @@ export const runPolicyComparisonReplay = (
               const executionBuilt: IsolatedEntryPortfolioResult = buildIsolatedEntryPortfolio({
                 basePortfolio: entry.basePortfolio,
                 accountId: armReg.accountId,
+                riskPolicy: armReg.riskPolicy,
+                isV60Paper: isPaperXenonV60OrNewerProtocol(armProtocol),
                 cutoffAt: entry.executedAt,
                 observedAtOverride: entry.executedAt,
                 openTrades,
@@ -2033,7 +2058,7 @@ export const runPolicyComparisonReplay = (
                     rollingSlotAlternative: {
                       servingAccountId,
                       researchAccountId: armReg.accountId,
-                      questionPolicyHash: armProtocol.entryQuestionPolicyHash,
+                      questionPolicyHash: armReg.policyMaterialHashes.promptsHash,
                       maxPaidRequestsPerOpportunity: frozenMaxPaid,
                     },
                   }

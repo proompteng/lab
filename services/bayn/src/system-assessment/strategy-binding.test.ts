@@ -6,6 +6,7 @@ import { nativeReplayPolicyIdentity, nativeReplayPolicyManifest } from '../intra
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import {
+  candidateJevProtocolV59Document,
   candidateJevProtocolV60Document,
   candidateJevProtocolV60OrderFlowDocument,
   candidateJevProtocolV61Document,
@@ -252,5 +253,47 @@ describe('explicit research engine binding', () => {
     expect(Result.isFailure(resolveExactResearchStrategyBinding(v61, [v60, v60OrderFlow, alpha]))).toBe(true)
     // Duplicate protocolHash entries in catalog fail closed.
     expect(Result.isFailure(resolveExactResearchStrategyBinding(v60, [v60, v60]))).toBe(true)
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LSkAc): exactStrategyPolicyMaterial hashes protocol-selected Xenon question sets while preserving legacy identities', () => {
+    const v59 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV59Document }),
+    )
+    const v60 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV60Document }),
+    )
+    const v60OrderFlow = Result.getOrThrow(
+      makeResearchStrategyBinding({
+        engine: ResearchStrategyEngine.Jev,
+        parameters: candidateJevProtocolV60OrderFlowDocument,
+      }),
+    )
+    const v61 = Result.getOrThrow(
+      makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: candidateJevProtocolV61Document }),
+    )
+
+    // Historical researchStrategyPolicyMaterial preserves legacy entryQuestionPolicyHash for every protocol.
+    for (const [binding, parameters] of [
+      [v59, candidateJevProtocolV59Document],
+      [v60, candidateJevProtocolV60Document],
+      [v60OrderFlow, candidateJevProtocolV60OrderFlowDocument],
+      [v61, candidateJevProtocolV61Document],
+    ] as const) {
+      expect(Result.getOrThrow(canonicalHashV1Result(researchStrategyPolicyMaterial(binding).prompts))).toBe(
+        parameters.entryQuestionPolicyHash,
+      )
+    }
+
+    const v59Material = Result.getOrThrow(exactStrategyPolicyMaterial(v59))
+    const v60Material = Result.getOrThrow(exactStrategyPolicyMaterial(v60))
+    const v60OrderFlowMaterial = Result.getOrThrow(exactStrategyPolicyMaterial(v60OrderFlow))
+    const v61Material = Result.getOrThrow(exactStrategyPolicyMaterial(v61))
+
+    // Exact promptsHash distinguishes v59, v60, and v60_order_flow (and differs from legacy entryQuestionPolicyHash).
+    expect(new Set([v59Material.promptsHash, v60Material.promptsHash, v60OrderFlowMaterial.promptsHash]).size).toBe(3)
+    expect(v60Material.promptsHash).not.toBe(candidateJevProtocolV60Document.entryQuestionPolicyHash)
+    expect(v60OrderFlowMaterial.promptsHash).not.toBe(candidateJevProtocolV60OrderFlowDocument.entryQuestionPolicyHash)
+    // v61 uses the same v60_order_flow question set and model as v60OrderFlow.
+    expect(v61Material.promptsHash).toBe(v60OrderFlowMaterial.promptsHash)
   })
 })

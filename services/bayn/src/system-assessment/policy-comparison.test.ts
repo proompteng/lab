@@ -140,6 +140,10 @@ const makeComparisonFixture = (options?: {
   readonly experimentKind?: PolicyComparisonRegistration['experimentKind']
   readonly includeRankOnly?: boolean
   readonly samePolicy?: boolean
+  readonly treatmentProtocol?:
+    | typeof candidateJevProtocolV60Document
+    | typeof candidateJevProtocolV60OrderFlowDocument
+    | typeof candidateJevProtocolV61Document
   readonly requestDiff?: boolean
   readonly controlPnls?: readonly [string, string]
   readonly treatmentPnls?: readonly [string, string]
@@ -162,9 +166,10 @@ const makeComparisonFixture = (options?: {
   const servingDigest = options?.servingDigest ?? sha256('serving-incumbent-digest-v1')
   const controlProtocol = candidateJevProtocolV60Document
   const treatmentProtocol =
-    experimentKind === 'PLUMBING_IDENTICAL_ARM' || options?.samePolicy === true
-      ? candidateJevProtocolV60Document
-      : candidateJevProtocolV60OrderFlowDocument
+    options?.treatmentProtocol ??
+    (experimentKind === 'EVIDENCE_OPENING_RANGE' && options?.samePolicy !== true
+      ? candidateJevProtocolV60OrderFlowDocument
+      : candidateJevProtocolV60Document)
 
   const control = buildArmReg(
     'CONTROL',
@@ -1960,5 +1965,46 @@ describe('policy comparison registration and report', () => {
     expect(complete.status).toBe('COMPLETE')
     expect(complete.givebackAvoidedMicros).toBe('14000000')
     expect(complete.netEarlyExitEffectMicros).toBe('14000000')
+  })
+
+  test('review fix (PRRT_kwDOLkRLus7LSkAc): rejects v60 vs v60_order_flow prompt drift in SELECTION_ALTERNATIVE and EXIT_MANAGEMENT', () => {
+    const selectionDrift = makeComparisonFixture({
+      experimentKind: 'SELECTION_ALTERNATIVE',
+      treatmentProtocol: candidateJevProtocolV60OrderFlowDocument,
+    })
+    expect(Result.isFailure(validatePolicyComparisonRegistration(selectionDrift.registration))).toBe(true)
+
+    const exitDrift = makeComparisonFixture({
+      experimentKind: 'EXIT_MANAGEMENT',
+      treatmentProtocol: candidateJevProtocolV60OrderFlowDocument,
+    })
+    expect(Result.isFailure(validatePolicyComparisonRegistration(exitDrift.registration))).toBe(true)
+
+    // rankOnly arm with changed Xenon prompt set also fails closed under SELECTION_ALTERNATIVE / EXIT_MANAGEMENT.
+    const withRankOnly = makeComparisonFixture({
+      experimentKind: 'SELECTION_ALTERNATIVE',
+      includeRankOnly: true,
+    })
+    const rankOnlyOrderFlow = buildArmReg(
+      'RANK_ONLY',
+      JevResearchPolicy.Incumbent,
+      'paper-rank-only-01',
+      candidateJevProtocolV60OrderFlowDocument,
+    )
+    const rankOnlyDriftReg: PolicyComparisonRegistration = {
+      ...withRankOnly.registration,
+      arms: {
+        ...withRankOnly.registration.arms,
+        rankOnly: rankOnlyOrderFlow,
+      },
+    }
+    expect(Result.isFailure(validatePolicyComparisonRegistration(rankOnlyDriftReg))).toBe(true)
+
+    // EVIDENCE_OPENING_RANGE permits distinct Xenon prompt sets.
+    const evidenceValid = makeComparisonFixture({
+      experimentKind: 'EVIDENCE_OPENING_RANGE',
+      treatmentProtocol: candidateJevProtocolV60OrderFlowDocument,
+    })
+    expect(Result.isSuccess(validatePolicyComparisonRegistration(evidenceValid.registration))).toBe(true)
   })
 })

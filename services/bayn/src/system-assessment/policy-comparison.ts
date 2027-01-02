@@ -674,6 +674,16 @@ export const validatePolicyComparisonRegistration = (input: unknown) =>
             `Experiment ${registration.experimentKind} rankOnly arm changed shared model, engine, strategy, or execution model outside its single-factor scope`,
           )
         }
+        if (
+          (registration.experimentKind === 'SELECTION_ALTERNATIVE' ||
+            registration.experimentKind === 'EXIT_MANAGEMENT') &&
+          registration.arms.control.policyMaterialHashes.promptsHash !==
+            registration.arms.rankOnly.policyMaterialHashes.promptsHash
+        ) {
+          return yield* fail(
+            `Experiment ${registration.experimentKind} rankOnly arm changed prompt material outside its single-factor scope`,
+          )
+        }
       }
       if (
         controlValidated.binding.engine === ResearchStrategyEngine.Jev &&
