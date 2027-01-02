@@ -375,4 +375,153 @@ describeNativeJevPostgres((postgres) => {
       }).pipe(atObservation),
     )
   })
+
+  test('concurrent beginProtectionCancel calls racing across two distinct cycles and intents on the SAME symbol admit strictly once', async () => {
+    await postgres.runtime.runPromise(
+      Effect.gen(function* () {
+        const { portfolio, managed } = yield* seedManagedPosition({
+          nativeProtection: 'strategy',
+          heldMinutes: 44.5,
+        })
+        const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
+        const management = yield* evaluateJevPositionManagement({
+          cycle,
+          entryDecisionHash: portfolio.entryDecisionHash,
+          authorityGenerationHash: nativeInput.authorityGenerationHash,
+          protocol: fixture.protocol,
+          calendar: managed.snapshot.manifest.calendar,
+          brokerState: portfolio.brokerState,
+          marketData: {
+            check: Effect.void,
+            verifyReference: fixtureStreamingReference,
+            loadSnapshot: (query: Parameters<IntradayMarketDataService['loadSnapshot']>[0]) =>
+              Effect.succeed(
+                streamingFixtureFromRaw(
+                  makeIntradayMomentumTestSnapshot(fixture.protocol, { ...query, archiveWatermarks: [] }, { AAPL: 0 }),
+                  query,
+                ).snapshot,
+              ),
+          },
+        })
+        if (management._tag !== 'Exit') throw new Error('Expected soft MaximumHold exit target')
+
+        const baseIntentId = portfolio.entryIntentIds[0]!
+        const baseLevels = portfolio.exitPolicy.plans['AAPL']!.levels
+        const observedAt = management.target.observedAt
+        const providerUpdatedAt = Result.getOrThrow(sourceTimestamp(observedAt))
+
+        const cycleASpec = {
+          cycleId: nativeInput.cycleId,
+          intentId: baseIntentId,
+          brokerOrderId: 'aapl-cross-cycle-a-stop',
+          eventId: '8a'.repeat(32),
+        }
+        const cycleBSpec = {
+          cycleId: '9'.repeat(64),
+          intentId: '9a'.repeat(32),
+          brokerOrderId: 'aapl-cross-cycle-b-stop',
+          eventId: '9b'.repeat(32),
+        }
+
+        const sql = yield* PgClient.PgClient
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Protective order for Cycle A (seeded AAPL cycle/intent).
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${cycleASpec.eventId},'bayn.paper-broker-event.v1',${cycleASpec.eventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${cycleASpec.brokerOrderId}:${providerUpdatedAt}`},100,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${cycleASpec.eventId},${replayAccountId},'bayn.order.v3',${cycleASpec.brokerOrderId},${`${cycleASpec.brokerOrderId}-client`},${cycleASpec.intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${baseLevels.stopLimitPriceMicros},${baseLevels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+
+            // Clone Cycle B on the SAME symbol AAPL with a distinct cycleId, intentId, and protective order.
+            yield* sql`DROP TABLE IF EXISTS pg_temp.clone_cycle`
+            yield* sql`CREATE TEMP TABLE clone_cycle ON COMMIT DROP AS
+              SELECT * FROM autonomous_cycles WHERE cycle_id = ${nativeInput.cycleId}`
+            yield* sql`UPDATE clone_cycle
+              SET cycle_id = ${cycleBSpec.cycleId},
+                  entry_attempt_ordinal = 20,
+                  state = 'PENDING',
+                  state_version = 1,
+                  snapshot_id = NULL,
+                  decision_hash = NULL,
+                  terminal_reason = NULL,
+                  terminal_at = NULL,
+                  created_at = ${observedAt}::timestamptz,
+                  updated_at = ${observedAt}::timestamptz,
+                  submission_cutoff_at = GREATEST(submission_cutoff_at, ${observedAt}::timestamptz + interval '10 minutes')`
+            yield* sql`INSERT INTO autonomous_cycles SELECT * FROM clone_cycle`
+            yield* sql`UPDATE autonomous_cycles
+              SET state = 'ACTIVE',
+                  state_version = 2,
+                  updated_at = ${observedAt}::timestamptz + interval '1 millisecond'
+              WHERE cycle_id = ${cycleBSpec.cycleId}`
+            yield* sql`UPDATE autonomous_cycles
+              SET snapshot_id = (SELECT snapshot_id FROM autonomous_cycles WHERE cycle_id = ${nativeInput.cycleId}),
+                  decision_hash = ${portfolio.entryDecisionHash},
+                  state_version = 3,
+                  updated_at = ${observedAt}::timestamptz + interval '2 milliseconds'
+              WHERE cycle_id = ${cycleBSpec.cycleId}`
+
+            yield* sql`INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+              SELECT
+                ${cycleBSpec.cycleId},
+                schema_version,
+                jsonb_set(
+                  jsonb_set(document, '{bindings,cycleId}', to_jsonb(${cycleBSpec.cycleId}::text)),
+                  '{orderedIntentIds}',
+                  jsonb_build_array(${cycleBSpec.intentId}::text)
+                ),
+                created_at
+              FROM autonomous_cycle_shadow_decisions
+              WHERE cycle_id = ${nativeInput.cycleId} AND decision_hash = ${portfolio.entryDecisionHash}`
+
+            yield* sql`DROP TABLE IF EXISTS pg_temp.clone_intent`
+            yield* sql`CREATE TEMP TABLE clone_intent ON COMMIT DROP AS
+              SELECT * FROM intents WHERE intent_id = ${baseIntentId}`
+            yield* sql`UPDATE clone_intent
+              SET intent_id = ${cycleBSpec.intentId},
+                  risk_decision_id = NULL,
+                  cycle_id = ${cycleBSpec.cycleId},
+                  client_order_id = ${`${cycleBSpec.brokerOrderId}-entry-client`},
+                  symbol = 'AAPL',
+                  state = 'PLANNED',
+                  terminal_outcome = NULL,
+                  state_version = 1,
+                  updated_at = created_at`
+            yield* sql`INSERT INTO intents SELECT * FROM clone_intent`
+
+            yield* sql`INSERT INTO broker_events(event_id,schema_version,content_hash,event_kind,broker,account_id,
+              source_event_id,source_sequence,occurred_at,observed_at)
+              VALUES(${cycleBSpec.eventId},'bayn.paper-broker-event.v1',${cycleBSpec.eventId},'ORDER','ALPACA',${replayAccountId},
+                ${`order:${cycleBSpec.brokerOrderId}:${providerUpdatedAt}`},101,${observedAt},${observedAt})`
+            yield* sql`INSERT INTO orders(event_id,account_id,schema_version,broker_order_id,client_order_id,intent_id,
+              symbol,side,order_type,time_in_force,quantity_atoms,filled_quantity_atoms,limit_price_micros,stop_price_micros,status,
+              broker_updated_at)
+              VALUES(${cycleBSpec.eventId},${replayAccountId},'bayn.order.v3',${cycleBSpec.brokerOrderId},${`${cycleBSpec.brokerOrderId}-client`},${cycleBSpec.intentId},
+                'AAPL','SELL','STOP_LIMIT','DAY',5000000000,0,${baseLevels.stopLimitPriceMicros},${baseLevels.stopPriceMicros},'NEW',
+                ${providerUpdatedAt})`
+          }),
+        )
+
+        const store = yield* IntentStore
+        const crossCycleRace = yield* Effect.forEach(
+          [cycleASpec, cycleBSpec],
+          (spec) =>
+            store.beginProtectionCancel(spec.intentId, spec.brokerOrderId, observedAt, {
+              ...management.target,
+              cycleId: spec.cycleId,
+              reason: JevExitReason.XenonPhaseClose,
+            }),
+          { concurrency: 2 },
+        )
+        expect(crossCycleRace.map((item) => item._tag).toSorted()).toEqual(['New', 'NotEligible'])
+        expect(yield* sql`SELECT count(*)::int AS n FROM native_protection_cancel_commands`).toEqual([{ n: 1 }])
+      }).pipe(atObservation),
+    )
+  })
 })
