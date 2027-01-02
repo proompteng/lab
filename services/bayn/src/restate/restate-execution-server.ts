@@ -9,6 +9,7 @@ import {
   type BrokerObservationRuntime,
 } from './restate-broker-observations'
 import { makeBaynBrokerActivities, type BrokerActivityRuntime } from './restate-broker-activities'
+import { createServer as createHttp1Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2'
 
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
@@ -19,7 +20,7 @@ import { assign, getNextSnapshot, initialTransition, setup } from 'xstate'
 import { loadApplicationPlan } from '../application-plan'
 import { acquireNativeExecutionRuntime } from '../composition/native-execution-runtime'
 import { acquireSharedExecutionPostgresPools } from '../db/postgres-client'
-import { acquireRestateHttp2Server } from './restate-http2-server'
+import { acquireRestateHttp2Server, acquireStartupReadinessHttpServer } from './restate-http2-server'
 import {
   executionActivationAuthorizationHash,
   makeBaynExecutionController,
@@ -48,6 +49,7 @@ export class RestateExecutionServerError extends Data.TaggedError('RestateExecut
 export const restateExecutionServerConfig = Config.all({
   activationToken: Config.Redacted('BAYN_EXECUTION_ACTIVATION_TOKEN'),
   port: Config.Port('PORT').pipe(Config.withDefault(9080)),
+  probePort: Config.Port('PROBE_PORT').pipe(Config.withDefault(9081)),
   requestIdentityKeys: Config.NonEmptyString('RESTATE_REQUEST_IDENTITY_KEYS'),
   servicePrefix: restateServicePrefixConfig,
   ingressOrigin: Config.schema(InternalHttpOriginSchema, 'RESTATE_INGRESS_ORIGIN').pipe(
@@ -480,31 +482,112 @@ export const makeMarketChangePublisher = (
     }
   })
 
+export type NativeStartupReadinessState =
+  | { readonly ready: true; readonly shuttingDown: false }
+  | { readonly ready: false; readonly shuttingDown: boolean }
+
+export interface NativeStartupReadinessGate {
+  readonly check: () => Promise<NativeStartupReadinessState>
+  readonly markShuttingDown: () => void
+  readonly isShuttingDown: () => boolean
+}
+
+export const makeNativeStartupReadinessGate = (
+  readMarketReadiness: () => Promise<boolean>,
+): NativeStartupReadinessGate => {
+  let historyWarmed = false
+  let shuttingDown = false
+  return {
+    check: () => {
+      if (shuttingDown) return Promise.resolve({ ready: false, shuttingDown: true })
+      // Subsequent source recovery must not remove broker observations or liquidation from this endpoint.
+      if (historyWarmed) return Promise.resolve({ ready: true, shuttingDown: false })
+      return Promise.resolve()
+        .then(readMarketReadiness)
+        .then(
+          (ready): NativeStartupReadinessState => {
+            if (shuttingDown) return { ready: false, shuttingDown: true }
+            historyWarmed ||= ready
+            return historyWarmed ? { ready: true, shuttingDown: false } : { ready: false, shuttingDown: false }
+          },
+          (): NativeStartupReadinessState => ({ ready: false, shuttingDown }),
+        )
+    },
+    markShuttingDown: () => {
+      shuttingDown = true
+    },
+    isShuttingDown: () => shuttingDown,
+  }
+}
+
 export const withNativeStartupReadiness = (
   handler: (request: Http2ServerRequest, response: Http2ServerResponse) => void,
   readMarketReadiness: () => Promise<boolean>,
+  gate: NativeStartupReadinessGate = makeNativeStartupReadinessGate(readMarketReadiness),
 ) => {
-  let historyWarmed = false
   return (request: Http2ServerRequest, response: Http2ServerResponse): void => {
     if (request.method !== 'GET' || request.url !== '/startup-ready') return handler(request, response)
     const respond = (status: number): void => {
       if (!response.destroyed && !response.writableEnded) response.writeHead(status).end()
     }
-    // Subsequent source recovery must not remove broker observations or liquidation from this endpoint.
-    if (historyWarmed) {
-      respond(200)
+    void gate.check().then(
+      (state) => respond(state.ready ? 200 : 503),
+      () => respond(503),
+    )
+  }
+}
+
+const probeJsonHeaders = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+} as const
+
+export const createStartupReadinessProbeHandler = (gate: NativeStartupReadinessGate) => {
+  return (request: IncomingMessage, response: ServerResponse): void => {
+    request.resume()
+    const respondJson = (
+      status: number,
+      payload: Readonly<Record<string, boolean | string>>,
+      extraHeaders?: Readonly<Record<string, string>>,
+    ): void => {
+      if (response.destroyed || response.writableEnded) return
+      response.writeHead(
+        status,
+        extraHeaders === undefined ? probeJsonHeaders : { ...probeJsonHeaders, ...extraHeaders },
+      )
+      response.end(JSON.stringify(payload))
+    }
+    const pathname = request.url?.split('?', 1)[0] ?? ''
+    if (pathname !== '/startup-ready' && pathname !== '/livez') {
+      respondJson(404, { error: 'not_found' })
       return
     }
-    void Promise.resolve()
-      .then(readMarketReadiness)
-      .then(
-        (ready) => {
-          historyWarmed ||= ready
-          respond(historyWarmed ? 200 : 503)
-        },
-        () => respond(503),
-      )
+    if (request.method !== 'GET') {
+      respondJson(405, { error: 'method_not_allowed' }, { allow: 'GET' })
+      return
+    }
+    if (pathname === '/livez') {
+      const shuttingDown = gate.isShuttingDown()
+      respondJson(shuttingDown ? 503 : 200, shuttingDown ? { live: false, shuttingDown: true } : { live: true })
+      return
+    }
+    void gate.check().then(
+      (state) =>
+        respondJson(
+          state.ready ? 200 : 503,
+          state.shuttingDown ? { ready: false, shuttingDown: true } : { ready: state.ready },
+        ),
+      () => respondJson(503, { ready: false }),
+    )
   }
+}
+
+export const createStartupReadinessProbeServer = (gate: NativeStartupReadinessGate) => {
+  const server = createHttp1Server(createStartupReadinessProbeHandler(gate))
+  server.keepAliveTimeout = 5_000
+  server.headersTimeout = 2_000
+  server.requestTimeout = 5_000
+  return server
 }
 
 export const makeRestateExecutionEndpointHandler = (
@@ -546,10 +629,13 @@ export const makeRestateExecutionEndpointHandler = (
 }
 
 export const restateExecutionServerProgram = Effect.gen(function* () {
-  const [{ activationToken, port, requestIdentityKeys, ingressOrigin, servicePrefix }, plan] = yield* Effect.all([
-    restateExecutionServerConfig,
-    loadApplicationPlan,
-  ])
+  const [{ activationToken, port, probePort, requestIdentityKeys, ingressOrigin, servicePrefix }, plan] =
+    yield* Effect.all([restateExecutionServerConfig, loadApplicationPlan])
+  if (probePort === port) {
+    return yield* new RestateExecutionServerError({
+      message: 'native Restate HTTP/1.1 probe port must differ from Restate HTTP/2 port',
+    })
+  }
   const activationAuthorizationHash = yield* Effect.fromResult(
     executionActivationAuthorizationHash(Redacted.value(activationToken)),
   ).pipe(
@@ -585,6 +671,7 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     ...(yield* telemetryRuntimeConfig('bayn-execution-controller')),
     serviceVersion: config.sourceRevision,
   })
+  const startupReadiness = makeNativeStartupReadinessGate(readMarketReadiness)
   const server = createServer(
     withNativeStartupReadiness(
       makeRestateExecutionEndpointHandler(
@@ -597,9 +684,15 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
         telemetry.hooks,
       ),
       readMarketReadiness,
+      startupReadiness,
     ),
   )
   yield* acquireRestateHttp2Server(server, port)
+  const probeServer = createStartupReadinessProbeServer(startupReadiness)
+  yield* acquireStartupReadinessHttpServer(probeServer, probePort, {
+    host: '0.0.0.0',
+    onShutdown: startupReadiness.markShuttingDown,
+  })
   const publishMarketEvent = yield* makeMarketChangePublisher(
     ingressOrigin,
     config,
@@ -607,11 +700,14 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     telemetry.traceHeaders,
   )
   yield* startMarketWakeups(publishMarketEvent)
+  // Flip readiness to 503 at the very start of scope teardown before wakeups or listeners drain.
+  yield* Effect.addFinalizer(() => Effect.sync(() => startupReadiness.markShuttingDown()))
   yield* Effect.logInfo('Bayn native Restate execution endpoint is listening').pipe(
     Effect.annotateLogs({
       controllerKey: config.controllerKey,
       planHash: config.planHash,
       port,
+      probePort,
       sourceRevision: config.sourceRevision,
     }),
   )

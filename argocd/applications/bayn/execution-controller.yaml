@@ -68,6 +68,9 @@ spec:
             - name: restate
               containerPort: 9080
               protocol: TCP
+            - name: probe
+              containerPort: 9081
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: bayn-valkey-connection
@@ -184,6 +187,8 @@ spec:
               value: http://restate.restate.svc.cluster.local:8080
             - name: PORT
               value: "9080"
+            - name: PROBE_PORT
+              value: "9081"
             - name: NODE_ENV
               value: production
             # Three isolates share 3 GiB: 3 * (640 + 3 * 16) MiB leaves 1,008 MiB for native memory.
@@ -240,20 +245,9 @@ spec:
             periodSeconds: 2
             failureThreshold: 600
           readinessProbe:
-            exec:
-              command:
-                - node
-                - -e
-                - |
-                  const session = require('node:http2').connect('http://127.0.0.1:9080');
-                  const fail = () => { session.destroy(); process.exitCode = 1; };
-                  session.on('error', fail);
-                  const request = session.request({ ':method': 'GET', ':path': '/startup-ready' });
-                  request.on('response', headers => { process.exitCode = headers[':status'] === 200 ? 0 : 1; });
-                  request.on('error', fail);
-                  request.on('end', () => session.close());
-                  request.resume(); request.end();
-                  session.setTimeout(1000, fail);
+            httpGet:
+              path: /startup-ready
+              port: 9081
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 2

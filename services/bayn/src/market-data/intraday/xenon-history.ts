@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto'
+
 import { ClickhouseClient } from '@effect/sql-clickhouse'
-import { Clock, Context, Effect, Layer, Option, Schema, Semaphore } from 'effect'
+import { Clock, Context, Effect, Layer, Option, Result, Schema, Semaphore } from 'effect'
 
 import { BrokerRead, type BrokerReadShape } from '../../broker/alpaca/model'
+import { compareCodePoint } from '../../compare'
 import { OperationalError, operationalError, retryableOperationalError } from '../../errors'
 import { freezeEvidence } from '../../immutable-evidence'
 import { v52EquityMarketProfile as market } from '../../jev/markets'
@@ -15,13 +18,49 @@ import { marketHoursAreCanonical, regularEquitySessions } from '../../market-hou
 import { IsoDateSchema, PositiveFiniteSchema, SymbolSchema, strictParseOptions } from '../../schemas'
 import { withObservedStage } from '../../telemetry'
 import { utcInstantFromEpochMillis } from '../../time'
+import { ValkeyCache } from '../../valkey-cache'
 import { pureEtfFullSessionMinimumBars } from './trailing-baseline'
 
 const lookback = 10
 const minimumSessionBoundarySymbols = Math.ceil(market.candidateSymbols.length / 2)
 // Measured IEX quiet opens (e.g. COHR 2026-08-03 at 09:31, 2026-08-27 at 09:32) start 1-2m after 09:30 ET.
-// Keep the session close strictly exact per symbol so a stale close never feeds histCloses or prevDay.close.
+// Sparse IEX closes can similarly omit the final 15:59 ET minute on an individual symbol while the broader
+// session archive reaches the exact close boundary; fall back cleanly to that symbol's last completed RTH bar
+// inside the closing context window while requiring at least half of symbols to reach the exact close boundary.
 const maxSymbolOpenGapSeconds = 5 * 60
+const maxSymbolCloseWindowSeconds = openingContextMinutes * 60
+export const xenonHistoryValkeySchemaVersion = 'v1' as const
+export const xenonHistoryValkeyEnvelopeSchemaVersion = 'bayn.xenon-history-cache.v1' as const
+export const xenonHistoryValkeyTtlMs = 24 * 60 * 60 * 1000
+const sortedCandidateSymbols = [...market.candidateSymbols].toSorted(compareCodePoint)
+const xenonHistorySymbolsHash = createHash('sha256')
+  .update(
+    JSON.stringify({
+      feed: market.feed,
+      sourceTopic: market.sourceTopics.bars,
+      universeId: market.universeId,
+      lookback,
+      symbols: sortedCandidateSymbols,
+    }),
+  )
+  .digest('hex')
+
+export const xenonHistoryCacheKey = (
+  sessionDate: string,
+  priorSessions: readonly { readonly date: string }[],
+): string => {
+  const firstPriorDate = priorSessions[0]?.date ?? ''
+  const lastPriorDate = priorSessions.at(-1)?.date ?? ''
+  return `bayn:xenon-history:${xenonHistoryValkeySchemaVersion}:${sessionDate}:${firstPriorDate}:${lastPriorDate}:${xenonHistorySymbolsHash}`
+}
+
+const XenonHistoryCacheEnvelopeSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(xenonHistoryValkeyEnvelopeSchemaVersion),
+  sessionDate: IsoDateSchema,
+  priorSessionDates: Schema.Array(IsoDateSchema).check(Schema.isBetweenLength(lookback, lookback)),
+  symbolsHash: Schema.Literal(xenonHistorySymbolsHash),
+  history: XenonHistorySchema,
+})
 const rowSchema = Schema.Struct({
   session_date: IsoDateSchema,
   symbol: SymbolSchema,
@@ -84,12 +123,128 @@ export class XenonHistorySource extends Context.Service<
   }
 >()('@proompteng/bayn/market-data/XenonHistorySource') {}
 
-export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): XenonHistorySource['Service'] => {
+export interface XenonHistorySourceOptions {
+  readonly valkeyCache?: ValkeyCache['Service']
+}
+
+export const makeXenonHistorySource = (
+  sql: ClickhouseClient.ClickhouseClient,
+  options?: XenonHistorySourceOptions,
+): XenonHistorySource['Service'] => {
+  const valkeyCache = options?.valkeyCache
   const lock = Semaphore.makeUnsafe(1)
   let cached: { readonly sessionDate: string; readonly history: XenonHistory } | undefined
   let cachedLookbackCalendar:
     | { readonly sessionDate: string; readonly sessions: ReturnType<typeof regularEquitySessions> }
     | undefined
+
+  const readFromValkey = (
+    cacheKey: string,
+    date: string,
+    sessions: ReturnType<typeof regularEquitySessions>,
+  ): Effect.Effect<Option.Option<XenonHistory>> => {
+    if (valkeyCache === undefined) return Effect.succeed(Option.none())
+    return Effect.gen(function* () {
+      const lookup = yield* valkeyCache.get(cacheKey).pipe(Effect.result)
+      if (Result.isFailure(lookup)) {
+        yield* Effect.logWarning('Xenon history Valkey read failed; falling back to ClickHouse').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            sessionDate: date,
+            cacheKey,
+            cause: String(lookup.failure),
+          }),
+        )
+        return Option.none()
+      }
+      if (Option.isNone(lookup.success)) return Option.none()
+      const rawValue = lookup.success.value
+      const parsed = yield* Effect.try(() => JSON.parse(rawValue) as unknown).pipe(Effect.result)
+      if (Result.isFailure(parsed)) {
+        yield* Effect.logWarning('Xenon history Valkey payload was not valid JSON; falling back to ClickHouse').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            sessionDate: date,
+            cacheKey,
+            cause: String(parsed.failure),
+          }),
+        )
+        return Option.none()
+      }
+      const decoded = yield* Schema.decodeUnknownEffect(
+        XenonHistoryCacheEnvelopeSchema,
+        strictParseOptions,
+      )(parsed.success).pipe(Effect.result)
+      if (Result.isFailure(decoded)) {
+        yield* Effect.logWarning('Xenon history Valkey payload failed validation; falling back to ClickHouse').pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            sessionDate: date,
+            cacheKey,
+            cause: String(decoded.failure),
+          }),
+        )
+        return Option.none()
+      }
+      const envelope = decoded.success
+      const expectedDatesMatch =
+        envelope.sessionDate === date &&
+        envelope.priorSessionDates.length === sessions.length &&
+        envelope.priorSessionDates.every((priorDate, index) => priorDate === sessions[index]?.date) &&
+        envelope.history.length === sessions.length &&
+        envelope.history.every((day, index) => day.sessionDate === sessions[index]?.date)
+      if (!expectedDatesMatch) {
+        yield* Effect.logWarning(
+          'Xenon history Valkey payload did not match prior session boundaries; falling back to ClickHouse',
+        ).pipe(
+          Effect.annotateLogs({
+            service: 'bayn',
+            sessionDate: date,
+            cacheKey,
+          }),
+        )
+        return Option.none()
+      }
+      return Option.some(freezeEvidence(envelope.history))
+    })
+  }
+
+  const writeToValkey = (
+    cacheKey: string,
+    date: string,
+    sessions: ReturnType<typeof regularEquitySessions>,
+    history: XenonHistory,
+  ): Effect.Effect<void> => {
+    if (valkeyCache === undefined) return Effect.void
+    const payload = JSON.stringify({
+      schemaVersion: xenonHistoryValkeyEnvelopeSchemaVersion,
+      sessionDate: date,
+      priorSessionDates: sessions.map((session) => session.date),
+      symbolsHash: xenonHistorySymbolsHash,
+      history,
+    })
+    return valkeyCache
+      .put({
+        key: cacheKey,
+        value: payload,
+        ttlMs: xenonHistoryValkeyTtlMs,
+      })
+      .pipe(
+        Effect.result,
+        Effect.flatMap((result) =>
+          Result.isFailure(result)
+            ? Effect.logWarning('Xenon history Valkey write failed; continuing with ClickHouse result').pipe(
+                Effect.annotateLogs({
+                  service: 'bayn',
+                  sessionDate: date,
+                  cacheKey,
+                  cause: String(result.failure),
+                }),
+              )
+            : Effect.void,
+        ),
+      )
+  }
 
   const loadWithMetrics = (
     sessionDate: string,
@@ -143,6 +298,36 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               cachedLookbackCalendar = { sessionDate: date, sessions }
             }
             const calendarDoneAt = yield* Clock.currentTimeMillis
+            const cacheKey = xenonHistoryCacheKey(date, sessions)
+
+            if (!forceRefresh) {
+              const cachedInValkey = yield* readFromValkey(cacheKey, date, sessions)
+              if (Option.isSome(cachedInValkey)) {
+                const decodeDoneAt = yield* Clock.currentTimeMillis
+                const history = cachedInValkey.value
+                cached = { sessionDate, history }
+                const outcome: XenonHistoryPrewarmOutcome = {
+                  sessionDate,
+                  status: 'warmed',
+                  firstPriorSessionDate: history[0]?.sessionDate ?? '',
+                  lastPriorSessionDate: history.at(-1)?.sessionDate ?? '',
+                  sessionCount: history.length,
+                  symbolCount: market.candidateSymbols.length,
+                  calendarMs: Math.max(0, calendarDoneAt - startedAt),
+                  queryMs: 0,
+                  decodeMs: Math.max(0, decodeDoneAt - calendarDoneAt),
+                  totalMs: Math.max(0, decodeDoneAt - startedAt),
+                }
+                yield* Effect.logInfo('Xenon history loaded from Valkey').pipe(
+                  Effect.annotateLogs({
+                    service: 'bayn',
+                    cacheKey,
+                    ...outcome,
+                  }),
+                )
+                return { history, outcome }
+              }
+            }
 
             const sessionWindows = sessions.map((s) => ({
               openMs: Date.parse(s.openAt),
@@ -199,6 +384,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
               const durationSec = closeSec - openSec
               const isLatestSession = session === sessions.at(-1)
               let openBoundaryHits = 0
+              let closeBoundaryHits = 0
               const symbols: Record<string, XenonHistory[number]['symbols'][string]> = {}
               for (const symbol of market.candidateSymbols) {
                 const row = daily.get(`${session.date}/${symbol}`)
@@ -210,17 +396,20 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   return yield* unavailable(`Unexpected Xenon bar count for ${symbol} on ${session.date}`)
                 if (row.bar_count * 390 * 60 < pureEtfFullSessionMinimumBars * durationSec)
                   return yield* unavailable(`Insufficient Xenon bar density for ${symbol} on ${session.date}`)
-                if (row.last_bar_ts + 60 !== closeSec)
+                if (closeSec - row.last_bar_ts > maxSymbolCloseWindowSeconds)
                   return yield* unavailable(`Incomplete Xenon closing boundary for ${symbol} on ${session.date}`)
                 if (row.first_bar_ts - openSec > maxSymbolOpenGapSeconds)
                   return yield* unavailable(`Incomplete Xenon opening boundary for ${symbol} on ${session.date}`)
+                const hasExactCloseBar = row.last_bar_ts + 60 === closeSec
                 if (isLatestSession) {
+                  const expectedFinalMinute = (closeSec - row.last_bar_ts) / 60
                   const finalBar = row.closing_bars.at(-1)
-                  if (finalBar === undefined || finalBar[0] !== 1 || finalBar[4] !== row.close) {
+                  if (finalBar === undefined || finalBar[0] !== expectedFinalMinute || finalBar[4] !== row.close) {
                     return yield* unavailable(`Inconsistent Xenon closing proof for ${symbol} on ${session.date}`)
                   }
                 }
                 if (row.first_bar_ts === openSec) openBoundaryHits += 1
+                if (hasExactCloseBar) closeBoundaryHits += 1
                 symbols[symbol] = {
                   ...(isLatestSession && row.first_bar_ts === openSec && row.first_open !== null
                     ? { open: row.first_open }
@@ -228,11 +417,13 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
                   close: row.close,
                   rangeBps: row.range_bps,
                   volume: row.volume,
-                  ...(isLatestSession ? { closingBars: row.closing_bars } : {}),
+                  ...(isLatestSession && hasExactCloseBar ? { closingBars: row.closing_bars } : {}),
                 }
               }
               if (openBoundaryHits < minimumSessionBoundarySymbols)
                 return yield* unavailable(`Incomplete archive opening boundary coverage on ${session.date}`)
+              if (closeBoundaryHits < minimumSessionBoundarySymbols)
+                return yield* unavailable(`Incomplete archive closing boundary coverage on ${session.date}`)
               days.push({ sessionDate: session.date, symbols })
             }
             const history = freezeEvidence(
@@ -240,6 +431,7 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
             )
             const decodeDoneAt = yield* Clock.currentTimeMillis
             cached = { sessionDate, history }
+            yield* writeToValkey(cacheKey, date, sessions, history)
             const outcome: XenonHistoryPrewarmOutcome = {
               sessionDate,
               status: 'warmed',
@@ -286,7 +478,11 @@ export const makeXenonHistorySource = (sql: ClickhouseClient.ClickhouseClient): 
 
 export const ClickhouseXenonHistoryLive = Layer.effect(
   XenonHistorySource,
-  Effect.map(ClickhouseClient.ClickhouseClient, makeXenonHistorySource),
+  Effect.gen(function* () {
+    const sql = yield* ClickhouseClient.ClickhouseClient
+    const valkeyCache = Option.getOrUndefined(yield* Effect.serviceOption(ValkeyCache))
+    return makeXenonHistorySource(sql, valkeyCache === undefined ? undefined : { valkeyCache })
+  }),
 )
 
 export const loadXenonHistory = (sessionDate: string) =>

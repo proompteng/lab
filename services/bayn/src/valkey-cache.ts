@@ -78,11 +78,12 @@ export class ValkeyCacheInputError extends Data.TaggedError('ValkeyCacheInputErr
 }> {}
 
 export const maximumValkeyValueLength = 8 * 1024 * 1024
+export const maximumValkeyTtlMs = 24 * 60 * 60 * 1000
 export const ValkeyKey = Schema.String.check(Schema.isPattern(/^bayn:.{1,250}$/))
 export const ValkeyWrite = Schema.Struct({
   key: ValkeyKey,
   value: Schema.String.check(Schema.isMaxLength(maximumValkeyValueLength)),
-  ttlMs: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(300_000)),
+  ttlMs: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(maximumValkeyTtlMs)),
 })
 const ValkeyWriteBatch = Schema.NonEmptyArray(ValkeyWrite).check(Schema.isMaxLength(3))
 const ValkeyExistsBatch = Schema.NonEmptyArray(ValkeyKey).check(Schema.isMaxLength(16))
@@ -500,7 +501,7 @@ export const makeValkeyCache = Effect.gen(function* () {
         () =>
           new ValkeyCacheInputError({
             operation: 'put',
-            message: 'Cache writes require one to three bayn: keys, bounded values and TTLs of 1–300000 ms',
+            message: `Cache writes require one to three bayn: keys, bounded values and TTLs of 1–${maximumValkeyTtlMs} ms`,
           }),
       ),
       Effect.flatMap((writes) => {
