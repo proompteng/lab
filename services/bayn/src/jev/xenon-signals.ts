@@ -38,6 +38,7 @@ import { usesRollingXenon } from './protocol-features'
 import { resolveXenonRiskScaleSelection, usesReconciledXenonBaskets } from './protocol-schema'
 import {
   XenonIntradayCorePlanner,
+  type XenonBarInput,
   type XenonObservedBarWindowStats,
   type XenonObservedQuote,
   type XenonObservedTechnicalCompleteness,
@@ -68,6 +69,10 @@ import { preferIndependentXenonLegs } from './xenon-concentration'
 import type { XenonExposurePreference } from '../strategy/xenon-intraday-core/observed-ranking'
 import { XenonHistorySchema, type XenonHistory } from './xenon-history'
 import type { PeerContextIndex } from './xenon-peer-context'
+import {
+  selectRollingSlotAlternative,
+  type RollingSlotAlternativeResult,
+} from '../system-assessment/policy-comparison-experiments'
 
 const symbols = v52CandidateSymbols.map((symbol) => {
   const [baseHalfSpreadBps, tobUsd] = defaultXenonFrozenRankingInputs[symbol]
@@ -183,6 +188,12 @@ export interface XenonSignalOptions extends SessionReentrySourceOptions {
   readonly peerIndexFor?: (signalLookbackStartMinute: number) => PeerContextIndex | null
   readonly structuralEligibleCandidate?: (symbol: string, side?: XenonOrderSide) => boolean
   readonly assumeOpeningQuotesLiquid?: boolean
+  readonly rollingSlotAlternative?: {
+    readonly servingAccountId: string
+    readonly researchAccountId: string
+    readonly questionPolicyHash: string
+    readonly maxPaidRequestsPerOpportunity: number
+  }
 }
 
 export interface XenonCandidateFeatureContext {
@@ -780,6 +791,7 @@ export const evaluateXenonPlanWithFullBasket = (
     readonly selectionExclusions?: readonly ObservedP2SelectionExclusion[]
     readonly rqBps: number | null
     readonly rqBenchmarkAtr10Bps: number | null
+    readonly rollingSlotSelection?: RollingSlotAlternativeResult
   },
   JevContractError
 > => {
@@ -824,14 +836,33 @@ export const evaluateXenonPlanWithFullBasket = (
       evaluatedMinute: minute,
       policy: defaultSessionReentryPolicy,
     }).admitted
-  if (originatingMinute === null)
+  if (originatingMinute === null) {
+    let rollingSlotSelection: RollingSlotAlternativeResult | undefined
+    if (options?.rollingSlotAlternative !== undefined) {
+      const alt = options.rollingSlotAlternative
+      const unchanged = selectRollingSlotAlternative({
+        eligibleRollingWindow: false,
+        servingAccountId: alt.servingAccountId,
+        researchAccountId: alt.researchAccountId,
+        questionPolicyHash: alt.questionPolicyHash,
+        maxPaidRequestsPerOpportunity: alt.maxPaidRequestsPerOpportunity,
+        controlLegs: [],
+        rankedPool: [],
+      })
+      if (Result.isFailure(unchanged)) {
+        return invalid(unchanged.failure.message)
+      }
+      rollingSlotSelection = unchanged.success
+    }
     return Result.succeed({
       orders: [],
       fullOriginatingOrders: [],
       featureContexts: [],
       rqBps: null,
       rqBenchmarkAtr10Bps: null,
+      ...(rollingSlotSelection === undefined ? {} : { rollingSlotSelection }),
     })
+  }
   if (portfolio === undefined) return invalid('Xenon requires a reconciled broker state')
   const equityUsd = Number(portfolio.brokerState.account.equityMicros) / 1_000_000
   if (!Number.isFinite(equityUsd) || equityUsd <= 0) return invalid('Invalid Xenon account equity')
@@ -1051,6 +1082,75 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(pinnedSymbols === undefined ? {} : { pinnedSymbols }),
   }
   let observedP2OrderError: JevContractError | undefined
+  let rollingSlotError: JevContractError | undefined
+  let rollingSlotSelection: RollingSlotAlternativeResult | undefined
+  const occupiedSymbols = new Set<string>([
+    ...positions.map((p) => p.symbol),
+    ...xenonFilledSymbols,
+    ...(priorProtectedSymbols ?? []),
+  ])
+  const rollingSlotSelectionCallback =
+    options?.rollingSlotAlternative === undefined
+      ? {}
+      : {
+          selectRollingCoreAlternative: (
+            selectionInput: Parameters<NonNullable<XenonBarInput['selectRollingCoreAlternative']>>[0],
+          ) => {
+            const alt = options.rollingSlotAlternative!
+            const controlSymbols = new Set(selectionInput.controlCoreLegs.map((leg) => leg.sym))
+            const result = selectRollingSlotAlternative({
+              eligibleRollingWindow: rollingEntry && selectionInput.controlCoreLegs.length > 0,
+              servingAccountId: alt.servingAccountId,
+              researchAccountId: alt.researchAccountId,
+              questionPolicyHash: alt.questionPolicyHash,
+              maxPaidRequestsPerOpportunity: alt.maxPaidRequestsPerOpportunity,
+              controlLegs: selectionInput.controlCoreLegs.map((leg, index) => ({
+                symbol: leg.sym,
+                cluster: leg.cluster,
+                side: selectionInput.side,
+                pinned: leg.pinned,
+                priorityRank: index,
+              })),
+              rankedPool: selectionInput.rankedCoreCandidates
+                .filter((leg) => !controlSymbols.has(leg.sym))
+                .map((leg) => {
+                  const eligible = selectionInput.isCandidateEligible(leg)
+                  return {
+                    symbol: leg.sym,
+                    cluster: leg.cluster,
+                    side: selectionInput.side,
+                    clockValid: true,
+                    inputsAvailable: true,
+                    economicsPass: eligible,
+                    borrowEligible: true,
+                    liquidityPass: true,
+                    riskPass: eligible,
+                    companionPass: eligible,
+                    unoccupied: !occupiedSymbols.has(leg.sym),
+                  }
+                }),
+            })
+            if (Result.isFailure(result)) {
+              rollingSlotError = new JevContractError({
+                message: result.failure.message,
+                cause: result.failure,
+              })
+              return null
+            }
+            rollingSlotSelection = result.success
+            if (
+              result.success.status === 'REPLACED_SLOT' &&
+              result.success.replacedLeg !== null &&
+              result.success.alternativeLeg !== null
+            ) {
+              return {
+                replacedSymbol: result.success.replacedLeg.symbol,
+                alternativeSymbol: result.success.alternativeLeg.symbol,
+              }
+            }
+            return null
+          },
+        }
   const observedP2OrderEligibility =
     observedP2Active && options?.eligibleObservedP2Order !== undefined
       ? {
@@ -1117,8 +1217,10 @@ export const evaluateXenonPlanWithFullBasket = (
       ...(observedRankingInput === undefined ? {} : { observedRanking: observedRankingInput }),
       ...executionEligibility,
       ...observedP2OrderEligibility,
+      ...rollingSlotSelectionCallback,
     })
     if (observedP2OrderError !== undefined) return Result.fail(observedP2OrderError)
+    if (rollingSlotError !== undefined) return Result.fail(rollingSlotError)
     orders = remainingReconciledBasketOrders(fullOriginatingOrders)
     if (rollingEntry && isPaperXenonV60OrNewerProtocol(protocol) && minute > originatingMinute) {
       // Keep the checkpoint and any fills pinned. Only a pending leg needs
@@ -1412,6 +1514,23 @@ export const evaluateXenonPlanWithFullBasket = (
         (xenonFilledSymbols.includes(position.symbol) && position.side === 'SHORT'),
     )
 
+  if (options?.rollingSlotAlternative !== undefined && rollingSlotSelection === undefined) {
+    const alt = options.rollingSlotAlternative
+    const unchanged = selectRollingSlotAlternative({
+      eligibleRollingWindow: false,
+      servingAccountId: alt.servingAccountId,
+      researchAccountId: alt.researchAccountId,
+      questionPolicyHash: alt.questionPolicyHash,
+      maxPaidRequestsPerOpportunity: alt.maxPaidRequestsPerOpportunity,
+      controlLegs: [],
+      rankedPool: [],
+    })
+    if (Result.isFailure(unchanged)) {
+      return invalid(unchanged.failure.message)
+    }
+    rollingSlotSelection = unchanged.success
+  }
+
   const selectionExclusions = planner.exportSelectionExclusions()
   return Result.succeed({
     orders,
@@ -1421,6 +1540,7 @@ export const evaluateXenonPlanWithFullBasket = (
     ...(observedP2Active
       ? { observedP2ShortPeers: canReconcileObservedP2ShortPeers ? (observedP2?.shortEligibilitySymbols ?? []) : [] }
       : {}),
+    ...(rollingSlotSelection === undefined ? {} : { rollingSlotSelection }),
     rqBps: signalMetrics.rqBps,
     rqBenchmarkAtr10Bps: signalMetrics.rqBenchmarkAtr10Bps,
   })

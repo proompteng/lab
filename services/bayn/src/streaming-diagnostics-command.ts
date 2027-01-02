@@ -13,7 +13,11 @@ import type { IntradaySnapshotQuery } from './market-data/intraday/model'
 import { kafkaMarketConfig } from './config/source'
 import { canonicalJsonV1Result } from './hash'
 
-import { technicalFeatureMatchesBars } from './market-data/features/technical-contract'
+import {
+  isTechnicalFeatureV4,
+  technicalFeatureInputCount,
+  technicalFeatureMatchesBars,
+} from './market-data/features/technical-contract'
 import { technicalReceiptAvailableAt } from './market-data/streaming/technical-projection'
 import { selectWebullBars } from './market-data/streaming/webull-projection'
 import { makeKafkaMarketProjection, type KafkaMarketConfig } from './market-data/streaming/kafka'
@@ -49,19 +53,19 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
   const technicalMatches = technicalFeatures.filter((candidate) => {
     if (!technicalReceiptAvailableAt(projection, candidate, observedAtMs)) return false
     const { value } = candidate
+    const v4 = isTechnicalFeatureV4(value)
+    const startMs = v4
+      ? value.material.windowStartMs
+      : Math.max(value.material.windowStartMs, value.material.windowEndMs - 30 * 60_000)
     const bars = observedBarsAt(
       projection,
       symbol,
-      BigInt(value.material.windowEndMs - 30 * 60_000) * 1_000_000n,
+      BigInt(startMs) * 1_000_000n,
       BigInt(value.material.windowEndMs) * 1_000_000n,
       observedAtMs,
     ).map((entry) => entry.value)
-    if (bars.length !== 30) return false
-    const match = technicalFeatureMatchesBars(
-      value,
-      bars,
-      Math.max(value.material.windowStartMs, value.material.windowEndMs - 30 * 60_000),
-    )
+    if (!v4 && bars.length !== 30) return false
+    const match = technicalFeatureMatchesBars(value, bars, startMs)
     return Result.isSuccess(match) && match.success
   })
   return {
@@ -80,7 +84,7 @@ export const summarizeStreamingSymbol = (projection: StreamingProjection, symbol
               topic,
               partition,
               offset,
-              matchedRawBars: 30,
+              matchedRawBars: isTechnicalFeatureV4(value) ? technicalFeatureInputCount(value) : 30,
               values: value.material.values,
             })),
           },

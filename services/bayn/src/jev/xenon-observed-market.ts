@@ -10,6 +10,7 @@ import { TechnicalReadiness } from '../market-data/features/feature-core'
 import {
   decodeTechnicalMarketFeature,
   TechnicalFeatureDefinition,
+  technicalFeatureInputCount,
   technicalFeatureMatchesBars,
   TechnicalMarketValuesSchema,
   type TechnicalMarketFeature,
@@ -805,6 +806,7 @@ const effectiveTechnicalValues = (
   windowEndMs: number,
   gap: boolean,
   allowRecoveredRecursive = true,
+  allowCarriedForwardSession = false,
 ): TechnicalValues | undefined => {
   if (!gap || raw === undefined) return raw
   const missing = { status: TechnicalReadiness.Gap, value: null } as const
@@ -823,8 +825,9 @@ const effectiveTechnicalValues = (
       : scalar
   const recursive = (scalar: Scalar, horizonMinutes: number): Scalar =>
     allowRecoveredRecursive ? gapIfElapsed(scalar, horizonMinutes) : missing
-  // Rolling values and v3 post-gap-reset recursive values with a complete tail survive earlier gaps.
-  // Session-wide values cannot, and legacy v2 recursive values remain GAP on any session gap.
+  const session = (scalar: Scalar): Scalar => (allowCarriedForwardSession ? gapIfElapsed(scalar, 1) : missing)
+  // Rolling values and v3/v4 post-gap-reset recursive values with a complete tail survive earlier gaps.
+  // Session-wide values survive only for v4 carried-forward isolated gaps; v2/v3 remain GAP on any session gap.
   // Also promote WARMING emitted past horizon elapsed minutes on gapped sparse sessions to GAP.
   return {
     ...raw,
@@ -838,12 +841,21 @@ const effectiveTechnicalValues = (
     bollingerUpperPriceMicros: gapIfElapsed(raw.bollingerUpperPriceMicros, 20),
     bollingerLowerPriceMicros: gapIfElapsed(raw.bollingerLowerPriceMicros, 20),
     weightedClose5mPriceMicros: gapIfElapsed(raw.weightedClose5mPriceMicros, 5),
-    weightedCloseSessionPriceMicros: missing,
+    weightedCloseSessionPriceMicros: session(raw.weightedCloseSessionPriceMicros),
     vwap5mPriceMicros: gapIfElapsed(raw.vwap5mPriceMicros, 5),
-    vwapSessionPriceMicros: missing,
+    vwapSessionPriceMicros: session(raw.vwapSessionPriceMicros),
     realizedVolatility60ReturnsPpm: gapIfElapsed(raw.realizedVolatility60ReturnsPpm, 61),
   }
 }
+
+const allowsRecoveredRecursive = (technical: TechnicalMarketFeature | undefined): boolean =>
+  technical?.material.definitionId === TechnicalFeatureDefinition.Indicators1mV3 ||
+  technical?.material.definitionId === TechnicalFeatureDefinition.Indicators1mV4
+
+const allowsCarriedForwardSession = (technical: TechnicalMarketFeature | undefined, windowEndMs: number): boolean =>
+  technical !== undefined &&
+  technical.material.definitionId === TechnicalFeatureDefinition.Indicators1mV4 &&
+  technicalFeatureInputCount(technical) * 60_000 < windowEndMs - technical.material.windowStartMs
 
 /** Count validated ready vs elapsed-horizon technical indicators strictly after provenance and clock verification. */
 export const computeObservedTechnicalCompleteness = (
@@ -865,14 +877,16 @@ export const computeObservedTechnicalCompleteness = (
   if (!Number.isInteger(elapsedMinutes) || elapsedMinutes <= 0) return null
   const gap =
     input.hasMinuteGaps ||
-    technical.material.inputs.length * 60_000 !== input.windowEndMs - technical.material.windowStartMs
-  const allowRecoveredRecursive = technical.material.definitionId === TechnicalFeatureDefinition.Indicators1mV3
+    technicalFeatureInputCount(technical) * 60_000 !== input.windowEndMs - technical.material.windowStartMs
+  const allowRecoveredRecursive = allowsRecoveredRecursive(technical)
+  const allowCarriedForwardSession = allowsCarriedForwardSession(technical, input.windowEndMs)
   const values = effectiveTechnicalValues(
     technical.material.values,
     windowStartMs,
     input.windowEndMs,
     gap,
     allowRecoveredRecursive,
+    allowCarriedForwardSession,
   )
   if (values === undefined) return null
   let expectedCount = 0
@@ -893,13 +907,15 @@ export const observedMarketForCandidate = (input: ObservedMarketInput): Observed
   const gap =
     input.hasMinuteGaps ||
     (technical !== undefined &&
-      technical.material.inputs.length * 60_000 !== windowEndMs - technical.material.windowStartMs)
-  const allowRecoveredRecursive = technical?.material.definitionId === TechnicalFeatureDefinition.Indicators1mV3
+      technicalFeatureInputCount(technical) * 60_000 !== windowEndMs - technical.material.windowStartMs)
+  const allowRecoveredRecursive = allowsRecoveredRecursive(technical)
+  const allowCarriedForwardSession = allowsCarriedForwardSession(technical, windowEndMs)
   return classifyObservedMarket(
     { ...input, windowStartMs: input.windowStartMs ?? technical?.material.windowStartMs },
     technical?.material.values,
     gap,
     allowRecoveredRecursive,
+    allowCarriedForwardSession,
   )
 }
 
@@ -916,8 +932,11 @@ export const matchesObservedMarket = (
   const technicalGap =
     values?.weightedCloseSessionPriceMicros.status === TechnicalReadiness.Gap ||
     values?.vwapSessionPriceMicros.status === TechnicalReadiness.Gap
-  if (values !== undefined && (fullSession || input.hasMinuteGaps) && input.hasMinuteGaps !== technicalGap) return false
-  const expected = classifyObservedMarket(input, values, input.hasMinuteGaps || technicalGap, true)
+  if (values !== undefined && fullSession && !input.hasMinuteGaps && technicalGap) return false
+  const allowCarriedForwardSession = values !== undefined && !technicalGap
+  const effectiveGap =
+    input.hasMinuteGaps || technicalGap || (!fullSession && allowCarriedForwardSession && actual.minuteBars === 'GAPS')
+  const expected = classifyObservedMarket(input, values, effectiveGap, true, allowCarriedForwardSession)
   for (const key of marketKeys) {
     if (
       !fullSession &&
@@ -937,9 +956,17 @@ const classifyObservedMarket = (
   raw: TechnicalValues | undefined,
   gap: boolean,
   allowRecoveredRecursive: boolean,
+  allowCarriedForwardSession = false,
 ): ObservedMarket => {
   const { windowEndMs, observedAtMs, lastBarAtMs, lastCloseMicros, barContext } = input
-  const values = effectiveTechnicalValues(raw, input.windowStartMs, windowEndMs, gap, allowRecoveredRecursive)
+  const values = effectiveTechnicalValues(
+    raw,
+    input.windowStartMs,
+    windowEndMs,
+    gap,
+    allowRecoveredRecursive,
+    allowCarriedForwardSession,
+  )
   const barIsCurrent =
     Number.isFinite(windowEndMs) &&
     Number.isFinite(observedAtMs) &&

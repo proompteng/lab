@@ -155,7 +155,7 @@ describe('execution-performance CLI consumer', () => {
       writeFileSync(
         failPath,
         JSON.stringify({
-          scenario: 'regression',
+          scenario: 'exit-advice-recovery',
           phase: 'warm',
           baseRuns: [makeRun()],
           candidateRuns: [makeRun({ duplicatePaidCalls: 1 })],
@@ -172,5 +172,47 @@ describe('execution-performance CLI consumer', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('runComparePayload rejects mixed cold/warm runs instead of passing as cold comparison', () => {
+    const coldLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 100),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const warmLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 50),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const mixed = runComparePayload({
+      scenario: 'exit-advice-recovery',
+      phase: 'cold',
+      baseRuns: [makeRun({ phase: 'cold', latency: coldLatency })],
+      candidateRuns: [makeRun({ phase: 'warm', latency: warmLatency })],
+    })
+    expect(mixed.verdict).toBe('FAIL')
+    expect(mixed.failures).toContain('PHASE_MISMATCH:candidate-0')
+    expect(mixed.baseMedianP95Ms).toBeNull()
+    expect(mixed.candidateMedianP95Ms).toBeNull()
+  })
+
+  test('runComparePayload returns INCONCLUSIVE when candidate p99Ms is null', () => {
+    const baseLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 100),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const fastLatency = summarizeLatencySeries(
+      Array.from({ length: DEFAULT_TAIL_SAMPLE_FLOOR }, () => 50),
+      { totalEligible: DEFAULT_TAIL_SAMPLE_FLOOR },
+    )
+    const missingP99 = runComparePayload({
+      scenario: 'exit-advice-recovery',
+      phase: 'warm',
+      baseRuns: [makeRun({ latency: baseLatency })],
+      candidateRuns: [makeRun({ latency: { ...fastLatency, p99Ms: null } })],
+    })
+    expect(missingP99.verdict).toBe('INCONCLUSIVE')
+    expect(missingP99.inconclusiveReasons).toContain('P99_UNMEASURED:pair-0')
+    expect(missingP99.baseMedianP99Ms).toBeNull()
+    expect(missingP99.candidateMedianP99Ms).toBeNull()
   })
 })

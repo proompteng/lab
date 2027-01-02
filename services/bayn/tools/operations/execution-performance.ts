@@ -23,7 +23,11 @@ import {
 } from '../../src/jev/exit-advice'
 import { nativeJevFixture } from '../../src/jev/native.test-support'
 import { JevPurpose } from '../../src/jev/portfolio'
-import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from '../../src/jev/protocol'
+import {
+  candidateJevProtocolV61Document,
+  candidateJevProtocolV61Identity,
+  decodeJevProtocol,
+} from '../../src/jev/protocol'
 import type { IntradayBar, IntradayQuote } from '../../src/market-data/intraday/model'
 import type { StrategyMarketSnapshot } from '../../src/market-data/streaming/snapshot'
 import { isShortExitPlan } from '../../src/strategy/funded-exit-plan'
@@ -274,13 +278,13 @@ const makeQuote = (symbol: string, bidPrice: number, askPrice: number, eventAt: 
   askSize: 500,
 })
 
-const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
+export const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
   const parsed = new URL(postgresUrl)
   if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test')) {
     throw new Error('--benchmark-pg requires a local _test BAYN_TEST_POSTGRES_URL database')
   }
-  const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
-  const accountId = 'v60-exit-advice-bench'
+  const v61 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV61Document))
+  const accountId = 'v61-exit-advice-bench'
   const generationHash = '1'.repeat(64)
   const parentGenerationHash = '2'.repeat(64)
   const fillAt = '2026-09-04T14:31:00.000Z'
@@ -299,16 +303,19 @@ const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
         yield* sql`CREATE SCHEMA public`
         yield* postgresMigrations
 
-        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV61Document)
         if (native.portfolio.purpose !== JevPurpose.Manage) {
           throw new Error('Expected managed portfolio fixture')
+        }
+        if (native.draft.identity.strategyProtocolHash !== candidateJevProtocolV61Identity.protocolHash) {
+          throw new Error('Expected active v61 strategy protocol hash for benchmark fixture')
         }
         const state = native.portfolio.brokerState
         const r = state.reconciliation
         const initialAt = utcInstantFromEpochMillis(Date.parse(fillAt) - 2000)
-        const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(accountId, v60.universe))
+        const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(accountId, v61.universe))
         const policyHash = yield* Effect.fromResult(canonicalHashV1Result(policy))
-        const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v60))
+        const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v61))
         yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,maximum,authority_version,activated_at)
           VALUES (${parentGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${initialAt})`
         yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
@@ -322,10 +329,22 @@ const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
         ) VALUES (
           ${generationHash},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',${parentGenerationHash},'PAPER',2,
           ${fixtureRuntime.provenance.sourceRevision},${fixtureRuntime.provenance.image.repository},${fixtureRuntime.provenance.image.digest},
-          'jev',${fixtureRuntime.provenance.strategy.behaviorHash},${paramHash},${v60.schemaVersion},${native.draft.identity.strategyProtocolHash},
+          'jev',${candidateJevProtocolV61Identity.behaviorHash},${paramHash},${v61.schemaVersion},${candidateJevProtocolV61Identity.protocolHash},
           ${accountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
           ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${fillAt}
         )`
+        yield* sql`INSERT INTO authority_state (
+          singleton, schema_version, generation_hash, maximum, effective, kill_state, reason, version, updated_at
+        ) VALUES (true, 'bayn.paper-authority.v1', ${parentGenerationHash}, 'OBSERVE', 'OBSERVE', 'CLEAR', NULL, 1, ${initialAt})`
+        yield* sql`UPDATE authority_state SET
+          generation_hash = ${generationHash},
+          maximum = 'PAPER',
+          effective = 'PAPER',
+          kill_state = 'CLEAR',
+          reason = NULL,
+          version = 2,
+          updated_at = ${fillAt}
+        WHERE singleton`
         const cycleStore = yield* makeCycleStore()
         yield* cycleStore.acquire(native.draft, fillAt)
         const cycleId = native.draft.identity.cycleId
@@ -351,7 +370,7 @@ const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
           prepareJevExitAdviceQuote({
             portfolio: native.portfolio,
             exitPlan,
-            protocol: v60,
+            protocol: v61,
             symbol,
             observedAt,
             exitAt: '2026-09-04T20:00:00.000Z',
@@ -377,7 +396,7 @@ const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
             snapshotId,
             symbol,
             observedAt,
-            expiresAt: utcInstantFromEpochMillis(Date.parse(observedAt) + v60.inferenceValidityMs),
+            expiresAt: utcInstantFromEpochMillis(Date.parse(observedAt) + v61.inferenceValidityMs),
             requestHash: built.requestHash,
             request: built.request,
           }),
@@ -507,7 +526,7 @@ const runBenchmarkPg = async (postgresUrl: string, iterations: number) => {
             snapshotId: 'c'.repeat(64),
             symbol,
             observedAt: holdObsAt,
-            expiresAt: utcInstantFromEpochMillis(Date.parse(holdObsAt) + v60.inferenceValidityMs),
+            expiresAt: utcInstantFromEpochMillis(Date.parse(holdObsAt) + v61.inferenceValidityMs),
             requestHash: built.requestHash,
             request: built.request,
           }),

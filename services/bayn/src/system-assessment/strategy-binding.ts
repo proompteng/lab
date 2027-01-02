@@ -6,7 +6,22 @@ import { canonicalHashV1Result } from '../hash'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { chartPolicyFor } from '../jev/chart-questions'
 import { compositeEntryJudgmentPolicy, verifiedStopJudgmentPolicy } from '../jev/composite-questions'
-import { hasCompositeEntryProtocol, hasVerifiedStopProtocol } from '../jev/protocol-features'
+import {
+  hasCompositeEntryProtocol,
+  hasVerifiedStopProtocol,
+  usesXenonJevSystemOneFilter,
+} from '../jev/protocol-features'
+import { xenonQuestionSetForProtocol } from '../jev/protocol-schema'
+import {
+  buildV59XenonQuestions,
+  buildV60OrderFlowXenonQuestions,
+  buildV60XenonQuestions,
+  v59XenonJevPolicyHash,
+  v60OrderFlowXenonJevPolicyHash,
+  v60OrderFlowXenonQuestionSetFingerprint,
+  v60XenonJevPolicyHash,
+  v60XenonQuestionSetFingerprint,
+} from '../jev/v59-xenon-jev-questions'
 import { decisionsModel } from '../jev/decisions'
 import { EntryAblationPolicySchema, entryAblationStrategyIdentity } from '../jev/entry-ablation-policy'
 import { entryJudgmentPolicy } from '../jev/entry-questions'
@@ -309,3 +324,117 @@ export const researchStrategyPolicyMaterial = (binding: ResearchStrategyBinding)
     executionModel: protocol.executionModel,
   }
 }
+
+const exactStrategyPolicyPrompts = (binding: ResearchStrategyBinding) => {
+  if (binding.engine === ResearchStrategyEngine.Jev && usesXenonJevSystemOneFilter(binding.parameters)) {
+    const questionSet = xenonQuestionSetForProtocol(binding.parameters)
+    if (questionSet === 'v60_order_flow') {
+      return {
+        schemaVersion: 'bayn.xenon-exact-prompts.v1' as const,
+        questionSet,
+        model: binding.parameters.model,
+        policyHash: v60OrderFlowXenonJevPolicyHash,
+        questionSetFingerprint: v60OrderFlowXenonQuestionSetFingerprint,
+        variants: {
+          LONG_CHART_ONLY: buildV60OrderFlowXenonQuestions('LONG', 'CHART_ONLY', false),
+          SHORT_CHART_ONLY: buildV60OrderFlowXenonQuestions('SHORT', 'CHART_ONLY', false),
+          LONG_CHART_WITH_OBSERVED_MARKET: buildV60OrderFlowXenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET', false),
+          SHORT_CHART_WITH_OBSERVED_MARKET: buildV60OrderFlowXenonQuestions(
+            'SHORT',
+            'CHART_WITH_OBSERVED_MARKET',
+            false,
+          ),
+        },
+      }
+    }
+    if (questionSet === 'v60') {
+      return {
+        schemaVersion: 'bayn.xenon-exact-prompts.v1' as const,
+        questionSet,
+        model: binding.parameters.model,
+        policyHash: v60XenonJevPolicyHash,
+        questionSetFingerprint: v60XenonQuestionSetFingerprint,
+        variants: {
+          LONG_CHART_ONLY: buildV60XenonQuestions('LONG', 'CHART_ONLY', false),
+          SHORT_CHART_ONLY: buildV60XenonQuestions('SHORT', 'CHART_ONLY', false),
+          LONG_CHART_WITH_OBSERVED_MARKET: buildV60XenonQuestions('LONG', 'CHART_WITH_OBSERVED_MARKET', false),
+          SHORT_CHART_WITH_OBSERVED_MARKET: buildV60XenonQuestions('SHORT', 'CHART_WITH_OBSERVED_MARKET', false),
+        },
+      }
+    }
+    return {
+      schemaVersion: 'bayn.xenon-exact-prompts.v1' as const,
+      questionSet,
+      model: binding.parameters.model,
+      policyHash: v59XenonJevPolicyHash,
+      variants: {
+        LONG: buildV59XenonQuestions('LONG', false),
+        SHORT: buildV59XenonQuestions('SHORT', false),
+      },
+    }
+  }
+  return researchStrategyPolicyMaterial(binding).prompts
+}
+
+export const exactStrategyPolicyMaterial = (raw: ResearchStrategyBinding) =>
+  Result.gen(function* () {
+    const binding = yield* validateResearchStrategyBinding(raw)
+    const material = researchStrategyPolicyMaterial(binding)
+    const promptsHash = yield* canonicalHashV1Result(exactStrategyPolicyPrompts(binding))
+    const continuationAndExitsHash = yield* canonicalHashV1Result(material.continuationAndExits)
+    const executionModelHash = yield* canonicalHashV1Result(material.executionModel)
+    const policyMaterialHash = yield* canonicalHashV1Result({
+      schemaVersion: 'bayn.exact-strategy-policy-material.v1',
+      strategyHash: binding.strategy.behaviorHash,
+      parametersHash: binding.strategy.parameterHash,
+      protocolHash: binding.protocolHash,
+      promptsHash,
+      continuationAndExitsHash,
+      executionModelHash,
+    })
+    return {
+      binding,
+      strategyHash: binding.strategy.behaviorHash,
+      parametersHash: binding.strategy.parameterHash,
+      protocolHash: binding.protocolHash,
+      promptsHash,
+      continuationAndExitsHash,
+      executionModelHash,
+      policyMaterialHash,
+    }
+  })
+
+/** Match only the unique compiled entry with identical canonical binding and protocolHash. */
+export const resolveExactResearchStrategyBinding = (
+  raw: ResearchStrategyBinding,
+  compiledCatalog: readonly ResearchStrategyBinding[],
+) =>
+  Result.gen(function* () {
+    const binding = yield* validateResearchStrategyBinding(raw)
+    const validatedCatalog = yield* Result.all(compiledCatalog.map(validateResearchStrategyBinding))
+    const seenProtocolHashes = new Set<string>()
+    for (const entry of validatedCatalog) {
+      if (seenProtocolHashes.has(entry.protocolHash))
+        return yield* Result.fail(
+          new SystemAssessmentError({
+            message: 'Compiled strategy catalog contains duplicate protocolHash entries',
+          }),
+        )
+      seenProtocolHashes.add(entry.protocolHash)
+    }
+    const bindingHash = yield* canonicalHashV1Result(binding)
+    const matches: ResearchStrategyBinding[] = []
+    for (const entry of validatedCatalog) {
+      if (entry.protocolHash === binding.protocolHash && (yield* canonicalHashV1Result(entry)) === bindingHash) {
+        matches.push(entry)
+      }
+    }
+    const exact = matches[0]
+    if (matches.length !== 1 || exact === undefined)
+      return yield* Result.fail(
+        new SystemAssessmentError({
+          message: 'Research strategy binding has no unique exact match in the compiled catalog',
+        }),
+      )
+    return exact
+  })

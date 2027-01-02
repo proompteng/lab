@@ -29,6 +29,7 @@ internal data class RollingMarketFeatureConfig(
   val producerRevision: String,
   val technicalTopic: String? = null,
   val restoreTopology: FeatureRestoreTopology = FeatureRestoreTopology.TA_ONLY,
+  val technicalFeatureSchemaVersion: TechnicalFeatureSchemaVersion = TechnicalFeatureSchemaVersion.V3,
 ) : Serializable {
   companion object {
     fun fromEnv(env: Map<String, String> = System.getenv()): RollingMarketFeatureConfig? {
@@ -65,6 +66,7 @@ internal data class RollingMarketFeatureConfig(
         required("TORGHUT_TA_COMMIT"),
         technical,
         if (technical == null) FeatureRestoreTopology.TA_ONLY else FeatureRestoreTopology.valueOf(required("TA_FEATURE_RESTORE_TOPOLOGY")),
+        parseTechnicalFeatureSchemaVersion(env[TECHNICAL_FEATURE_SCHEMA_VERSION_ENV]),
       )
     }
   }
@@ -100,7 +102,13 @@ internal fun configureRollingMarketFeatures(
     .uid("market-features-kafka-v1")
   return config.technicalTopic?.let { topic ->
     val previous = env.getStreamGraph(false)
-    configureTechnicalMarketFeatures(marketFeatureBars(env, ta, config, technical = true), ta, topic, config.producerRevision)
+    configureTechnicalMarketFeatures(
+      marketFeatureBars(env, ta, config, technical = true),
+      ta,
+      topic,
+      config.producerRevision,
+      config.technicalFeatureSchemaVersion,
+    )
     previous
   }
 }
