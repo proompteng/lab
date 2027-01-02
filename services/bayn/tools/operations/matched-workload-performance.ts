@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { arch, cpus, loadavg, platform } from 'node:os'
 import { dirname, resolve } from 'node:path'
@@ -15,6 +14,7 @@ import {
   MATCHED_WORKLOAD_SCHEMA_VERSION,
   MATCHED_WORKLOAD_USAGE,
   parseMatchedWorkloadArgs,
+  readGitRevision,
   SCENARIO_PROFILES,
   validateLocalTestPostgresUrl,
   type MatchedArmRunOutput,
@@ -32,14 +32,6 @@ interface ClonedTemplate {
 }
 
 const ARM_JSON_MARKER = 'MATCHED_WORKLOAD_ARM_JSON:'
-
-const readGitRevision = (dir: string): string => {
-  try {
-    return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-  } catch {
-    return 'unknown'
-  }
-}
 
 const createTemplateDatabase = async (
   testUrl: string,

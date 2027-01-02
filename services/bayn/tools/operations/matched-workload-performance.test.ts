@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { PgClient } from '@effect/sql-pg'
+import { Effect } from 'effect'
 
 import { DEFAULT_TAIL_SAMPLE_FLOOR } from '../../src/system-assessment/execution-performance'
 import { runComparePayload } from './execution-performance'
+import { runScheduledPhase } from './matched-workload-arm'
 import {
   aggregateVerdict,
   ALL_MATCHED_WORKLOAD_LOADS,
@@ -11,9 +14,11 @@ import {
   buildAlternatingSchedule,
   buildArmPhaseReport,
   compareMatchedArmSeries,
+  computeAchievedRatePerSec,
   evaluateArrivalSlot,
   LOCAL_WORKLOAD_LIMITATIONS,
   parseMatchedWorkloadArgs,
+  planFillUnitSessionSlot,
   SCENARIO_PROFILES,
   summarizeFillBoundaries,
   UNMEASURED_FILL_STAGES,
@@ -160,7 +165,7 @@ describe('matched-workload-core', () => {
     expect(SCENARIO_PROFILES['managed-positions-exit-advice'].boundaryDescription).toContain('NOT end-to-end')
     expect(SCENARIO_PROFILES['fill-to-confirmation'].boundaryKind).toBe('local-controller-pg-boundary')
 
-    const onTime = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, timedClockMs: 120, deadlineBudgetMs: 500 })
+    const onTime = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, elapsedMs: 120, deadlineBudgetMs: 500 })
     expect(onTime).toEqual({
       scheduledArrivalMs: 200,
       sleepMs: 80,
@@ -170,7 +175,7 @@ describe('matched-workload-core', () => {
       missedBeforeStart: false,
     })
 
-    const queued = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, timedClockMs: 350, deadlineBudgetMs: 500 })
+    const queued = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, elapsedMs: 350, deadlineBudgetMs: 500 })
     expect(queued).toEqual({
       scheduledArrivalMs: 200,
       sleepMs: 0,
@@ -180,9 +185,255 @@ describe('matched-workload-core', () => {
       missedBeforeStart: false,
     })
 
-    const missed = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, timedClockMs: 700, deadlineBudgetMs: 500 })
+    const missed = evaluateArrivalSlot({ unitIndex: 2, interArrivalMs: 100, elapsedMs: 700, deadlineBudgetMs: 500 })
     expect(missed.missedBeforeStart).toBe(true)
     expect(missed.queueWaitMs).toBe(500)
+    expect(computeAchievedRatePerSec(4, 1_000)).toBe(4)
+    expect(computeAchievedRatePerSec(0, 1_000)).toBe(0)
+    expect(computeAchievedRatePerSec(4, 0)).toBe(0)
+  })
+
+  test('runScheduledPhase uses real monotonic elapsed time across prep delays, WAL reads, and sleep overruns', async () => {
+    const makeStubSql = (onQueryMs: () => number, advance: (ms: number) => void) =>
+      ((strings: TemplateStringsArray) => {
+        const text = strings.join(' ')
+        return Effect.sync(() => {
+          const delay = onQueryMs()
+          if (delay > 0) advance(delay)
+          return text.includes('pg_wal_lsn_diff') ? [{ bytes: '128' }] : [{ lsn: '0/100' }]
+        })
+      }) as unknown as PgClient.PgClient
+
+    const makeStubCounter = () => ({
+      sql: {} as PgClient.PgClient,
+      rawSql: {} as PgClient.PgClient,
+      reset: () => {},
+      resume: () => {},
+      pause: () => {},
+      setOp: () => {},
+      snapshot: () => ({ count: 2, byOp: { op: 2 } }),
+    })
+
+    const makeStageRec = () => {
+      const samples = new Map<string, number[]>()
+      return {
+        samples,
+        record: (stage: string, ms: number) => {
+          const list = samples.get(stage)
+          if (list !== undefined) list.push(ms)
+          else samples.set(stage, [ms])
+        },
+      }
+    }
+
+    // 1. Preparation delay (fill-to-confirmation double: interArrivalMs = 75ms, deadlineBudgetMs = 2000ms)
+    {
+      let clock = 1_000
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'double',
+          phase: 'warm',
+          units: 3,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          prepareUnit: () => Effect.sync(() => void (clock += 120)),
+          executeUnit: () => Effect.sync(() => ((clock += 10), { ok: true })),
+        }),
+      )
+      expect(res.errorCount).toBe(0)
+      expect(res.report.arrivalSchedule.startedUnits).toBe(3)
+      expect(res.report.arrivalSchedule.lateStarts).toBe(3)
+      expect(res.report.arrivalSchedule.queueWaitMs.minMs).toBe(120)
+      expect(res.report.totalWallMs).toBe(390)
+      expect(res.report.arrivalSchedule.achievedRatePerSec).toBeCloseTo((3 * 1_000) / 390, 6)
+      expect(res.report.arrivalSchedule.achievedRatePerSec).toBeLessThan(res.report.arrivalSchedule.targetRatePerSec)
+    }
+
+    // 2. WAL collection delay causing late starts and eventual missedBeforeStart
+    {
+      let clock = 500
+      let walCalls = 0
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'double',
+          phase: 'warm',
+          units: 3,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => {
+              walCalls += 1
+              return walCalls === 2 ? 2_200 : 10
+            },
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          executeUnit: () => Effect.sync(() => ((clock += 5), { ok: true })),
+        }),
+      )
+      expect(res.errorCount).toBe(0)
+      expect(res.report.arrivalSchedule.startedUnits).toBe(1)
+      expect(res.report.arrivalSchedule.missedBeforeStart).toBe(2)
+      expect(res.report.completeness.lostEligibleWork).toBe(2)
+      expect(res.report.completeness.deadlineMisses).toBe(2)
+      expect(res.report.totalWallMs).toBe(2_225)
+      expect(res.report.arrivalSchedule.achievedRatePerSec).toBeCloseTo((1 * 1_000) / 2_225, 6)
+    }
+
+    // 3. Sleep overrun shows up in queue wait, total latency, achieved rate, and comparison verdict
+    {
+      let clock = 0
+      let sleeps = 0
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'entry-due-to-submit',
+          load: 'double',
+          phase: 'warm',
+          units: 3,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) =>
+            Effect.sync(() => {
+              sleeps += 1
+              clock += ms + (sleeps === 1 ? 60 : 2_100)
+            }),
+          executeUnit: () => Effect.sync(() => ((clock += 15), { ok: true })),
+        }),
+      )
+      expect(res.errorCount).toBe(0)
+      expect(res.report.arrivalSchedule.startedUnits).toBe(2)
+      expect(res.report.arrivalSchedule.missedBeforeStart).toBe(1)
+      expect(res.report.arrivalSchedule.lateStarts).toBe(2)
+      expect(res.report.metrics.latency.maxMs).toBe(75)
+      expect(res.report.completeness.lostEligibleWork).toBe(1)
+      expect(res.report.arrivalSchedule.achievedRatePerSec).toBeLessThan(res.report.arrivalSchedule.targetRatePerSec)
+
+      const base = makeSyntheticArmPhase({
+        scenario: 'entry-due-to-submit',
+        load: 'double',
+        phase: 'warm',
+        eligibleUnits: 3,
+        observedLatenciesMs: [15, 15, 15],
+        workIds: res.report.metrics.workIds,
+      })
+      const cmp = compareMatchedArmSeries({
+        scenario: 'entry-due-to-submit',
+        load: 'double',
+        phase: 'warm',
+        basePhases: [base],
+        candidatePhases: [res.report],
+        tailFloor: 1000,
+      })
+      expect(cmp.comparison.verdict).toBe('FAIL')
+      expect(cmp.comparison.failures).toContain('LOST_ELIGIBLE_WORK:pair-0')
+      expect(cmp.comparison.failures).toContain('NEW_DEADLINE_MISS:pair-0')
+    }
+
+    // 4. prepareUnit failure is captured into errorCount + lostEligibleWork instead of aborting
+    {
+      let clock = 0
+      const res = await Effect.runPromise(
+        runScheduledPhase({
+          scenario: 'fill-to-confirmation',
+          load: 'observed',
+          phase: 'warm',
+          units: 2,
+          tailFloor: 1000,
+          counter: makeStubCounter(),
+          baseSql: makeStubSql(
+            () => 0,
+            (ms) => (clock += ms),
+          ),
+          stageRec: makeStageRec(),
+          nowMs: () => clock,
+          sleep: (ms) => Effect.sync(() => void (clock += ms)),
+          prepareUnit: (u) => (u === 0 ? Effect.fail(new Error('boom') as never) : Effect.succeed(u)),
+          executeUnit: () => Effect.sync(() => ((clock += 5), { ok: true })),
+        }),
+      )
+      expect(res.errorCount).toBe(1)
+      expect(res.report.completeness.completedUnits).toBe(1)
+      expect(res.report.completeness.lostEligibleWork).toBe(1)
+    }
+  })
+
+  test('planFillUnitSessionSlot keeps independent fill units on valid weekday sessions across all supported counts', () => {
+    const base = {
+      firstSessionDate: '2026-09-04',
+      firstSessionOpenAt: '2026-09-04T14:00:00.000Z',
+      firstSessionCloseAt: '2026-09-04T20:30:00.000Z',
+      firstSessionStartAt: '2026-09-04T16:45:32.000Z',
+      warmupAfterOpenMs: 60_000,
+      submissionCutoffBeforeCloseMs: 60_000,
+      flattenBeforeCloseMs: 120_000,
+      stepMs: 10_000,
+      unitDurationMs: 2_700,
+    }
+    const seenKeys = new Set<string>()
+    let prevEntryAtMs = -1
+    for (const unitIndex of [0, 1, 1_328, 1_329, 1_999, 2_000, 10_000, 50_000, 55_100]) {
+      const slot = planFillUnitSessionSlot({ ...base, unitIndex })
+      expect(slot.entryAtMs).toBeGreaterThan(prevEntryAtMs)
+      prevEntryAtMs = slot.entryAtMs
+      expect(slot.entryAtMs).toBeGreaterThanOrEqual(Date.parse(slot.submissionOpenAt))
+      expect(slot.entryAtMs + base.unitDurationMs).toBeLessThan(Date.parse(slot.submissionCutoffAt))
+      expect(slot.entryAtMs + base.unitDurationMs).toBeLessThan(
+        Date.parse(slot.executionCloseAt) - base.flattenBeforeCloseMs,
+      )
+      expect(slot.executionOpenAt.startsWith(slot.sessionDate)).toBe(true)
+      expect(slot.executionCloseAt.startsWith(slot.sessionDate)).toBe(true)
+      const day = new Date(`${slot.sessionDate}T00:00:00.000Z`).getUTCDay()
+      expect(day).not.toBe(0)
+      expect(day).not.toBe(6)
+      const prevDay = new Date(`${slot.previousSessionDate}T00:00:00.000Z`).getUTCDay()
+      expect(prevDay).not.toBe(0)
+      expect(prevDay).not.toBe(6)
+      const key = `${slot.sessionDate}:${slot.entryAttemptOrdinal}`
+      expect(seenKeys.has(key)).toBe(false)
+      seenKeys.add(key)
+    }
+    // Friday 2026-09-04 rolls to Monday 2026-09-07 (never Saturday 2026-09-05 / Sunday 2026-09-06).
+    const rolledSlot = planFillUnitSessionSlot({ ...base, unitIndex: 2_000 })
+    expect(rolledSlot.dayOffset).toBeGreaterThanOrEqual(1)
+    expect(rolledSlot.sessionDate).toBe('2026-09-07')
+
+    // Late start past day 0 cutoff rolls cleanly to Monday 2026-09-07.
+    const rolled = planFillUnitSessionSlot({
+      ...base,
+      firstSessionStartAt: '2026-09-04T20:29:00.000Z',
+      unitIndex: 0,
+    })
+    expect(rolled.dayOffset).toBe(1)
+    expect(rolled.sessionDate).toBe('2026-09-07')
+
+    // Reject impossible session geometry, weekend start date, or invalid step.
+    expect(() => planFillUnitSessionSlot({ ...base, unitIndex: -1 })).toThrow()
+    expect(() => planFillUnitSessionSlot({ ...base, firstSessionDate: '2026-09-05', unitIndex: 0 })).toThrow()
+    expect(() => planFillUnitSessionSlot({ ...base, stepMs: 2_700, unitIndex: 0 })).toThrow()
+    expect(() =>
+      planFillUnitSessionSlot({
+        ...base,
+        firstSessionCloseAt: '2026-09-04T14:02:00.000Z',
+        unitIndex: 0,
+      }),
+    ).toThrow()
   })
 
   test('independent transfer ID verification rejects missing or mismatched journal posts even when receipt matches persisted row', () => {

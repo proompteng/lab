@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import {
   comparePerformanceRuns,
   DEFAULT_TAIL_SAMPLE_FLOOR,
@@ -8,6 +9,7 @@ import {
   type PerformanceRunMetrics,
 } from '../../src/system-assessment/execution-performance'
 import type { ExecutionStageTiming } from '../../src/telemetry'
+import type { IsoDate } from '../../src/types'
 import type { ComparePayload } from './execution-performance'
 
 export { summarizeLatencySeries }
@@ -262,16 +264,28 @@ export const buildAlternatingSchedule = (pairs: number): readonly AlternatingPai
   }))
 }
 
+export const readGitRevision = (dir: string): string => {
+  try {
+    return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    return 'unknown'
+  }
+}
+
 export const evaluateArrivalSlot = (input: {
   readonly unitIndex: number
   readonly interArrivalMs: number
-  readonly timedClockMs: number
+  readonly elapsedMs: number
   readonly deadlineBudgetMs: number
 }) => {
+  const elapsedMs = Math.max(0, input.elapsedMs)
   const scheduledArrivalMs = input.unitIndex * input.interArrivalMs
-  const sleepMs = Math.max(0, scheduledArrivalMs - input.timedClockMs)
-  const effectiveStartMs = Math.max(input.timedClockMs, scheduledArrivalMs)
-  const queueWaitMs = Math.max(0, effectiveStartMs - scheduledArrivalMs)
+  const sleepMs = Math.max(0, scheduledArrivalMs - elapsedMs)
+  const effectiveStartMs = Math.max(elapsedMs, scheduledArrivalMs)
+  const queueWaitMs = Math.max(0, elapsedMs - scheduledArrivalMs)
   return {
     scheduledArrivalMs,
     sleepMs,
@@ -280,6 +294,169 @@ export const evaluateArrivalSlot = (input: {
     lateStart: queueWaitMs > 0,
     missedBeforeStart: queueWaitMs >= input.deadlineBudgetMs,
   }
+}
+
+export const computeAchievedRatePerSec = (startedUnits: number, elapsedWallMs: number): number =>
+  startedUnits > 0 && elapsedWallMs > 0 ? (startedUnits * 1_000) / elapsedWallMs : 0
+
+export interface FillUnitSessionSlot {
+  readonly unitIndex: number
+  readonly dayOffset: number
+  readonly slotInSession: number
+  readonly unitsPerSession: number
+  readonly entryAttemptOrdinal: number
+  readonly sessionDate: IsoDate
+  readonly previousSessionDate: IsoDate
+  readonly calendarRangeEndDate: IsoDate
+  readonly executionOpenAt: string
+  readonly executionCloseAt: string
+  readonly previousExecutionOpenAt: string
+  readonly previousExecutionCloseAt: string
+  readonly submissionOpenAt: string
+  readonly submissionCutoffAt: string
+  readonly entryAtMs: number
+}
+
+const DAY_MS = 86_400_000
+
+const isUtcWeekday = (utcMs: number): boolean => {
+  const day = new Date(utcMs).getUTCDay()
+  return day !== 0 && day !== 6
+}
+
+const shiftUtcTradingDays = (utcMidnightMs: number, tradingDays: number): number => {
+  const step = tradingDays >= 0 ? DAY_MS : -DAY_MS
+  let remaining = Math.abs(tradingDays)
+  let current = utcMidnightMs
+  while (remaining > 0) {
+    current += step
+    if (isUtcWeekday(current)) remaining -= 1
+  }
+  return current
+}
+
+export interface FillSessionPlanBase {
+  readonly firstSessionDate: string
+  readonly firstSessionOpenAt: string
+  readonly firstSessionCloseAt: string
+  readonly firstSessionStartAt: string
+  readonly warmupAfterOpenMs: number
+  readonly submissionCutoffBeforeCloseMs: number
+  readonly flattenBeforeCloseMs: number
+  readonly stepMs: number
+  readonly unitDurationMs: number
+  readonly safetyMarginMs?: number
+}
+
+const resolveSessionGeometry = (input: FillSessionPlanBase) => {
+  if (!Number.isFinite(input.stepMs) || !Number.isFinite(input.unitDurationMs) || input.stepMs <= input.unitDurationMs)
+    throw new Error(`stepMs (${input.stepMs}) must be greater than unitDurationMs (${input.unitDurationMs})`)
+  const safetyMarginMs = input.safetyMarginMs ?? 60_000
+  if (!Number.isFinite(safetyMarginMs) || safetyMarginMs < 0)
+    throw new Error(`safetyMarginMs must be non-negative, got ${safetyMarginMs}`)
+
+  const day0OpenMs = Date.parse(input.firstSessionOpenAt)
+  const day0CloseMs = Date.parse(input.firstSessionCloseAt)
+  const firstStartMs = Date.parse(input.firstSessionStartAt)
+  const dateAnchorMs = Date.parse(`${input.firstSessionDate}T00:00:00.000Z`)
+  if (
+    !Number.isFinite(day0OpenMs) ||
+    !Number.isFinite(day0CloseMs) ||
+    !Number.isFinite(firstStartMs) ||
+    !Number.isFinite(dateAnchorMs)
+  ) {
+    throw new Error('Invalid session date or timestamp in planFillUnitSessionSlot')
+  }
+  if (!isUtcWeekday(dateAnchorMs))
+    throw new Error(`firstSessionDate (${input.firstSessionDate}) must be a weekday exchange session`)
+  if (day0CloseMs <= day0OpenMs)
+    throw new Error(`firstSessionCloseAt (${input.firstSessionCloseAt}) must follow firstSessionOpenAt`)
+
+  const openOffsetMs = day0OpenMs - dateAnchorMs
+  const closeOffsetMs = day0CloseMs - dateAnchorMs
+  const day0SubmissionOpenMs = day0OpenMs + input.warmupAfterOpenMs
+  const day0SubmissionCutoffMs = day0CloseMs - input.submissionCutoffBeforeCloseMs
+  const day0EffectiveEndMs =
+    Math.min(day0SubmissionCutoffMs, day0CloseMs - input.flattenBeforeCloseMs) - input.unitDurationMs - safetyMarginMs
+  const day0StartMs = Math.max(firstStartMs, day0SubmissionOpenMs + 1_000)
+  const cap0 = day0EffectiveEndMs >= day0StartMs ? Math.floor((day0EffectiveEndMs - day0StartMs) / input.stepMs) + 1 : 0
+
+  const nextDayStartOffsetFromOpenMs = cap0 > 0 ? day0StartMs - day0OpenMs : input.warmupAfterOpenMs + 1_000
+  const nextDayEndOffsetFromOpenMs = day0EffectiveEndMs - day0OpenMs
+  const capNext =
+    nextDayEndOffsetFromOpenMs >= nextDayStartOffsetFromOpenMs
+      ? Math.floor((nextDayEndOffsetFromOpenMs - nextDayStartOffsetFromOpenMs) / input.stepMs) + 1
+      : 0
+  if (capNext < 1) {
+    throw new Error(
+      `Session window ${input.firstSessionOpenAt}..${input.firstSessionCloseAt} cannot fit a fill unit (submissionOpenAt=${new Date(day0SubmissionOpenMs).toISOString()}, effectiveEnd=${new Date(day0EffectiveEndMs).toISOString()})`,
+    )
+  }
+
+  const shiftIso = (ms: number) => new Date(ms).toISOString()
+  const isoDate = (ms: number): IsoDate => shiftIso(ms).slice(0, 10) as IsoDate
+  const buildSlot = (
+    unitIndex: number,
+    dayOffset: number,
+    slotInSession: number,
+    entryAtMs: number,
+  ): FillUnitSessionSlot => {
+    const sessionMidnightMs = shiftUtcTradingDays(dateAnchorMs, dayOffset)
+    const prevSessionMidnightMs = shiftUtcTradingDays(sessionMidnightMs, -1)
+    const executionOpenMs = sessionMidnightMs + openOffsetMs
+    const executionCloseMs = sessionMidnightMs + closeOffsetMs
+    const prevExecutionOpenMs = prevSessionMidnightMs + openOffsetMs
+    const prevExecutionCloseMs = prevSessionMidnightMs + closeOffsetMs
+    return {
+      unitIndex,
+      dayOffset,
+      slotInSession,
+      unitsPerSession: dayOffset === 0 ? cap0 : capNext,
+      entryAttemptOrdinal: slotInSession + 11,
+      sessionDate: isoDate(sessionMidnightMs),
+      previousSessionDate: isoDate(prevSessionMidnightMs),
+      calendarRangeEndDate: isoDate(sessionMidnightMs + 30 * DAY_MS),
+      executionOpenAt: shiftIso(executionOpenMs),
+      executionCloseAt: shiftIso(executionCloseMs),
+      previousExecutionOpenAt: shiftIso(prevExecutionOpenMs),
+      previousExecutionCloseAt: shiftIso(prevExecutionCloseMs),
+      submissionOpenAt: shiftIso(executionOpenMs + input.warmupAfterOpenMs),
+      submissionCutoffAt: shiftIso(executionCloseMs - input.submissionCutoffBeforeCloseMs),
+      entryAtMs,
+    }
+  }
+
+  return {
+    dateAnchorMs,
+    openOffsetMs,
+    safetyMarginMs,
+    day0StartMs,
+    cap0,
+    capNext,
+    nextDayStartOffsetFromOpenMs,
+    buildSlot,
+  }
+}
+
+export const planFillUnitSessionSlot = (
+  input: FillSessionPlanBase & { readonly unitIndex: number },
+): FillUnitSessionSlot => {
+  if (!Number.isInteger(input.unitIndex) || input.unitIndex < 0)
+    throw new Error(`unitIndex must be a non-negative integer, got ${input.unitIndex}`)
+  const geo = resolveSessionGeometry(input)
+  if (input.unitIndex < geo.cap0) {
+    return geo.buildSlot(input.unitIndex, 0, input.unitIndex, geo.day0StartMs + input.unitIndex * input.stepMs)
+  }
+  const rem = input.unitIndex - geo.cap0
+  const dayOffset = 1 + Math.floor(rem / geo.capNext)
+  const slotInSession = rem % geo.capNext
+  const executionOpenMs = shiftUtcTradingDays(geo.dateAnchorMs, dayOffset) + geo.openOffsetMs
+  return geo.buildSlot(
+    input.unitIndex,
+    dayOffset,
+    slotInSession,
+    executionOpenMs + geo.nextDayStartOffsetFromOpenMs + slotInSession * input.stepMs,
+  )
 }
 
 const sameTransferIdSet = (left: readonly string[], right: readonly string[]): boolean => {
