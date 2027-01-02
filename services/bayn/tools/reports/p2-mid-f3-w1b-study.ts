@@ -1,5 +1,5 @@
 import { X509Certificate } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -14,6 +14,7 @@ import { OrderSide } from '@/src/execution/contracts'
 import { canonicalHashV1Result } from '@/src/hash'
 import { priceInferenceUsage } from '@/src/inference-costs'
 import { inferenceExpenseRateCard } from '@/src/inference-expense'
+import { compareIntradayInstants } from '@/src/market-data/intraday/time'
 import {
   IsoDateSchema,
   PositiveMicrosSchema,
@@ -31,7 +32,11 @@ import { utcInstantFromEpochMillis } from '@/src/time'
 import {
   AuditInput,
   XenonEntryTagSchema,
+  type AuditEntry,
+  type AuditFill,
   type AuditInput as LiveProfitabilityAuditInput,
+  type AuditOrder,
+  type AuditSession,
   type XenonEntryTag,
 } from '@/tools/reports/live-profitability/evidence'
 import { basketFamily, notionalPerMicro, usdMicros } from '@/tools/reports/live-profitability/fill-economics'
@@ -55,6 +60,7 @@ export class SleeveStudyError extends Data.TaggedError('SleeveStudyError')<{
 
 export type StudySleeveId = 'OPENING_PRE_1005' | 'MID_MORNING_P2' | 'AFTERNOON_P2' | 'UNATTRIBUTED'
 export type StudyFamilyId = 'F1' | 'F3_W1A' | 'F3_W1B' | 'P2_MID' | 'UNATTRIBUTED'
+export type InferenceCoverageStatus = 'COMPLETE' | 'INCOMPLETE_TOKENS' | 'UNAVAILABLE' | 'UNATTRIBUTED_FAMILY'
 export type CounterfactualScenarioId =
   | 'BASELINE'
   | 'RETIRE_P2_MID_MORNING'
@@ -101,6 +107,9 @@ export type StudyEntry = typeof StudyEntrySchema.Type
 export const StudyInferenceCallSchema = Schema.Struct({
   requestId: StrictNonEmptyStringSchema,
   at: UtcSourceTimestampSchema,
+  symbol: Schema.optionalKey(SymbolSchema),
+  cycleId: Schema.optionalKey(StrictNonEmptyStringSchema),
+  requestHash: Schema.optionalKey(StrictNonEmptyStringSchema),
   xenonTag: Schema.optionalKey(XenonEntryTagSchema),
   originatingMinute: Schema.optionalKey(NonNegativeIntSchema),
   model: StrictNonEmptyStringSchema,
@@ -113,6 +122,7 @@ export type StudyInferenceCall = typeof StudyInferenceCallSchema.Type
 export const StudySessionSchema = Schema.Struct({
   date: IsoDateSchema,
   sessionOpenAt: Schema.optionalKey(UtcInstantSchema),
+  inferenceCoverage: Schema.optionalKey(Schema.Literals(['COMPLETE_EXPORT', 'UNAVAILABLE'])),
   entries: Schema.Array(StudyEntrySchema),
   unattributedFills: Schema.optionalKey(Schema.Array(StudyFillSchema)),
   inferenceCalls: Schema.Array(StudyInferenceCallSchema),
@@ -189,25 +199,27 @@ export const classifyEntrySleeve = (input: {
   return { sleeve: 'UNATTRIBUTED', family: 'UNATTRIBUTED', nyMinuteOfDay: nyMinute }
 }
 
+/**
+ * Classifies an inference call strictly from proven `xenonTag` + originating clock.
+ * Never guesses sleeve/family from wall-clock time alone when `xenonTag` is absent (for example,
+ * a post-10:05 MANAGE call on an opening position must never be misattributed to Mid-morning P2).
+ */
 export const classifyInferenceCallSleeve = (input: {
   readonly xenonTag: XenonEntryTag | undefined
   readonly at: string
   readonly sessionOpenAt?: string
   readonly originatingMinute?: number
 }): { readonly sleeve: StudySleeveId; readonly family: StudyFamilyId; readonly nyMinuteOfDay: number | null } => {
-  if (input.xenonTag !== undefined) {
-    return classifyEntrySleeve(input)
+  if (input.xenonTag === undefined) {
+    return {
+      sleeve: 'UNATTRIBUTED',
+      family: 'UNATTRIBUTED',
+      nyMinuteOfDay: newYorkMinuteOfDay(
+        resolveEffectiveTimestamp(input.at, input.sessionOpenAt, input.originatingMinute),
+      ),
+    }
   }
-  const effectiveAt = resolveEffectiveTimestamp(input.at, input.sessionOpenAt, input.originatingMinute)
-  const nyMinute = newYorkMinuteOfDay(effectiveAt)
-  if (nyMinute === null) return { sleeve: 'UNATTRIBUTED', family: 'UNATTRIBUTED', nyMinuteOfDay: null }
-  if (nyMinute < OPENING_CUTOFF_NY_MINUTE) {
-    return { sleeve: 'OPENING_PRE_1005', family: 'UNATTRIBUTED', nyMinuteOfDay: nyMinute }
-  }
-  if (nyMinute < AFTERNOON_P2_START_NY_MINUTE) {
-    return { sleeve: 'MID_MORNING_P2', family: 'UNATTRIBUTED', nyMinuteOfDay: nyMinute }
-  }
-  return { sleeve: 'AFTERNOON_P2', family: 'UNATTRIBUTED', nyMinuteOfDay: nyMinute }
+  return classifyEntrySleeve(input)
 }
 
 const resolveJev2027Rate = () => {
@@ -275,13 +287,14 @@ export interface CostedEconomics {
     readonly totalTradingFeesMicros: string
   }
   readonly inference2027: {
+    readonly coverageStatus: InferenceCoverageStatus
     readonly calls: number
     readonly pricedCalls: number
     readonly unpricedCalls: number
-    readonly inputTokens: string
-    readonly outputTokens: string
-    readonly costPicoUsd: string
-    readonly costMicros: string
+    readonly inputTokens: string | null
+    readonly outputTokens: string | null
+    readonly costPicoUsd: string | null
+    readonly costMicros: string | null
     readonly complete: boolean
   }
   readonly netAfter2027TradingFeesMicros: string | null
@@ -309,7 +322,7 @@ export interface CounterfactualScenarioRow extends CostedEconomics {
   readonly deltaVsBaseline: {
     readonly grossRealizedMicros: string | null
     readonly totalTradingFeesMicros: string
-    readonly jevInferenceCostMicros: string
+    readonly jevInferenceCostMicros: string | null
     readonly netAfter2027TradingFeesMicros: string | null
     readonly netAfterAll2027CostsMicros: string | null
   }
@@ -337,6 +350,8 @@ export interface SleeveStudyReport {
     readonly sessionCount: number
     readonly sessions: readonly string[]
   }
+  readonly inferenceCoverage: 'COMPLETE_EXPORT' | 'UNAVAILABLE'
+  readonly unattributedInferenceCalls: number
   readonly totals: CostedEconomics
   readonly sleeveFeeRoundingDeltaMicros: string
   readonly sleeves: readonly SleeveAttributionRow[]
@@ -380,6 +395,8 @@ const evaluateCostedBucket = (input: {
   readonly entries: readonly TaggedEntry[]
   readonly fills: readonly TaggedFill[]
   readonly calls: readonly TaggedInferenceCall[]
+  readonly inferenceEvidenceUnavailable: boolean
+  readonly inferenceAttributionIncomplete: boolean
 }): Result.Result<CostedEconomics, SleeveStudyError> =>
   Result.gen(function* () {
     const activeSessions = new Set<string>()
@@ -472,12 +489,26 @@ const evaluateCostedBucket = (input: {
       totalInferencePicoUsd += priced.success
     }
 
-    const inferenceCostMicros = (totalInferencePicoUsd + 999_999n) / 1_000_000n
-    const inferenceComplete = unpricedCalls === 0
+    let coverageStatus: InferenceCoverageStatus
+    if (input.inferenceEvidenceUnavailable) {
+      coverageStatus = 'UNAVAILABLE'
+    } else if (input.inferenceAttributionIncomplete) {
+      coverageStatus = 'UNATTRIBUTED_FAMILY'
+    } else if (unpricedCalls > 0) {
+      coverageStatus = 'INCOMPLETE_TOKENS'
+    } else {
+      coverageStatus = 'COMPLETE'
+    }
+
+    const inferenceComplete = coverageStatus === 'COMPLETE'
+    const withholdInferenceCost = coverageStatus === 'UNAVAILABLE' || coverageStatus === 'UNATTRIBUTED_FAMILY'
+    const inferenceCostMicros = withholdInferenceCost ? null : (totalInferencePicoUsd + 999_999n) / 1_000_000n
     const tradedNotionalMicros = (rawNotionalSum / notionalPerMicro).toString()
     const netAfter2027TradingFees = grossRealized === null ? null : grossRealized - totalTradingFeesMicros
     const netAfterAll2027Costs =
-      netAfter2027TradingFees === null || !inferenceComplete ? null : netAfter2027TradingFees - inferenceCostMicros
+      netAfter2027TradingFees === null || !inferenceComplete || inferenceCostMicros === null
+        ? null
+        : netAfter2027TradingFees - inferenceCostMicros
 
     return {
       sessions: activeSessions.size,
@@ -498,13 +529,14 @@ const evaluateCostedBucket = (input: {
         totalTradingFeesMicros: totalTradingFeesMicros.toString(),
       },
       inference2027: {
+        coverageStatus,
         calls: input.calls.length,
         pricedCalls,
         unpricedCalls,
-        inputTokens: totalInputTokens.toString(),
-        outputTokens: totalOutputTokens.toString(),
-        costPicoUsd: totalInferencePicoUsd.toString(),
-        costMicros: inferenceCostMicros.toString(),
+        inputTokens: withholdInferenceCost ? null : totalInputTokens.toString(),
+        outputTokens: withholdInferenceCost ? null : totalOutputTokens.toString(),
+        costPicoUsd: withholdInferenceCost ? null : totalInferencePicoUsd.toString(),
+        costMicros: inferenceCostMicros?.toString() ?? null,
         complete: inferenceComplete,
       },
       netAfter2027TradingFeesMicros: netAfter2027TradingFees?.toString() ?? null,
@@ -515,7 +547,220 @@ const evaluateCostedBucket = (input: {
 const subtractNullableMicros = (candidate: string | null, baseline: string | null): string | null =>
   candidate === null || baseline === null ? null : (BigInt(candidate) - BigInt(baseline)).toString()
 
-/** Normalizes Bayn's live-profitability evidence (`bayn.live-profitability-evidence.v3`) into study input. */
+interface OpenPositionInterval {
+  readonly startAt: string
+  readonly endAt: string | null
+  readonly entry: AuditEntry
+}
+
+/**
+ * Reproduces Bayn's flat-to-flat inventory fill ownership from `live-profitability-audit-core.ts:560-655`
+ * so standalone exits (`entryId: null, parentId: null` — exit-advice closes, max-hold exits, EOD flattens)
+ * bind cleanly to their owning entry while reversals and carry-ins stay fail-closed in `UNATTRIBUTED`.
+ */
+const computeAuditFillOwnership = (
+  session: AuditSession,
+): {
+  readonly ownerByFill: ReadonlyMap<string, AuditEntry>
+  readonly openIntervalsBySymbol: ReadonlyMap<string, readonly OpenPositionInterval[]>
+} => {
+  const orderById = new Map<string, AuditOrder>(session.orders.map((order) => [order.id, order]))
+  const entryById = new Map<string, AuditEntry>(session.entries.map((entry) => [entry.id, entry]))
+  const openingQty = new Map<string, bigint>(
+    session.openingPositions.map(({ symbol, quantityAtoms }) => [symbol, BigInt(quantityAtoms)]),
+  )
+
+  const boundOrder = (fill: AuditFill): AuditOrder | undefined => {
+    const order = orderById.get(fill.orderId)
+    return order !== undefined && order.symbol === fill.symbol && order.side === fill.side ? order : undefined
+  }
+
+  const entryFor = (order: AuditOrder | undefined): AuditEntry | undefined => {
+    if (order === undefined || order.entryId === null || order.parentId !== null || order.protective) return undefined
+    const entry = entryById.get(order.entryId)
+    return entry?.symbol === order.symbol && entry.side === order.side ? entry : undefined
+  }
+
+  const sortedFills = [...session.fills].sort(
+    (left, right) => compareIntradayInstants(left.at, right.at) || compareCodePoint(left.id, right.id),
+  )
+  const fillsBySymbol = new Map<string, AuditFill[]>()
+  for (const fill of sortedFills) {
+    const list = fillsBySymbol.get(fill.symbol) ?? []
+    list.push(fill)
+    fillsBySymbol.set(fill.symbol, list)
+  }
+
+  const ownerByFill = new Map<string, AuditEntry>()
+  const claimedEntries = new Set<string>()
+  const openIntervalsBySymbol = new Map<string, OpenPositionInterval[]>()
+
+  const deltaOf = (fill: AuditFill): bigint =>
+    fill.side === OrderSide.Buy ? BigInt(fill.quantityAtoms) : -BigInt(fill.quantityAtoms)
+
+  for (const [symbol, rows] of fillsBySymbol) {
+    let inventory = openingQty.get(symbol) ?? 0n
+    let owner: AuditEntry | undefined
+    let entered: AuditFill[] = []
+    let exited: AuditFill[] = []
+
+    const finish = (open: boolean) => {
+      const firstFill = entered[0]
+      const lastExit = exited.at(-1)
+      if (owner === undefined || firstFill === undefined) return
+      for (const fill of [...entered, ...exited]) ownerByFill.set(fill.id, owner)
+      claimedEntries.add(owner.id)
+      const intervals = openIntervalsBySymbol.get(symbol) ?? []
+      intervals.push({
+        startAt: firstFill.at,
+        endAt: open ? null : (lastExit?.at ?? null),
+        entry: owner,
+      })
+      openIntervalsBySymbol.set(symbol, intervals)
+    }
+
+    for (const fill of rows) {
+      const change = deltaOf(fill)
+      const next = inventory + change
+      const order = boundOrder(fill)
+      const entry = entryFor(order)
+      if (inventory === 0n) {
+        owner = entry !== undefined && !claimedEntries.has(entry.id) ? entry : undefined
+        entered = [fill]
+        exited = []
+      } else if (inventory > 0n === change > 0n) {
+        if (entry !== owner) owner = undefined
+        entered.push(fill)
+      } else {
+        const parent = order?.parentId == null ? undefined : orderById.get(order.parentId)
+        if (
+          (next !== 0n && inventory > 0n !== next > 0n) ||
+          entry !== undefined ||
+          order === undefined ||
+          (order.entryId !== null && order.entryId !== owner?.id) ||
+          (order.parentId !== null && (parent?.entryId !== owner?.id || parent?.symbol !== symbol))
+        ) {
+          owner = undefined
+        }
+        exited.push(fill)
+      }
+      inventory = next
+      if (inventory === 0n) finish(false)
+    }
+    if (inventory !== 0n) finish(true)
+  }
+
+  return { ownerByFill, openIntervalsBySymbol }
+}
+
+const recoverInferenceCallAttribution = (
+  session: AuditSession,
+  openIntervalsBySymbol: ReadonlyMap<string, readonly OpenPositionInterval[]>,
+  calls: readonly StudyInferenceCall[],
+): readonly StudyInferenceCall[] => {
+  const evals = session.jevEvaluations ?? []
+  const evalByRequestHash = new Map<string, (typeof evals)[number]>()
+  const tagsByCycleSymbol = new Map<string, Set<XenonEntryTag>>()
+  const barCloseByCycleSymbol = new Map<string, Set<string>>()
+
+  for (const row of evals) {
+    if (row.requestHash !== undefined && !evalByRequestHash.has(row.requestHash)) {
+      evalByRequestHash.set(row.requestHash, row)
+    }
+    const csKey = `${row.cycleId}|${row.symbol}`
+    const tagSet = tagsByCycleSymbol.get(csKey) ?? new Set<XenonEntryTag>()
+    tagSet.add(row.xenonTag)
+    tagsByCycleSymbol.set(csKey, tagSet)
+    if (row.barCloseAt !== undefined) {
+      const bcSet = barCloseByCycleSymbol.get(csKey) ?? new Set<string>()
+      bcSet.add(row.barCloseAt)
+      barCloseByCycleSymbol.set(csKey, bcSet)
+    }
+  }
+
+  const originatingMinuteFor = (
+    symbol: string,
+    xenonTag: XenonEntryTag,
+    barCloseAt: string | undefined,
+  ): number | undefined => {
+    const matches = session.entries.filter(
+      (entry) =>
+        entry.symbol === symbol &&
+        entry.xenonTag === xenonTag &&
+        entry.originatingMinute !== undefined &&
+        (barCloseAt === undefined || entry.barCloseAt === undefined || entry.barCloseAt === barCloseAt),
+    )
+    const minutes = new Set(matches.map((entry) => entry.originatingMinute!))
+    return minutes.size === 1 ? [...minutes][0] : undefined
+  }
+
+  return calls.map((call) => {
+    if (call.xenonTag !== undefined) return call
+
+    // 1. Exact requestHash binding to verified JevEvaluation
+    const hashKey = call.requestHash ?? call.requestId
+    const byHash = evalByRequestHash.get(hashKey)
+    if (byHash !== undefined) {
+      const minute = originatingMinuteFor(byHash.symbol, byHash.xenonTag, byHash.barCloseAt)
+      return {
+        ...call,
+        xenonTag: byHash.xenonTag,
+        ...(minute === undefined ? {} : { originatingMinute: minute }),
+      }
+    }
+
+    // 2. Unambiguous (cycleId, symbol) binding for ENTRY calls
+    if (
+      (call.purpose === undefined || call.purpose === 'ENTRY') &&
+      call.cycleId !== undefined &&
+      call.symbol !== undefined
+    ) {
+      const csKey = `${call.cycleId}|${call.symbol}`
+      const tagSet = tagsByCycleSymbol.get(csKey)
+      if (tagSet !== undefined && tagSet.size === 1) {
+        const xenonTag = [...tagSet][0]!
+        const bcSet = barCloseByCycleSymbol.get(csKey)
+        const barCloseAt = bcSet !== undefined && bcSet.size === 1 ? [...bcSet][0] : undefined
+        const minute = originatingMinuteFor(call.symbol, xenonTag, barCloseAt)
+        return {
+          ...call,
+          xenonTag,
+          ...(minute === undefined ? {} : { originatingMinute: minute }),
+        }
+      }
+    }
+
+    // 3. Open flat-to-flat position owner binding for MANAGE calls
+    if (call.purpose === 'MANAGE' && call.symbol !== undefined) {
+      const intervals = openIntervalsBySymbol.get(call.symbol) ?? []
+      const active = intervals.filter(
+        (interval) =>
+          compareIntradayInstants(interval.startAt, call.at) <= 0 &&
+          (interval.endAt === null || compareIntradayInstants(call.at, interval.endAt) <= 0),
+      )
+      if (active.length === 1) {
+        const owner = active[0]?.entry
+        const ownerTag = owner?.xenonTag
+        if (owner !== undefined && ownerTag !== undefined) {
+          return {
+            ...call,
+            xenonTag: ownerTag,
+            ...(owner.originatingMinute === undefined ? {} : { originatingMinute: owner.originatingMinute }),
+          }
+        }
+      }
+    }
+
+    // Unproven attribution stays untagged -> UNATTRIBUTED (never fabricated from wall clock)
+    return call
+  })
+}
+
+/**
+ * Normalizes Bayn's live-profitability evidence (`bayn.live-profitability-evidence.v3`) into study input.
+ * Uses flat-to-flat inventory fill ownership so standalone exits bind to their owning entry.
+ * When `inferenceBySession` is omitted, marks sessions `inferenceCoverage: 'UNAVAILABLE'` (never fabricating `$0`).
+ */
 export const studyInputFromAuditInput = (
   audit: LiveProfitabilityAuditInput,
   inferenceBySession?: ReadonlyMap<string, readonly StudyInferenceCall[]>,
@@ -524,22 +769,9 @@ export const studyInputFromAuditInput = (
   sessions: [...audit.sessions]
     .sort((left, right) => compareCodePoint(left.date, right.date))
     .map((session) => {
-      const orderById = new Map(session.orders.map((order) => [order.id, order]))
-      const resolveEntryId = (orderId: string): string | null => {
-        const seen = new Set<string>()
-        let current = orderById.get(orderId)
-        while (current !== undefined && !seen.has(current.id)) {
-          seen.add(current.id)
-          if (current.entryId !== null) return current.entryId
-          if (current.parentId === null) break
-          current = orderById.get(current.parentId)
-        }
-        return null
-      }
-
+      const { ownerByFill, openIntervalsBySymbol } = computeAuditFillOwnership(session)
       const fillsByEntryId = new Map<string, StudyFill[]>()
       const unattributedFills: StudyFill[] = []
-      const knownEntryIds = new Set(session.entries.map((entry) => entry.id))
 
       for (const fill of session.fills) {
         const studyFill: StudyFill = {
@@ -552,11 +784,11 @@ export const studyInputFromAuditInput = (
           priceAtoms: fill.priceAtoms,
           realizedMicros: fill.realizedMicros,
         }
-        const ownerEntryId = resolveEntryId(fill.orderId)
-        if (ownerEntryId !== null && knownEntryIds.has(ownerEntryId)) {
-          const list = fillsByEntryId.get(ownerEntryId) ?? []
+        const owner = ownerByFill.get(fill.id)
+        if (owner !== undefined) {
+          const list = fillsByEntryId.get(owner.id) ?? []
           list.push(studyFill)
-          fillsByEntryId.set(ownerEntryId, list)
+          fillsByEntryId.set(owner.id, list)
         } else {
           unattributedFills.push(studyFill)
         }
@@ -564,7 +796,7 @@ export const studyInputFromAuditInput = (
 
       const entries: StudyEntry[] = session.entries.map((entry) => {
         const entryFills = (fillsByEntryId.get(entry.id) ?? []).sort(
-          (left, right) => compareCodePoint(left.at, right.at) || compareCodePoint(left.id, right.id),
+          (left, right) => compareIntradayInstants(left.at, right.at) || compareCodePoint(left.id, right.id),
         )
         const earliestFillAt = entryFills[0]?.at
         const entryAt = entry.barCloseAt ?? entry.decidedAt ?? earliestFillAt ?? session.dayStartAt
@@ -580,12 +812,19 @@ export const studyInputFromAuditInput = (
         }
       })
 
+      const hasInferenceMap = inferenceBySession !== undefined
+      const rawCalls = inferenceBySession?.get(session.date) ?? []
+      const attributedCalls = hasInferenceMap
+        ? recoverInferenceCallAttribution(session, openIntervalsBySymbol, rawCalls)
+        : []
+
       return {
         date: session.date,
         ...(session.calendar === null ? {} : { sessionOpenAt: session.calendar.openAt }),
+        inferenceCoverage: hasInferenceMap ? ('COMPLETE_EXPORT' as const) : ('UNAVAILABLE' as const),
         entries,
         ...(unattributedFills.length === 0 ? {} : { unattributedFills }),
-        inferenceCalls: [...(inferenceBySession?.get(session.date) ?? [])],
+        inferenceCalls: [...attributedCalls],
       }
     }),
 })
@@ -633,6 +872,7 @@ export const buildSleeveAttributionReport = (
       seenDates.add(session.date)
     }
 
+    const inferenceEvidenceUnavailable = sortedSessions.some((session) => session.inferenceCoverage === 'UNAVAILABLE')
     const allEntries: TaggedEntry[] = []
     const allFills: TaggedFill[] = []
     const allCalls: TaggedInferenceCall[] = []
@@ -664,12 +904,18 @@ export const buildSleeveAttributionReport = (
       }
     }
 
+    const unattributedInferenceCalls = allCalls.filter((item) => item.family === 'UNATTRIBUTED').length
+    const hasUnattributedInference = unattributedInferenceCalls > 0
+
+    // Portfolio-wide totals still know exact total inference cost when all calls have tokens (even if family is unattributed).
     const totals = yield* evaluateCostedBucket({
       feeDate,
       jevRate,
       entries: allEntries,
       fills: allFills,
       calls: allCalls,
+      inferenceEvidenceUnavailable,
+      inferenceAttributionIncomplete: false,
     })
 
     const sleeves: SleeveAttributionRow[] = []
@@ -684,6 +930,8 @@ export const buildSleeveAttributionReport = (
         entries: sEntries,
         fills: sFills,
         calls: sCalls,
+        inferenceEvidenceUnavailable,
+        inferenceAttributionIncomplete: sleeve !== 'UNATTRIBUTED' && hasUnattributedInference,
       })
       sumSleeveTradingFees += BigInt(economics.fees2027.totalTradingFeesMicros)
       const tags = [
@@ -709,6 +957,8 @@ export const buildSleeveAttributionReport = (
         entries: fEntries,
         fills: fFills,
         calls: fCalls,
+        inferenceEvidenceUnavailable,
+        inferenceAttributionIncomplete: hasUnattributedInference,
       })
       const tags = [
         ...new Set(fEntries.flatMap((item) => (item.entry.xenonTag === undefined ? [] : [item.entry.xenonTag]))),
@@ -719,6 +969,7 @@ export const buildSleeveAttributionReport = (
     const counterfactualSpecs: readonly {
       readonly scenario: CounterfactualScenarioId
       readonly description: string
+      readonly retiresAnySleeve: boolean
       readonly retireEntry: (item: TaggedEntry) => boolean
       readonly retireFill: (item: TaggedFill) => boolean
       readonly retireCall: (item: TaggedInferenceCall) => boolean
@@ -726,6 +977,7 @@ export const buildSleeveAttributionReport = (
       {
         scenario: 'BASELINE',
         description: 'Observed book across all sleeves under exact 2027 trading and Jev inference tariffs.',
+        retiresAnySleeve: false,
         retireEntry: () => false,
         retireFill: () => false,
         retireCall: () => false,
@@ -734,6 +986,7 @@ export const buildSleeveAttributionReport = (
         scenario: 'RETIRE_P2_MID_MORNING',
         description:
           'Retire Mid-morning P2 (10:05-12:30 ET) while retaining Opening < 10:05 and Afternoon P2 (>= 12:30).',
+        retiresAnySleeve: true,
         retireEntry: (item) => item.sleeve === 'MID_MORNING_P2',
         retireFill: (item) => item.sleeve === 'MID_MORNING_P2',
         retireCall: (item) => item.sleeve === 'MID_MORNING_P2',
@@ -741,6 +994,7 @@ export const buildSleeveAttributionReport = (
       {
         scenario: 'RETIRE_ALL_P2_MID',
         description: 'Retire all P2_MID rolling sleeves (both Mid-morning 10:05-12:30 and Afternoon >= 12:30 ET).',
+        retiresAnySleeve: true,
         retireEntry: (item) =>
           item.family === 'P2_MID' || item.sleeve === 'MID_MORNING_P2' || item.sleeve === 'AFTERNOON_P2',
         retireFill: (item) =>
@@ -751,6 +1005,7 @@ export const buildSleeveAttributionReport = (
       {
         scenario: 'RETIRE_F3_W1B',
         description: 'Retire F3_W1B morning ETF overlay while retaining F1, F3_W1A, and P2_MID.',
+        retiresAnySleeve: true,
         retireEntry: (item) => item.family === 'F3_W1B',
         retireFill: (item) => item.family === 'F3_W1B',
         retireCall: (item) => item.family === 'F3_W1B',
@@ -758,6 +1013,7 @@ export const buildSleeveAttributionReport = (
       {
         scenario: 'RETIRE_P2_MID_AND_F3_W1B',
         description: 'Retire both all P2_MID and F3_W1B (retaining Opening F1 + F3_W1A core).',
+        retiresAnySleeve: true,
         retireEntry: (item) =>
           item.family === 'F3_W1B' ||
           item.family === 'P2_MID' ||
@@ -778,6 +1034,7 @@ export const buildSleeveAttributionReport = (
         scenario: 'RETIRE_P2_MID_MORNING_AND_F3_W1B',
         description:
           'Retire Mid-morning P2 (10:05-12:30 ET) and F3_W1B while retaining F1, F3_W1A, and Afternoon P2 (>= 12:30 ET).',
+        retiresAnySleeve: true,
         retireEntry: (item) => item.sleeve === 'MID_MORNING_P2' || item.family === 'F3_W1B',
         retireFill: (item) => item.sleeve === 'MID_MORNING_P2' || item.family === 'F3_W1B',
         retireCall: (item) => item.sleeve === 'MID_MORNING_P2' || item.family === 'F3_W1B',
@@ -795,6 +1052,8 @@ export const buildSleeveAttributionReport = (
         entries: keptEntries,
         fills: keptFills,
         calls: keptCalls,
+        inferenceEvidenceUnavailable,
+        inferenceAttributionIncomplete: spec.retiresAnySleeve && hasUnattributedInference,
       })
       counterfactuals.push({
         scenario: spec.scenario,
@@ -808,9 +1067,10 @@ export const buildSleeveAttributionReport = (
           totalTradingFeesMicros: (
             BigInt(economics.fees2027.totalTradingFeesMicros) - BigInt(totals.fees2027.totalTradingFeesMicros)
           ).toString(),
-          jevInferenceCostMicros: (
-            BigInt(economics.inference2027.costMicros) - BigInt(totals.inference2027.costMicros)
-          ).toString(),
+          jevInferenceCostMicros: subtractNullableMicros(
+            economics.inference2027.costMicros,
+            totals.inference2027.costMicros,
+          ),
           netAfter2027TradingFeesMicros: subtractNullableMicros(
             economics.netAfter2027TradingFeesMicros,
             totals.netAfter2027TradingFeesMicros,
@@ -846,6 +1106,8 @@ export const buildSleeveAttributionReport = (
         sessionCount: sessionDates.length,
         sessions: sessionDates,
       },
+      inferenceCoverage: inferenceEvidenceUnavailable ? ('UNAVAILABLE' as const) : ('COMPLETE_EXPORT' as const),
+      unattributedInferenceCalls,
       totals,
       sleeveFeeRoundingDeltaMicros: (sumSleeveTradingFees - BigInt(totals.fees2027.totalTradingFeesMicros)).toString(),
       sleeves,
@@ -853,9 +1115,10 @@ export const buildSleeveAttributionReport = (
       counterfactuals,
       methodologyNotes: [
         'Trading fees recomputed deterministically via Bayn calculateSessionFees at 2027-01-04 (FINRA TAF $0.000195/sh sell capped at $9.79/order, SEC 0.206 bps sell, CAT $0.000003/sh, $0.01 ceiling per fee type per session).',
+        'Standalone exits (entryId=null, parentId=null) bind to their owning entry via flat-to-flat inventory episodes matching live-profitability-audit-core.ts.',
         'Jev inference costs recomputed deterministically via Bayn priceInferenceUsage using the 2027 TypeSafe jev-1.16.0 tariff ($0.042/M input tokens, $0/M output tokens, ceiling to micro-USD).',
+        'When inference evidence is absent (such as bayn.live-profitability-evidence.v3 without supplemental inference quotes) or when any call lacks proven family attribution, affected sleeve/counterfactual inference savings and all-cost nets are withheld (null) rather than fabricated as $0.',
         'Counterfactual retirements drop the retired sleeve entries, fills, and attributed inference calls without re-simulating freed buying-power reallocation to surviving sleeves.',
-        'Any fill with null realizedMicros or inference call with null token counts withholds net totals fail-closed instead of substituting zero.',
       ],
     } as const
 
@@ -875,6 +1138,7 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '# Bayn #17886 2027-Cost Sleeve Attribution Study',
     '',
     `- **Date range**: ${report.dateRange.from ?? 'none'} to ${report.dateRange.to ?? 'none'} (${report.dateRange.sessionCount} sessions)`,
+    `- **Inference coverage**: \`${report.inferenceCoverage}\` (unattributed calls: ${report.unattributedInferenceCalls})`,
     `- **2027 equity fee basis (${report.feeBasis.effectiveDate})**: FINRA TAF \`$${(Number(report.feeBasis.tafSellPerShareMicros) / 1_000_000).toFixed(6)}/sh\` sell (cap \`${dollars(report.feeBasis.tafMaximumPerOrderMicros)}/order\`), SEC \`${report.feeBasis.secSellBps} bps\` sell, CAT \`$${(Number(report.feeBasis.catPerShareMicros) / 1_000_000).toFixed(6)}/sh\``,
     `- **2027 Jev inference basis**: \`${report.feeBasis.jevModel}\` at \`$${(Number(report.feeBasis.jevInputMicrosPerMillionTokens) / 1_000_000).toFixed(3)}/M\` input tokens`,
     `- **Report hash**: \`${report.reportHash}\``,
@@ -885,9 +1149,9 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...report.sleeves.map(
       (row) =>
-        `| ${row.label} | ${row.windowEt} | ${row.entries} (${row.filledEntries}) | ${row.fills} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} (${dollars(row.fees2027.tafMicros)} / ${dollars(row.fees2027.secMicros)} / ${dollars(row.fees2027.catMicros)}) | ${dollars(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} |`,
+        `| ${row.label} | ${row.windowEt} | ${row.entries} (${row.filledEntries}) | ${row.fills} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} (${dollars(row.fees2027.tafMicros)} / ${dollars(row.fees2027.secMicros)} / ${dollars(row.fees2027.catMicros)}) | ${fmtMoney(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} |`,
     ),
-    `| **Total (Pooled Session Rounding)** | all | **${report.totals.entries} (${report.totals.filledEntries})** | **${report.totals.fills}** | **${fmtMoney(report.totals.grossRealizedMicros)}** | **${dollars(report.totals.fees2027.totalTradingFeesMicros)}** | **${dollars(report.totals.inference2027.costMicros)}** | **${fmtMoney(report.totals.netAfterAll2027CostsMicros)}** |`,
+    `| **Total (Pooled Session Rounding)** | all | **${report.totals.entries} (${report.totals.filledEntries})** | **${report.totals.fills}** | **${fmtMoney(report.totals.grossRealizedMicros)}** | **${dollars(report.totals.fees2027.totalTradingFeesMicros)}** | **${fmtMoney(report.totals.inference2027.costMicros)}** | **${fmtMoney(report.totals.netAfterAll2027CostsMicros)}** |`,
     '',
     `- Per-sleeve vs pooled $0.01 ceiling fee rounding delta: ${dollars(report.sleeveFeeRoundingDeltaMicros)}`,
     '',
@@ -897,7 +1161,7 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...report.openingSubfamilies.map(
       (row) =>
-        `| ${row.family} | ${row.entries} (${row.filledEntries}) | ${row.fills} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} | ${dollars(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} |`,
+        `| ${row.family} | ${row.entries} (${row.filledEntries}) | ${row.fills} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} | ${fmtMoney(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} |`,
     ),
     '',
     '## Counterfactual Retirement Scenarios',
@@ -906,7 +1170,7 @@ export const renderSleeveStudyMarkdown = (report: SleeveStudyReport): string => 
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...report.counterfactuals.map(
       (row) =>
-        `| ${row.scenario} | ${row.excludedEntries} / ${row.excludedInferenceCalls} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} | ${dollars(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} | ${fmtMoney(row.deltaVsBaseline.netAfterAll2027CostsMicros)} |`,
+        `| ${row.scenario} | ${row.excludedEntries} / ${row.excludedInferenceCalls} | ${fmtMoney(row.grossRealizedMicros)} | ${dollars(row.fees2027.totalTradingFeesMicros)} | ${fmtMoney(row.inference2027.costMicros)} | ${fmtMoney(row.netAfterAll2027CostsMicros)} | ${fmtMoney(row.deltaVsBaseline.netAfterAll2027CostsMicros)} |`,
     ),
     '',
     '## Methodology Notes',
@@ -928,45 +1192,70 @@ export const findGitRepoRoot = (startDir: string): string | null => {
   }
 }
 
-const resolvePathThroughExistingParent = (targetPath: string): string => {
+const pathOrSymlinkExists = (candidate: string): boolean => {
+  try {
+    lstatSync(candidate)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const resolvePathThroughSymlinks = (targetPath: string, depth = 0): Result.Result<string, SleeveStudyError> => {
+  if (depth > 32) {
+    return Result.fail(
+      new SleeveStudyError({
+        message: 'Refusing --out path with excessive or cyclic symlinks.',
+        detail: targetPath,
+      }),
+    )
+  }
   const absolute = resolve(targetPath)
   const segments: string[] = []
   let probe = absolute
-  while (!existsSync(probe)) {
+  while (!pathOrSymlinkExists(probe)) {
     const parent = dirname(probe)
-    if (parent === probe) return absolute
+    if (parent === probe) return Result.succeed(absolute)
     segments.unshift(relative(parent, probe))
     probe = parent
   }
+  const stat = lstatSync(probe)
+  if (stat.isSymbolicLink()) {
+    const linkTarget = readlinkSync(probe)
+    const resolvedTarget = resolve(dirname(probe), linkTarget)
+    const combined = segments.length === 0 ? resolvedTarget : resolve(resolvedTarget, ...segments)
+    return resolvePathThroughSymlinks(combined, depth + 1)
+  }
   const realBase = realpathSync(probe)
-  return segments.length === 0 ? realBase : resolve(realBase, ...segments)
+  return Result.succeed(segments.length === 0 ? realBase : resolve(realBase, ...segments))
 }
 
-/** Fails closed if `outPath` resolves inside the git checkout (including through symlinks). */
+/** Fails closed if `outPath` resolves inside the git checkout (including through live or dangling symlinks). */
 export const assertOutputPathOutsideRepo = (
   outPath: string,
   repoRootHint: string = import.meta.dir,
-): Result.Result<string, SleeveStudyError> => {
-  const resolvedOut = resolvePathThroughExistingParent(outPath)
-  const roots = [findGitRepoRoot(repoRootHint), findGitRepoRoot(process.cwd())].filter(
-    (root): root is string => root !== null,
-  )
-  for (const root of roots) {
-    const realRoot = realpathSync(root)
-    const rel = relative(realRoot, resolvedOut)
-    const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
-    if (!isOutside) {
-      return Result.fail(
-        new SleeveStudyError({
-          message:
-            'Refusing to write report output inside the git checkout; pass an --out path outside the repository or omit --out for stdout.',
-          detail: resolvedOut,
-        }),
-      )
+): Result.Result<string, SleeveStudyError> =>
+  Result.gen(function* () {
+    const resolvedOut = yield* resolvePathThroughSymlinks(outPath)
+    const roots = [findGitRepoRoot(repoRootHint), findGitRepoRoot(process.cwd())].filter(
+      (root): root is string => root !== null,
+    )
+    for (const root of roots) {
+      const realRoot = realpathSync(root)
+      const rel = relative(realRoot, resolvedOut)
+      const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+      if (!isOutside) {
+        return yield* Result.fail(
+          new SleeveStudyError({
+            message:
+              'Refusing to write report output inside the git checkout; pass an --out path outside the repository or omit --out for stdout.',
+            detail: resolvedOut,
+          }),
+        )
+      }
     }
-  }
-  return Result.succeed(resolvedOut)
-}
+    return resolvedOut
+  })
 
 const usage = [
   'Usage: bun services/bayn/tools/reports/p2-mid-f3-w1b-study.ts',
@@ -1100,13 +1389,96 @@ export const parseStudyArguments = (args: readonly string[]): Result.Result<CliO
     } as const
   })
 
-const InferenceQuoteQueryRow = Schema.Struct({
+export interface RawInferenceQuoteRow {
+  readonly quoteHash: string
+  readonly sessionDate: string
+  readonly requestId: string
+  readonly providerStage: string
+  readonly cycleId: string | null
+  readonly symbol: string | null
+  readonly requestHash: string | null
+  readonly model: string | null
+  readonly purpose: 'ENTRY' | 'MANAGE' | 'OTHER' | null
+  readonly usageStatus: string | null
+  readonly inputTokens: string | null
+  readonly outputTokens: string | null
+  readonly hasTerminalProof: boolean
+  readonly hasResolution: boolean
+  readonly verified: boolean
+  readonly createdAt: string
+  readonly observedAt: string
+}
+
+const usageStatusTerminalRank = (usageStatus: string | null): number => {
+  if (
+    usageStatus === 'RECEIVED_USAGE' ||
+    usageStatus === 'REJECTED_RESPONSE_USAGE' ||
+    usageStatus === 'NOT_DISPATCHED'
+  ) {
+    return 2
+  }
+  if (usageStatus === 'UNKNOWN_USAGE') return 1
+  return 0
+}
+
+const compareQuoteTerminalPrecedence = (left: RawInferenceQuoteRow, right: RawInferenceQuoteRow): number => {
+  const rankDiff = usageStatusTerminalRank(right.usageStatus) - usageStatusTerminalRank(left.usageStatus)
+  if (rankDiff !== 0) return rankDiff
+  const termDiff = Number(right.hasTerminalProof) - Number(left.hasTerminalProof)
+  if (termDiff !== 0) return termDiff
+  const resDiff = Number(right.hasResolution) - Number(left.hasResolution)
+  if (resDiff !== 0) return resDiff
+  const verDiff = Number(right.verified) - Number(left.verified)
+  if (verDiff !== 0) return verDiff
+  const timeDiff = compareIntradayInstants(right.createdAt, left.createdAt)
+  if (timeDiff !== 0) return timeDiff
+  return compareCodePoint(right.quoteHash, left.quoteHash)
+}
+
+/**
+ * Deduplicates append-only `inference_expense_quotes` rows to the terminal quote per `(requestId, providerStage)`
+ * BEFORE filtering out terminal `NOT_DISPATCHED` rows, so superseded interim `UNKNOWN_USAGE` rows never poison
+ * `unpricedCalls` or double-count token usage.
+ */
+export const deduplicateInferenceQuoteRows = (
+  rows: readonly RawInferenceQuoteRow[],
+): readonly RawInferenceQuoteRow[] => {
+  const bestByStage = new Map<string, RawInferenceQuoteRow>()
+  for (const row of rows) {
+    const key = `${row.requestId}|${row.providerStage}`
+    const existing = bestByStage.get(key)
+    if (existing === undefined || compareQuoteTerminalPrecedence(row, existing) < 0) {
+      bestByStage.set(key, row)
+    }
+  }
+  return [...bestByStage.values()]
+    .filter((row) => row.usageStatus !== 'NOT_DISPATCHED')
+    .sort(
+      (left, right) =>
+        compareCodePoint(left.sessionDate, right.sessionDate) ||
+        compareIntradayInstants(left.observedAt, right.observedAt) ||
+        compareCodePoint(left.requestId, right.requestId) ||
+        compareCodePoint(left.providerStage, right.providerStage),
+    )
+}
+
+const InferenceQuoteQueryRowSchema = Schema.Struct({
+  quoteHash: StrictNonEmptyStringSchema,
   sessionDate: IsoDateSchema,
   requestId: StrictNonEmptyStringSchema,
+  providerStage: StrictNonEmptyStringSchema,
+  cycleId: Schema.NullOr(StrictNonEmptyStringSchema),
+  symbol: Schema.NullOr(SymbolSchema),
+  requestHash: Schema.NullOr(StrictNonEmptyStringSchema),
   model: Schema.NullOr(StrictNonEmptyStringSchema),
   purpose: Schema.NullOr(Schema.Literals(['ENTRY', 'MANAGE', 'OTHER'])),
+  usageStatus: Schema.NullOr(StrictNonEmptyStringSchema),
   inputTokens: Schema.NullOr(UnsignedMicrosSchema),
   outputTokens: Schema.NullOr(UnsignedMicrosSchema),
+  hasTerminalProof: Schema.Boolean,
+  hasResolution: Schema.Boolean,
+  verified: Schema.Boolean,
+  createdAt: UtcSourceTimestampSchema,
   observedAt: UtcSourceTimestampSchema,
 })
 
@@ -1146,7 +1518,11 @@ const studyPostgresLayer = PgClient.layerFrom(
   }),
 )
 
-/** Reads Jev inference token usage from `inference_expense_quotes` for the selected sessions. */
+/**
+ * Reads deduplicated terminal Jev inference quotes per `(request_id, provider_stage)` from
+ * `inference_expense_quotes` joined with `jev_evaluation_requests` so interim `UNKNOWN_USAGE`
+ * rows superseded by terminal `RECEIVED_USAGE` / `NOT_DISPATCHED` quotes are excluded cleanly.
+ */
 export const readSessionJevInferenceCalls = (
   sql: PgClient.PgClient,
   accountId: string,
@@ -1155,41 +1531,86 @@ export const readSessionJevInferenceCalls = (
   Effect.gen(function* () {
     if (dates.length === 0) return new Map<string, readonly StudyInferenceCall[]>()
     const rawRows = yield* sql`
-      SELECT
-        quote.session_date::text AS "sessionDate",
-        quote.request_id AS "requestId",
-        quote.payload #>> '{line,model}' AS model,
-        quote.payload #>> '{line,purpose}' AS purpose,
-        quote.payload #>> '{line,inputTokens}' AS "inputTokens",
-        quote.payload #>> '{line,outputTokens}' AS "outputTokens",
-        to_char(
-          COALESCE((request.payload->>'observedAt')::timestamptz, quote.created_at) AT TIME ZONE 'UTC',
-          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
-        ) AS "observedAt"
-      FROM inference_expense_quotes AS quote
-      LEFT JOIN jev_evaluation_requests AS request ON request.request_id = quote.request_id
-      WHERE quote.account_id = ${accountId}
-        AND quote.session_date = ANY(${[...dates]}::date[])
-        AND COALESCE(quote.payload #>> '{line,usageStatus}', '') <> 'NOT_DISPATCHED'
-      ORDER BY quote.session_date ASC, quote.quote_hash COLLATE "C" ASC
+      WITH latest_quotes AS (
+        SELECT DISTINCT ON (quote.request_id, COALESCE(quote.provider_stage, quote.payload #>> '{line,stage}', 'JEV'))
+          quote.quote_hash AS "quoteHash",
+          quote.session_date::text AS "sessionDate",
+          quote.request_id AS "requestId",
+          COALESCE(quote.provider_stage, quote.payload #>> '{line,stage}', 'JEV') AS "providerStage",
+          request.cycle_id AS "cycleId",
+          request.symbol AS symbol,
+          COALESCE(
+            request.payload->>'requestHash',
+            request.payload #>> '{request,requestHash}',
+            quote.request_id
+          ) AS "requestHash",
+          quote.payload #>> '{line,model}' AS model,
+          quote.payload #>> '{line,purpose}' AS purpose,
+          quote.payload #>> '{line,usageStatus}' AS "usageStatus",
+          quote.payload #>> '{line,inputTokens}' AS "inputTokens",
+          quote.payload #>> '{line,outputTokens}' AS "outputTokens",
+          (
+            quote.receipt_hash IS NOT NULL
+            OR (quote.payload #>> '{line,stageTerminalHash}') IS NOT NULL
+            OR (quote.payload #>> '{line,notDispatchedByTerminalHash}') IS NOT NULL
+            OR (quote.payload #>> '{line,stageSkipHash}') IS NOT NULL
+          ) AS "hasTerminalProof",
+          ((quote.payload #>> '{line,resolutionHash}') IS NOT NULL) AS "hasResolution",
+          (quote.verified_at IS NOT NULL) AS verified,
+          to_char(quote.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
+          to_char(
+            COALESCE((request.payload->>'observedAt')::timestamptz, quote.created_at) AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+          ) AS "observedAt"
+        FROM inference_expense_quotes AS quote
+        LEFT JOIN jev_evaluation_requests AS request ON request.request_id = quote.request_id
+        WHERE quote.account_id = ${accountId}
+          AND quote.session_date = ANY(${[...dates]}::date[])
+        ORDER BY
+          quote.request_id,
+          COALESCE(quote.provider_stage, quote.payload #>> '{line,stage}', 'JEV'),
+          CASE
+            WHEN quote.payload #>> '{line,usageStatus}' IN ('RECEIVED_USAGE', 'REJECTED_RESPONSE_USAGE', 'NOT_DISPATCHED') THEN 2
+            WHEN quote.payload #>> '{line,usageStatus}' = 'UNKNOWN_USAGE' THEN 1
+            ELSE 0
+          END DESC,
+          (
+            quote.receipt_hash IS NOT NULL
+            OR (quote.payload #>> '{line,stageTerminalHash}') IS NOT NULL
+            OR (quote.payload #>> '{line,notDispatchedByTerminalHash}') IS NOT NULL
+            OR (quote.payload #>> '{line,stageSkipHash}') IS NOT NULL
+          ) DESC,
+          ((quote.payload #>> '{line,resolutionHash}') IS NOT NULL) DESC,
+          (quote.verified_at IS NOT NULL) DESC,
+          quote.created_at DESC,
+          quote.quote_hash COLLATE "C" DESC
+      )
+      SELECT *
+      FROM latest_quotes
+      WHERE COALESCE("usageStatus", '') <> 'NOT_DISPATCHED'
+      ORDER BY "sessionDate" ASC, "observedAt" ASC, "requestId" ASC, "providerStage" ASC
     `.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(InferenceQuoteQueryRow), strictParseOptions)),
+      Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(InferenceQuoteQueryRowSchema), strictParseOptions)),
       Effect.mapError(
         (cause) =>
           new SleeveStudyError({
-            message: 'Failed reading inference_expense_quotes for sleeve study',
+            message: 'Failed reading deduplicated inference_expense_quotes for sleeve study',
             detail: cause._tag,
           }),
       ),
     )
 
+    const deduped = deduplicateInferenceQuoteRows(rawRows)
     const bySession = new Map<string, StudyInferenceCall[]>()
-    for (const row of rawRows) {
+    for (const row of deduped) {
       if (row.model === null || !row.model.startsWith('jev-')) continue
       const list = bySession.get(row.sessionDate) ?? []
       list.push({
         requestId: row.requestId,
         at: row.observedAt,
+        ...(row.symbol === null ? {} : { symbol: row.symbol }),
+        ...(row.cycleId === null ? {} : { cycleId: row.cycleId }),
+        ...(row.requestHash === null ? {} : { requestHash: row.requestHash }),
         model: row.model,
         ...(row.purpose === null ? {} : { purpose: row.purpose }),
         inputTokens: row.inputTokens,

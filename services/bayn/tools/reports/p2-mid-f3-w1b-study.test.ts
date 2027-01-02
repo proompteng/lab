@@ -8,18 +8,23 @@ import { Effect, Result } from 'effect'
 
 import { OrderSide, OrderStatus, OrderType } from '@/src/execution/contracts'
 import { quantityScale } from '@/src/quantity'
+import type { AuditInput as LiveProfitabilityAuditInput } from '@/tools/reports/live-profitability/evidence'
 import {
   assertOutputPathOutsideRepo,
   buildSleeveAttributionReport,
   classifyEntrySleeve,
+  deduplicateInferenceQuoteRows,
   newYorkMinuteOfDay,
   parseStudyArguments,
   renderSleeveStudyJson,
   renderSleeveStudyMarkdown,
   runSleeveStudy,
   STUDY_INPUT_SCHEMA_VERSION,
+  studyInputFromAuditInput,
+  type RawInferenceQuoteRow,
   type SleeveStudyInput,
   type StudyFill,
+  type StudyInferenceCall,
 } from './p2-mid-f3-w1b-study'
 
 const sharesAtoms = (shares: number): string => (BigInt(shares) * quantityScale).toString()
@@ -251,15 +256,218 @@ const buildFixtureInput = (): SleeveStudyInput => ({
   ],
 })
 
+const buildLiveAuditFixture = (options?: { readonly standaloneExit?: boolean }): LiveProfitabilityAuditInput => ({
+  schemaVersion: 'bayn.live-profitability-evidence.v3',
+  sessions: [
+    {
+      date: '2027-01-05',
+      dayStartAt: '2027-01-05T00:00:00.000Z',
+      asOf: '2027-01-05T21:00:00.000Z',
+      calendar: { openAt: '2027-01-05T14:30:00.000Z', closeAt: '2027-01-05T21:00:00.000Z' },
+      expectedSession: null,
+      openingEquityMicros: '100000000000',
+      positionMarks: [],
+      openingPositions: [],
+      reconciliation: null,
+      entries: [
+        {
+          id: 'entry-f1',
+          sleeve: 'JEV_V60',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          quantityAtoms: sharesAtoms(100),
+          signalMicros: '100000000',
+          referenceMicros: '100000000',
+          holdMinutes: 119,
+          xenonTag: 'F1_DIR_SEMI',
+          originatingMinute: 4,
+          barCloseAt: '2027-01-05T14:34:00.000Z',
+          decidedAt: '2027-01-05T14:34:02.000Z',
+        },
+        {
+          id: 'entry-f3b',
+          sleeve: 'JEV_V60',
+          symbol: 'IWM',
+          side: OrderSide.Buy,
+          quantityAtoms: sharesAtoms(100),
+          signalMicros: '200000000',
+          referenceMicros: '200000000',
+          holdMinutes: 90,
+          xenonTag: 'F3_W1B_ETF',
+          originatingMinute: 15,
+          barCloseAt: '2027-01-05T14:45:00.000Z',
+          decidedAt: '2027-01-05T14:45:02.000Z',
+        },
+      ],
+      jevEvaluations: [
+        {
+          id: 'eval-f1',
+          cycleId: 'cycle-f1',
+          decisionHash: 'dec-f1',
+          decisionStatus: 'PLANNED',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          xenonTag: 'F1_DIR_SEMI',
+          admissionMode: 'VETO_ONLY',
+          usable: true,
+          activeAdmitted: true,
+          activeReason: null,
+          convictionAdmitted: true,
+          convictionReason: null,
+          basketDroppedReason: null,
+          barCloseAt: '2027-01-05T14:34:00.000Z',
+          decidedAt: '2027-01-05T14:34:02.000Z',
+          requestHash: 'req-hash-f1',
+        },
+        {
+          id: 'eval-f3b',
+          cycleId: 'cycle-f3b',
+          decisionHash: 'dec-f3b',
+          decisionStatus: 'PLANNED',
+          symbol: 'IWM',
+          side: OrderSide.Buy,
+          xenonTag: 'F3_W1B_ETF',
+          admissionMode: 'VETO_ONLY',
+          usable: true,
+          activeAdmitted: true,
+          activeReason: null,
+          convictionAdmitted: true,
+          convictionReason: null,
+          basketDroppedReason: null,
+          barCloseAt: '2027-01-05T14:45:00.000Z',
+          decidedAt: '2027-01-05T14:45:02.000Z',
+          requestHash: 'req-hash-f3b',
+        },
+      ],
+      orders: [
+        {
+          id: 'ord-f1-entry',
+          entryId: 'entry-f1',
+          parentId: null,
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          type: OrderType.Limit,
+          status: OrderStatus.Filled,
+          quantityAtoms: sharesAtoms(100),
+          limitMicros: '100050000',
+          stopMicros: null,
+          exitReferenceMicros: null,
+          openedAt: '2027-01-05T14:34:02.000Z',
+          terminalAt: '2027-01-05T14:34:03.000Z',
+          protective: false,
+        },
+        {
+          id: 'ord-f1-exit',
+          entryId: null,
+          parentId: options?.standaloneExit === true ? null : 'ord-f1-entry',
+          symbol: 'NVDA',
+          side: OrderSide.Sell,
+          type: OrderType.Market,
+          status: OrderStatus.Filled,
+          quantityAtoms: sharesAtoms(100),
+          limitMicros: null,
+          stopMicros: null,
+          exitReferenceMicros: '101500000',
+          openedAt: '2027-01-05T16:33:00.000Z',
+          terminalAt: '2027-01-05T16:33:01.000Z',
+          protective: false,
+        },
+        {
+          id: 'ord-f3b-entry',
+          entryId: 'entry-f3b',
+          parentId: null,
+          symbol: 'IWM',
+          side: OrderSide.Buy,
+          type: OrderType.Limit,
+          status: OrderStatus.Filled,
+          quantityAtoms: sharesAtoms(100),
+          limitMicros: '200050000',
+          stopMicros: null,
+          exitReferenceMicros: null,
+          openedAt: '2027-01-05T14:45:02.000Z',
+          terminalAt: '2027-01-05T14:45:03.000Z',
+          protective: false,
+        },
+        {
+          id: 'ord-f3b-exit',
+          entryId: null,
+          parentId: null, // standalone max-hold / EOD exit
+          symbol: 'IWM',
+          side: OrderSide.Sell,
+          type: OrderType.Market,
+          status: OrderStatus.Filled,
+          quantityAtoms: sharesAtoms(100),
+          limitMicros: null,
+          stopMicros: null,
+          exitReferenceMicros: '199500000',
+          openedAt: '2027-01-05T16:15:00.000Z',
+          terminalAt: '2027-01-05T16:15:01.000Z',
+          protective: false,
+        },
+      ],
+      fills: [
+        {
+          id: 'fill-f1-buy',
+          orderId: 'ord-f1-entry',
+          symbol: 'NVDA',
+          side: OrderSide.Buy,
+          at: '2027-01-05T14:34:03.000Z',
+          quantityAtoms: sharesAtoms(100),
+          priceAtoms: priceAtoms(100),
+          feeMicros: '0',
+          realizedMicros: '0',
+        },
+        {
+          id: 'fill-f1-sell',
+          orderId: 'ord-f1-exit',
+          symbol: 'NVDA',
+          side: OrderSide.Sell,
+          at: '2027-01-05T16:33:01.000Z',
+          quantityAtoms: sharesAtoms(100),
+          priceAtoms: priceAtoms(101.5),
+          feeMicros: '0',
+          realizedMicros: '150000000', // +$150.00
+        },
+        {
+          id: 'fill-f3b-buy',
+          orderId: 'ord-f3b-entry',
+          symbol: 'IWM',
+          side: OrderSide.Buy,
+          at: '2027-01-05T14:45:03.000Z',
+          quantityAtoms: sharesAtoms(100),
+          priceAtoms: priceAtoms(200),
+          feeMicros: '0',
+          realizedMicros: '0',
+        },
+        {
+          id: 'fill-f3b-sell',
+          orderId: 'ord-f3b-exit',
+          symbol: 'IWM',
+          side: OrderSide.Sell,
+          at: '2027-01-05T16:15:01.000Z',
+          quantityAtoms: sharesAtoms(100),
+          priceAtoms: priceAtoms(199.5),
+          feeMicros: '0',
+          realizedMicros: '-50000000', // -$50.00
+        },
+      ],
+      controller: [],
+      market: { quotes: [], bars: [] },
+      postedFeeDebitMicros: '0',
+      pendingFees: 0,
+      missingFillEvents: 0,
+      unverifiedDecisions: 0,
+    },
+  ],
+})
+
 describe('#17886 2027-cost sleeve attribution study', () => {
   test('classifies DST-aware ET boundaries accurately (10:05 ET and 12:30 ET)', () => {
-    // EDT (UTC-4) on 2026-10-15: 10:04 ET = 14:04Z, 10:05 ET = 14:05Z, 12:29 ET = 16:29Z, 12:30 ET = 16:30Z
     expect(newYorkMinuteOfDay('2026-10-15T14:04:00.000Z')).toBe(604)
     expect(newYorkMinuteOfDay('2026-10-15T14:05:00.000Z')).toBe(605)
     expect(newYorkMinuteOfDay('2026-10-15T16:29:00.000Z')).toBe(749)
     expect(newYorkMinuteOfDay('2026-10-15T16:30:00.000Z')).toBe(750)
 
-    // EST (UTC-5) on 2027-01-05: 10:04 ET = 15:04Z, 10:05 ET = 15:05Z, 12:30 ET = 17:30Z
     expect(classifyEntrySleeve({ xenonTag: 'F3_W1B_ETF', at: '2027-01-05T15:04:00.000Z' }).sleeve).toBe(
       'OPENING_PRE_1005',
     )
@@ -277,11 +485,9 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     const reportA = Result.getOrThrow(buildSleeveAttributionReport(input))
     const reportB = Result.getOrThrow(buildSleeveAttributionReport(input))
 
-    // Byte-identical determinism
     expect(reportA.reportHash).toBe(reportB.reportHash)
     expect(renderSleeveStudyJson(reportA)).toBe(renderSleeveStudyJson(reportB))
 
-    // Exact 2027 fee basis
     expect(reportA.feeBasis.tafSellPerShareMicros).toBe('195')
     expect(reportA.feeBasis.tafMaximumPerOrderMicros).toBe('9790000')
     expect(reportA.feeBasis.secSellBps).toBe(0.206)
@@ -289,7 +495,6 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     expect(reportA.feeBasis.jevInputMicrosPerMillionTokens).toBe('42000')
     expect(reportA.feeBasis.jevOutputMicrosPerMillionTokens).toBe('0')
 
-    // Sleeve attribution gross P&L conservation: Opening (+200 + 100 - 50 = +250), Mid-morning P2 (-80), Afternoon P2 (+90) => Total +260
     const bySleeve = new Map(reportA.sleeves.map((row) => [row.sleeve, row]))
     expect(bySleeve.get('OPENING_PRE_1005')?.grossRealizedMicros).toBe('250000000')
     expect(bySleeve.get('MID_MORNING_P2')?.grossRealizedMicros).toBe('-80000000')
@@ -297,20 +502,17 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     expect(bySleeve.get('UNATTRIBUTED')?.grossRealizedMicros).toBe('0')
     expect(reportA.totals.grossRealizedMicros).toBe('260000000')
 
-    // Exact 2027 Jev inference cost ($0.042/M): 4.5M total input tokens => 189,000 micros ($0.189)
     expect(bySleeve.get('OPENING_PRE_1005')?.inference2027.costMicros).toBe('63000')
     expect(bySleeve.get('MID_MORNING_P2')?.inference2027.costMicros).toBe('84000')
     expect(bySleeve.get('AFTERNOON_P2')?.inference2027.costMicros).toBe('42000')
     expect(reportA.totals.inference2027.costMicros).toBe('189000')
     expect(reportA.totals.inference2027.costPicoUsd).toBe('189000000000')
 
-    // Opening sub-families: F1 (+200), F3_W1A (+100), F3_W1B (-50)
     const bySubfamily = new Map(reportA.openingSubfamilies.map((row) => [row.family, row]))
     expect(bySubfamily.get('F1')?.grossRealizedMicros).toBe('200000000')
     expect(bySubfamily.get('F3_W1A')?.grossRealizedMicros).toBe('100000000')
     expect(bySubfamily.get('F3_W1B')?.grossRealizedMicros).toBe('-50000000')
 
-    // Counterfactual retirements improve net when retiring losing sleeves (MID_MORNING_P2 -$80 and F3_W1B -$50)
     const byScenario = new Map(reportA.counterfactuals.map((row) => [row.scenario, row]))
     expect(byScenario.get('BASELINE')?.deltaVsBaseline.netAfterAll2027CostsMicros).toBe('0')
 
@@ -342,6 +544,214 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     expect(markdown).toContain('RETIRE_P2_MID_AND_F3_W1B')
   })
 
+  test('attributes standalone exits (entryId=null, parentId=null) via flat-to-flat inventory ownership and withholds all-cost net when audit JSON lacks inference evidence', () => {
+    const auditEvidence = buildLiveAuditFixture({ standaloneExit: true })
+    const report = Result.getOrThrow(buildSleeveAttributionReport(auditEvidence))
+
+    // Standalone exits bind to F1 (+150) and F3_W1B (-50) with zero fills stranded in UNATTRIBUTED
+    expect(report.totals.grossRealizedMicros).toBe('100000000')
+    const opening = report.sleeves.find((row) => row.sleeve === 'OPENING_PRE_1005')!
+    expect(opening.fills).toBe(4)
+    expect(opening.grossRealizedMicros).toBe('100000000')
+    expect(BigInt(opening.fees2027.tafMicros)).toBeGreaterThan(0n)
+    expect(BigInt(opening.fees2027.secMicros)).toBeGreaterThan(0n)
+    expect(report.sleeves.find((row) => row.sleeve === 'UNATTRIBUTED')?.fills).toBe(0)
+
+    const f1 = report.openingSubfamilies.find((row) => row.family === 'F1')!
+    const f3b = report.openingSubfamilies.find((row) => row.family === 'F3_W1B')!
+    expect(f1.grossRealizedMicros).toBe('150000000')
+    expect(f1.fills).toBe(2)
+    expect(f3b.grossRealizedMicros).toBe('-50000000')
+    expect(f3b.fills).toBe(2)
+
+    // P1 fix: bayn.live-profitability-evidence.v3 without inference map MUST preserve UNAVAILABLE (never $0 complete)
+    expect(report.inferenceCoverage).toBe('UNAVAILABLE')
+    expect(report.totals.inference2027.coverageStatus).toBe('UNAVAILABLE')
+    expect(report.totals.inference2027.complete).toBe(false)
+    expect(report.totals.inference2027.costMicros).toBeNull()
+    expect(report.totals.netAfter2027TradingFeesMicros).not.toBeNull()
+    expect(report.totals.netAfterAll2027CostsMicros).toBeNull()
+    expect(opening.inference2027.coverageStatus).toBe('UNAVAILABLE')
+    expect(opening.netAfterAll2027CostsMicros).toBeNull()
+    expect(renderSleeveStudyMarkdown(report)).toContain('UNAVAILABLE')
+  })
+
+  test('deduplicates append-only inference_expense_quotes to terminal stage quotes before dropping NOT_DISPATCHED', () => {
+    const base: Omit<
+      RawInferenceQuoteRow,
+      'quoteHash' | 'requestId' | 'usageStatus' | 'inputTokens' | 'outputTokens' | 'hasTerminalProof' | 'createdAt'
+    > = {
+      sessionDate: '2027-01-05',
+      providerStage: 'JEV',
+      cycleId: 'cycle-1',
+      symbol: 'NVDA',
+      requestHash: 'req-hash-1',
+      model: 'jev-1.16.0',
+      purpose: 'ENTRY',
+      hasResolution: false,
+      verified: false,
+      observedAt: '2027-01-05T14:34:00.000Z',
+    }
+    const rows: readonly RawInferenceQuoteRow[] = [
+      // Request 1: interim UNKNOWN_USAGE superseded by terminal RECEIVED_USAGE -> keep ONLY RECEIVED_USAGE
+      {
+        ...base,
+        quoteHash: 'q1-interim',
+        requestId: 'req-1',
+        usageStatus: 'UNKNOWN_USAGE',
+        inputTokens: null,
+        outputTokens: null,
+        hasTerminalProof: false,
+        createdAt: '2027-01-05T14:34:01.000Z',
+      },
+      {
+        ...base,
+        quoteHash: 'q1-terminal',
+        requestId: 'req-1',
+        usageStatus: 'RECEIVED_USAGE',
+        inputTokens: '1000000',
+        outputTokens: '100',
+        hasTerminalProof: true,
+        createdAt: '2027-01-05T14:34:02.000Z',
+      },
+      // Request 2: interim UNKNOWN_USAGE superseded by terminal NOT_DISPATCHED -> drop completely (no unpriced poison!)
+      {
+        ...base,
+        quoteHash: 'q2-interim',
+        requestId: 'req-2',
+        usageStatus: 'UNKNOWN_USAGE',
+        inputTokens: null,
+        outputTokens: null,
+        hasTerminalProof: false,
+        createdAt: '2027-01-05T14:34:01.000Z',
+      },
+      {
+        ...base,
+        quoteHash: 'q2-not-dispatched',
+        requestId: 'req-2',
+        usageStatus: 'NOT_DISPATCHED',
+        inputTokens: '0',
+        outputTokens: '0',
+        hasTerminalProof: true,
+        createdAt: '2027-01-05T14:34:02.000Z',
+      },
+      // Request 3: truly unresolved UNKNOWN_USAGE -> retained so complete=false fails closed
+      {
+        ...base,
+        quoteHash: 'q3-unresolved',
+        requestId: 'req-3',
+        usageStatus: 'UNKNOWN_USAGE',
+        inputTokens: null,
+        outputTokens: null,
+        hasTerminalProof: false,
+        createdAt: '2027-01-05T14:34:01.000Z',
+      },
+    ]
+
+    const deduped = deduplicateInferenceQuoteRows(rows)
+    expect(deduped.map((row) => `${row.requestId}:${row.usageStatus}`)).toEqual([
+      'req-1:RECEIVED_USAGE',
+      'req-3:UNKNOWN_USAGE',
+    ])
+    expect(deduped[0]?.inputTokens).toBe('1000000')
+  })
+
+  test('recovers ENTRY and post-10:05 MANAGE family attribution from AuditInput and withholds family inference savings when any call stays unattributed', () => {
+    const auditEvidence = buildLiveAuditFixture({ standaloneExit: true })
+    // 1. Fully attributable calls: F1 entry (via requestHash), F3_W1B entry (via cycleId+symbol), and post-10:05 MANAGE call on open NVDA F1 position!
+    const attributedCalls = new Map<string, readonly StudyInferenceCall[]>([
+      [
+        '2027-01-05',
+        [
+          {
+            requestId: 'r-f1-entry',
+            requestHash: 'req-hash-f1',
+            symbol: 'NVDA',
+            cycleId: 'cycle-f1',
+            at: '2027-01-05T14:34:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'ENTRY',
+            inputTokens: '1000000', // $0.042
+            outputTokens: '0',
+          },
+          {
+            requestId: 'r-f3b-entry',
+            symbol: 'IWM',
+            cycleId: 'cycle-f3b',
+            at: '2027-01-05T14:45:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'ENTRY',
+            inputTokens: '500000', // $0.021
+            outputTokens: '0',
+          },
+          {
+            // 10:45 ET (15:45Z) MANAGE call on NVDA while holding F1_DIR_SEMI opened at 09:34 ET -> must attribute to F1/OPENING_PRE_1005, NOT MID_MORNING_P2!
+            requestId: 'r-f1-manage',
+            symbol: 'NVDA',
+            at: '2027-01-05T15:45:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'MANAGE',
+            inputTokens: '1000000', // $0.042
+            outputTokens: '0',
+          },
+        ],
+      ],
+    ])
+
+    const attributedReport = Result.getOrThrow(
+      buildSleeveAttributionReport(studyInputFromAuditInput(auditEvidence, attributedCalls)),
+    )
+    expect(attributedReport.unattributedInferenceCalls).toBe(0)
+    expect(attributedReport.sleeves.find((row) => row.sleeve === 'MID_MORNING_P2')?.inference2027.calls).toBe(0)
+    expect(attributedReport.sleeves.find((row) => row.sleeve === 'OPENING_PRE_1005')?.inference2027.costMicros).toBe(
+      '105000',
+    )
+    expect(attributedReport.openingSubfamilies.find((row) => row.family === 'F1')?.inference2027.costMicros).toBe(
+      '84000',
+    )
+    expect(attributedReport.openingSubfamilies.find((row) => row.family === 'F3_W1B')?.inference2027.costMicros).toBe(
+      '21000',
+    )
+    const retireF3b = attributedReport.counterfactuals.find((row) => row.scenario === 'RETIRE_F3_W1B')!
+    expect(retireF3b.excludedInferenceCalls).toBe(1)
+    expect(retireF3b.deltaVsBaseline.jevInferenceCostMicros).toBe('-21000')
+
+    // 2. When an unattributable inference call exists (no xenonTag, no eval match, no open position):
+    //    - portfolio total inference cost remains complete
+    //    - sleeve/subfamily/counterfactual retirement inference costs fail closed as UNATTRIBUTED_FAMILY (never $0!)
+    const withUnattributable = new Map<string, readonly StudyInferenceCall[]>([
+      [
+        '2027-01-05',
+        [
+          ...(attributedCalls.get('2027-01-05') ?? []),
+          {
+            requestId: 'r-orphan-post-1005',
+            symbol: 'QQQ',
+            at: '2027-01-05T15:50:00.000Z',
+            model: 'jev-1.16.0',
+            purpose: 'MANAGE',
+            inputTokens: '1000000',
+            outputTokens: '0',
+          },
+        ],
+      ],
+    ])
+    const partialReport = Result.getOrThrow(
+      buildSleeveAttributionReport(studyInputFromAuditInput(auditEvidence, withUnattributable)),
+    )
+    expect(partialReport.unattributedInferenceCalls).toBe(1)
+    expect(partialReport.totals.inference2027.complete).toBe(true)
+    expect(partialReport.totals.inference2027.costMicros).toBe('147000')
+    expect(partialReport.sleeves.find((row) => row.sleeve === 'MID_MORNING_P2')?.inference2027.coverageStatus).toBe(
+      'UNATTRIBUTED_FAMILY',
+    )
+    expect(partialReport.openingSubfamilies.find((row) => row.family === 'F3_W1B')?.inference2027.costMicros).toBeNull()
+    const partialRetireF3b = partialReport.counterfactuals.find((row) => row.scenario === 'RETIRE_F3_W1B')!
+    expect(partialRetireF3b.inference2027.coverageStatus).toBe('UNATTRIBUTED_FAMILY')
+    expect(partialRetireF3b.deltaVsBaseline.jevInferenceCostMicros).toBeNull()
+    expect(partialRetireF3b.deltaVsBaseline.netAfterAll2027CostsMicros).toBeNull()
+  })
+
   test('applies FINRA $9.79 per-order TAF cap across split partial fills of one sell order', () => {
     const input: SleeveStudyInput = {
       schemaVersion: STUDY_INPUT_SCHEMA_VERSION,
@@ -359,8 +769,6 @@ describe('#17886 2027-cost sleeve attribution study', () => {
               entryAt: '2027-01-05T14:34:00.000Z',
               filled: true,
               fills: [
-                // Two 30,000-share partial fills on the SAME orderId (60,000 shares total).
-                // Uncapped TAF would be 60,000 * $0.000195 = $11.70; per-order FINRA cap is $9.79 (9,790,000 micros).
                 makeFill({
                   id: 'f-part-1',
                   orderId: 'o-large-sell',
@@ -391,9 +799,7 @@ describe('#17886 2027-cost sleeve attribution study', () => {
 
     const report = Result.getOrThrow(buildSleeveAttributionReport(input))
     expect(report.totals.fees2027.tafMicros).toBe('9790000')
-    // CAT: 60,000 shares * 3 micros/sh = 180,000 micros ($0.18)
     expect(report.totals.fees2027.catMicros).toBe('180000')
-    // SEC: $600,000 sell notional * 0.206 bps = $12.36 (12,360,000 micros)
     expect(report.totals.fees2027.secMicros).toBe('12360000')
   })
 
@@ -421,127 +827,30 @@ describe('#17886 2027-cost sleeve attribution study', () => {
     }
 
     const report = Result.getOrThrow(buildSleeveAttributionReport(withUnknownTokens))
+    expect(report.totals.inference2027.coverageStatus).toBe('INCOMPLETE_TOKENS')
     expect(report.totals.inference2027.complete).toBe(false)
     expect(report.totals.inference2027.unpricedCalls).toBe(1)
     expect(report.totals.netAfterAll2027CostsMicros).toBeNull()
     expect(report.totals.netAfter2027TradingFeesMicros).not.toBeNull()
   })
 
-  test('normalizes Bayn live-profitability evidence (v3) including parent-child exit fill attribution', () => {
-    const auditEvidence = {
-      schemaVersion: 'bayn.live-profitability-evidence.v3',
-      sessions: [
-        {
-          date: '2027-01-05',
-          dayStartAt: '2027-01-05T00:00:00.000Z',
-          asOf: '2027-01-05T21:00:00.000Z',
-          calendar: { openAt: '2027-01-05T14:30:00.000Z', closeAt: '2027-01-05T21:00:00.000Z' },
-          expectedSession: null,
-          openingEquityMicros: '100000000000',
-          positionMarks: [],
-          openingPositions: [],
-          reconciliation: null,
-          entries: [
-            {
-              id: 'entry-f1',
-              sleeve: 'JEV_V60',
-              symbol: 'NVDA',
-              side: OrderSide.Buy,
-              quantityAtoms: sharesAtoms(100),
-              signalMicros: '100000000',
-              referenceMicros: '100000000',
-              holdMinutes: 119,
-              xenonTag: 'F1_DIR_SEMI',
-              originatingMinute: 4,
-              barCloseAt: '2027-01-05T14:34:00.000Z',
-              decidedAt: '2027-01-05T14:34:02.000Z',
-            },
-          ],
-          orders: [
-            {
-              id: 'ord-parent',
-              entryId: 'entry-f1',
-              parentId: null,
-              symbol: 'NVDA',
-              side: OrderSide.Buy,
-              type: OrderType.Limit,
-              status: OrderStatus.Filled,
-              quantityAtoms: sharesAtoms(100),
-              limitMicros: '100050000',
-              stopMicros: null,
-              exitReferenceMicros: null,
-              openedAt: '2027-01-05T14:34:02.000Z',
-              terminalAt: '2027-01-05T14:34:03.000Z',
-              protective: false,
-            },
-            {
-              id: 'ord-exit',
-              entryId: null,
-              parentId: 'ord-parent',
-              symbol: 'NVDA',
-              side: OrderSide.Sell,
-              type: OrderType.Market,
-              status: OrderStatus.Filled,
-              quantityAtoms: sharesAtoms(100),
-              limitMicros: null,
-              stopMicros: null,
-              exitReferenceMicros: '101000000',
-              openedAt: '2027-01-05T16:33:00.000Z',
-              terminalAt: '2027-01-05T16:33:01.000Z',
-              protective: false,
-            },
-          ],
-          fills: [
-            {
-              id: 'fill-buy',
-              orderId: 'ord-parent',
-              symbol: 'NVDA',
-              side: OrderSide.Buy,
-              at: '2027-01-05T14:34:03.000Z',
-              quantityAtoms: sharesAtoms(100),
-              priceAtoms: priceAtoms(100),
-              feeMicros: '0',
-              realizedMicros: '0',
-            },
-            {
-              id: 'fill-sell',
-              orderId: 'ord-exit',
-              symbol: 'NVDA',
-              side: OrderSide.Sell,
-              at: '2027-01-05T16:33:01.000Z',
-              quantityAtoms: sharesAtoms(100),
-              priceAtoms: priceAtoms(101),
-              feeMicros: '0',
-              realizedMicros: '100000000',
-            },
-          ],
-          controller: [],
-          market: { quotes: [], bars: [] },
-          postedFeeDebitMicros: '0',
-          pendingFees: 0,
-          missingFillEvents: 0,
-          unverifiedDecisions: 0,
-        },
-      ],
-    }
-
-    const report = Result.getOrThrow(buildSleeveAttributionReport(auditEvidence))
-    expect(report.totals.grossRealizedMicros).toBe('100000000')
-    expect(report.sleeves.find((row) => row.sleeve === 'OPENING_PRE_1005')?.fills).toBe(2)
-    expect(report.sleeves.find((row) => row.sleeve === 'UNATTRIBUTED')?.fills).toBe(0)
-  })
-
-  test('refuses --out inside the git checkout (including ..-prefixed names and symlinks) and writes cleanly to an explicit external path', async () => {
-    const insideRepo = assertOutputPathOutsideRepo(resolve(import.meta.dir, 'should-not-write.json'))
-    expect(Result.isFailure(insideRepo)).toBe(true)
-    const dotDotInsideRepo = assertOutputPathOutsideRepo(resolve(import.meta.dir, '..sneaky.json'))
-    expect(Result.isFailure(dotDotInsideRepo)).toBe(true)
+  test('refuses --out inside the git checkout (including ..-prefixed names, live symlinks, and dangling symlinks) and writes cleanly to an explicit external path', async () => {
+    expect(Result.isFailure(assertOutputPathOutsideRepo(resolve(import.meta.dir, 'should-not-write.json')))).toBe(true)
+    expect(Result.isFailure(assertOutputPathOutsideRepo(resolve(import.meta.dir, '..sneaky.json')))).toBe(true)
 
     const tempDir = mkdtempSync(join(tmpdir(), 'bayn-p2-mid-study-test-'))
     try {
       const symlinkToRepo = join(tempDir, 'repo-link')
       symlinkSync(import.meta.dir, symlinkToRepo)
       expect(Result.isFailure(assertOutputPathOutsideRepo(join(symlinkToRepo, 'escaped.json')))).toBe(true)
+
+      const danglingFileToRepo = join(tempDir, 'dangling-file.json')
+      symlinkSync(resolve(import.meta.dir, 'does-not-exist-yet.json'), danglingFileToRepo)
+      expect(Result.isFailure(assertOutputPathOutsideRepo(danglingFileToRepo))).toBe(true)
+
+      const danglingDirToRepo = join(tempDir, 'dangling-dir')
+      symlinkSync(resolve(import.meta.dir, 'nonexistent-subdir'), danglingDirToRepo)
+      expect(Result.isFailure(assertOutputPathOutsideRepo(join(danglingDirToRepo, 'report.json')))).toBe(true)
 
       const inputPath = join(tempDir, 'input.json')
       const outPath = join(tempDir, 'report.json')
