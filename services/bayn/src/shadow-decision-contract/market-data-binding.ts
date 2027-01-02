@@ -246,7 +246,7 @@ const ReconciledPositionLiquidationBindingSchema = ReconciledPositionLiquidation
   }),
 )
 
-const SnapshotExecutionMarketDataBindingSchema = ExecutionMarketDataBindingBase.check(
+export const SnapshotExecutionMarketDataBindingSchema = ExecutionMarketDataBindingBase.check(
   Schema.makeFilter(marketDataBindingIssues),
 )
 

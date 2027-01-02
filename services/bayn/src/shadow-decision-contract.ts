@@ -533,6 +533,11 @@ const executionMaterialIssues = (
     targetExecutionTerms?.priceReference === 'verified-adverse-quote-boundary'
   ) {
     issues.push(...quoteBoundLiquidationSnapshotIssues(document, executionMarketData))
+  } else if (document.closeCorroborationSnapshot !== undefined) {
+    issues.push({
+      path: ['closeCorroborationSnapshot'],
+      issue: 'close corroboration snapshot is only valid for a quote-bound liquidation close',
+    })
   }
   issues.push(...targetPlannerEvidenceIssues(document))
   if (usesLiquidationMarketData && executionMarketData !== undefined) {
