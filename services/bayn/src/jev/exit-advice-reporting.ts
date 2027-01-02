@@ -500,7 +500,9 @@ export const deriveJevHttpStatusRow = (input: {
     const statusKey =
       typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
         ? String(httpStatus)
-        : 'NONE'
+        : failure === JevFailure.Response
+          ? '200'
+          : 'NONE'
     const responseHash = typeof outcome?.['responseHash'] === 'string' ? outcome['responseHash'] : null
     const metered =
       expectedModel === null ? null : verifyRejectedUsage(expectedModel, responseHash, outcome?.['rejectedResponse'])
@@ -543,11 +545,14 @@ export const deriveJevHttpStatusRow = (input: {
       }
     }
     if (jevStatus === 'FAILED') {
+      const jevFailure = jev?.['failure']
       const httpStatus = jev?.['httpStatus']
       const statusKey =
         typeof httpStatus === 'number' && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
           ? String(httpStatus)
-          : 'NONE'
+          : jevFailure === JevFailure.Response
+            ? '200'
+            : 'NONE'
       const rawUsage = isRecord(jev?.['usage']) ? jev['usage'] : undefined
       const parsedUsage =
         rawUsage !== undefined &&

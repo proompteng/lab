@@ -17,7 +17,7 @@ import { analyzeProfitability } from '@/tools/reports/live-profitability/live-pr
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import { buildScorecard, renderScorecardMarkdown } from '@/tools/reports/scorecard/multi-horizon-scorecard-core'
 import { ScorecardReceipt } from '@/tools/reports/weekly-attribution/weekly-attribution-receipts'
-import { JevClientLive } from './client'
+import { JevClient, JevClientLive } from './client'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from './contract'
 import {
   buildJevExitAdviceRequest,
@@ -791,6 +791,68 @@ describe('Jev HTTP status by purpose and scorecard reporting', () => {
       '200': 2,
       '400': 2,
       NOT_DISPATCHED: 2,
+    })
+  })
+
+  test('normalizes client-produced JevFailure.Response with null httpStatus to HTTP 200 across MANAGE and ENTRY', async () => {
+    const req = makeEvalRequest('3')
+    const malformedHttp = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(JSON.stringify({ invalid: true }), { status: 200 })),
+      ),
+    )
+    const result = await Effect.runPromise(
+      JevClient.pipe(
+        Effect.flatMap((client) => client.evaluate(req.request, 1_000)),
+        Effect.provide(JevClientLive(Redacted.make('test-key'), 1_000)),
+        Effect.provideService(HttpClient.HttpClient, malformedHttp),
+        Effect.result,
+      ),
+    )
+    expect(Result.isFailure(result)).toBe(true)
+    if (Result.isFailure(result)) {
+      expect(result.failure.failure).toBe(JevFailure.Response)
+      expect(result.failure.status).toBeUndefined()
+      const receipt = Result.getOrThrow(
+        makeJevExitAdviceEvaluationReceipt(req, {
+          startedAt: '2026-09-04T14:47:10.100Z',
+          completedAt: '2026-09-04T14:47:10.300Z',
+          outcome: {
+            status: 'FAILED',
+            failure: result.failure.failure,
+            httpStatus: result.failure.status ?? null,
+            responseHash: null,
+            rejectedResponse: null,
+          },
+        }),
+      )
+      const outcome = Result.getOrThrow(
+        deriveJevExitConsultationOutcome({
+          request: req,
+          receipt,
+          evaluation: { requestId: req.requestId, action: 'HOLD', subreason: null },
+        }),
+      )
+      expect(outcome.outcome).toBe('INVALID_ANSWER')
+      expect(outcome.httpStatus).toBe(200)
+      const manageRow = deriveJevHttpStatusRow({ request: req, receipt })
+      expect(manageRow).toMatchObject({ purpose: 'MANAGE', statusKey: '200', failed: true, received: false })
+    }
+
+    const entryReq = { schemaVersion: 'bayn.jev-evaluation-request.v3', request: { protocol: { model: jevModel } } }
+    const entryInvalidAnswer = {
+      outcome: {
+        status: 'COMPLETED',
+        completion: { jev: { status: 'FAILED', failure: JevFailure.Response, httpStatus: null, usage: null } },
+      },
+    }
+    const entryRow = deriveJevHttpStatusRow({ request: entryReq, receipt: entryInvalidAnswer })
+    expect(entryRow).toMatchObject({
+      purpose: 'ENTRY',
+      statusKey: '200',
+      failed: true,
+      received: false,
+      usageStatus: 'UNKNOWN_USAGE',
     })
   })
 
