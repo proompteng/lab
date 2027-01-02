@@ -223,6 +223,375 @@ describe('typed Jev setup registry & startup validation', () => {
     expect(tied.abstained.every((entry) => entry.conflictingSymbols.includes('NVDA'))).toBe(true)
   })
 
+  test('recomputes companion symbols after discarding outranked required groups', () => {
+    const aapl = makeGroup(openingDirectionalSetup, 'g-aapl-100', 100, [{ symbol: 'AAPL', side: 'LONG' }])
+    const pair = makeGroup(openingPairSetup, 'g-pair-10', 10, [
+      { symbol: 'AAPL', side: 'SHORT' },
+      { symbol: 'MSFT', side: 'LONG' },
+    ])
+    const msft = makeGroup(rollingSetup, 'g-msft-5', 5, [{ symbol: 'MSFT', side: 'SHORT' }])
+
+    const resolved = resolveSetupGroupConflicts([aapl, pair, msft])
+    expect(resolved.admitted.map((g) => g.groupKey)).toEqual(['g-aapl-100', 'g-msft-5'])
+    expect(resolved.abstained).toEqual([
+      {
+        groupKey: 'g-pair-10',
+        setupId: openingPairSetup.ref.setupId,
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: [openingDirectionalSetup.ref.setupId],
+        conflictingSymbols: ['AAPL'],
+      },
+    ])
+  })
+
+  test('preserves direct tie abstention while releasing non-tied companion legs', () => {
+    const pair = makeGroup(openingPairSetup, 'g-pair-10', 10, [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'MSFT', side: 'SHORT' },
+    ])
+    const aaplTie = makeGroup(openingDirectionalSetup, 'g-aapl-10', 10, [{ symbol: 'AAPL', side: 'SHORT' }])
+
+    const directTie = resolveSetupGroupConflicts([pair, aaplTie])
+    expect(directTie.admitted).toEqual([])
+    expect(directTie.abstained).toEqual([
+      {
+        groupKey: 'g-pair-10',
+        setupId: openingPairSetup.ref.setupId,
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: [openingDirectionalSetup.ref.setupId, openingPairSetup.ref.setupId].toSorted(),
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'g-aapl-10',
+        setupId: openingDirectionalSetup.ref.setupId,
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: [openingDirectionalSetup.ref.setupId, openingPairSetup.ref.setupId].toSorted(),
+        conflictingSymbols: ['AAPL'],
+      },
+    ])
+
+    const msftLow = makeGroup(rollingSetup, 'g-msft-5', 5, [{ symbol: 'MSFT', side: 'LONG' }])
+    const aaplLow = makeGroup(rollingSetup, 'g-aapl-5', 5, [{ symbol: 'AAPL', side: 'LONG' }])
+    const withLow = resolveSetupGroupConflicts([pair, aaplTie, msftLow, aaplLow])
+    expect(withLow.admitted.map((g) => g.groupKey)).toEqual(['g-msft-5'])
+    expect(
+      withLow.abstained.map((a) => ({ key: a.groupKey, reason: a.reason, symbols: a.conflictingSymbols })),
+    ).toEqual([
+      { key: 'g-pair-10', reason: 'CONFLICT_TIE_ABSTAIN', symbols: ['AAPL'] },
+      { key: 'g-aapl-10', reason: 'CONFLICT_TIE_ABSTAIN', symbols: ['AAPL'] },
+      { key: 'g-aapl-5', reason: 'CONFLICT_TIE_ABSTAIN', symbols: ['AAPL'] },
+    ])
+  })
+
+  test('handles transitive rollback chains, phantom-tie prevention, and tie cascades', () => {
+    const setupFor = (id: string, requiresCompletePair: boolean) => ({
+      ref: { ...rollingSetup.ref, setupId: id },
+      requiresCompletePair,
+    })
+
+    // 5-group descending chain: G1(100,AAPL) beats G2(50,AAPL/MSFT), freeing G3(20,MSFT/NVDA),
+    // which beats G4(10,NVDA/AMD), freeing G5(5,AMD).
+    const g1 = makeGroup(setupFor('s-g1', false), 'g1', 100, [{ symbol: 'AAPL', side: 'LONG' }])
+    const g2 = makeGroup(setupFor('s-g2', true), 'g2', 50, [
+      { symbol: 'AAPL', side: 'SHORT' },
+      { symbol: 'MSFT', side: 'LONG' },
+    ])
+    const g3 = makeGroup(setupFor('s-g3', true), 'g3', 20, [
+      { symbol: 'MSFT', side: 'SHORT' },
+      { symbol: 'NVDA', side: 'LONG' },
+    ])
+    const g4 = makeGroup(setupFor('s-g4', true), 'g4', 10, [
+      { symbol: 'NVDA', side: 'SHORT' },
+      { symbol: 'AMD', side: 'LONG' },
+    ])
+    const g5 = makeGroup(setupFor('s-g5', false), 'g5', 5, [{ symbol: 'AMD', side: 'SHORT' }])
+    const chain = resolveSetupGroupConflicts([g1, g2, g3, g4, g5])
+    expect(chain.admitted.map((g) => g.groupKey)).toEqual(['g1', 'g3', 'g5'])
+    expect(chain.abstained).toEqual([
+      {
+        groupKey: 'g2',
+        setupId: 's-g2',
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: ['s-g1'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'g4',
+        setupId: 's-g4',
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: ['s-g3'],
+        conflictingSymbols: ['NVDA'],
+      },
+    ])
+
+    // Higher-priority disqualification prevents phantom same-tier tie on MSFT.
+    const h = makeGroup(setupFor('s-h', false), 'h', 100, [{ symbol: 'AAPL', side: 'LONG' }])
+    const p = makeGroup(setupFor('s-p', true), 'p', 50, [
+      { symbol: 'AAPL', side: 'SHORT' },
+      { symbol: 'MSFT', side: 'LONG' },
+    ])
+    const m = makeGroup(setupFor('s-m', true), 'm', 50, [
+      { symbol: 'MSFT', side: 'SHORT' },
+      { symbol: 'NVDA', side: 'LONG' },
+    ])
+    const n = makeGroup(setupFor('s-n', false), 'n', 10, [{ symbol: 'NVDA', side: 'SHORT' }])
+    const noPhantom = resolveSetupGroupConflicts([h, p, m, n])
+    expect(noPhantom.admitted.map((g) => g.groupKey)).toEqual(['h', 'm'])
+    expect(noPhantom.abstained).toEqual([
+      {
+        groupKey: 'p',
+        setupId: 's-p',
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: ['s-h'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'n',
+        setupId: 's-n',
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: ['s-m'],
+        conflictingSymbols: ['NVDA'],
+      },
+    ])
+
+    // Transitive tie unblocks lower-tier pair which displaces even lower-tier standalone.
+    const a = makeGroup(setupFor('s-a', false), 'a', 100, [{ symbol: 'AAPL', side: 'LONG' }])
+    const p1 = makeGroup(setupFor('s-p1', true), 'p1', 100, [
+      { symbol: 'AAPL', side: 'SHORT' },
+      { symbol: 'MSFT', side: 'LONG' },
+    ])
+    const p2 = makeGroup(setupFor('s-p2', true), 'p2', 50, [
+      { symbol: 'MSFT', side: 'SHORT' },
+      { symbol: 'NVDA', side: 'LONG' },
+    ])
+    const nLow = makeGroup(setupFor('s-nlow', false), 'n-low', 10, [{ symbol: 'NVDA', side: 'SHORT' }])
+    const tieUnblocks = resolveSetupGroupConflicts([a, p1, p2, nLow])
+    expect(tieUnblocks.admitted.map((g) => g.groupKey)).toEqual(['p2'])
+    expect(tieUnblocks.abstained).toEqual([
+      {
+        groupKey: 'a',
+        setupId: 's-a',
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: ['s-a', 's-p1'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'p1',
+        setupId: 's-p1',
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: ['s-a', 's-p1'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'n-low',
+        setupId: 's-nlow',
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: ['s-p2'],
+        conflictingSymbols: ['NVDA'],
+      },
+    ])
+
+    // Same-tier chain tie frees non-tied companion leg.
+    const t1 = makeGroup(setupFor('s-t1', false), 't1', 10, [{ symbol: 'AAPL', side: 'LONG' }])
+    const t2 = makeGroup(setupFor('s-t2', true), 't2', 10, [
+      { symbol: 'AAPL', side: 'SHORT' },
+      { symbol: 'MSFT', side: 'LONG' },
+    ])
+    const t3 = makeGroup(setupFor('s-t3', true), 't3', 10, [
+      { symbol: 'MSFT', side: 'SHORT' },
+      { symbol: 'NVDA', side: 'LONG' },
+    ])
+    const nvdaLow = makeGroup(setupFor('s-nvda-low', false), 'nvda-low', 5, [{ symbol: 'NVDA', side: 'SHORT' }])
+    const sameTierChain = resolveSetupGroupConflicts([t1, t2, t3, nvdaLow])
+    expect(sameTierChain.admitted.map((g) => g.groupKey)).toEqual(['nvda-low'])
+    expect(sameTierChain.abstained.map((entry) => entry.reason)).toEqual([
+      'CONFLICT_TIE_ABSTAIN',
+      'CONFLICT_TIE_ABSTAIN',
+      'CONFLICT_TIE_ABSTAIN',
+    ])
+
+    // Higher-tier tie blocks mid-tier pair and frees low-tier companion.
+    const a1 = makeGroup(setupFor('s-a1', false), 'a1', 100, [{ symbol: 'AAPL', side: 'LONG' }])
+    const a2 = makeGroup(setupFor('s-a2', false), 'a2', 100, [{ symbol: 'AAPL', side: 'SHORT' }])
+    const midPair = makeGroup(setupFor('s-mid-pair', true), 'mid-pair', 50, [
+      { symbol: 'AAPL', side: 'LONG' },
+      { symbol: 'MSFT', side: 'SHORT' },
+    ])
+    const msftFree = makeGroup(setupFor('s-msft-free', false), 'msft-free', 10, [{ symbol: 'MSFT', side: 'LONG' }])
+    const higherTieBlocks = resolveSetupGroupConflicts([a1, a2, midPair, msftFree])
+    expect(higherTieBlocks.admitted.map((g) => g.groupKey)).toEqual(['msft-free'])
+    expect(higherTieBlocks.abstained).toEqual([
+      {
+        groupKey: 'a1',
+        setupId: 's-a1',
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: ['s-a1', 's-a2'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'a2',
+        setupId: 's-a2',
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: ['s-a1', 's-a2'],
+        conflictingSymbols: ['AAPL'],
+      },
+      {
+        groupKey: 'mid-pair',
+        setupId: 's-mid-pair',
+        reason: 'CONFLICT_TIE_ABSTAIN',
+        conflictingSetupIds: ['s-a1', 's-a2'],
+        conflictingSymbols: ['AAPL'],
+      },
+    ])
+  })
+
+  test('is deterministic and invariant across all input permutations', () => {
+    const permutations = <T>(items: readonly T[]): T[][] => {
+      if (items.length <= 1) return [[...items]]
+      const result: T[][] = []
+      for (let i = 0; i < items.length; i += 1) {
+        const current = items[i]!
+        const rest = [...items.slice(0, i), ...items.slice(i + 1)]
+        for (const tail of permutations(rest)) {
+          result.push([current, ...tail])
+        }
+      }
+      return result
+    }
+
+    const setupFor = (id: string, requiresCompletePair: boolean) => ({
+      ref: { ...rollingSetup.ref, setupId: id },
+      requiresCompletePair,
+    })
+
+    const scenarios: readonly (readonly ProposalBatch[])[] = [
+      // Direct rollback (24 permutations)
+      [
+        makeGroup(setupFor('s-aapl', false), 'aapl-100', 100, [{ symbol: 'AAPL', side: 'LONG' }]),
+        makeGroup(setupFor('s-pair', true), 'pair-10', 10, [
+          { symbol: 'AAPL', side: 'SHORT' },
+          { symbol: 'MSFT', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-msft', false), 'msft-5', 5, [{ symbol: 'MSFT', side: 'SHORT' }]),
+        makeGroup(setupFor('s-nvda', false), 'nvda-1', 1, [{ symbol: 'NVDA', side: 'LONG' }]),
+      ],
+      // Tie + companion + tied-symbol low-priority (24 permutations)
+      [
+        makeGroup(setupFor('s-pair', true), 'pair-10', 10, [
+          { symbol: 'AAPL', side: 'LONG' },
+          { symbol: 'MSFT', side: 'SHORT' },
+        ]),
+        makeGroup(setupFor('s-aapl', false), 'aapl-10', 10, [{ symbol: 'AAPL', side: 'SHORT' }]),
+        makeGroup(setupFor('s-msft', false), 'msft-5', 5, [{ symbol: 'MSFT', side: 'LONG' }]),
+        makeGroup(setupFor('s-aapl-low', false), 'aapl-5', 5, [{ symbol: 'AAPL', side: 'LONG' }]),
+      ],
+      // Transitive phantom-tie prevention (24 permutations)
+      [
+        makeGroup(setupFor('s-h', false), 'h', 100, [{ symbol: 'AAPL', side: 'LONG' }]),
+        makeGroup(setupFor('s-p', true), 'p', 50, [
+          { symbol: 'AAPL', side: 'SHORT' },
+          { symbol: 'MSFT', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-m', true), 'm', 50, [
+          { symbol: 'MSFT', side: 'SHORT' },
+          { symbol: 'NVDA', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-n', false), 'n', 10, [{ symbol: 'NVDA', side: 'SHORT' }]),
+      ],
+      // 5-group descending chain (120 permutations)
+      [
+        makeGroup(setupFor('s-g1', false), 'g1', 100, [{ symbol: 'AAPL', side: 'LONG' }]),
+        makeGroup(setupFor('s-g2', true), 'g2', 50, [
+          { symbol: 'AAPL', side: 'SHORT' },
+          { symbol: 'MSFT', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-g3', true), 'g3', 20, [
+          { symbol: 'MSFT', side: 'SHORT' },
+          { symbol: 'NVDA', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-g4', true), 'g4', 10, [
+          { symbol: 'NVDA', side: 'SHORT' },
+          { symbol: 'AMD', side: 'LONG' },
+        ]),
+        makeGroup(setupFor('s-g5', false), 'g5', 5, [{ symbol: 'AMD', side: 'SHORT' }]),
+      ],
+    ]
+
+    for (const baselineInput of scenarios) {
+      const baseline = resolveSetupGroupConflicts(baselineInput)
+      const baselineAdmittedKeys = baseline.admitted.map((g) => g.groupKey).toSorted()
+      const baselineAbstainedByKey = new Map(
+        baseline.abstained.map((entry) => [
+          entry.groupKey,
+          {
+            setupId: entry.setupId,
+            reason: entry.reason,
+            conflictingSetupIds: entry.conflictingSetupIds,
+            conflictingSymbols: entry.conflictingSymbols,
+          },
+        ]),
+      )
+      const originalByKey = new Map(baselineInput.map((g) => [g.groupKey, g]))
+
+      for (const perm of permutations(baselineInput)) {
+        const result = resolveSetupGroupConflicts(perm)
+        expect(result.admitted.map((g) => g.groupKey).toSorted()).toEqual(baselineAdmittedKeys)
+        expect(result.admitted.length + result.abstained.length).toBe(perm.length)
+
+        // Preserves permutation relative order among admitted groups.
+        const admittedPositions = result.admitted.map((g) => perm.indexOf(g))
+        expect(admittedPositions).toEqual([...admittedPositions].toSorted((a, b) => a - b))
+
+        // Every admitted group is intact and admitted symbols are pairwise disjoint.
+        const seenSymbols = new Set<string>()
+        for (const group of result.admitted) {
+          expect(group.legs).toEqual(originalByKey.get(group.groupKey)!.legs)
+          for (const leg of group.legs) {
+            expect(seenSymbols.has(leg.symbol)).toBe(false)
+            seenSymbols.add(leg.symbol)
+          }
+        }
+
+        // Abstention metadata is identical regardless of input order.
+        const abstainedByKey = new Map(
+          result.abstained.map((entry) => [
+            entry.groupKey,
+            {
+              setupId: entry.setupId,
+              reason: entry.reason,
+              conflictingSetupIds: entry.conflictingSetupIds,
+              conflictingSymbols: entry.conflictingSymbols,
+            },
+          ]),
+        )
+        expect(abstainedByKey).toEqual(baselineAbstainedByKey)
+      }
+    }
+  })
+
+  test('preserves incumbent order, empty input, and deduplicates intra-group symbols', () => {
+    expect(resolveSetupGroupConflicts([])).toEqual({ admitted: [], abstained: [] })
+
+    const f1Pair = makeGroup(openingDirectionalSetup, 'inc-f1', openingDirectionalSetup.priority, [
+      { symbol: 'NVDA', side: 'LONG' },
+      { symbol: 'AMD', side: 'SHORT' },
+    ])
+    const f3Pair = makeGroup(openingPairSetup, 'inc-f3', openingPairSetup.priority, [
+      { symbol: 'META', side: 'LONG' },
+      { symbol: 'MSFT', side: 'SHORT' },
+    ])
+    const p2A = makeGroup(rollingSetup, 'inc-p2-a', rollingSetup.priority, [{ symbol: 'AAPL', side: 'LONG' }])
+    const p2B = makeGroup(rollingSetup, 'inc-p2-b', rollingSetup.priority, [
+      { symbol: 'QQQ', side: 'LONG' },
+      { symbol: 'QQQ', side: 'SHORT' },
+    ])
+    const disjoint = resolveSetupGroupConflicts([p2A, f3Pair, p2B, f1Pair])
+    expect(disjoint.admitted.map((g) => g.groupKey)).toEqual(['inc-p2-a', 'inc-f3', 'inc-p2-b', 'inc-f1'])
+    expect(disjoint.admitted[1]!.legs).toEqual(f3Pair.legs)
+    expect(disjoint.admitted[3]!.legs).toEqual(f1Pair.legs)
+    expect(disjoint.abstained).toEqual([])
+  })
+
   test('bounds admitted groups and legs before dispatch without splitting a pair', () => {
     const pair1 = makeGroup(openingDirectionalSetup, 'g-1', 300, [
       { symbol: 'NVDA', side: 'LONG' },

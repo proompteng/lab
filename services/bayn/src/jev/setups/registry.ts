@@ -234,73 +234,157 @@ export const requireSetupByTag = <TSetup extends AnySetupDefinition>(
   return resolved
 }
 
+const compareLex = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
+
+const uniqueSortedStrings = (values: Iterable<string>): readonly string[] =>
+  Object.freeze([...new Set(values)].toSorted(compareLex))
+
 /**
- * Resolves overlapping symbol conflicts across proposal groups:
- * - Preserves incumbent order when groups share a single setup or do not conflict.
- * - Orders conflicting groups by explicit priority (higher wins).
- * - Abstains tied conflicting groups with CONFLICT_TIE_ABSTAIN.
- * - Never splits a required pair group.
+ * Resolves overlapping symbol conflicts across proposal groups in descending priority tiers:
+ * - Preserves input relative order among admitted groups and never splits a required group.
+ * - Eliminates groups blocked by higher resolved tiers before detecting same-tier ties so
+ *   discarded groups never block viable proposals on their companion legs.
+ * - Abstains tied top-priority contenders (and lower-tier proposals on tied symbols) with
+ *   CONFLICT_TIE_ABSTAIN while leaving non-tied companion legs free to compete.
  */
 export const resolveSetupGroupConflicts = <Leg extends ProposalLeg = ProposalLeg>(
   groups: readonly ProposalBatch<Leg>[],
 ): SetupGroupConflictResolution<Leg> => {
-  const groupsBySymbol = new Map<string, ProposalBatch<Leg>[]>()
-  for (const group of groups) {
-    const seenSymbols = new Set<string>()
-    for (const leg of group.legs) {
-      const symbol = leg.symbol
-      if (seenSymbols.has(symbol)) continue
-      seenSymbols.add(symbol)
-      const existing = groupsBySymbol.get(symbol)
-      if (existing === undefined) groupsBySymbol.set(symbol, [group])
-      else existing.push(group)
+  if (groups.length === 0) {
+    return {
+      admitted: Object.freeze([]),
+      abstained: Object.freeze([]),
     }
   }
 
-  const abstainReasons = new Map<string, SetupGroupConflictAbstention>()
-  const markAbstained = (
-    group: ProposalBatch<Leg>,
-    reason: SetupGroupConflictAbstention['reason'],
-    conflictingSetupIds: readonly string[],
-    conflictingSymbols: readonly string[],
-  ) => {
-    if (abstainReasons.has(group.groupKey)) return
-    abstainReasons.set(group.groupKey, {
-      groupKey: group.groupKey,
-      setupId: group.setupRef.setupId,
-      reason,
-      conflictingSetupIds: Object.freeze([...new Set(conflictingSetupIds)]),
-      conflictingSymbols: Object.freeze([...new Set(conflictingSymbols)]),
-    })
+  const symbolsByIndex = groups.map((group) => uniqueSortedStrings(group.legs.map((leg) => leg.symbol)))
+  const indicesByPriority = new Map<number, number[]>()
+  for (let index = 0; index < groups.length; index += 1) {
+    const priority = groups[index]!.priority
+    const bucket = indicesByPriority.get(priority)
+    if (bucket === undefined) indicesByPriority.set(priority, [index])
+    else bucket.push(index)
   }
+  const prioritiesDesc = [...indicesByPriority.keys()].toSorted((a, b) => b - a)
 
-  for (const [symbol, owners] of groupsBySymbol) {
-    if (owners.length <= 1) continue
-    const highestPriority = Math.max(...owners.map((group) => group.priority))
-    const leaders = owners.filter((group) => group.priority === highestPriority)
-    if (leaders.length > 1) {
-      // Conflicting proposals tied on priority abstain cleanly without splitting required pairs.
-      const setupIds = leaders.map((group) => group.setupRef.setupId)
-      for (const group of owners) {
-        markAbstained(group, 'CONFLICT_TIE_ABSTAIN', setupIds, [symbol])
+  const admittedIndices = new Set<number>()
+  const abstainedByIndex = new Map<number, SetupGroupConflictAbstention>()
+  const admittedOwnerBySymbol = new Map<string, ProposalBatch<Leg>>()
+  const tiedSetupIdsBySymbol = new Map<string, readonly string[]>()
+  const resolvedTierBySymbol = new Map<string, { readonly priority: number; readonly kind: 'ADMITTED' | 'TIED' }>()
+
+  for (const priority of prioritiesDesc) {
+    const tierIndices = indicesByPriority.get(priority)!
+    const activeTierIndices: number[] = []
+
+    // 1. Filter against already-resolved higher tiers before detecting same-tier conflicts.
+    for (const index of tierIndices) {
+      const group = groups[index]!
+      const symbols = symbolsByIndex[index]!
+      let maxBlockerPriority: number | undefined
+      for (const symbol of symbols) {
+        const resolved = resolvedTierBySymbol.get(symbol)
+        if (resolved === undefined) continue
+        if (maxBlockerPriority === undefined || resolved.priority > maxBlockerPriority) {
+          maxBlockerPriority = resolved.priority
+        }
       }
-      continue
+      if (maxBlockerPriority === undefined) {
+        activeTierIndices.push(index)
+        continue
+      }
+
+      const admittedSymbols: string[] = []
+      const admittedSetupIds: string[] = []
+      const tiedSymbols: string[] = []
+      const tiedSetupIds: string[] = []
+      for (const symbol of symbols) {
+        const resolved = resolvedTierBySymbol.get(symbol)
+        if (resolved === undefined || resolved.priority !== maxBlockerPriority) continue
+        if (resolved.kind === 'ADMITTED') {
+          admittedSymbols.push(symbol)
+          admittedSetupIds.push(admittedOwnerBySymbol.get(symbol)!.setupRef.setupId)
+        } else {
+          tiedSymbols.push(symbol)
+          tiedSetupIds.push(...tiedSetupIdsBySymbol.get(symbol)!)
+        }
+      }
+
+      if (admittedSymbols.length > 0) {
+        abstainedByIndex.set(index, {
+          groupKey: group.groupKey,
+          setupId: group.setupRef.setupId,
+          reason: 'OUTRANKED_BY_PRIORITY',
+          conflictingSetupIds: uniqueSortedStrings(admittedSetupIds),
+          conflictingSymbols: uniqueSortedStrings(admittedSymbols),
+        })
+      } else {
+        abstainedByIndex.set(index, {
+          groupKey: group.groupKey,
+          setupId: group.setupRef.setupId,
+          reason: 'CONFLICT_TIE_ABSTAIN',
+          conflictingSetupIds: uniqueSortedStrings(tiedSetupIds),
+          conflictingSymbols: uniqueSortedStrings(tiedSymbols),
+        })
+      }
     }
-    const winner = leaders[0]!
-    for (const group of owners) {
-      if (group.groupKey !== winner.groupKey) {
-        markAbstained(group, 'OUTRANKED_BY_PRIORITY', [winner.setupRef.setupId], [symbol])
+
+    // 2. Detect same-tier symbol ties simultaneously across surviving groups.
+    const tierOwnersBySymbol = new Map<string, number[]>()
+    for (const index of activeTierIndices) {
+      for (const symbol of symbolsByIndex[index]!) {
+        const owners = tierOwnersBySymbol.get(symbol)
+        if (owners === undefined) tierOwnersBySymbol.set(symbol, [index])
+        else owners.push(index)
       }
+    }
+    const tierTiedSymbols = new Map<string, readonly string[]>()
+    for (const [symbol, ownerIndices] of tierOwnersBySymbol) {
+      if (ownerIndices.length <= 1) continue
+      tierTiedSymbols.set(
+        symbol,
+        uniqueSortedStrings(ownerIndices.map((ownerIndex) => groups[ownerIndex]!.setupRef.setupId)),
+      )
+    }
+
+    // 3. Commit tier outcomes atomically without marking non-tied companion legs resolved.
+    for (const index of activeTierIndices) {
+      const group = groups[index]!
+      const symbols = symbolsByIndex[index]!
+      const hitSymbols = symbols.filter((symbol) => tierTiedSymbols.has(symbol))
+      if (hitSymbols.length > 0) {
+        const conflictingSetupIds: string[] = []
+        for (const symbol of hitSymbols) conflictingSetupIds.push(...tierTiedSymbols.get(symbol)!)
+        abstainedByIndex.set(index, {
+          groupKey: group.groupKey,
+          setupId: group.setupRef.setupId,
+          reason: 'CONFLICT_TIE_ABSTAIN',
+          conflictingSetupIds: uniqueSortedStrings(conflictingSetupIds),
+          conflictingSymbols: uniqueSortedStrings(hitSymbols),
+        })
+        continue
+      }
+      admittedIndices.add(index)
+      for (const symbol of symbols) {
+        admittedOwnerBySymbol.set(symbol, group)
+        resolvedTierBySymbol.set(symbol, { priority, kind: 'ADMITTED' })
+      }
+    }
+    for (const [symbol, setupIds] of tierTiedSymbols) {
+      tiedSetupIdsBySymbol.set(symbol, setupIds)
+      resolvedTierBySymbol.set(symbol, { priority, kind: 'TIED' })
     }
   }
 
   const admitted: ProposalBatch<Leg>[] = []
-  for (const group of groups) {
-    if (!abstainReasons.has(group.groupKey)) admitted.push(group)
+  const abstained: SetupGroupConflictAbstention[] = []
+  for (let index = 0; index < groups.length; index += 1) {
+    if (admittedIndices.has(index)) admitted.push(groups[index]!)
+    else abstained.push(abstainedByIndex.get(index)!)
   }
   return {
     admitted: Object.freeze(admitted),
-    abstained: Object.freeze([...abstainReasons.values()]),
+    abstained: Object.freeze(abstained),
   }
 }
 

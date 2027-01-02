@@ -186,6 +186,83 @@ describe('Jev serving policy v61', () => {
     expect(tie.abstained.map((item) => item.groupKey).toSorted()).toEqual(['g-a', 'g-b'])
   })
 
+  test('re-exported resolver recovers companion legs on rollback and preserves tie abstention', () => {
+    const rollback = resolveSetupGroupConflicts([
+      {
+        kind: 'PROPOSAL',
+        setupRef: openingDirectionalSetup.ref,
+        groupKey: 'g-aapl-100',
+        priority: 100,
+        requiresCompletePair: false,
+        legs: [{ setupRef: openingDirectionalSetup.ref, symbol: 'AAPL', side: 'LONG' }],
+      },
+      {
+        kind: 'PROPOSAL',
+        setupRef: openingPairSetup.ref,
+        groupKey: 'g-pair-10',
+        priority: 10,
+        requiresCompletePair: true,
+        legs: [
+          { setupRef: openingPairSetup.ref, symbol: 'AAPL', side: 'SHORT' },
+          { setupRef: openingPairSetup.ref, symbol: 'MSFT', side: 'LONG' },
+        ],
+      },
+      {
+        kind: 'PROPOSAL',
+        setupRef: rollingSetup.ref,
+        groupKey: 'g-msft-5',
+        priority: 5,
+        requiresCompletePair: false,
+        legs: [{ setupRef: rollingSetup.ref, symbol: 'MSFT', side: 'SHORT' }],
+      },
+    ])
+    expect(rollback.admitted.map((group) => group.groupKey)).toEqual(['g-aapl-100', 'g-msft-5'])
+    expect(rollback.abstained).toEqual([
+      {
+        groupKey: 'g-pair-10',
+        setupId: openingPairSetup.ref.setupId,
+        reason: 'OUTRANKED_BY_PRIORITY',
+        conflictingSetupIds: [openingDirectionalSetup.ref.setupId],
+        conflictingSymbols: ['AAPL'],
+      },
+    ])
+
+    const tieRollback = resolveSetupGroupConflicts([
+      {
+        kind: 'PROPOSAL',
+        setupRef: openingPairSetup.ref,
+        groupKey: 'g-pair-10',
+        priority: 10,
+        requiresCompletePair: true,
+        legs: [
+          { setupRef: openingPairSetup.ref, symbol: 'AAPL', side: 'LONG' },
+          { setupRef: openingPairSetup.ref, symbol: 'MSFT', side: 'SHORT' },
+        ],
+      },
+      {
+        kind: 'PROPOSAL',
+        setupRef: openingDirectionalSetup.ref,
+        groupKey: 'g-aapl-10',
+        priority: 10,
+        requiresCompletePair: false,
+        legs: [{ setupRef: openingDirectionalSetup.ref, symbol: 'AAPL', side: 'SHORT' }],
+      },
+      {
+        kind: 'PROPOSAL',
+        setupRef: rollingSetup.ref,
+        groupKey: 'g-msft-5',
+        priority: 5,
+        requiresCompletePair: false,
+        legs: [{ setupRef: rollingSetup.ref, symbol: 'MSFT', side: 'LONG' }],
+      },
+    ])
+    expect(tieRollback.admitted.map((group) => group.groupKey)).toEqual(['g-msft-5'])
+    expect(tieRollback.abstained.map((entry) => ({ key: entry.groupKey, reason: entry.reason }))).toEqual([
+      { key: 'g-pair-10', reason: 'CONFLICT_TIE_ABSTAIN' },
+      { key: 'g-aapl-10', reason: 'CONFLICT_TIE_ABSTAIN' },
+    ])
+  })
+
   test('separates installed research definitions from serving-eligible protocols', () => {
     expect(servingJevProtocolDocuments).toEqual([candidateJevProtocolV61Document])
     expect(installedJevResearchProtocolDocuments.length).toBeGreaterThanOrEqual(3)
