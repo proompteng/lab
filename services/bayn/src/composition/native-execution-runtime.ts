@@ -30,9 +30,21 @@ import {
 } from '../cycle/runner/pass-observation'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { JevBatchStore } from '../jev/batch-evaluation'
+import type { JevClient } from '../jev/client'
+import {
+  maximumDispatchedExitAdvicePerTick,
+  type ExitAdviceStepDispatch,
+  type JevExitAdviceStore,
+} from '../jev/exit-advice'
+import {
+  CurrentExitAdviceAsyncDispatcher,
+  executeJevExitAdviceInference,
+  type ExitAdviceAsyncDispatchCollector,
+} from '../jev/exit-consultation'
 import { JevInferenceWorkStore, executeJevInferenceWork } from '../jev/inference-work'
 import type { JevInferenceController } from '../jev/inference-work'
 import type { EntryInferenceRuntime } from '../restate/restate-entry-inference'
+import type { ExitAdviceInferenceRuntime } from '../restate/restate-exit-advice-inference'
 import {
   ExecutionControllerOutcome,
   ExecutionControllerStatusStore,
@@ -40,6 +52,7 @@ import {
   type ExecutionControllerStatus,
   type ExecutionControllerStatusStoreError,
   type ExecutionControllerStatusStoreShape,
+  type ExecutionControllerStatusWithCompletion,
 } from '../execution/controller-status'
 import { advanceExecutionOnce, TransientExecutionFailure, type AdvanceExecutionCommand } from '../execution/advance'
 import {
@@ -80,6 +93,7 @@ export interface NativeExecutionRuntimeResource {
   readonly config: ExecutionControllerConfig
   readonly runtime: NativeExecutionRuntime
   readonly inferenceRuntime: EntryInferenceRuntime
+  readonly exitAdviceInferenceRuntime: ExitAdviceInferenceRuntime
   readonly readMarketReadiness: () => Promise<boolean>
   readonly startMarketWakeups: typeof KafkaMarketProjection.Service.startWakeups
 }
@@ -179,6 +193,44 @@ export const makeNativeEntryInferenceRuntime = (
     awaitDispatch: (scope, pending, signal) => run(awaitJevInferenceDispatch(controller(scope), pending), signal),
   }
 }
+
+export const makeNativeExitAdviceInferenceRuntime = (
+  runtime: Pick<ManagedRuntime.ManagedRuntime<JevExitAdviceStore | JevClient, unknown>, 'runPromise'>,
+  account: Pick<JevInferenceController, 'planHash'>,
+): ExitAdviceInferenceRuntime => ({
+  executeExitAdvice: (command, signal) => {
+    const effect = executeJevExitAdviceInference(
+      {
+        schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+        cycleId: command.cycleId,
+        entryDecisionHash: command.entryDecisionHash,
+        authorityGenerationHash: command.authorityGenerationHash,
+        symbol: command.symbol,
+        checkpointMinuteEndAt: command.checkpointMinuteEndAt,
+        observedAt: command.observedAt,
+        requestId: command.requestId,
+        requestHash: command.requestHash,
+        expiresAt: command.expiresAt,
+        optionalCutoffAt: command.optionalCutoffAt,
+        safetyDeadlineAt: command.safetyDeadlineAt,
+        holdValidUntil: command.holdValidUntil,
+        contextSnapshotId: command.contextSnapshotId,
+        factsHash: command.factsHash,
+        policyHash: command.policyHash,
+        facts: command.facts,
+      },
+      {
+        fence: {
+          controllerKey: command.controllerKey,
+          planHash: account.planHash,
+          epoch: command.epoch,
+        },
+      },
+    )
+    const parent = currentOpenTelemetryParentSpan()
+    return runtime.runPromise(parent === undefined ? effect : effect.pipe(Effect.withParentSpan(parent)), { signal })
+  },
+})
 
 export const executionReceiptDelayMs = (completedAt: string, nextWakeAt?: string): number =>
   nextWakeAt === undefined ? 1 : Math.min(86_400_000, Math.max(1, Date.parse(nextWakeAt) - Date.parse(completedAt)))
@@ -306,6 +358,19 @@ export const bindRecoveryFirstCycleDriver = (
               observe(store.complete(plan, observation, result, options), (batch) => batch.plan.observationHash),
           })
         } else complete = false
+        const exitAdviceDispatches: ExitAdviceStepDispatch[] = []
+        const exitAdviceRequestIds = new Set<string>()
+        const exitAdviceDispatcher: ExitAdviceAsyncDispatchCollector = {
+          canEnqueue: () => exitAdviceDispatches.length < maximumDispatchedExitAdvicePerTick,
+          enqueue: (dispatch) => {
+            if (exitAdviceRequestIds.has(dispatch.requestId)) return true
+            if (exitAdviceDispatches.length >= maximumDispatchedExitAdvicePerTick) return false
+            exitAdviceRequestIds.add(dispatch.requestId)
+            exitAdviceDispatches.push(dispatch)
+            return true
+          },
+        }
+        observedContext = Context.add(observedContext, CurrentExitAdviceAsyncDispatcher, exitAdviceDispatcher)
         const advanced = yield* Effect.provideContext(driver.advance, observedContext)
         const pending = yield* pendingInferenceForAuthority(context)
         const expiry = pending.reduce<number | undefined>((earliest, job) => {
@@ -321,6 +386,7 @@ export const bindRecoveryFirstCycleDriver = (
         return {
           ...advanced,
           ...(nextWakeAt === undefined ? {} : { nextWakeAt }),
+          ...(exitAdviceDispatches.length === 0 ? {} : { exitAdviceDispatches }),
           observation: {
             ...advanced.observation,
             executionBuild,
@@ -366,11 +432,14 @@ const persistControllerStatus = (
     Effect.mapError(projectionFailure),
   )
 
-const retainedProjectedPass = (
+const retainedProjectedCompletion = (
   controllerKey: string,
   state: ExecutionControllerState,
   stored: ExecutionControllerStatus | null,
-): RetainedAutonomousCyclePassObservation | undefined => {
+): {
+  readonly lastPass?: RetainedAutonomousCyclePassObservation
+  readonly lastExitAdviceDispatches?: ExecutionControllerStatusWithCompletion['lastExitAdviceDispatches']
+} => {
   const completion = state.lastCompletion
   if (
     completion === undefined ||
@@ -384,9 +453,14 @@ const retainedProjectedPass = (
     stored.lastReceiptHash !== completion.receiptHash ||
     stored.completedAt !== completion.completedAt
   ) {
-    return undefined
+    return {}
   }
-  return stored.lastPass
+  return {
+    ...(stored.lastPass === undefined ? {} : { lastPass: stored.lastPass }),
+    ...(stored.lastExitAdviceDispatches === undefined
+      ? {}
+      : { lastExitAdviceDispatches: stored.lastExitAdviceDispatches }),
+  }
 }
 
 export const projectExecutionControllerState = (
@@ -398,7 +472,7 @@ export const projectExecutionControllerState = (
     Effect.mapError(projectionFailure),
     Effect.flatMap((stored) => {
       const completion = state.lastCompletion
-      const lastPass = retainedProjectedPass(controllerKey, state, stored)
+      const retained = retainedProjectedCompletion(controllerKey, state, stored)
       return persistControllerStatus(statusStore, {
         schemaVersion: 1,
         controllerKey,
@@ -414,7 +488,10 @@ export const projectExecutionControllerState = (
               lastReceiptHash: completion.receiptHash,
               completedAt: completion.completedAt,
               ...(state.nextDueAt === undefined ? {} : { nextDueAt: state.nextDueAt }),
-              ...(lastPass === undefined ? {} : { lastPass }),
+              ...(retained.lastPass === undefined ? {} : { lastPass: retained.lastPass }),
+              ...(retained.lastExitAdviceDispatches === undefined
+                ? {}
+                : { lastExitAdviceDispatches: retained.lastExitAdviceDispatches }),
             }),
       })
     }),
@@ -447,6 +524,9 @@ const replayProjectedAdvance = (
       ...(status.lastPass === undefined
         ? {}
         : { observationSummary: summarizeExecutionAdvanceObservation(status.lastPass) }),
+      ...(status.lastExitAdviceDispatches === undefined
+        ? {}
+        : { exitAdviceDispatches: status.lastExitAdviceDispatches }),
       outcome: {
         _tag: status.lastOutcome,
         receiptHash: status.lastReceiptHash,
@@ -512,6 +592,9 @@ const advanceAndProject = (
       ({ completedAt, outcome }): ExecutionAdvanceStepResult => ({
         completedAt,
         observationSummary: summarizeExecutionAdvanceObservation(outcome.observation),
+        ...(outcome.exitAdviceDispatches === undefined || outcome.exitAdviceDispatches.length === 0
+          ? {}
+          : { exitAdviceDispatches: outcome.exitAdviceDispatches }),
         outcome: {
           _tag: controllerOutcome(outcome._tag),
           receiptHash: outcome.receiptHash,
@@ -535,6 +618,7 @@ const advanceAndProject = (
           completedAt,
           ...(step.outcome.nextWakeAt === undefined ? {} : { nextDueAt: step.outcome.nextWakeAt }),
           lastPass: outcome.observation,
+          ...(step.exitAdviceDispatches === undefined ? {} : { lastExitAdviceDispatches: step.exitAdviceDispatches }),
         })
         .pipe(
           Effect.flatMap((projection) =>
@@ -851,6 +935,9 @@ export const acquireNativeExecutionRuntime = (
       },
       inferenceRuntime: makeNativeEntryInferenceRuntime(inferenceManaged, {
         accountId: plan.config.alpaca.expectedAccountId,
+        planHash: config.planHash,
+      }),
+      exitAdviceInferenceRuntime: makeNativeExitAdviceInferenceRuntime(inferenceManaged, {
         planHash: config.planHash,
       }),
       readMarketReadiness: () => projectionManaged.runPromise(market.status.pipe(Effect.map((status) => status.ready))),

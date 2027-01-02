@@ -1,7 +1,7 @@
 import { Context, Schema } from 'effect'
 
 import { sha256 } from '../hash'
-import { Sha256Schema, SourceRevisionSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { Sha256Schema, SourceRevisionSchema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
 const envelope = {
   schemaVersion: Schema.Literal('bayn.execution-wakeup.v1'),
@@ -65,12 +65,29 @@ export const InferenceCompletedWakeupSchema = Schema.TaggedStruct('InferenceComp
   completedAt: UtcInstantSchema,
 })
 
+export const exitAdviceCompletedEventId = (requestId: string, action: 'HOLD' | 'EXIT', completedAt: string): string =>
+  sha256(`bayn.exit-advice-completed.v1:${requestId}:${action}:${completedAt}`)
+
+export const ExitAdviceCompletedWakeupSchema = Schema.TaggedStruct('ExitAdviceCompleted', {
+  ...envelope,
+  epoch: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  requestId: Sha256Schema,
+  cycleId: Sha256Schema,
+  authorityGenerationHash: Sha256Schema,
+  symbol: SymbolSchema,
+  action: Schema.Literals(['HOLD', 'EXIT']),
+  expiresAt: UtcInstantSchema,
+  completedAt: UtcInstantSchema,
+})
+
 export const ExecutionWakeupSchema = Schema.Union([
   BrokerObservationWakeupSchema,
   BrokerEventWakeupSchema,
   ProtectionReleaseWakeupSchema,
   MarketChangedSchema,
   InferenceCompletedWakeupSchema,
+  ExitAdviceCompletedWakeupSchema,
 ])
 export type ExecutionWakeup = typeof ExecutionWakeupSchema.Type
 export const decodeExecutionWakeup = Schema.decodeUnknownResult(ExecutionWakeupSchema, strictParseOptions)

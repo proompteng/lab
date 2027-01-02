@@ -34,6 +34,7 @@ const StatusRow = Schema.Struct({
   completed_at: Schema.NullOr(UtcInstantSchema),
   next_due_at: Schema.NullOr(UtcInstantSchema),
   last_pass: Schema.NullOr(Schema.Unknown),
+  last_exit_advice_dispatches: Schema.NullOr(Schema.Unknown),
   has_orders_ref: Schema.Boolean,
   expected_session: Schema.NullOr(ExpectedExecutionSessionSchema),
 })
@@ -192,7 +193,8 @@ const statusFromRow = (
     row.last_outcome === null &&
     row.last_receipt_hash === null &&
     row.completed_at === null &&
-    row.next_due_at === null
+    row.next_due_at === null &&
+    row.last_exit_advice_dispatches === null
   const completeEvidence =
     row.last_sequence !== null &&
     row.last_outcome !== null &&
@@ -224,6 +226,9 @@ const statusFromRow = (
           completedAt: row.completed_at,
           ...(row.next_due_at === null ? {} : { nextDueAt: row.next_due_at }),
           ...(row.last_pass === null ? {} : { lastPass: normalizePreCutoverPassObservation(row.last_pass) }),
+          ...(row.last_exit_advice_dispatches === null
+            ? {}
+            : { lastExitAdviceDispatches: row.last_exit_advice_dispatches }),
         }),
   }).pipe(Effect.mapError((cause) => storeError('read', 'decode', 'controller status row failed decoding', cause)))
 }
@@ -266,6 +271,7 @@ const selectStatus = (sql: PgClient.PgClient, controllerKey: string) =>
         ELSE to_char(s.next_due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
       END AS next_due_at,
       ${reconstructedLastPass(sql)} AS last_pass,
+      s.last_exit_advice_dispatches,
       s.last_pass_orders_blob_sha256 IS NOT NULL AS has_orders_ref,
       s.expected_session
     FROM execution_controller_status AS s
@@ -295,6 +301,10 @@ const selectStatusForAdvance = (sql: PgClient.PgClient, controllerKey: string, e
         WHEN s.epoch = ${epoch} AND s.next_sequence = ${sequence + 1} THEN ${reconstructedLastPass(sql)}
         ELSE NULL
       END AS last_pass,
+      CASE
+        WHEN s.epoch = ${epoch} AND s.next_sequence = ${sequence + 1} THEN s.last_exit_advice_dispatches
+        ELSE NULL
+      END AS last_exit_advice_dispatches,
       CASE
         WHEN s.epoch = ${epoch} AND s.next_sequence = ${sequence + 1} THEN s.last_pass_orders_blob_sha256 IS NOT NULL
         ELSE false
@@ -403,6 +413,8 @@ const project = (
             : ordersRef !== undefined && extracted !== undefined
               ? sql.json(extracted.stripOrders())
               : sql.json(completion.lastPass)
+        const lastExitAdviceDispatches =
+          completion?.lastExitAdviceDispatches === undefined ? null : sql.json(completion.lastExitAdviceDispatches)
         return sql<Record<string, unknown>>`
           INSERT INTO execution_controller_status (
             controller_key,
@@ -416,6 +428,7 @@ const project = (
             completed_at,
             next_due_at,
             last_pass,
+            last_exit_advice_dispatches,
             last_pass_orders_blob_sha256,
             expected_session
           ) VALUES (
@@ -430,6 +443,7 @@ const project = (
             ${completion?.completedAt ?? null},
             ${completion?.nextDueAt ?? null},
             ${lastPass},
+            ${lastExitAdviceDispatches},
             ${ordersRef === undefined ? null : sql`decode(${ordersRef.ordersBlobSha256Hex}, 'hex')`},
             ${expectedSession == null ? null : sql.json(expectedSession)}
           )
@@ -444,6 +458,7 @@ const project = (
             completed_at = EXCLUDED.completed_at,
             next_due_at = EXCLUDED.next_due_at,
             last_pass = EXCLUDED.last_pass,
+            last_exit_advice_dispatches = EXCLUDED.last_exit_advice_dispatches,
             last_pass_orders_blob_sha256 = EXCLUDED.last_pass_orders_blob_sha256,
             expected_session = CASE
               WHEN EXCLUDED.plan_hash <> execution_controller_status.plan_hash OR ${expectedSession !== undefined}

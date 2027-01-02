@@ -56,7 +56,22 @@ import type { RecoveryFirstRuntime } from '../observe-composition/model'
 import type { CycleRunnerError } from '../cycle/runner/model'
 import { CandidateObservationStore, type CandidateObservation } from '../observe-composition/candidate-observation'
 import { JevBatchStore, type JevBatchEvidence } from '../jev/batch-evaluation'
+import {
+  buildJevExitAdviceRequest,
+  computeJevExitAdviceSnapshotId,
+  jevExitAdvicePolicyHash,
+  makeJevExitAdviceEvaluationRequest,
+  prepareJevExitAdviceQuote,
+  type ExitAdviceStepDispatch,
+} from '../jev/exit-advice'
 import { JevInferenceWorkStore, type JevInferenceJob } from '../jev/inference-work'
+import { nativeJevFixture } from '../jev/native.test-support'
+import { JevPurpose } from '../jev/portfolio'
+import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from '../jev/protocol'
+import { canonicalHashV1Result } from '../hash'
+import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
+import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
+import { isShortExitPlan } from '../strategy/funded-exit-plan'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { Authority, KillState } from '../execution/contracts'
 import { operationalError, type OperationalError } from '../errors'
@@ -89,6 +104,140 @@ const hash = (character: string): string => character.repeat(64)
 const sourceRevision = 'a'.repeat(40)
 const completedAt = '2026-08-13T18:00:00.000Z'
 const controllerPlanHash = hash('9')
+
+const makeStepDispatchFixture = (minuteOffset = 0): ExitAdviceStepDispatch => {
+  const v60 = Result.getOrThrow(decodeJevProtocol(candidateJevProtocolV60OrderFlowDocument))
+  const fillAt = '2026-09-04T14:31:00.000Z'
+  const checkpointMs = Date.parse('2026-09-04T14:47:00.000Z') + minuteOffset * 60_000
+  const checkpointMinuteEndAt = new Date(checkpointMs).toISOString()
+  const observedAt = new Date(checkpointMs + 10_000).toISOString()
+  const expiresAt = new Date(checkpointMs + 20_000).toISOString()
+  const exitAt = '2026-09-04T17:00:00.000Z'
+  const native = nativeJevFixture(JevPurpose.Manage, fillAt, 'account', candidateJevProtocolV60OrderFlowDocument)
+  if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+  const symbol = native.portfolio.entryFills[0]!.symbol
+  const exitPlan = native.portfolio.exitPolicy.plans[symbol]!
+  const short = isShortExitPlan(exitPlan)
+  const entryPrice =
+    Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) / 1_000_000
+  const closes = Array.from({ length: 16 + minuteOffset }, (_, i) =>
+    short ? entryPrice * (1 + i * 0.0003) : entryPrice * (1 - i * 0.0003),
+  )
+  const bars: IntradayBar[] = closes.map((close, idx) => {
+    const open = idx === 0 ? close : closes[idx - 1]!
+    const high = Math.max(open, close) + 0.05
+    const low = Math.min(open, close) - 0.05
+    const eventAt = new Date(Date.parse(fillAt) + idx * 60_000).toISOString()
+    return {
+      provider: 'alpaca',
+      universeId: 'test',
+      universeSymbolHash: '0'.repeat(64),
+      feed: 'iex',
+      marketSession: 'regular',
+      delayClass: 'real_time_exchange_only',
+      symbol,
+      eventAt,
+      ingestedAt: new Date(Date.parse(fillAt) + (idx + 1) * 60_000).toISOString(),
+      sourceTopic: 'bars',
+      sourcePartition: 0,
+      sourceOffset: String(idx + 1),
+      schemaVersion: 1,
+      channel: 'bars',
+      final: true,
+      open,
+      high,
+      low,
+      close,
+      volume: 1000,
+      vwap: (high + low + close) / 3,
+      tradeCount: '10',
+    }
+  })
+  const lastClose = closes.at(-1)!
+  const quote: IntradayQuote = {
+    provider: 'alpaca',
+    universeId: 'test',
+    universeSymbolHash: '0'.repeat(64),
+    feed: 'iex',
+    marketSession: 'regular',
+    delayClass: 'real_time_exchange_only',
+    symbol,
+    eventAt: observedAt,
+    ingestedAt: observedAt,
+    sourceTopic: 'quotes',
+    sourcePartition: 0,
+    sourceOffset: '1',
+    schemaVersion: 1,
+    bidPrice: lastClose - 0.01,
+    bidSize: 500,
+    askPrice: lastClose + 0.01,
+    askSize: 500,
+  }
+  const contextSnapshotId = '9'.repeat(64)
+  const contextSnapshot = {
+    bars,
+    quotes: [quote],
+    trades: [],
+    latestQuotes: { [symbol]: quote },
+    manifest: { rangeEndAt: checkpointMinuteEndAt, snapshotId: contextSnapshotId },
+  } as unknown as StrategyMarketSnapshot
+  const facts = Result.getOrThrow(
+    prepareJevExitAdviceQuote({
+      portfolio: native.portfolio,
+      exitPlan,
+      protocol: v60,
+      symbol,
+      observedAt,
+      exitAt,
+      quote,
+    }),
+  ).withMarketContext(contextSnapshot)
+  const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+  const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+  const cycleId = '1'.repeat(64)
+  const authorityGenerationHash = '2'.repeat(64)
+  const snapshotId = Result.getOrThrow(
+    computeJevExitAdviceSnapshotId({
+      cycleId,
+      entryDecisionHash: native.portfolio.entryDecisionHash,
+      symbol,
+      checkpointMinuteEndAt,
+      contextSnapshotId,
+      factsHash,
+    }),
+  )
+  const evaluation = Result.getOrThrow(
+    makeJevExitAdviceEvaluationRequest({
+      cycleId,
+      authorityGenerationHash,
+      snapshotId,
+      symbol,
+      observedAt,
+      expiresAt,
+      requestHash: built.requestHash,
+      request: built.request,
+    }),
+  )
+  return {
+    schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+    cycleId,
+    entryDecisionHash: native.portfolio.entryDecisionHash,
+    authorityGenerationHash,
+    symbol,
+    checkpointMinuteEndAt,
+    observedAt,
+    requestId: evaluation.requestId,
+    requestHash: evaluation.requestHash,
+    expiresAt: evaluation.expiresAt,
+    optionalCutoffAt: expiresAt,
+    safetyDeadlineAt: '2026-09-04T16:59:00.000Z',
+    holdValidUntil: '2026-09-04T14:55:00.000Z',
+    contextSnapshotId,
+    factsHash,
+    policyHash: jevExitAdvicePolicyHash,
+    facts,
+  }
+}
 
 type PlanOverrides = {
   readonly brokerAccess?: 'mutation' | 'read-only'
@@ -1808,9 +1957,197 @@ describe('native execution runtime', () => {
           nextDelayMs: 1,
         },
       })
+      expect(first).not.toHaveProperty('exitAdviceDispatches')
+      expect(replay).not.toHaveProperty('exitAdviceDispatches')
       expect(first).toEqual(replay)
     },
   )
+
+  test('recovers and replays exact exitAdviceDispatches after committed query error and restart', async () => {
+    const winnerDispatch = makeStepDispatchFixture(0)
+    let advanceCount = 0
+    let projectCount = 0
+    const persistence: { current: ExecutionControllerStatus | null } = { current: null }
+    const dispatchDriver = {
+      ...driver,
+      advance: Effect.sync(() => {
+        advanceCount += 1
+        return { observation: windowClosedObservation, exitAdviceDispatches: [winnerDispatch] }
+      }),
+    }
+    const uncertainStore: ExecutionControllerStatusStoreShape = {
+      read: () => Effect.succeed(persistence.current),
+      project: (candidate) =>
+        Effect.sync(() => {
+          projectCount += 1
+          persistence.current = candidate
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ExecutionControllerStatusStoreError({
+                operation: 'project',
+                failure: 'query',
+                message: 'connection failed after commit',
+              }),
+            ),
+          ),
+        ),
+    }
+
+    const first = await Effect.runPromise(
+      executeNativeExecutionAdvance(command, dispatchDriver, uncertainStore, controllerPlanHash),
+    )
+    const restarted = await Effect.runPromise(
+      executeNativeExecutionAdvance(
+        { ...command, issuedAt: '2026-08-13T18:01:00.000Z' },
+        dispatchDriver,
+        uncertainStore,
+        controllerPlanHash,
+      ),
+    )
+
+    expect(advanceCount).toBe(1)
+    expect(projectCount).toBe(1)
+    expect(persistence.current).not.toBeNull()
+    expect(persistence.current).toHaveProperty('lastExitAdviceDispatches', [winnerDispatch])
+    expect(first.exitAdviceDispatches).toEqual([winnerDispatch])
+    expect(restarted).toEqual(first)
+  })
+
+  test('adopts only the persisted winner dispatches on projection race conflict and never replays losing work', async () => {
+    const winnerDispatch = makeStepDispatchFixture(0)
+    const loserDispatch = makeStepDispatchFixture(1)
+
+    const winnerWithDispatch = status({
+      lastReceiptHash: hash('a'),
+      lastPass: { ...windowClosedObservation, executionIssuedAt: command.issuedAt },
+      lastExitAdviceDispatches: [winnerDispatch],
+    })
+    let reads = 0
+    const winnerStore: ExecutionControllerStatusStoreShape = {
+      read: () =>
+        Effect.sync(() => {
+          reads += 1
+          return reads === 1 ? null : winnerWithDispatch
+        }),
+      project: () =>
+        Effect.fail(
+          new ExecutionControllerStatusStoreError({
+            operation: 'project',
+            failure: 'conflict',
+            message: 'controller epoch and sequence were reused with different evidence',
+          }),
+        ),
+    }
+    const loserDriver = {
+      ...driver,
+      advance: Effect.succeed({ observation: windowClosedObservation, exitAdviceDispatches: [loserDispatch] }),
+    }
+    const adoptedWinner = await Effect.runPromise(
+      executeNativeExecutionAdvance(command, loserDriver, winnerStore, controllerPlanHash),
+    )
+    expect(adoptedWinner.exitAdviceDispatches).toEqual([winnerDispatch])
+
+    const winnerWithoutDispatch = status({
+      lastReceiptHash: hash('a'),
+      lastPass: { ...windowClosedObservation, executionIssuedAt: command.issuedAt },
+    })
+    let readsNoDispatch = 0
+    const noDispatchStore: ExecutionControllerStatusStoreShape = {
+      read: () =>
+        Effect.sync(() => {
+          readsNoDispatch += 1
+          return readsNoDispatch === 1 ? null : winnerWithoutDispatch
+        }),
+      project: () =>
+        Effect.fail(
+          new ExecutionControllerStatusStoreError({
+            operation: 'project',
+            failure: 'conflict',
+            message: 'controller epoch and sequence were reused with different evidence',
+          }),
+        ),
+    }
+    const adoptedNone = await Effect.runPromise(
+      executeNativeExecutionAdvance(command, loserDriver, noDispatchStore, controllerPlanHash),
+    )
+    expect(adoptedNone).not.toHaveProperty('exitAdviceDispatches')
+  })
+
+  test('fails closed on stale epoch, stale sequence, or foreign planHash without replaying dispatches', async () => {
+    const winnerDispatch = makeStepDispatchFixture(0)
+    const cases = [
+      status({ epoch: command.epoch + 1, lastExitAdviceDispatches: [winnerDispatch] }),
+      status({
+        nextSequence: command.sequence + 2,
+        lastSequence: command.sequence + 1,
+        lastExitAdviceDispatches: [winnerDispatch],
+      }),
+      status({ planHash: hash('8'), lastExitAdviceDispatches: [winnerDispatch] }),
+    ]
+    for (const retained of cases) {
+      let advanceCount = 0
+      const failure = await Effect.runPromise(
+        executeNativeExecutionAdvance(
+          command,
+          {
+            ...driver,
+            advance: Effect.sync(() => {
+              advanceCount += 1
+              return { observation: windowClosedObservation, exitAdviceDispatches: [winnerDispatch] }
+            }),
+          },
+          { read: () => Effect.succeed(retained), project: () => Effect.die('must not project') },
+          controllerPlanHash,
+        ).pipe(Effect.flip),
+      )
+      expect(failure).toBeInstanceOf(TransientExecutionFailure)
+      expect(advanceCount).toBe(0)
+    }
+  })
+
+  test('projectExecutionControllerState retains lastExitAdviceDispatches only in the same epoch and completion', async () => {
+    const winnerDispatch = makeStepDispatchFixture(0)
+    const retained = status({
+      lastPass: windowClosedObservation,
+      lastExitAdviceDispatches: [winnerDispatch],
+    })
+    if (retained.nextDueAt === undefined) throw new Error('retained projection fixture must contain a next due time')
+
+    const sameEpochCapture = captureProjection(retained, 'Replayed')
+    await Effect.runPromise(
+      projectExecutionControllerState(
+        command.controllerKey,
+        controllerState({
+          nextSequence: command.sequence + 1,
+          lastCompletion: completionFrom(retained),
+          nextDueAt: retained.nextDueAt,
+        }),
+        sameEpochCapture.store,
+      ),
+    )
+    expect(sameEpochCapture.projected()).toMatchObject({
+      lastSequence: command.sequence,
+      lastPass: windowClosedObservation,
+      lastExitAdviceDispatches: [winnerDispatch],
+    })
+
+    const nextEpochCapture = captureProjection(retained)
+    await Effect.runPromise(
+      projectExecutionControllerState(
+        command.controllerKey,
+        controllerState({
+          active: false,
+          epoch: command.epoch + 1,
+          nextSequence: command.sequence + 1,
+          lastCompletion: completionFrom(retained),
+        }),
+        nextEpochCapture.store,
+      ),
+    )
+    expect(nextEpochCapture.projected()).not.toHaveProperty('lastPass')
+    expect(nextEpochCapture.projected()).not.toHaveProperty('lastExitAdviceDispatches')
+  })
 
   test('adopts the persisted winner when a replay loses the same-command projection race', async () => {
     let advanceCount = 0

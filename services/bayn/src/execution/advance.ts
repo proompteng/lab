@@ -3,6 +3,7 @@ import { Cause, Data, Effect, Exit } from 'effect'
 import { CycleState } from '../cycle/model'
 import type { CycleRunResult, CycleRunnerError } from '../cycle/runner/model'
 import { canonicalHashV1Result } from '../hash'
+import type { ExitAdviceStepDispatch } from '../jev/exit-advice'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import { ExecutionStageTimings, type ExecutionStageTiming, withObservedSpan } from '../telemetry'
 import { operationCurrentTimeMillis } from '../operation-timeout'
@@ -13,6 +14,7 @@ interface AdvancePass {
   readonly result?: CycleRunResult
   readonly nextDelayMs?: number
   readonly nextWakeAt?: string
+  readonly exitAdviceDispatches?: readonly ExitAdviceStepDispatch[]
 }
 
 export interface AdvanceExecutionCommand {
@@ -34,6 +36,7 @@ export type ExecutionBlocker =
 
 export type AdvanceOutcome = {
   readonly nextWakeAt?: string
+  readonly exitAdviceDispatches?: readonly ExitAdviceStepDispatch[]
 } & (
   | {
       readonly _tag: 'Completed'
@@ -201,6 +204,9 @@ export const advanceExecutionOnce = <E, R>(
               receiptHash,
               nextDelayMs,
               ...(advance.nextWakeAt === undefined ? {} : { nextWakeAt: advance.nextWakeAt }),
+              ...(advance.exitAdviceDispatches === undefined || advance.exitAdviceDispatches.length === 0
+                ? {}
+                : { exitAdviceDispatches: advance.exitAdviceDispatches }),
               observation: {
                 ...advance.observation,
                 executionIssuedAt: command.issuedAt,

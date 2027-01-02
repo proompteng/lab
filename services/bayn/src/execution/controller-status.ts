@@ -5,7 +5,13 @@ import { canonicalHashV1Result } from '../hash'
 
 import { IsoDateSchema, NonNegativeIntegerSchema, Sha256Schema, UtcInstantSchema } from '../schemas'
 import { RetainedAutonomousCyclePassObservationSchema } from '../cycle/runner/pass-observation'
+import { ExitAdviceStepDispatchSchema, maximumDispatchedExitAdvicePerTick } from '../jev/exit-advice'
 import { ExecutionControllerKeySchema } from './controller-key'
+
+const ExitAdviceDispatchesSchema = Schema.Array(ExitAdviceStepDispatchSchema).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(maximumDispatchedExitAdvicePerTick),
+)
 
 const ControllerCounterSchema = NonNegativeIntegerSchema.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER))
 
@@ -42,6 +48,7 @@ const ExecutionControllerStatusWithCompletionBase = Schema.Struct({
   completedAt: UtcInstantSchema,
   nextDueAt: Schema.optionalKey(UtcInstantSchema),
   lastPass: Schema.optionalKey(RetainedAutonomousCyclePassObservationSchema),
+  lastExitAdviceDispatches: Schema.optionalKey(ExitAdviceDispatchesSchema),
 })
 const ExecutionControllerStatusWithCompletionSchema = ExecutionControllerStatusWithCompletionBase.check(
   Schema.makeFilter((status) => status.nextSequence === status.lastSequence + 1, {
@@ -93,10 +100,7 @@ export class ExecutionControllerStatusStore extends Context.Service<
   ExecutionControllerStatusStoreShape
 >()('@proompteng/bayn/execution/controller-status/ExecutionControllerStatusStore') {}
 
-const samePass = (
-  left: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
-  right: ExecutionControllerStatusWithCompletion['lastPass'] | undefined,
-): boolean => {
+const sameCanonicalOptional = (left: unknown, right: unknown): boolean => {
   if (left === undefined || right === undefined) return left === right
   const hashes = [canonicalHashV1Result(left), canonicalHashV1Result(right)] as const
   return Result.isSuccess(hashes[0]) && Result.isSuccess(hashes[1]) && hashes[0].success === hashes[1].success
@@ -115,7 +119,8 @@ const sameStatus = (left: ExecutionControllerStatus, right: ExecutionControllerS
       left.lastReceiptHash === right.lastReceiptHash &&
       left.completedAt === right.completedAt &&
       left.nextDueAt === right.nextDueAt &&
-      samePass(left.lastPass, right.lastPass)
+      sameCanonicalOptional(left.lastPass, right.lastPass) &&
+      sameCanonicalOptional(left.lastExitAdviceDispatches, right.lastExitAdviceDispatches)
     : !executionControllerStatusHasCompletion(right))
 
 const statusIsNewer = (left: ExecutionControllerStatus, right: ExecutionControllerStatus): boolean =>

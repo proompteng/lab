@@ -7,13 +7,32 @@ import { Effect, Exit, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { marketCalendarSchemaVersion, marketCalendarSource } from '../broker/alpaca/model'
 import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { OrderSide } from '../execution/contracts'
-import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
+import {
+  ExecutionControllerOutcome,
+  ExecutionControllerStatusStore,
+  ExecutionControllerStatusStoreError,
+} from '../execution/controller-status'
 import { decideExecutionControllerDeactivation, type ExecutionControllerState } from '../execution/controller'
-import { projectExecutionControllerState } from '../composition/native-execution-runtime'
+import { executeNativeExecutionAdvance, projectExecutionControllerState } from '../composition/native-execution-runtime'
+import { TransientExecutionFailure } from '../execution/advance'
+import { executionControllerPlanHash } from '../execution/controller-plan'
+import { canonicalHashV1Result } from '../hash'
+import {
+  buildJevExitAdviceRequest,
+  computeJevExitAdviceSnapshotId,
+  jevExitAdvicePolicyHash,
+  makeJevExitAdviceEvaluationRequest,
+  prepareJevExitAdviceQuote,
+  type ExitAdviceStepDispatch,
+} from '../jev/exit-advice'
 import { decideJevPositionHold } from '../jev/hold'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { decodeJevPortfolio, JevPurpose } from '../jev/portfolio'
+import { decodeJevProtocol } from '../jev/protocol'
 import { jevPricingQuery } from '../jev/runtime'
+import { isShortExitPlan } from '../strategy/funded-exit-plan'
+import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
+import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import { reconciledStateHash } from '../reconciliation/broker-model'
@@ -1182,8 +1201,6 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
           WHERE controller_key = 'legacy-ctrl'
         `
         expect(migratedStatus?.blob_sha_hex).toBe(legacyAnchor!.sha_hex)
-        // Re-check store can still serve new controller projections cleanly.
-        expect(yield* store.read('nonexistent')).toBeNull()
 
         // 3. Insert rows across current weekly partition (post-cutover), next weekly partition, an on-demand future
         //    weekly partition, and a far-future timestamp routed to the DEFAULT partition (proving writes never fail).
@@ -1269,6 +1286,10 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         ]) {
           expect(Exit.isFailure(yield* Effect.exit(mutation))).toBe(true)
         }
+
+        // 6. After applying the remaining migrations (including 0304), the current store reads cleanly.
+        yield* migratePostgresSchemaWhere((id) => id === 304)
+        expect(yield* store.read('nonexistent')).toBeNull()
       }),
     )
   })
@@ -1549,5 +1570,361 @@ describePostgres('PostgreSQL execution controller diagnostics', () => {
         }
       }),
     )
+  })
+
+  test('persists winning exitAdviceDispatches atomically for projected replay without copying them into observations', async () => {
+    const makeDispatch = (minuteOffset: number): ExitAdviceStepDispatch => {
+      const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+      const fillAt = '2026-09-04T14:31:00.000Z'
+      const checkpointMs = Date.parse('2026-09-04T14:47:00.000Z') + minuteOffset * 60_000
+      const checkpointMinuteEndAt = new Date(checkpointMs).toISOString()
+      const observedAt = new Date(checkpointMs + 10_000).toISOString()
+      const expiresAt = new Date(checkpointMs + 20_000).toISOString()
+      const exitAt = '2026-09-04T17:00:00.000Z'
+      const native = nativeJevFixture(JevPurpose.Manage, fillAt, 'account', defaultJevProtocolDocument)
+      if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
+      const symbol = native.portfolio.entryFills[0]!.symbol
+      const exitPlan = native.portfolio.exitPolicy.plans[symbol]!
+      const short = isShortExitPlan(exitPlan)
+      const entryPrice =
+        Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) /
+        1_000_000
+      const closes = Array.from({ length: 16 + minuteOffset }, (_, i) =>
+        short ? entryPrice * (1 + i * 0.0003) : entryPrice * (1 - i * 0.0003),
+      )
+      const bars: IntradayBar[] = closes.map((close, idx) => {
+        const open = idx === 0 ? close : closes[idx - 1]!
+        const high = Math.max(open, close) + 0.05
+        const low = Math.min(open, close) - 0.05
+        const eventAt = new Date(Date.parse(fillAt) + idx * 60_000).toISOString()
+        return {
+          provider: 'alpaca',
+          universeId: 'test',
+          universeSymbolHash: '0'.repeat(64),
+          feed: 'iex',
+          marketSession: 'regular',
+          delayClass: 'real_time_exchange_only',
+          symbol,
+          eventAt,
+          ingestedAt: new Date(Date.parse(fillAt) + (idx + 1) * 60_000).toISOString(),
+          sourceTopic: 'bars',
+          sourcePartition: 0,
+          sourceOffset: String(idx + 1),
+          schemaVersion: 1,
+          channel: 'bars',
+          final: true,
+          open,
+          high,
+          low,
+          close,
+          volume: 1000,
+          vwap: (high + low + close) / 3,
+          tradeCount: '10',
+        }
+      })
+      const lastClose = closes.at(-1)!
+      const quote: IntradayQuote = {
+        provider: 'alpaca',
+        universeId: 'test',
+        universeSymbolHash: '0'.repeat(64),
+        feed: 'iex',
+        marketSession: 'regular',
+        delayClass: 'real_time_exchange_only',
+        symbol,
+        eventAt: observedAt,
+        ingestedAt: observedAt,
+        sourceTopic: 'quotes',
+        sourcePartition: 0,
+        sourceOffset: '1',
+        schemaVersion: 1,
+        bidPrice: lastClose - 0.01,
+        bidSize: 500,
+        askPrice: lastClose + 0.01,
+        askSize: 500,
+      }
+      const contextSnapshotId = '9'.repeat(64)
+      const contextSnapshot = {
+        bars,
+        quotes: [quote],
+        trades: [],
+        latestQuotes: { [symbol]: quote },
+        manifest: { rangeEndAt: checkpointMinuteEndAt, snapshotId: contextSnapshotId },
+      } as unknown as StrategyMarketSnapshot
+      const facts = Result.getOrThrow(
+        prepareJevExitAdviceQuote({
+          portfolio: native.portfolio,
+          exitPlan,
+          protocol,
+          symbol,
+          observedAt,
+          exitAt,
+          quote,
+        }),
+      ).withMarketContext(contextSnapshot)
+      const built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+      const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+      const cycleId = '1'.repeat(64)
+      const authorityGenerationHash = '2'.repeat(64)
+      const snapshotId = Result.getOrThrow(
+        computeJevExitAdviceSnapshotId({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt,
+          contextSnapshotId,
+          factsHash,
+        }),
+      )
+      const evaluation = Result.getOrThrow(
+        makeJevExitAdviceEvaluationRequest({
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          symbol,
+          observedAt,
+          expiresAt,
+          requestHash: built.requestHash,
+          request: built.request,
+        }),
+      )
+      return {
+        schemaVersion: 'bayn.exit-advice-step-dispatch.v1',
+        cycleId,
+        entryDecisionHash: native.portfolio.entryDecisionHash,
+        authorityGenerationHash,
+        symbol,
+        checkpointMinuteEndAt,
+        observedAt,
+        requestId: evaluation.requestId,
+        requestHash: evaluation.requestHash,
+        expiresAt: evaluation.expiresAt,
+        optionalCutoffAt: expiresAt,
+        safetyDeadlineAt: '2026-09-04T16:59:00.000Z',
+        holdValidUntil: '2026-09-04T14:55:00.000Z',
+        contextSnapshotId,
+        factsHash,
+        policyHash: jevExitAdvicePolicyHash,
+        facts,
+      }
+    }
+
+    const winnerDispatch = makeDispatch(0)
+    const loserDispatch = makeDispatch(1)
+    const controllerKey = 'a'.repeat(64)
+    const sourceRevision = 'b'.repeat(40)
+    const observedAt = '2026-09-04T14:47:10.000Z'
+    const baseCommand = {
+      controllerKey,
+      epoch: 1,
+      sequence: 1,
+      issuedAt: observedAt,
+      sourceRevision,
+    }
+    const baseObservation = {
+      result: 'SUCCESS' as const,
+      observedAt,
+      outcome: 'WINDOW_CLOSED' as const,
+    }
+    const restartedRuntime = makeRuntime()
+    try {
+      const winnerResult = await runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* ExecutionControllerStatusStore
+          let advances = 0
+          const postCommitErrorStore = {
+            ...store,
+            project: (candidate: Parameters<typeof store.project>[0]) =>
+              store.project(candidate).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ExecutionControllerStatusStoreError({
+                      operation: 'project',
+                      failure: 'query',
+                      message: 'simulated connection drop after commit',
+                    }),
+                  ),
+                ),
+              ),
+          }
+          const driver = {
+            advance: Effect.sync(() => {
+              advances += 1
+              return { observation: baseObservation, exitAdviceDispatches: [winnerDispatch] }
+            }),
+            nextDelayMs: 30_000,
+          }
+          const first = yield* executeNativeExecutionAdvance(
+            baseCommand,
+            driver,
+            postCommitErrorStore,
+            executionControllerPlanHash,
+          )
+          expect(advances).toBe(1)
+          expect(first.exitAdviceDispatches).toEqual([winnerDispatch])
+          return first
+        }),
+      )
+
+      // Simulate a restarted process with a brand-new runtime/store instance.
+      await restartedRuntime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const store = yield* ExecutionControllerStatusStore
+
+          const replayed = yield* executeNativeExecutionAdvance(
+            { ...baseCommand, issuedAt: '2026-09-04T14:47:12.000Z' },
+            {
+              advance: Effect.die('restarted replay must not advance execution again'),
+              nextDelayMs: 30_000,
+            },
+            store,
+            executionControllerPlanHash,
+          )
+          expect(replayed).toEqual(winnerResult)
+          expect(replayed.exitAdviceDispatches).toEqual([winnerDispatch])
+
+          // Losing race candidate at the same (epoch, sequence) with different dispatches conflicts and adopts only the winner.
+          const loserResult = yield* executeNativeExecutionAdvance(
+            baseCommand,
+            {
+              advance: Effect.succeed({ observation: baseObservation, exitAdviceDispatches: [loserDispatch] }),
+              nextDelayMs: 30_000,
+            },
+            store,
+            executionControllerPlanHash,
+          )
+          expect(loserResult).toEqual(winnerResult)
+          expect(loserResult.exitAdviceDispatches).toEqual([winnerDispatch])
+
+          // readForAdvance returns dispatches only for exact replay; fresh advance and stale epoch omit them.
+          const fresh = yield* store.readForAdvance!(controllerKey, 1, 2)
+          expect(fresh).not.toBeNull()
+          expect(fresh).not.toHaveProperty('lastExitAdviceDispatches')
+          const staleRead = yield* store.readForAdvance!(controllerKey, 0, 1)
+          expect(staleRead).not.toHaveProperty('lastExitAdviceDispatches')
+          const staleEpochFail = yield* executeNativeExecutionAdvance(
+            { ...baseCommand, epoch: 0 },
+            { advance: Effect.die('must not advance stale epoch'), nextDelayMs: 30_000 },
+            store,
+            executionControllerPlanHash,
+          ).pipe(Effect.flip)
+          expect(staleEpochFail).toBeInstanceOf(TransientExecutionFailure)
+          const staleSeqFail = yield* executeNativeExecutionAdvance(
+            { ...baseCommand, sequence: 0 },
+            { advance: Effect.die('must not advance stale sequence'), nextDelayMs: 30_000 },
+            store,
+            executionControllerPlanHash,
+          ).pipe(Effect.flip)
+          expect(staleSeqFail).toBeInstanceOf(TransientExecutionFailure)
+
+          // Next tick with NO dispatches overwrites last_exit_advice_dispatches to NULL.
+          const seq2 = yield* executeNativeExecutionAdvance(
+            { ...baseCommand, sequence: 2 },
+            {
+              advance: Effect.succeed({ observation: baseObservation }),
+              nextDelayMs: 30_000,
+            },
+            store,
+            executionControllerPlanHash,
+          )
+          expect(seq2).not.toHaveProperty('exitAdviceDispatches')
+          const loserOnNoDispatch = yield* executeNativeExecutionAdvance(
+            { ...baseCommand, sequence: 2 },
+            {
+              advance: Effect.succeed({ observation: baseObservation, exitAdviceDispatches: [loserDispatch] }),
+              nextDelayMs: 30_000,
+            },
+            store,
+            executionControllerPlanHash,
+          )
+          expect(loserOnNoDispatch).not.toHaveProperty('exitAdviceDispatches')
+
+          // Even when a loser retries directly against store.project, it conflicts rather than overwriting NULL.
+          const storedSeq2 = yield* store.read(controllerKey)
+          expect(storedSeq2).not.toBeNull()
+          expect(storedSeq2).not.toHaveProperty('lastExitAdviceDispatches')
+          if (storedSeq2 === null) throw new Error('missing seq2 status')
+          expect(
+            (yield* store.project({ ...storedSeq2, lastExitAdviceDispatches: [loserDispatch] }).pipe(Effect.flip))
+              .failure,
+          ).toBe('conflict')
+
+          // No dispatch payloads or chart copies ever enter execution_controller_observations.
+          const obsRows = yield* sql<{ has_raw: boolean; has_replayed: boolean }>`
+            SELECT
+              status ? 'last_exit_advice_dispatches' AS has_raw,
+              replay_controller_status(o) ? 'last_exit_advice_dispatches' AS has_replayed
+            FROM public.execution_controller_observations AS o
+            WHERE controller_key = ${controllerKey}
+          `
+          expect(obsRows).toHaveLength(2)
+          for (const row of obsRows) {
+            expect(row).toEqual({ has_raw: false, has_replayed: false })
+          }
+
+          // PostgreSQL CHECK and transition triggers enforce bounds and rotation/activation clearing.
+          const nineDispatches = Array.from({ length: 9 }, () => winnerDispatch)
+          for (const invalid of [
+            sql`INSERT INTO public.execution_controller_status (
+              controller_key, plan_hash, active, epoch, next_sequence, last_exit_advice_dispatches
+            ) VALUES (
+              'no-comp-dispatch', ${'f'.repeat(64)}, true, 1, 1, ${sql.json([winnerDispatch])}
+            )`,
+            sql`INSERT INTO public.execution_controller_status (
+              controller_key, plan_hash, active, epoch, next_sequence, last_sequence, last_outcome,
+              last_receipt_hash, completed_at, last_exit_advice_dispatches
+            ) VALUES (
+              'empty-dispatch', ${'f'.repeat(64)}, true, 1, 2, 1, 'Waiting', ${'d'.repeat(64)},
+              ${observedAt}::timestamptz, '[]'::jsonb
+            )`,
+            sql`INSERT INTO public.execution_controller_status (
+              controller_key, plan_hash, active, epoch, next_sequence, last_sequence, last_outcome,
+              last_receipt_hash, completed_at, last_exit_advice_dispatches
+            ) VALUES (
+              'too-many-dispatch', ${'f'.repeat(64)}, true, 1, 2, 1, 'Waiting', ${'d'.repeat(64)},
+              ${observedAt}::timestamptz, ${sql.json(nineDispatches)}
+            )`,
+            sql`UPDATE public.execution_controller_status SET
+              plan_hash = ${'d'.repeat(64)},
+              active = true,
+              epoch = 2,
+              next_sequence = 3,
+              last_sequence = NULL,
+              last_outcome = NULL,
+              last_receipt_hash = NULL,
+              completed_at = NULL,
+              next_due_at = NULL,
+              last_pass = NULL,
+              last_pass_orders_blob_sha256 = NULL,
+              last_exit_advice_dispatches = ${sql.json([winnerDispatch])}
+            WHERE controller_key = ${controllerKey}`,
+          ]) {
+            expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
+          }
+          // Inactive -> active activation with inherited last_exit_advice_dispatches is rejected.
+          const deactivated = yield* store.project({
+            schemaVersion: 1,
+            controllerKey,
+            planHash: executionControllerPlanHash,
+            active: false,
+            epoch: 2,
+            nextSequence: 3,
+          })
+          expect(deactivated._tag).toBe('Applied')
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(sql`
+                UPDATE public.execution_controller_status SET
+                  active = true,
+                  last_exit_advice_dispatches = ${sql.json([winnerDispatch])}
+                WHERE controller_key = ${controllerKey}
+              `),
+            ),
+          ).toBe(true)
+        }),
+      )
+    } finally {
+      await restartedRuntime.dispose()
+    }
   })
 })

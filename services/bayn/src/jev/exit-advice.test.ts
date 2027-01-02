@@ -1,13 +1,16 @@
-import { describe, expect, test } from 'bun:test'
-import { Result } from 'effect'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as zlib from 'node:zlib'
+import { Effect, Result } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import {
   buildJevExitAdviceQuestions,
   buildJevExitAdviceRequest,
+  buildJevExitAdviceRequestAsync,
   exitAdviceStillApplies,
   isJevExitAdviceCooldownElapsed,
   prepareJevExitAdviceQuote,
+  prewarmJevExitAdviceChart,
   computeJevExitAdviceInferenceBudgetMs,
   computeJevExitAdviceOptionalCutoffMs,
   computeJevExitAdviceSnapshotId,
@@ -1238,5 +1241,142 @@ describe('Jev exit advice fact computation and truth table', () => {
         { netUnrealizedBps: -15, elapsedHoldMinutes: 16, spreadCondition: 'WIDE', depthCondition: 'DEEP' },
       ),
     ).toBe('FAILED_TRADE')
+  })
+
+  test('async PNG prewarm uses libuv deflate with zero main-thread deflateSync stalls and produces byte-identical requests and hashes', async () => {
+    const { native, symbol, exitPlan, fillAt, at } = buildFailedTradeScenario()
+    const short = isShortExitPlan(exitPlan)
+    const entryPrice =
+      Number(native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!.averageEntryPriceMicros) /
+      1_000_000
+    // Distinct synthetic bar series inside the stop bound (26 bps) to guarantee cold chart cache entries.
+    const uniqueClosesA = Array.from({ length: 16 }, (_, i) =>
+      short ? entryPrice * (1 + 0.00011 * i) : entryPrice * (1 - 0.00011 * i),
+    )
+    const uniqueClosesB = Array.from({ length: 16 }, (_, i) =>
+      short ? entryPrice * (1 + 0.00012 * i) : entryPrice * (1 - 0.00012 * i),
+    )
+    const makeFactsForCloses = (closes: readonly number[]) => {
+      const bars = makeBars(symbol, fillAt, closes, { highOffset: 0.03, lowOffset: 0.03, volume: 1234 })
+      const last = closes.at(-1)!
+      const quote = makeQuote(symbol, last - 0.01, last + 0.01, at)
+      return Result.getOrThrow(
+        prepareJevExitAdviceQuote({
+          portfolio: native.portfolio,
+          exitPlan,
+          protocol: v60,
+          symbol,
+          observedAt: at,
+          exitAt: '2026-09-04T17:00:00.000Z',
+          quote,
+        }),
+      ).withMarketContext({
+        bars,
+        quotes: [quote],
+        trades: [],
+        latestQuotes: { [symbol]: quote },
+        manifest: { rangeEndAt: '2026-09-04T14:47:00.000Z', snapshotId: '7'.repeat(64) },
+      } as unknown as StrategyMarketSnapshot)
+    }
+
+    const factsForAsync = makeFactsForCloses(uniqueClosesA)
+    const factsForPrewarm = makeFactsForCloses(uniqueClosesB)
+    expect(factsForAsync.hasChart).toBe(true)
+    expect(factsForPrewarm.hasChart).toBe(true)
+
+    const deflateSyncSpy = spyOn(zlib, 'deflateSync')
+    const deflateSpy = spyOn(zlib, 'deflate')
+    try {
+      const asyncBuilt = await Effect.runPromise(buildJevExitAdviceRequestAsync(factsForAsync))
+      expect(deflateSpy.mock.calls.length).toBeGreaterThanOrEqual(1)
+      expect(deflateSyncSpy).not.toHaveBeenCalled()
+
+      await Effect.runPromise(prewarmJevExitAdviceChart(factsForPrewarm))
+      const afterPrewarm = Result.getOrThrow(buildJevExitAdviceRequest(factsForPrewarm))
+      expect(deflateSyncSpy).not.toHaveBeenCalled()
+
+      // Byte-identical PNG bytes and canonical request hash vs synchronous build.
+      const syncRepeat = Result.getOrThrow(buildJevExitAdviceRequest(factsForAsync))
+      expect(syncRepeat.requestHash).toBe(asyncBuilt.requestHash)
+      expect(syncRepeat.request).toEqual(asyncBuilt.request)
+      expect(afterPrewarm.requestHash).toMatch(/^[0-9a-f]{64}$/)
+      expect(lintJevExitAdviceRequest(asyncBuilt.request)).toEqual([])
+      expect(lintJevExitAdviceRequest(afterPrewarm.request)).toEqual([])
+    } finally {
+      deflateSyncSpy.mockRestore()
+      deflateSpy.mockRestore()
+    }
+  })
+
+  test('buildJevExitAdviceRequest and makeJevExitAdviceEvaluationRequest drop redundant base64 decode passes while rejecting tampering and preserving v61 hashes', () => {
+    const { native, symbol, facts, at, contextSnapshot } = buildFailedTradeScenario()
+    const base64DecodeSpy = spyOn(Buffer, 'from')
+    let built: ReturnType<typeof buildJevExitAdviceRequest> extends Result.Result<infer T, unknown> ? T : never
+    try {
+      // Warm chart cache first so Buffer.from calls only reflect request building/validation.
+      Result.getOrThrow(buildJevExitAdviceRequest(facts))
+      base64DecodeSpy.mockClear()
+
+      built = Result.getOrThrow(buildJevExitAdviceRequest(facts))
+      const factsHash = Result.getOrThrow(canonicalHashV1Result(facts))
+      const snapshotId = Result.getOrThrow(
+        computeJevExitAdviceSnapshotId({
+          cycleId,
+          entryDecisionHash: native.portfolio.entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt: '2026-09-04T14:47:00.000Z',
+          contextSnapshotId: contextSnapshot.manifest.snapshotId,
+          factsHash,
+        }),
+      )
+      const evalReq = Result.getOrThrow(
+        makeJevExitAdviceEvaluationRequest({
+          cycleId,
+          authorityGenerationHash,
+          snapshotId,
+          symbol,
+          observedAt: at,
+          expiresAt: new Date(Date.parse(at) + v60.inferenceValidityMs).toISOString(),
+          requestHash: built.requestHash,
+          request: built.request,
+        }),
+      )
+      expect(evalReq.requestHash).toBe(built.requestHash)
+      const base64Calls = base64DecodeSpy.mock.calls.filter((call) => Array.from<unknown>(call)[1] === 'base64')
+      expect(base64Calls).toHaveLength(0)
+
+      // Tampering with the asset base64 payload even with a recomputed requestHash still fails closed.
+      const assetKey = Object.keys(built.request.assets ?? {})[0]!
+      const tamperedRequest = {
+        ...built.request,
+        assets: {
+          [assetKey]: {
+            type: 'image' as const,
+            format: 'png' as const,
+            data_base64:
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+          },
+        },
+      }
+      const tamperedHash = Result.getOrThrow(canonicalHashV1Result(tamperedRequest))
+      const tamperedEval = makeJevExitAdviceEvaluationRequest({
+        cycleId,
+        authorityGenerationHash,
+        snapshotId,
+        symbol,
+        observedAt: at,
+        expiresAt: new Date(Date.parse(at) + v60.inferenceValidityMs).toISOString(),
+        requestHash: tamperedHash,
+        request: tamperedRequest,
+      })
+      expect(Result.isFailure(tamperedEval)).toBe(true)
+    } finally {
+      base64DecodeSpy.mockRestore()
+    }
+
+    // Confirm pinned policy hash and v61 protocol identity stay byte-identical.
+    expect(jevExitAdvicePolicyHash).toBe('9ec352961645f3620649009aad5b113133e2dbb410ec70d1336627c7275c51a9')
+    expect(candidateJevProtocolV61Identity.protocolHash).toMatch(/^[0-9a-f]{64}$/)
+    expect(candidateJevProtocolV61Identity.behaviorHash).toMatch(/^[0-9a-f]{64}$/)
   })
 })

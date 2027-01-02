@@ -36,6 +36,7 @@ import {
 import { startInferenceExpenseProjection } from '../inference-expense-runtime'
 import { initializeErrorTracking, reportTerminalFailure } from '../error-tracking'
 import { makeBaynEntryInference, type EntryInferenceRuntime } from './restate-entry-inference'
+import { makeBaynExitAdviceInference, type ExitAdviceInferenceRuntime } from './restate-exit-advice-inference'
 import { decodeMarketChangedAck, type MarketChangedAck } from '../execution/controller-wake'
 import { MarketChangeReason, type MarketChangedWakeup } from '../execution/events'
 import { KafkaMarketFailure } from '../market-data/streaming/kafka'
@@ -603,6 +604,9 @@ export const makeRestateExecutionEndpointHandler = (
     readonly freshnessLeadMs: number
   },
   hooks: readonly restate.HooksProvider[] = [],
+  exitAdviceInferenceRuntime: ExitAdviceInferenceRuntime = {
+    executeExitAdvice: async () => null,
+  },
 ) => {
   const observations = makeBaynBrokerObservations(
     { ...config, maxAgeMs: brokerObservations.maxAgeMs, freshnessLeadMs: brokerObservations.freshnessLeadMs },
@@ -621,8 +625,9 @@ export const makeRestateExecutionEndpointHandler = (
   )
   const controller = makeBaynExecutionController({ ...config, activationAuthorizationHash }, runtime, hooks)
   const inference = makeBaynEntryInference(config, inferenceRuntime, hooks)
+  const exitAdviceInference = makeBaynExitAdviceInference(config, exitAdviceInferenceRuntime, hooks)
   return restate.createEndpointHandler({
-    services: [controller, observations, projector, activities, inference],
+    services: [controller, observations, projector, activities, inference, exitAdviceInference],
     identityKeys: [...identityKeys],
     logger: createRestateLoggerTransport('bayn-execution-controller'),
   })
@@ -661,6 +666,7 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
     config: binding,
     runtime,
     inferenceRuntime,
+    exitAdviceInferenceRuntime,
     readMarketReadiness,
     startMarketWakeups,
   } = yield* acquireNativeExecutionRuntime(plan, servicePrefix === '')
@@ -682,6 +688,7 @@ export const restateExecutionServerProgram = Effect.gen(function* () {
         inferenceRuntime,
         brokerObservations,
         telemetry.hooks,
+        exitAdviceInferenceRuntime,
       ),
       readMarketReadiness,
       startupReadiness,

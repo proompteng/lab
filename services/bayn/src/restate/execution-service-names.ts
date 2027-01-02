@@ -12,6 +12,7 @@ const executionServices = {
   projector: 'BaynBrokerSourceProjector',
   activities: 'BaynBrokerActivities',
   inference: 'BaynEntryInference',
+  exitAdviceInference: 'BaynExitAdviceInference',
 } as const
 
 export const executionServiceName = (service: keyof typeof executionServices, prefix = '') =>
