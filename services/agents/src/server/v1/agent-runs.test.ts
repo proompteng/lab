@@ -1,7 +1,12 @@
-import { describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 
+import { describe, expect, it, vi } from 'vitest'
+import { parseAllDocuments } from 'yaml'
+
+import { STEERING_AUDIENCE } from '../../steering/schema'
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 
+import { authorizeWorkloadIsolatedSubmissionRequest } from './agent-run-submit'
 import type { AgentRunsApiStore } from './agent-run-store'
 import { postAgentRunsHandler } from './agent-runs'
 
@@ -1175,5 +1180,349 @@ describe('AgentRun v1 API', () => {
       deps,
     )
     expect(rejectedLoopedWorkflow.status).toBe(400)
+  })
+
+  it('defaults agy-ultra GitHub VCS SecretBinding strictly for agents/agy-ultra on allowed repos and preserves all denials', async () => {
+    const readYaml = (relativePath: string) =>
+      parseAllDocuments(readFileSync(new URL(relativePath, import.meta.url), 'utf8')).map(
+        (doc) => doc.toJS() as Record<string, unknown>,
+      )
+
+    const ultraDocs = readYaml('../../../../../argocd/applications/agents/agy-ultra-agent.yaml')
+    const ultraProvider = ultraDocs.find((doc) => doc.kind === 'AgentProvider')!
+    const ultraAgent = ultraDocs.find((doc) => doc.kind === 'Agent')!
+    const ultraSecretBinding = readYaml('../../../../../argocd/applications/agents/agy-ultra-secretbinding.yaml')[0]!
+    const codexSecretBinding = readYaml('../../../../../argocd/applications/agents/codex-secretbinding.yaml')[0]!
+    const githubVcsProvider = readYaml(
+      '../../../../../argocd/applications/agents/codex-versioncontrolprovider.yaml',
+    )[0]!
+
+    // Verify GitOps manifest invariants directly.
+    expect(ultraSecretBinding).toEqual({
+      apiVersion: 'security.proompteng.ai/v1alpha1',
+      kind: 'SecretBinding',
+      metadata: { name: 'agy-ultra-github-token' },
+      spec: {
+        subjects: [{ kind: 'Agent', name: 'agy-ultra', namespace: 'agents' }],
+        allowedSecrets: ['github-token'],
+      },
+    })
+    expect((codexSecretBinding.spec as { allowedSecrets: string[] }).allowedSecrets).toHaveLength(6)
+    expect(
+      (codexSecretBinding.spec as { subjects: Array<{ kind: string; name: string }> }).subjects.some(
+        (subject) => subject.name === 'agy-ultra',
+      ),
+    ).toBe(false)
+
+    const recordsByDeliveryId = new Map<string, Record<string, unknown>>()
+    const createdRuns = new Map<string, Record<string, unknown>>()
+    let includeUltraBinding = true
+    const kube = {
+      ...createKubeMock(),
+      get: vi.fn(async (resource: string, name: string, namespace: string) => {
+        if (resource === RESOURCE_MAP.AgentRun) return createdRuns.get(name) ?? null
+        if (resource === RESOURCE_MAP.Agent && name === 'agy-ultra' && namespace === 'agents') return ultraAgent
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'agy-ultra' && namespace === 'agents') {
+          return ultraProvider
+        }
+        if (resource === RESOURCE_MAP.Agent && name === 'agy-ultra' && namespace === 'other') return ultraAgent
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'agy-ultra' && namespace === 'other') {
+          return ultraProvider
+        }
+        if (resource === RESOURCE_MAP.Agent && name === 'codex-agent' && namespace === 'agents') {
+          return { spec: { providerRef: { name: 'codex' } } }
+        }
+        if (resource === RESOURCE_MAP.AgentProvider && name === 'codex' && namespace === 'agents') {
+          return { spec: {} }
+        }
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'agy-ultra-github-token' && namespace === 'agents') {
+          return includeUltraBinding ? ultraSecretBinding : null
+        }
+        if (resource === RESOURCE_MAP.SecretBinding && name === 'codex-github-token' && namespace === 'agents') {
+          return codexSecretBinding
+        }
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'github') {
+          return githubVcsProvider
+        }
+        if (resource === RESOURCE_MAP.VersionControlProvider && name === 'gitlab' && namespace === 'agents') {
+          return {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'VersionControlProvider',
+            metadata: { name: 'gitlab', namespace: 'agents' },
+            spec: {
+              provider: 'gitlab',
+              auth: { method: 'token', token: { secretRef: { name: 'gitlab-token', key: 'token' } } },
+              repositoryPolicy: { allow: ['proompteng/lab'] },
+            },
+          }
+        }
+        return null
+      }),
+      createManifest: vi.fn(async (manifest: string) => {
+        const parsed = JSON.parse(manifest) as Record<string, unknown>
+        const name = 'agy-ultra-gh-1'
+        const resource = {
+          ...parsed,
+          metadata: { ...(parsed.metadata as Record<string, unknown>), name, uid: 'uid-agy-ultra-gh-1' },
+          status: { phase: 'Pending' },
+        }
+        createdRuns.set(name, resource)
+        return resource
+      }),
+    } as unknown as KubernetesClient
+
+    const store = createStoreMock()
+    vi.mocked(store.getAgentRunByDeliveryId).mockImplementation(
+      async (deliveryId) => (recordsByDeliveryId.get(deliveryId) as never) ?? null,
+    )
+    vi.mocked(store.createAgentRun).mockImplementation(async (input) => {
+      const record = {
+        id: `record-${input.deliveryId}`,
+        ...input,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }
+      recordsByDeliveryId.set(input.deliveryId, record)
+      return record
+    })
+
+    const fakeAuthenticator = {
+      review: async (token: string) => {
+        if (token === 'operator-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'denied-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:viewer',
+            groups: ['system:authenticated'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'unrelated-sa-token') {
+          return {
+            authenticated: true,
+            username: 'system:serviceaccount:agents:codex-auto-ontology-runner',
+            groups: ['system:serviceaccounts:agents'],
+            extra: {},
+            audiences: [],
+            error: null,
+          }
+        }
+        if (token === 'runner-token') {
+          return {
+            authenticated: true,
+            username: 'oidc:greg',
+            groups: [],
+            extra: {},
+            audiences: [STEERING_AUDIENCE],
+            error: null,
+          }
+        }
+        return { authenticated: false, username: null, groups: [], extra: {}, audiences: [], error: 'invalid token' }
+      },
+      checkResource: async (reviewIdentity: { username: string | null }) => reviewIdentity.username === 'oidc:greg',
+    }
+
+    const deps = {
+      storeFactory: () => store,
+      kubeClient: kube,
+      runtimeConfig: { env: { AGENTS_AGENT_RUNNER_IMAGE: 'registry.ide-newton.ts.net/lab/agents-runner:pinned' } },
+      authorizeWorkloadIsolatedSubmission: (
+        request: Request,
+        input: { namespace: string; providerName: string; kube: Pick<KubernetesClient, 'get'> },
+      ) => authorizeWorkloadIsolatedSubmissionRequest(request, { ...input, authenticator: fakeAuthenticator }),
+    }
+
+    const submit = (
+      deliveryId: string,
+      payload: Record<string, unknown>,
+      opts: { token?: string; dryRun?: boolean } = {},
+    ) =>
+      postAgentRunsHandler(
+        new Request(`http://agents.local/v1/agent-runs${opts.dryRun ? '?dryRun=true' : ''}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': deliveryId,
+            ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
+          },
+          body: JSON.stringify(payload),
+        }),
+        deps,
+      )
+
+    const basePayload = {
+      namespace: 'agents',
+      agentRef: { name: 'agy-ultra' },
+      implementation: { text: 'Open a bounded PR for proompteng/lab.' },
+      runtime: { type: 'job' },
+      parameters: { repository: 'proompteng/lab' },
+      vcsRef: { name: 'github' },
+      vcsPolicy: { required: true, mode: 'read-write' },
+    }
+
+    // Allowed: dryRun, live create, authenticated replay, explicit agy-ultra-github-token.
+    const dryRun = await submit('agy-gh-dry', basePayload, { token: 'operator-token', dryRun: true })
+    expect(dryRun.status).toBe(200)
+    expect(await dryRun.json()).toMatchObject({
+      ok: true,
+      dryRun: true,
+      policy: {
+        secretBindingRef: 'agy-ultra-github-token',
+        requiredSecrets: ['github-token'],
+        subject: { kind: 'Agent', name: 'agy-ultra', namespace: 'agents' },
+      },
+    })
+
+    const created = await submit('agy-gh-live', basePayload, { token: 'operator-token' })
+    expect(created.status).toBe(201)
+    expect(await created.json()).toMatchObject({
+      ok: true,
+      agentRun: { deliveryId: 'agy-gh-live', externalRunId: 'agy-ultra-gh-1' },
+    })
+
+    const replay = await submit('agy-gh-live', basePayload, { token: 'operator-token' })
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toMatchObject({ ok: true, idempotent: true })
+
+    const explicitAllowed = await submit(
+      'agy-gh-explicit',
+      { ...basePayload, policy: { secretBindingRef: 'agy-ultra-github-token' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(explicitAllowed.status).toBe(200)
+
+    // Denied: unauthenticated create and unauthenticated replay.
+    expect((await submit('agy-gh-unauth', basePayload, { dryRun: true })).status).toBe(401)
+    expect((await submit('agy-gh-live', basePayload)).status).toBe(401)
+
+    // Denied: RBAC, unrelated SA, runner steering token.
+    for (const badToken of ['denied-token', 'unrelated-sa-token', 'runner-token']) {
+      expect((await submit(`agy-gh-${badToken}`, basePayload, { token: badToken, dryRun: true })).status).toBe(403)
+    }
+
+    // Denied: workflow runtime and workload.image override.
+    expect(
+      (
+        await submit(
+          'agy-gh-workflow',
+          { ...basePayload, runtime: { type: 'workflow' }, workflow: { steps: [{ name: 'implement' }] } },
+          { token: 'operator-token', dryRun: true },
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await submit(
+          'agy-gh-image',
+          { ...basePayload, workload: { image: 'alpine:3.20' } },
+          { token: 'operator-token', dryRun: true },
+        )
+      ).status,
+    ).toBe(403)
+
+    // Denied: missing SecretBinding/agy-ultra-github-token in kube.
+    includeUltraBinding = false
+    const missingBinding = await submit('agy-gh-missing-binding', basePayload, {
+      token: 'operator-token',
+      dryRun: true,
+    })
+    expect(missingBinding.status).toBe(403)
+    expect(((await missingBinding.json()) as { error: string }).error).toContain(
+      'secret binding not found: agy-ultra-github-token',
+    )
+    includeUltraBinding = true
+
+    // Denied: explicit codex-github-token omits Agent/agy-ultra.
+    const codexBinding = await submit(
+      'agy-gh-codex-binding',
+      { ...basePayload, policy: { secretBindingRef: 'codex-github-token' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(codexBinding.status).toBe(403)
+    expect(((await codexBinding.json()) as { error: string }).error).toContain(
+      'does not include subject Agent/agy-ultra',
+    )
+
+    // Denied: disallowed repository (both omitted and explicit binding).
+    for (const [id, policy] of [
+      ['agy-gh-bad-repo-default', undefined],
+      ['agy-gh-bad-repo-explicit', { secretBindingRef: 'agy-ultra-github-token' }],
+    ] as const) {
+      const deniedRepo = await submit(
+        id,
+        { ...basePayload, parameters: { repository: 'other/repo' }, ...(policy ? { policy } : {}) },
+        { token: 'operator-token', dryRun: true },
+      )
+      expect(deniedRepo.status).toBe(403)
+      expect(((await deniedRepo.json()) as { error: string }).error).toContain('not allowed')
+    }
+
+    // Denied: missing repository (400 when required, 403 when optional and no binding).
+    const missingRepoRequired = await submit(
+      'agy-gh-no-repo-req',
+      { ...basePayload, parameters: {} },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(missingRepoRequired.status).toBe(400)
+    expect(((await missingRepoRequired.json()) as { error: string }).error).toContain('parameters.repository')
+
+    const missingRepoOptional = await submit(
+      'agy-gh-no-repo-opt',
+      { ...basePayload, parameters: {}, vcsPolicy: { required: false, mode: 'read-write' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(missingRepoOptional.status).toBe(403)
+    expect(((await missingRepoOptional.json()) as { error: string }).error).toContain('secretBindingRef is required')
+
+    // Denied: explicit secrets never infer a binding; explicit agy-ultra-github-token rejects extra secrets.
+    for (const secrets of [['codex-auth'], ['github-token']]) {
+      const res = await submit(
+        `agy-gh-secret-${secrets[0]}`,
+        { ...basePayload, secrets },
+        { token: 'operator-token', dryRun: true },
+      )
+      expect(res.status).toBe(403)
+      expect(((await res.json()) as { error: string }).error).toContain('secretBindingRef is required')
+    }
+    const extraSecretWithBinding = await submit(
+      'agy-gh-extra-secret',
+      { ...basePayload, secrets: ['codex-auth'], policy: { secretBindingRef: 'agy-ultra-github-token' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(extraSecretWithBinding.status).toBe(403)
+    expect(((await extraSecretWithBinding.json()) as { error: string }).error).toContain('missing secrets: codex-auth')
+
+    // Denied: other agent, other namespace, non-GitHub VCS provider.
+    const otherAgent = await submit(
+      'agy-gh-other-agent',
+      { ...basePayload, agentRef: { name: 'codex-agent' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(otherAgent.status).toBe(403)
+
+    const otherNamespace = await submit(
+      'agy-gh-other-ns',
+      { ...basePayload, namespace: 'other' },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(otherNamespace.status).toBe(403)
+
+    const nonGithub = await submit(
+      'agy-gh-gitlab',
+      { ...basePayload, vcsRef: { name: 'gitlab' } },
+      { token: 'operator-token', dryRun: true },
+    )
+    expect(nonGithub.status).toBe(403)
   })
 })

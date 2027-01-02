@@ -156,7 +156,7 @@ const toolsListResult = {
     {
       name: 'create_agent_run',
       description:
-        'Create a run with a stable deliveryId. VCS needs payload.parameters.repository and secretBindingRef.',
+        'Create a run with a stable deliveryId. VCS needs payload.parameters.repository and secretBindingRef (defaulted for agy-ultra github).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -164,7 +164,7 @@ const toolsListResult = {
           secretBindingRef: {
             type: 'string',
             description:
-              'Optional convenience value injected into payload.policy.secretBindingRef; required when payload.secrets are non-empty or vcsRef/vcsPolicy needs credentials.',
+              'Injected into payload.policy.secretBindingRef; required for secrets or VCS credentials (defaulted for agents/agy-ultra github).',
           },
           payload: {
             type: 'object',
@@ -223,7 +223,8 @@ const toolsListResult = {
                 properties: {
                   secretBindingRef: {
                     type: 'string',
-                    description: 'SecretBinding authorizing requested secrets and VCS credentials.',
+                    description:
+                      'SecretBinding authorizing secrets and VCS credentials (defaulted for agents/agy-ultra github).',
                   },
                 },
                 additionalProperties: true,
@@ -515,13 +516,32 @@ const payloadRequestsSecrets = (payload: Record<string, unknown>) =>
   Array.isArray(payload.secrets) &&
   payload.secrets.some((entry) => typeof entry === 'string' && entry.trim().length > 0)
 
+const payloadAgentName = (payload: Record<string, unknown>) => {
+  const agentRef = isRecord(payload.agentRef) ? payload.agentRef : null
+  return recordString(agentRef, 'name')
+}
+
+const payloadVcsRefName = (payload: Record<string, unknown>) => {
+  const vcsRef = isRecord(payload.vcsRef) ? payload.vcsRef : null
+  return recordString(vcsRef, 'name')
+}
+
+const payloadNamespace = (payload: Record<string, unknown>) => normalizeNamespace(recordString(payload, 'namespace'))
+
 const payloadRequestsVcsCredentials = (payload: Record<string, unknown>) => {
   const vcsRef = isRecord(payload.vcsRef) ? payload.vcsRef : null
   const vcsPolicy = isRecord(payload.vcsPolicy) ? payload.vcsPolicy : null
   if (!recordString(vcsRef, 'name')) return false
-  if (recordString(vcsPolicy, 'mode') === 'none') return false
+  if (recordString(vcsPolicy, 'mode')?.toLowerCase() === 'none') return false
   return true
 }
+
+const usesDefaultAgyUltraGithubBinding = (payload: Record<string, unknown>) =>
+  payloadNamespace(payload) === DEFAULT_AGENT_RUN_NAMESPACE &&
+  payloadAgentName(payload) === 'agy-ultra' &&
+  payloadVcsRefName(payload) === 'github' &&
+  payloadRequestsVcsCredentials(payload) &&
+  !payloadRequestsSecrets(payload)
 
 const payloadSecretBindingRef = (payload: Record<string, unknown>) => {
   const policy = isRecord(payload.policy) ? payload.policy : null
@@ -559,7 +579,8 @@ const validateCreateAgentRunPayloadForMcp = (payload: Record<string, unknown>) =
   }
 
   if (
-    (payloadRequestsSecrets(payload) || payloadRequestsVcsCredentials(payload)) &&
+    (payloadRequestsSecrets(payload) ||
+      (payloadRequestsVcsCredentials(payload) && !usesDefaultAgyUltraGithubBinding(payload))) &&
     !payloadSecretBindingRef(payload)
   ) {
     throw new Error(

@@ -6,7 +6,8 @@ import { decodeJwt } from 'jose'
 import { DEPLOYMENT_SCOPE_ANNOTATION } from '../../deployment-mcp/config'
 import { findForbiddenDeploymentAuthorityParameters } from '../../deployment-mcp/scope'
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
-import { extractProviderSecretEnvNames } from '../agents-controller/policy'
+import { parseStringList } from '../agents-controller/env-config'
+import { extractProviderSecretEnvNames, matchesAnyPattern } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
@@ -281,6 +282,53 @@ const normalizeVcsMode = (value?: string | null) => {
   const raw = value?.trim().toLowerCase()
   if (raw === 'read-only' || raw === 'read-write' || raw === 'none') return raw
   return 'read-write'
+}
+
+const DEFAULT_AGY_ULTRA_NAMESPACE = 'agents'
+const DEFAULT_AGY_ULTRA_AGENT = 'agy-ultra'
+const DEFAULT_AGY_ULTRA_GITHUB_VCS = 'github'
+const DEFAULT_AGY_ULTRA_GITHUB_SECRET = 'github-token'
+const DEFAULT_AGY_ULTRA_GITHUB_SECRET_BINDING = 'agy-ultra-github-token'
+
+const shouldUseDefaultAgyUltraGithubSecretBinding = (input: {
+  explicitSecretBindingRef?: string
+  namespace: string
+  agentName: string
+  providerName: string | null
+  directRequiredSecrets: string[]
+  providerSecretEnvNames: string[]
+  vcsRefName: string | null
+  vcsProvider: Record<string, unknown> | null
+  vcsSecrets: ReadonlySet<string>
+  requiredSecretSet: ReadonlySet<string>
+  repository: string | undefined
+}) => {
+  if (input.explicitSecretBindingRef) return false
+  if (input.namespace !== DEFAULT_AGY_ULTRA_NAMESPACE) return false
+  if (input.agentName !== DEFAULT_AGY_ULTRA_AGENT) return false
+  if (input.providerName !== DEFAULT_AGY_ULTRA_AGENT) return false
+  if (input.directRequiredSecrets.length > 0) return false
+  if (input.providerSecretEnvNames.length > 0) return false
+  if (input.vcsRefName !== DEFAULT_AGY_ULTRA_GITHUB_VCS || !input.vcsProvider) return false
+  if (input.vcsSecrets.size !== 1 || !input.vcsSecrets.has(DEFAULT_AGY_ULTRA_GITHUB_SECRET)) return false
+  if (input.requiredSecretSet.size !== 1 || !input.requiredSecretSet.has(DEFAULT_AGY_ULTRA_GITHUB_SECRET)) {
+    return false
+  }
+  const vcsSpec = asRecord(input.vcsProvider.spec) ?? {}
+  if (asString(vcsSpec.provider)?.toLowerCase() !== 'github') return false
+  const auth = asRecord(vcsSpec.auth) ?? {}
+  const authMethod = asString(auth.method)?.toLowerCase() ?? 'token'
+  if (authMethod !== 'token') return false
+  const tokenSecretName = asString(readNested(auth, ['token', 'secretRef', 'name']))
+  if (tokenSecretName !== DEFAULT_AGY_ULTRA_GITHUB_SECRET) return false
+  const repository = input.repository?.trim()
+  if (!repository) return false
+  const repositoryPolicy = asRecord(vcsSpec.repositoryPolicy) ?? {}
+  const allowList = parseStringList(repositoryPolicy.allow)
+  const denyList = parseStringList(repositoryPolicy.deny)
+  if (allowList.length === 0) return false
+  if (matchesAnyPattern(repository, denyList)) return false
+  return matchesAnyPattern(repository, allowList)
 }
 
 const QUEUED_PHASES = new Set(['pending', 'queued', 'progressing', 'inprogress'])
@@ -1391,6 +1439,8 @@ const submitAgentRunWithServicesEffect = (
           const vcsSecrets = new Set<string>()
           const desiredVcsMode = normalizeVcsMode(parsed.vcsPolicy?.mode ?? null)
           const shouldResolveVcs = submissionConfig.vcsProvidersEnabled && desiredVcsMode !== 'none'
+          let resolvedVcsRefName: string | null = null
+          let resolvedVcsProvider: Record<string, unknown> | null = null
           const resolveVcsRefName = (): Effect.Effect<string | null, AgentRunKubeError> =>
             Effect.gen(function* () {
               if (parsed.vcsRef?.name) return parsed.vcsRef.name
@@ -1419,6 +1469,7 @@ const submitAgentRunWithServicesEffect = (
 
           if (shouldResolveVcs) {
             const vcsRefName = yield* resolveVcsRefName()
+            resolvedVcsRefName = vcsRefName
             if (!vcsRefName && parsed.vcsPolicy?.required) {
               return yield* Effect.fail(
                 new AgentRunInvalidPayloadError({ message: 'vcsRef is required when vcsPolicy.required is true' }),
@@ -1437,6 +1488,32 @@ const submitAgentRunWithServicesEffect = (
                   )
                 }
               } else {
+                resolvedVcsProvider = vcsProvider
+                const vcsRepositoryPolicy = asRecord(readNested(vcsProvider, ['spec', 'repositoryPolicy'])) ?? {}
+                const allowList = parseStringList(vcsRepositoryPolicy.allow)
+                const denyList = parseStringList(vcsRepositoryPolicy.deny)
+                const normalizedRepo = repository?.trim()
+                if (!normalizedRepo && parsed.vcsPolicy?.required) {
+                  return yield* Effect.fail(
+                    new AgentRunInvalidPayloadError({
+                      message: 'parameters.repository is required when vcsPolicy.required is true',
+                    }),
+                  )
+                }
+                if (normalizedRepo && matchesAnyPattern(normalizedRepo, denyList)) {
+                  return yield* Effect.fail(
+                    new AgentRunForbiddenError({
+                      message: `repository ${normalizedRepo} is denied by version control provider ${vcsRefName} policy`,
+                    }),
+                  )
+                }
+                if (normalizedRepo && allowList.length > 0 && !matchesAnyPattern(normalizedRepo, allowList)) {
+                  return yield* Effect.fail(
+                    new AgentRunForbiddenError({
+                      message: `repository ${normalizedRepo} is not allowed by version control provider ${vcsRefName} policy`,
+                    }),
+                  )
+                }
                 const auth = asRecord(readNested(vcsProvider, ['spec', 'auth'])) ?? {}
                 const tokenSecret = asRecord(readNested(auth, ['token', 'secretRef']))
                 const appSecret = asRecord(readNested(auth, ['app', 'privateKeySecretRef']))
@@ -1451,17 +1528,36 @@ const submitAgentRunWithServicesEffect = (
             }
           }
 
+          const providerSecretEnvNames = extractProviderSecretEnvNames(provider)
           const requiredSecretSet = new Set(requiredSecrets)
           for (const name of vcsSecrets) {
             requiredSecretSet.add(name)
           }
-          for (const name of extractProviderSecretEnvNames(provider)) {
+          for (const name of providerSecretEnvNames) {
             requiredSecretSet.add(name)
           }
           const policy = parsed.policy ?? {}
+          const explicitSecretBindingRef = asString(policy.secretBindingRef) ?? undefined
+          const resolvedSecretBindingRef =
+            explicitSecretBindingRef ??
+            (shouldUseDefaultAgyUltraGithubSecretBinding({
+              explicitSecretBindingRef,
+              namespace: parsed.namespace,
+              agentName: parsed.agentRef.name,
+              providerName,
+              directRequiredSecrets: requiredSecrets,
+              providerSecretEnvNames,
+              vcsRefName: resolvedVcsRefName,
+              vcsProvider: resolvedVcsProvider,
+              vcsSecrets,
+              requiredSecretSet,
+              repository,
+            })
+              ? DEFAULT_AGY_ULTRA_GITHUB_SECRET_BINDING
+              : undefined)
           const policyChecks = {
             budgetRef: asString(policy.budgetRef) ?? undefined,
-            secretBindingRef: asString(policy.secretBindingRef) ?? undefined,
+            secretBindingRef: resolvedSecretBindingRef,
             requiredSecrets: Array.from(requiredSecretSet),
             subject: { kind: 'Agent', name: parsed.agentRef.name, namespace: parsed.namespace },
           }
