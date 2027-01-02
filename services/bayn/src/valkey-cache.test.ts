@@ -7,6 +7,7 @@ import { ConnectionTimeoutError, SocketClosedUnexpectedlyError, SocketTimeoutErr
 
 import {
   makeValkeyCache,
+  maximumValkeyTtlMs,
   maximumValkeyValueLength,
   ValkeyCache,
   ValkeyCacheError,
@@ -1008,7 +1009,12 @@ describe('Valkey command boundary', () => {
     await rejected((cache) => cache.remove('other:private'))
   })
   test('requires finite positive bounded expiry', async () => {
-    for (const ttlMs of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 300_001])
+    const accepted = await runTransport(
+      'write',
+      operation((cache) => cache.put({ key: 'bayn:test', value: 'bounded-24h', ttlMs: maximumValkeyTtlMs })),
+    )
+    expect(Result.isSuccess(accepted)).toBe(true)
+    for (const ttlMs of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, maximumValkeyTtlMs + 1])
       await rejected((cache) => cache.put({ key: 'bayn:test', value: 'private-value', ttlMs }))
   })
   test('bounds actual broker-sized payloads without raising memory without limit', async () => {

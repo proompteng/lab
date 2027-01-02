@@ -437,6 +437,17 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
   })
 
   expect(controller.spec.replicas).toBe(2)
+  expect(controller.spec.template.spec.containers[0].ports).toContainEqual({
+    name: 'probe',
+    containerPort: 9081,
+    protocol: 'TCP',
+  })
+  expect(controller.spec.template.spec.containers[0].readinessProbe).toEqual({
+    httpGet: { path: '/startup-ready', port: 9081 },
+    periodSeconds: 5,
+    timeoutSeconds: 2,
+    failureThreshold: 2,
+  })
   expect(controller.spec.template.spec.containers[0].env).toContainEqual({
     name: 'BAYN_REPORTING_ALLOWED',
     value: 'false',
