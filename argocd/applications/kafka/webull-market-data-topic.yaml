@@ -13,3 +13,19 @@ spec:
     retention.ms: 604800000
     cleanup.policy: delete
     max.message.bytes: 8388608
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: dorvud.webull.priority.v1
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: kafka
+spec:
+  partitions: 6
+  replicas: 3
+  config:
+    compression.type: lz4
+    retention.ms: 604800000
+    cleanup.policy: delete
+    max.message.bytes: 8388608

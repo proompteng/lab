@@ -7,7 +7,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -29,10 +31,14 @@ class WebullBarPollingTest {
           pollWebullBars(
             catalog,
             catalog + "UNLISTED" + catalog.first(),
-            collect = { batch, _ -> captured += batch },
+            collect = { batch, _ ->
+              captured += batch
+              batch.toSet()
+            },
             sweepStarted = { _, _ -> },
             sweepCompleted = { completed.complete(Unit) },
             pause = { awaitCancellation() },
+            clock = { Instant.parse("2026-11-05T14:30:01.000Z") },
           )
         }
       try {
@@ -55,10 +61,14 @@ class WebullBarPollingTest {
           pollWebullBars(
             catalog,
             emptyList(),
-            collect = { batch, _ -> captured += batch },
+            collect = { batch, _ ->
+              captured += batch
+              batch.toSet()
+            },
             sweepStarted = { _, _ -> },
             sweepCompleted = { completed.complete(Unit) },
             pause = { awaitCancellation() },
+            clock = { Instant.parse("2026-11-05T14:30:01.000Z") },
           )
         }
       try {
@@ -71,15 +81,17 @@ class WebullBarPollingTest {
     }
 
   @Test
-  fun `priority bars repeat after one second while the catalog is blocked and cancel with their owner`() =
+  fun `priority polling aligns to minute close plus one second and skips redundant polls once observed`() =
     runBlocking {
       val priority = listOf("AAPL", "SPY")
       val catalog = (priority + (1..2_000).map { "S$it" }).sorted()
       val requests = Channel<Pair<List<String>, Instant>>(Channel.UNLIMITED)
-      val priorityTick = Channel<Unit>()
+      val pauses = Channel<Long>(Channel.UNLIMITED)
+      val releasePause = Channel<Unit>()
       val backgroundBlocked = CompletableDeferred<Unit>()
       val releaseBackground = CompletableDeferred<Unit>()
       val backgroundSymbols = CompletableDeferred<List<String>>()
+      var now = Instant.parse("2026-11-05T14:30:00.200Z")
       val polling =
         launch {
           pollWebullBars(
@@ -91,34 +103,101 @@ class WebullBarPollingTest {
                 backgroundBlocked.complete(Unit)
                 releaseBackground.await()
               }
+              batch.toSet()
             },
             sweepStarted = { _, symbols -> backgroundSymbols.complete(symbols) },
             sweepCompleted = { error("The blocked catalog cannot complete") },
             pause = { millis ->
-              assertEquals(1_000L, millis)
-              priorityTick.receive()
+              pauses.send(millis)
+              releasePause.receive()
+              now = now.plusMillis(millis)
             },
-            clock = { Instant.parse("2026-11-05T14:30:10.000Z") },
+            clock = { now },
           )
         }
       try {
-        val first = withTimeout(1_000) { requests.receive() }
-        assertEquals(priority, first.first)
-        assertEquals(first.second.truncatedTo(ChronoUnit.MINUTES), first.second)
+        // Starts at 14:30:00.200Z -> waits 800ms until 14:30:01.000Z.
+        assertEquals(800L, withTimeout(1_000) { pauses.receive() })
         withTimeout(1_000) { backgroundBlocked.await() }
         val background = withTimeout(1_000) { requests.receive() }
         assertTrue(background.first.none { it in priority })
         assertEquals(catalog.filter { it !in priority }, withTimeout(1_000) { backgroundSymbols.await() })
-        priorityTick.send(Unit)
-        val repeated = withTimeout(1_000) { requests.receive() }
-        assertEquals(priority, repeated.first)
+
+        releasePause.send(Unit)
+        val first = withTimeout(1_000) { requests.receive() }
+        assertEquals(priority, first.first)
+        assertEquals(Instant.parse("2026-11-05T14:30:00Z"), first.second)
+
+        // All priority symbols returned the just-closed bar -> sleeps 60s directly to 14:31:01.000Z.
+        assertEquals(60_000L, withTimeout(1_000) { pauses.receive() })
+        releasePause.send(Unit)
+        val nextMinute = withTimeout(1_000) { requests.receive() }
+        assertEquals(priority, nextMinute.first)
+        assertEquals(Instant.parse("2026-11-05T14:31:00Z"), nextMinute.second)
         assertFalse(releaseBackground.isCompleted)
       } finally {
         polling.cancelAndJoin()
         requests.close()
-        priorityTick.close()
+        pauses.close()
+        releasePause.close()
       }
       assertTrue(polling.children.none())
+    }
+
+  @Test
+  fun `priority polling retries strictly missing symbols with bounded attempts before sleeping to next minute`() =
+    runBlocking {
+      val priority = listOf("AAPL", "SPY", "NVDA")
+      val attempts = mutableListOf<Pair<List<String>, Instant>>()
+      val pauses = mutableListOf<Long>()
+      val reachedNextMinute = CompletableDeferred<Unit>()
+      var now = Instant.parse("2026-11-05T14:30:01.000Z")
+      val polling =
+        launch {
+          pollWebullBars(
+            priority,
+            priority,
+            collect = { batch, cutoff ->
+              attempts += batch to cutoff
+              if (cutoff == Instant.parse("2026-11-05T14:31:00Z")) {
+                reachedNextMinute.complete(Unit)
+                awaitCancellation()
+              }
+              when (attempts.size) {
+                1 -> setOf("AAPL")
+                2 -> setOf("SPY")
+                else -> emptySet()
+              }
+            },
+            sweepStarted = { _, _ -> },
+            sweepCompleted = { awaitCancellation() },
+            pause = { millis ->
+              pauses += millis
+              now = now.plusMillis(millis)
+            },
+            clock = { now },
+          )
+        }
+      try {
+        withTimeout(1_000) { reachedNextMinute.await() }
+        // Attempt 1 (:01.0s): all 3 -> AAPL observed
+        // Retry 1 (:02.5s): only [SPY, NVDA] -> SPY observed
+        // Retry 2 (:05.0s): only [NVDA] -> still missing
+        // Retry 3 (:08.0s): only [NVDA] -> still missing -> bounded retries stop, sleeps 53s to 14:31:01.0s
+        assertEquals(
+          listOf(
+            listOf("AAPL", "SPY", "NVDA") to Instant.parse("2026-11-05T14:30:00Z"),
+            listOf("SPY", "NVDA") to Instant.parse("2026-11-05T14:30:00Z"),
+            listOf("NVDA") to Instant.parse("2026-11-05T14:30:00Z"),
+            listOf("NVDA") to Instant.parse("2026-11-05T14:30:00Z"),
+            listOf("AAPL", "SPY", "NVDA") to Instant.parse("2026-11-05T14:31:00Z"),
+          ),
+          attempts,
+        )
+        assertEquals(listOf(1_500L, 2_500L, 3_000L, 53_000L), pauses)
+      } finally {
+        polling.cancelAndJoin()
+      }
     }
 
   @Test
@@ -137,53 +216,21 @@ class WebullBarPollingTest {
   }
 
   @Test
-  fun `priority polling caps pause to the next minute boundary`() =
-    runBlocking {
-      val priority = listOf("AAPL", "SPY")
-      val pauses = mutableListOf<Long>()
-      val secondPoll = CompletableDeferred<Unit>()
-      var polls = 0
-      val polling =
-        launch {
-          pollWebullBars(
-            priority,
-            priority,
-            collect = { _, _ ->
-              polls += 1
-              if (polls == 2) {
-                secondPoll.complete(Unit)
-                awaitCancellation()
-              }
-            },
-            sweepStarted = { _, _ -> },
-            sweepCompleted = { awaitCancellation() },
-            pause = { millis ->
-              pauses += millis
-            },
-            clock = { Instant.parse("2026-11-05T14:30:59.650Z") },
-          )
-        }
-      try {
-        withTimeout(1_000) { secondPoll.await() }
-        assertEquals(350L, pauses.first())
-      } finally {
-        polling.cancelAndJoin()
-      }
-    }
-
-  @Test
-  fun `priority polling immediately restarts when minute rolls over between batches`() =
+  fun `priority polling rolls over cleanly when minute advances between batches`() =
     runBlocking {
       val priority = (1..22).map { "S$it" }
       val times =
         ArrayDeque(
           listOf(
             Instant.parse("2026-11-05T14:30:59.800Z"),
-            Instant.parse("2026-11-05T14:30:59.850Z"),
+            Instant.parse("2026-11-05T14:30:59.820Z"),
+            Instant.parse("2026-11-05T14:30:59.840Z"),
+            Instant.parse("2026-11-05T14:30:59.860Z"),
             Instant.parse("2026-11-05T14:31:00.200Z"),
-            Instant.parse("2026-11-05T14:31:00.250Z"),
-            Instant.parse("2026-11-05T14:31:00.300Z"),
-            Instant.parse("2026-11-05T14:31:00.350Z"),
+            Instant.parse("2026-11-05T14:31:00.200Z"),
+            Instant.parse("2026-11-05T14:31:01.000Z"),
+            Instant.parse("2026-11-05T14:31:01.050Z"),
+            Instant.parse("2026-11-05T14:31:01.100Z"),
           ),
         )
       val collected = mutableListOf<Pair<Int, Instant>>()
@@ -196,18 +243,16 @@ class WebullBarPollingTest {
             priority,
             collect = { batch, cutoff ->
               collected += batch.size to cutoff
-              if (collected.size == 3) {
+              if (collected.size == 2) {
                 restarted.complete(Unit)
                 awaitCancellation()
               }
+              batch.toSet()
             },
             sweepStarted = { _, _ -> },
             sweepCompleted = { awaitCancellation() },
-            pause = { millis ->
-              pauses += millis
-              awaitCancellation()
-            },
-            clock = { times.removeFirstOrNull() ?: Instant.parse("2026-11-05T14:31:00.350Z") },
+            pause = { millis -> pauses += millis },
+            clock = { times.removeFirstOrNull() ?: Instant.parse("2026-11-05T14:31:01.100Z") },
           )
         }
       try {
@@ -215,14 +260,65 @@ class WebullBarPollingTest {
         assertEquals(
           listOf(
             20 to Instant.parse("2026-11-05T14:30:00Z"),
-            2 to Instant.parse("2026-11-05T14:31:00Z"),
             20 to Instant.parse("2026-11-05T14:31:00Z"),
           ),
           collected,
         )
-        assertTrue(pauses.isEmpty())
+        assertEquals(listOf(800L), pauses)
       } finally {
         polling.cancelAndJoin()
       }
     }
+
+  @Test
+  fun `observedClosedBarSymbols selects only symbols carrying the just-closed minute bar`() {
+    val cutoff = Instant.parse("2026-11-05T14:32:00Z")
+    val response =
+      Json
+        .parseToJsonElement(
+          """
+          {
+            "result": [
+              {"symbol": "AAPL", "result": [{"time": "2026-11-05T14:31:00.000+0000"}]},
+              {"symbol": "SPY", "result": [{"time": "2026-11-05T14:30:00.000+0000"}]},
+              {"symbol": "NVDA", "result": []}
+            ]
+          }
+          """.trimIndent(),
+        ).jsonObject
+    assertEquals(setOf("AAPL"), observedClosedBarSymbols(response, cutoff))
+  }
+
+  @Test
+  fun `mqtt reconnect backoff scales 1s to 10s with bounded jitter and catalog reload stays strictly off-hours`() {
+    assertEquals(1_000L, webullMqttReconnectDelayMs(0, 0.0))
+    assertEquals(1_250L, webullMqttReconnectDelayMs(0, 1.0))
+    assertEquals(2_000L, webullMqttReconnectDelayMs(1, 0.0))
+    assertEquals(5_000L, webullMqttReconnectDelayMs(2, 0.0))
+    assertEquals(10_000L, webullMqttReconnectDelayMs(3, 0.0))
+    assertEquals(12_500L, webullMqttReconnectDelayMs(9, 1.0))
+
+    // 11:00 EST (RTH) schedules next reload at 04:30 EST the following day.
+    val midRth = Instant.parse("2026-11-05T16:00:00Z")
+    assertTrue(isWebullRegularTradingHours(midRth))
+    assertEquals(Instant.parse("2026-11-06T09:30:00Z"), nextWebullCatalogReloadAt(midRth))
+    assertFalse(isWebullRegularTradingHours(nextWebullCatalogReloadAt(midRth)))
+
+    // 04:00 EST (before 04:30) schedules today at 04:30 EST (30 minutes away).
+    val earlyMorning = Instant.parse("2026-11-05T09:00:00Z")
+    assertFalse(isWebullRegularTradingHours(earlyMorning))
+    assertEquals(30 * 60_000L, nextWebullCatalogReloadDelayMillis(earlyMorning))
+
+    // Exact 04:30 EST schedules tomorrow at 04:30 EST.
+    val atReload = Instant.parse("2026-11-05T09:30:00Z")
+    assertEquals(24 * 60 * 60_000L, nextWebullCatalogReloadDelayMillis(atReload))
+
+    // EDT (summer): 04:30 EDT is 08:30Z, outside RTH (13:30Z..20:00Z).
+    val summerRth = Instant.parse("2026-07-08T15:00:00Z")
+    assertTrue(isWebullRegularTradingHours(summerRth))
+    assertEquals(Instant.parse("2026-07-09T08:30:00Z"), nextWebullCatalogReloadAt(summerRth))
+
+    // Weekend at 11:00 ET is not RTH.
+    assertFalse(isWebullRegularTradingHours(Instant.parse("2026-11-07T16:00:00Z")))
+  }
 }

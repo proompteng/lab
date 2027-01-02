@@ -6,7 +6,7 @@ import { jevSignalFor } from '../../jev/trading-signals'
 import { jevRequestForSnapshot } from '../../jev/native.test-support'
 import { streamingFixture } from '../../testing/streaming-market-fixture'
 import { persistIntradayRecordRows } from '../intraday/verification'
-import { emptyStreamingProjection, incorporateMarketRecord } from './projection'
+import { createLiveStreamingProjection, emptyStreamingProjection, incorporateMarketRecord } from './projection'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot } from './snapshot'
 import { WebullProducerClockDirection } from './webull-capture'
@@ -42,12 +42,15 @@ const record = (
   options: {
     readonly gap?: string
     readonly symbols?: readonly string[]
+    readonly omitGapSymbols?: boolean
+    readonly topic?: string
     readonly minute?: number
     readonly empty?: boolean
     readonly receivedAt?: string
   } = {},
 ) => {
   const symbols = options.symbols ?? ['AAPL', 'SPY']
+  const recordTopic = options.topic ?? topic
   const bytes = Buffer.from(
     JSON.stringify(
       options.gap === undefined
@@ -66,11 +69,13 @@ const record = (
                   ],
             })),
           }
-        : { channel: options.gap, symbols },
+        : options.omitGapSymbols
+          ? { channel: options.gap, reason: 'collector_wide_gap' }
+          : { channel: options.gap, symbols },
     ),
   )
   return {
-    topic,
+    topic: recordTopic,
     partition: 0,
     offset,
     timestampMs: receivedAtMs,
@@ -211,10 +216,10 @@ test('bar gaps and invalid captures remove only optional context, with scope and
 })
 
 test.each([-6000, 6000])(
-  'clock difference %i retains its diagnostic and globally withholds even an empty background response',
+  'clock difference %i retains its diagnostic and isolates rejection strictly to affected symbols',
   (difference) => {
     const original = decisionCut().projection
-    const native = record('1', undefined, end + 1000, { symbols: ['ZZZZ'], empty: true })
+    const native = record('1', undefined, end + 1000, { symbols: ['AAPL'], empty: true })
     const rejected = incorporateMarketRecord(
       original,
       { ...native, timestampMs: native.timestampMs + difference },
@@ -222,11 +227,12 @@ test.each([-6000, 6000])(
       end + 8000,
     )
     expect(select(rejected, end + 7999).map((bar) => bar.value.symbol)).toEqual(['AAPL', 'SPY'])
-    expect(select(rejected, end + 8000)).toHaveLength(0)
+    expect(select(rejected, end + 8000).map((bar) => bar.value.symbol)).toEqual(['SPY'])
     expect(rejected.webull.rejections.at(-1)).toEqual({
       availableAtMs: end + 8000,
       sequence: original.sequence + 1,
       reason: 'Webull timestamp violates the producer clock contract',
+      symbols: ['AAPL'],
       producerClock: {
         kafkaTimestampMs: native.timestampMs + difference,
         collectorReceivedAtMs: native.timestampMs,
@@ -846,4 +852,151 @@ test('ignores explicitly non-RTH ticks carrying regular-hours timestamps before 
     maximumFreshAgeMs: 10_000,
   })
   expect(selected).toEqual({ quotes: [], ticks: [], tradeBuckets: [] })
+})
+
+test('fast-path skips non-universe observations without invalidating snapshotCache while preserving multi-symbol batches and control gaps', () => {
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  const sessionOpenMs = Date.parse(fixture.query.rangeStartAt)
+  const sessionCloseMs = sessionOpenMs + 390 * 60_000
+  const mqttQuery = { sessionOpenMs, sessionCloseMs, observedAtMs, maximumFreshAgeMs: 10_000 }
+
+  let pure = initial()
+  const live = createLiveStreamingProjection('webull-test', undefined, topic)
+  const step = (rec: ReturnType<typeof record>, atMs: number) => {
+    pure = incorporateMarketRecord(pure, rec, universe, atMs)
+    live.incorporate(rec, universe, atMs)
+    expect(live.snapshot()).toEqual(pure)
+  }
+
+  // Multi-symbol bar batch whose first symbol is non-universe still incorporates universe symbol AAPL.
+  step(record('0', payloadBar.close, end + 1000, { symbols: ['ZZZZ', 'AAPL'] }), end + 1500)
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000).map((bar) => bar.value.symbol)).toEqual([
+    'AAPL',
+  ])
+
+  // Incorporate universe bar for SPY and MQTT ticks for both AAPL and SPY.
+  step(record('1', payloadBar.close, end + 1100, { symbols: ['SPY'] }), end + 1600)
+  step(
+    makeMqttRecord({
+      offset: '2',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 1_000,
+      receivedAtMs: observedAtMs - 950,
+      session: 'RTH',
+    }),
+    observedAtMs - 900,
+  )
+  step(
+    makeMqttRecord({
+      offset: '3',
+      topic: 'tick',
+      symbol: 'SPY',
+      providerMessageAtMs: observedAtMs - 900,
+      receivedAtMs: observedAtMs - 850,
+      session: 'RTH',
+    }),
+    observedAtMs - 800,
+  )
+
+  // Non-universe MQTT tick and non-universe HTTP bars skip without changing state or invalidating snapshotCache.
+  const cachedSnap = live.snapshot()
+  const prevPure = pure
+  const nonUniverseMqtt = makeMqttRecord({
+    offset: '4',
+    topic: 'tick',
+    symbol: 'ZZZZ',
+    providerMessageAtMs: observedAtMs - 800,
+    receivedAtMs: observedAtMs - 750,
+    session: 'RTH',
+  })
+  const nonUniverseBars = record('5', payloadBar.close, end + 1200, { symbols: ['ZZZZ', 'YYYY'] })
+  const skewedNonUniverseBars = {
+    ...record('6', payloadBar.close, end + 1300, { symbols: ['ZZZZ'] }),
+    timestampMs: end + 8000,
+  }
+  for (const skipped of [nonUniverseMqtt, nonUniverseBars, skewedNonUniverseBars]) {
+    pure = incorporateMarketRecord(pure, skipped, universe, observedAtMs - 700)
+    live.incorporate(skipped, universe, observedAtMs - 700)
+    expect(pure).toBe(prevPure)
+    expect(live.snapshot()).toBe(cachedSnap)
+  }
+
+  // Single-symbol MQTT producer clock error isolates rejection strictly to AAPL, preserving SPY MQTT.
+  const skewedAaplMqtt = {
+    ...makeMqttRecord({
+      offset: '7',
+      topic: 'tick',
+      symbol: 'AAPL',
+      providerMessageAtMs: observedAtMs - 600,
+      receivedAtMs: observedAtMs - 550,
+      session: 'RTH',
+    }),
+    timestampMs: observedAtMs + 6_000,
+  }
+  step(skewedAaplMqtt, observedAtMs - 500)
+  expect(pure.webull.mqttRejections.at(-1)?.symbols).toEqual(['AAPL'])
+  expect(selectWebullMqtt(pure.webull, ['AAPL', 'SPY'], mqttQuery).ticks.map((entry) => entry.value.symbol)).toEqual([
+    'SPY',
+  ])
+
+  // Collector-wide control gap without symbols still fails closed globally for its channel.
+  step(record('8', undefined, observedAtMs - 400, { gap: 'mqtt', omitGapSymbols: true }), observedAtMs - 400)
+  expect(pure.webull.mqttRejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullMqtt(pure.webull, ['AAPL', 'SPY'], mqttQuery).ticks).toHaveLength(0)
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000)).toHaveLength(2)
+
+  step(record('9', undefined, end + 2500, { gap: 'bars', omitGapSymbols: true }), end + 2500)
+  expect(pure.webull.rejections.at(-1)?.symbols).toBeUndefined()
+  expect(selectWebullBars(pure.webull, ['AAPL', 'SPY'], end, end + 3000)).toHaveLength(0)
+})
+
+test('accepts non-default priority topic name across streaming snapshots and cold replay', () => {
+  const priorityTopic = 'dorvud.webull.priority.v1'
+  const priorityUniverse = { ...source, topics: { ...source.topics, webullBars: priorityTopic } }
+  const observedAtMs = Date.parse(fixture.query.observedAt)
+  let projection = incorporateMarketRecord(
+    fixture.cut.projection,
+    record('0', payloadBar.close, end + 1000, { topic: priorityTopic }),
+    priorityUniverse,
+    end + 1500,
+  )
+  projection = incorporateMarketRecord(
+    projection,
+    {
+      ...makeMqttRecord({
+        offset: '1',
+        topic: 'quote',
+        symbol: 'AAPL',
+        providerMessageAtMs: observedAtMs - 1_000,
+        receivedAtMs: observedAtMs - 950,
+        session: 'RTH',
+        bid: ['100.20', '400'],
+        ask: ['100.25', '100'],
+      }),
+      topic: priorityTopic,
+    },
+    priorityUniverse,
+    observedAtMs - 900,
+  )
+  const cut = {
+    ...fixture.cut,
+    projection,
+    positions: [...fixture.cut.positions, { topic: priorityTopic, partition: 0, offset: '2' }].toSorted((a, b) =>
+      a.topic.localeCompare(b.topic),
+    ),
+    bootstrap: {
+      ...fixture.cut.bootstrap,
+      partitions: [
+        ...fixture.cut.bootstrap.partitions,
+        { topic: priorityTopic, partition: 0, logStartOffset: '0', startOffset: '0', endOffset: '2' },
+      ].toSorted((a, b) => a.topic.localeCompare(b.topic)),
+    },
+  }
+  const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, fixture.query))
+  expect(snapshot.manifest.streaming.webull?.topic).toBe(priorityTopic)
+  expect(snapshot.manifest.streaming.webull?.bars.map((bar) => bar.symbol)).toEqual(['AAPL', 'SPY'])
+  expect(snapshot.manifest.streaming.webull?.mqtt?.quotes.map((quote) => quote.symbol)).toEqual(['AAPL'])
+  const rows = Result.getOrThrow(persistIntradayRecordRows(snapshot))
+  expect(Result.getOrThrow(reproduceStreamingSnapshot(snapshot.manifest, rows)).manifest).toEqual(snapshot.manifest)
 })
