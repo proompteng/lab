@@ -342,13 +342,17 @@ describe('Bayn cycle operations alert contract', () => {
     })
     expect(JSON.stringify(bayn?.spec.egress)).not.toContain('observability-mimir')
     const baynDeployment = YAML.parse(readRepoFile('argocd/applications/bayn/deployment.yaml')) as Record<string, any>
+    const baynContainer = baynDeployment.spec.template.spec.containers[0]
+    expect(baynContainer.command).toEqual([
+      'node',
+      '--max-old-space-size=4096',
+      '--max-semi-space-size=32',
+      'dist/index.js',
+    ])
     const baynEnv = new Map<string, string | undefined>(
-      baynDeployment.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
-        entry.name,
-        entry.value,
-      ]),
+      baynContainer.env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]),
     )
-    expect(baynEnv.get('NODE_OPTIONS')).toBe('--max-old-space-size=4096 --max-semi-space-size=32')
+    expect(baynEnv.has('NODE_OPTIONS')).toBe(false)
     expect(baynEnv.has('OTEL_EXPORTER_OTLP_METRICS_ENDPOINT')).toBe(false)
 
     const dashboardConfigMap = YAML.parse(
