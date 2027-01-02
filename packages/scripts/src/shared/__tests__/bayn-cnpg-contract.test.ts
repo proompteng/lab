@@ -47,14 +47,14 @@ test('Bayn workloads retain two revisions and use bounded memory scratch on read
   }
 })
 
-test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
+test('Bayn owns a protected three-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
 
   expect(cluster.metadata.name).toBe('bayn-db')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']).toBe('-5')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-options']).toBe('Prune=false,Delete=false')
   expect(cluster.spec).toMatchObject({
-    instances: 2,
+    instances: 3,
     enablePDB: true,
     enableSuperuserAccess: false,
     managed: {
@@ -126,17 +126,32 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
           ],
         },
       },
-      podAntiAffinityType: 'required',
+      podAntiAffinityType: 'preferred',
       topologyKey: 'kubernetes.io/hostname',
     },
+    topologySpreadConstraints: [
+      {
+        maxSkew: 1,
+        minDomains: 2,
+        topologyKey: 'kubernetes.io/hostname',
+        whenUnsatisfiable: 'DoNotSchedule',
+        nodeTaintsPolicy: 'Honor',
+        labelSelector: {
+          matchLabels: {
+            'cnpg.io/cluster': 'bayn-db',
+            'cnpg.io/podRole': 'instance',
+          },
+        },
+      },
+    ],
     storage: {
       storageClass: 'ssd',
       size: '500Gi',
       resizeInUseVolumes: false,
     },
     resources: {
-      requests: { cpu: '250m', memory: '2Gi' },
-      limits: { cpu: '2', memory: '8Gi' },
+      requests: { cpu: '250m', memory: '4Gi' },
+      limits: { cpu: '4', memory: '12Gi' },
     },
     bootstrap: {
       initdb: {
@@ -218,9 +233,11 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   )
   expect(cluster.spec.postgresql.shared_preload_libraries).toEqual(['pg_stat_statements'])
   expect(cluster.spec.postgresql.parameters).toMatchObject({
-    shared_buffers: '2GB',
-    effective_cache_size: '6GB',
-    work_mem: '16MB',
+    max_connections: '250',
+    shared_buffers: '3GB',
+    effective_cache_size: '9GB',
+    work_mem: '64MB',
+    default_toast_compression: 'lz4',
     random_page_cost: '1.5',
     min_wal_size: '4GB',
     max_wal_size: '12GB',
@@ -228,8 +245,8 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
     checkpoint_completion_target: '0.9',
     autovacuum_vacuum_scale_factor: '0.02',
     autovacuum_analyze_scale_factor: '0.01',
-    autovacuum_vacuum_cost_limit: '100',
-    autovacuum_vacuum_cost_delay: '10ms',
+    autovacuum_vacuum_cost_limit: '1000',
+    autovacuum_vacuum_cost_delay: '2ms',
     log_autovacuum_min_duration: '1000ms',
     'pg_stat_statements.track': 'top',
     log_lock_waits: 'on',
@@ -267,6 +284,8 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   expect(queries.bayn_native_arrivals.target_databases).toEqual(['bayn'])
   expect(queries.bayn_table_storage.primary).toBe(true)
   expect(queries.bayn_table_storage.target_databases).toEqual(['bayn'])
+  expect(queries.bayn_table_storage.query).toContain("'autonomous_cycle_paper_closures'")
+  expect(queries.bayn_table_storage.query).toContain("'native_protection_cancel_commands'")
   expect(queries.bayn_table_storage.metrics.map((entry: Record<string, unknown>) => Object.keys(entry)[0])).toEqual([
     'table_name',
     'total_bytes',

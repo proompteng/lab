@@ -10,7 +10,7 @@ metadata:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   description: Bayn control and evaluation evidence
-  instances: 2
+  instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   imagePullPolicy: IfNotPresent
   enablePDB: true
@@ -81,15 +81,25 @@ spec:
                 operator: In
                 values:
                   - "true"
-    podAntiAffinityType: required
+    podAntiAffinityType: preferred
     topologyKey: kubernetes.io/hostname
+  topologySpreadConstraints:
+    - maxSkew: 1
+      minDomains: 2
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      nodeTaintsPolicy: Honor
+      labelSelector:
+        matchLabels:
+          cnpg.io/cluster: bayn-db
+          cnpg.io/podRole: instance
   resources:
     requests:
       cpu: 250m
-      memory: 2Gi
+      memory: 4Gi
     limits:
-      cpu: "2"
-      memory: 8Gi
+      cpu: "4"
+      memory: 12Gi
   storage:
     storageClass: ssd
     size: 500Gi
@@ -113,9 +123,11 @@ spec:
       dataDurability: required
     parameters:
       jit: "off"
-      shared_buffers: 2GB
-      effective_cache_size: 6GB
-      work_mem: 16MB
+      max_connections: "250"
+      shared_buffers: 3GB
+      effective_cache_size: 9GB
+      work_mem: 64MB
+      default_toast_compression: lz4
       random_page_cost: "1.5"
       wal_buffers: 16MB
       wal_compression: lz4
@@ -125,8 +137,8 @@ spec:
       checkpoint_completion_target: "0.9"
       autovacuum_vacuum_scale_factor: "0.02"
       autovacuum_analyze_scale_factor: "0.01"
-      autovacuum_vacuum_cost_limit: "100"
-      autovacuum_vacuum_cost_delay: "10ms"
+      autovacuum_vacuum_cost_limit: "1000"
+      autovacuum_vacuum_cost_delay: "2ms"
       log_autovacuum_min_duration: "1000ms"
       pg_stat_statements.track: top
       password_encryption: scram-sha-256

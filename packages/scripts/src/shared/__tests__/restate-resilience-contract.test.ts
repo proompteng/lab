@@ -169,7 +169,7 @@ test('Restate uses generic NVMe claims and native worker roles', () => {
     expectedConfigHash,
   )
   expect(roles['node-0.toml']).toContain('"worker"')
-  expect(roles['node-1.toml']).not.toContain('"worker"')
+  expect(roles['node-1.toml']).toContain('"worker"')
   expect(roles['node-2.toml']).toContain('"worker"')
   for (const config of [roles['node-0.toml'], roles['node-1.toml'], roles['node-2.toml']]) {
     expect(config).toContain('disable-compression = true')
@@ -177,19 +177,18 @@ test('Restate uses generic NVMe claims and native worker roles', () => {
     expect(config).toContain('rocksdb-disable-l0-l1-compression = true')
     expect(config).not.toContain('rocksdb-disable-wal-fsync = true')
     expect(config).not.toContain('rocksdb-disable-wal = true')
+    expect(config).toContain('rocksdb-total-memory-size = "3Gi"')
+    expect(config).toContain('rocksdb-total-memtables-ratio = 0.4')
+    expect(config).toContain('cleanup-interval = "10m"')
+    expect(config).toContain('trim-delay-interval = "2m"')
+    expect(config).toContain('record-cache-memory-size = "512Mi"')
+    expect(config).toContain('readahead-records = 64')
+    expect(config).toContain('read-batch-size = "128KiB"')
+    expect(config).toContain('rocksdb-max-background-compactions = 4')
+    expect(config).toContain('rocksdb-memory-ratio = 0.65')
+    expect(config).toContain('rocksdb-memory-ratio = 0.33')
+    expect(config).toContain('rocksdb-memory-ratio = 0.02')
   }
-  for (const workerConfig of [roles['node-0.toml'], roles['node-2.toml']]) {
-    expect(workerConfig).toContain('rocksdb-total-memory-size = "3Gi"')
-    expect(workerConfig).toContain('rocksdb-total-memtables-ratio = 0.4')
-    expect(workerConfig).toContain('cleanup-interval = "10m"')
-    expect(workerConfig).toContain('trim-delay-interval = "2m"')
-    expect(workerConfig).toContain('record-cache-memory-size = "512Mi"')
-    expect(workerConfig).toContain('readahead-records = 64')
-    expect(workerConfig).toContain('read-batch-size = "128KiB"')
-    expect(workerConfig).toContain('rocksdb-max-background-compactions = 4')
-  }
-  expect(roles['node-1.toml']).toContain('rocksdb-total-memory-size = "1Gi"')
-  expect(roles['node-1.toml']).toContain('rocksdb-total-memtables-ratio = 0.5')
   const env = spec.containers[0].env
   expect(env.find((entry: { name: string }) => entry.name === 'RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE')).toBeUndefined()
   expect(spec.containers[0].resources).toEqual({
