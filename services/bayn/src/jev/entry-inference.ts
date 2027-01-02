@@ -202,12 +202,12 @@ export const presentInstalledSetupEntryRequest = (
         }),
       )
     }
-    const facts = yield* setup.workflow.decodeEntryFacts(candidate.entryFacts).pipe(
-      Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })),
-    )
-    const presented = yield* setup.workflow.presentEntry(facts).pipe(
-      Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })),
-    )
+    const facts = yield* setup.workflow
+      .decodeEntryFacts(candidate.entryFacts)
+      .pipe(Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })))
+    const presented = yield* setup.workflow
+      .presentEntry(facts)
+      .pipe(Result.mapError((cause) => new EntryInferenceError({ category: 'INPUT', message: cause.message, cause })))
     return {
       jevRequest: presented.request,
       jevRequestHash: presented.requestHash,

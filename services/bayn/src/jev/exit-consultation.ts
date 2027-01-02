@@ -68,7 +68,11 @@ import type { JevPositionHold } from './hold'
 import { JevPurpose } from './portfolio'
 import { jevObservationQuery, jevPricingQuery } from './runtime'
 import { jevSignalWindowEndMs } from './observation-query'
-import { incumbentXenonServingPolicy, resolveExitControlsForExitPlanSource, type ExitAdviceJevRule } from './setups/incumbent'
+import {
+  incumbentXenonServingPolicy,
+  resolveExitControlsForExitPlanSource,
+  type ExitAdviceJevRule,
+} from './setups/incumbent'
 import type { AnySetupDefinition, CompiledServingPolicy, ManagementRule } from './setups/types'
 
 const MAX_OBSERVED_WINDOWS = 128
@@ -517,7 +521,9 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
     const executablePriceMicros = short ? ask : bid
     if (computeExitSpreadBps(quote.bidPrice, quote.askPrice) > JEV_EXIT_ADVICE_MAX_SPREAD_BPS) return
 
-    let mark: ReturnType<typeof prepareJevExitAdviceQuote> extends Result.Result<infer A, infer _E> ? A | undefined : never
+    let mark: ReturnType<typeof prepareJevExitAdviceQuote> extends Result.Result<infer A, infer _E>
+      ? A | undefined
+      : never
     let observedWindows: ReturnType<typeof getObservedWindows> | undefined
     let windowKey: string | null = null
     if (!isWorkflow) {
@@ -783,7 +789,13 @@ export const prepareJevPositionExitConsultation = (input: JevPositionExitConsult
             checkpoint.facts,
           )
           const subreason = decision.action === 'EXIT' ? ('FAILED_THESIS' as const) : null
-          return { action: decision.action, subreason, reason: decision.reason, requestHash: decision.requestHash, responseHash: decision.responseHash }
+          return {
+            action: decision.action,
+            subreason,
+            reason: decision.reason,
+            requestHash: decision.requestHash,
+            responseHash: decision.responseHash,
+          }
         },
         buildAdvice: (params: {
           readonly inference: Extract<JevExitAdviceEvaluationReceipt['outcome'], { status: 'RECEIVED' }>['inference']

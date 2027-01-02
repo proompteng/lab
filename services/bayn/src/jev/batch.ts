@@ -394,9 +394,7 @@ export const makeJevBatchPlan = (input: unknown, servingPolicy?: CompiledServing
     strictParseOptions,
   )(input).pipe(
     Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })),
-    Result.flatMap((material) =>
-      prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed', servingPolicy),
-    ),
+    Result.flatMap((material) => prepareStoredJevBatchMaterial(material, 'Jev batch plan is malformed', servingPolicy)),
     Result.map(({ plan }) => plan),
   )
 
@@ -408,11 +406,7 @@ const decodePreparedJevBatchPlan = (input: unknown, servingPolicy?: CompiledServ
       StoredJevBatchPlanSchema,
       strictParseOptions,
     )(input).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Stored Jev batch plan is malformed' })))
-    const prepared = yield* prepareStoredJevBatchMaterial(
-      material,
-      'Stored Jev batch plan is malformed',
-      servingPolicy,
-    )
+    const prepared = yield* prepareStoredJevBatchMaterial(material, 'Stored Jev batch plan is malformed', servingPolicy)
     if (prepared.plan.batchId !== batchId) return yield* invalid('Stored Jev batch identity differs')
     return prepared
   })

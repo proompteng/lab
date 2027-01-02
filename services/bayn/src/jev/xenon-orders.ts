@@ -1285,8 +1285,7 @@ export const fundSetupEntryOrder = (input: {
         entry < target
     if (!validBracketOrdering) return null
 
-    const shortLiquidityGatePolicy =
-      shortLiquidityGatePolicyForProtocol(protocol) ?? defaultShortLiquidityGatePolicyV2
+    const shortLiquidityGatePolicy = shortLiquidityGatePolicyForProtocol(protocol) ?? defaultShortLiquidityGatePolicyV2
     const resolvedTradePolicy = tradeAnchoredEntryPolicyForProtocol(protocol)
     const tradeAnchoredPolicy = isTradeAnchoredEntryPolicyV2(resolvedTradePolicy)
       ? resolvedTradePolicy

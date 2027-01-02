@@ -74,10 +74,7 @@ import {
 const authorityGenerationHash = 'b'.repeat(64)
 const decodeXenonWire = Schema.decodeUnknownSync(V59XenonJevRequestSchema)
 
-const makeOrbEntryWirePayload = (
-  wireRequest: Record<string, unknown>,
-  mode: 'APPROVE' | 'ABSTAIN' | 'VETO',
-) => {
+const makeOrbEntryWirePayload = (wireRequest: Record<string, unknown>, mode: 'APPROVE' | 'ABSTAIN' | 'VETO') => {
   const questions = wireRequest['questions'] as Record<string, { type: string; criteria?: readonly unknown[] }>
   const scoreQuestion = questions['orb_directional_conviction']
   const legend = Object.fromEntries((scoreQuestion?.criteria ?? []).map((desc, idx) => [String(idx), desc]))
@@ -464,7 +461,9 @@ const buildManagedHoldFromEntryTarget = (options: {
       observedAt,
     },
   ]
-  const absBaseStr = (BigInt(basePos.quantityAtoms) < 0n ? -BigInt(basePos.quantityAtoms) : BigInt(basePos.quantityAtoms)).toString()
+  const absBaseStr = (
+    BigInt(basePos.quantityAtoms) < 0n ? -BigInt(basePos.quantityAtoms) : BigInt(basePos.quantityAtoms)
+  ).toString()
   const orders = native.portfolio.brokerState.orders
     .map((order) => {
       if (order.symbol !== baseSymbol) return { ...order, observedAt }
@@ -581,7 +580,11 @@ const makeOrbManagementMarketData = (options: {
   loadSnapshot: (query) =>
     Effect.sync(() => {
       options.onLoad?.()
-      const raw = makeIntradayMomentumTestSnapshot(options.protocol, { ...query, archiveWatermarks: [] }, { [options.symbol]: 0 })
+      const raw = makeIntradayMomentumTestSnapshot(
+        options.protocol,
+        { ...query, archiveWatermarks: [] },
+        { [options.symbol]: 0 },
+      )
       const openMs = xenonTestSession.openMs
       const bars = raw.bars.map((bar) => {
         const t = Math.round((Date.parse(bar.eventAt) - openMs) / 60_000)

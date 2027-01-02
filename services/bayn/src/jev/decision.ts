@@ -918,7 +918,8 @@ export const selectJevEntryCandidates = (
       const inferenceBySymbol = new Map(inferences.map((entry) => [entry.symbol, entry.inference]))
       const needsIncumbentBasket = requests.some(
         (request) =>
-          request.status === JevCandidatePlanStatus.Requested && installedCandidateEntries?.has(request.symbol) !== true,
+          request.status === JevCandidatePlanStatus.Requested &&
+          installedCandidateEntries?.has(request.symbol) !== true,
       )
 
       let entryPlanRejections: Record<string, 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS' | 'NO_FUNDED_CANDIDATES'> = {}
@@ -1518,9 +1519,7 @@ const deriveEntryTargetFromSource = (source: VerifiedJevDecisionEvidence, option
                 if (candidate === undefined || candidate.status !== JevCandidatePlanStatus.Requested) {
                   return yield* unavailable('Selected setup-policy-bound symbol has no matching sealed request')
                 }
-                const requestBinding = extractSetupBindingFromNumericalState(
-                  candidate.request.request.numericalState,
-                )
+                const requestBinding = extractSetupBindingFromNumericalState(candidate.request.request.numericalState)
                 if (requestBinding === undefined) {
                   return yield* unavailable('Selected setup-policy-bound request is missing setupBinding')
                 }

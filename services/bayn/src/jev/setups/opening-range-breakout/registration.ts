@@ -211,7 +211,10 @@ const decodeOrbEntryFacts = (raw: unknown): Result.Result<OpeningRangeEntryFacts
     !isPositiveDecimalString(rawBracket['entryLimitPriceMicros']) ||
     !isPositiveDecimalString(rawBracket['stopPriceMicros']) ||
     !isPositiveDecimalString(rawBracket['stopLimitPriceMicros']) ||
-    !(rawBracket['safetyTakeProfitPriceMicros'] === null || isPositiveDecimalString(rawBracket['safetyTakeProfitPriceMicros'])) ||
+    !(
+      rawBracket['safetyTakeProfitPriceMicros'] === null ||
+      isPositiveDecimalString(rawBracket['safetyTakeProfitPriceMicros'])
+    ) ||
     !isFiniteNumber(rawBracket['stopDistanceBps']) ||
     typeof raw['maximumHoldExitAt'] !== 'string' ||
     typeof raw['sessionFlattenAt'] !== 'string'
@@ -240,9 +243,7 @@ const decodeOrbEntryFacts = (raw: unknown): Result.Result<OpeningRangeEntryFacts
         stopPriceMicros: BigInt(rawBracket['stopPriceMicros']),
         stopLimitPriceMicros: BigInt(rawBracket['stopLimitPriceMicros']),
         safetyTakeProfitPriceMicros:
-          rawBracket['safetyTakeProfitPriceMicros'] === null
-            ? null
-            : BigInt(rawBracket['safetyTakeProfitPriceMicros']),
+          rawBracket['safetyTakeProfitPriceMicros'] === null ? null : BigInt(rawBracket['safetyTakeProfitPriceMicros']),
         stopDistanceBps: rawBracket['stopDistanceBps'],
       },
       maximumHoldExitAt: raw['maximumHoldExitAt'],
@@ -271,9 +272,7 @@ const decodeOrbManagementFacts = (raw: unknown): Result.Result<OpeningRangeManag
     (raw['unrealizedPosture'] !== 'PROFITABLE' &&
       raw['unrealizedPosture'] !== 'FLAT' &&
       raw['unrealizedPosture'] !== 'ADVERSE') ||
-    (raw['spreadCondition'] !== 'TIGHT' &&
-      raw['spreadCondition'] !== 'NORMAL' &&
-      raw['spreadCondition'] !== 'WIDE') ||
+    (raw['spreadCondition'] !== 'TIGHT' && raw['spreadCondition'] !== 'NORMAL' && raw['spreadCondition'] !== 'WIDE') ||
     (raw['holdStage'] !== 'EARLY' && raw['holdStage'] !== 'MID' && raw['holdStage'] !== 'LATE')
   ) {
     return Result.fail(new JevContractError({ message: 'Malformed ORB managementFacts fields' }))

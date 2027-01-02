@@ -49,11 +49,7 @@ import type {
   ObservedP2SelectionExclusion,
 } from '../strategy/xenon-intraday-core/observed-ranking'
 import { incumbentXenonServingPolicy } from './setups/incumbent'
-import {
-  boundAdmittedSetupGroups,
-  lookupSetupByTag,
-  resolveSetupGroupConflicts,
-} from './setups/registry'
+import { boundAdmittedSetupGroups, lookupSetupByTag, resolveSetupGroupConflicts } from './setups/registry'
 import { compileSetupSchedule } from './setups/schedule'
 import type {
   AnySetupDefinition,
@@ -2547,7 +2543,10 @@ const batchFromObservation = (
       const dueWorkflowSetups = activePolicy.workflowSetups.filter((setup) => dueSetupIds.has(setup.ref.setupId))
       const { groups: incumbentGroups, contextsBySymbol: incumbentCtxBySymbol } =
         evaluatedXenonPlan === undefined
-          ? { groups: [] as ProposalBatch<ProposalLeg>[], contextsBySymbol: new Map<string, XenonCandidateFeatureContext>() }
+          ? {
+              groups: [] as ProposalBatch<ProposalLeg>[],
+              contextsBySymbol: new Map<string, XenonCandidateFeatureContext>(),
+            }
           : groupIncumbentFeatureContexts(evaluatedXenonPlan.featureContexts, activePolicy, dueSetupIds)
       const workflowGroups: ProposalBatch<DispatchedSetupProposalLeg>[] = []
       const workflowSetupByGroupKey = new Map<string, AnySetupDefinition>()
@@ -2781,7 +2780,7 @@ const batchFromObservation = (
               status: JevCandidatePlanStatus.Excluded,
               reason: JevEntryExclusion.PostStopCooldown,
               message: xenonPlannedSideBlocked
-                ? `Symbol is within its post-stop cooldown window for planned ${(xenonV59Context?.order.side ?? installedSetupLeg!.leg.side)} direction`
+                ? `Symbol is within its post-stop cooldown window for planned ${xenonV59Context?.order.side ?? installedSetupLeg!.leg.side} direction`
                 : usesTimedAlphaFilter(protocol)
                   ? 'Symbol is within its post-stop cooldown window for all eligible directions'
                   : 'Symbol already experienced a protective stop-out in this session for all eligible directions',

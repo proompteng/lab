@@ -50,7 +50,9 @@ export const decodeSetupCandidateNumericalContext = (
     SetupCandidateNumericalContextSchema,
     strictParseOptions,
   )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Installed setup candidate context is invalid', cause })),
+    Result.mapError(
+      (cause) => new JevContractError({ message: 'Installed setup candidate context is invalid', cause }),
+    ),
   )
 
 export const extractSetupBindingFromNumericalState = (

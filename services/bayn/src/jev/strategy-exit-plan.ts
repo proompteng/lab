@@ -1,6 +1,12 @@
 import { Schema } from 'effect'
 
-import { PositiveIntegerSchema, Sha256Schema, StrictNonEmptyStringSchema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import {
+  PositiveIntegerSchema,
+  Sha256Schema,
+  StrictNonEmptyStringSchema,
+  SymbolSchema,
+  UtcInstantSchema,
+} from '../schemas'
 import { XENON_ORDER_TAGS } from '../strategy/xenon-intraday-core/signals'
 import { parseUtcMillis } from '../time'
 import { EntryProposalSchema, type EntryProposal } from './entry-proposals'
