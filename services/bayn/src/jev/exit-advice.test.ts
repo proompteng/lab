@@ -9,6 +9,7 @@ import {
   isJevExitAdviceCooldownElapsed,
   prepareJevExitAdviceQuote,
   computeJevExitAdviceInferenceBudgetMs,
+  computeJevExitAdviceOptionalCutoffMs,
   computeJevExitAdviceSnapshotId,
   evaluateJevExitAdviceResponse,
   jevExitAdviceCooldownMinutes,
@@ -301,6 +302,30 @@ describe('Jev exit advice questions and policy', () => {
         brokerFreshRemainingMs: 2_400,
       }),
     ).toBe(400)
+  })
+
+  test('computeJevExitAdviceOptionalCutoffMs takes earliest of expiry, hold reserve, and broker reserve', () => {
+    expect(
+      computeJevExitAdviceOptionalCutoffMs({
+        expiresAtMs: 100_000,
+        safetyDeadlineMs: 150_000,
+        holdValidUntilMs: 110_000,
+      }),
+    ).toBe(100_000)
+    expect(
+      computeJevExitAdviceOptionalCutoffMs({
+        expiresAtMs: 100_000,
+        safetyDeadlineMs: 120_000,
+        holdValidUntilMs: 110_000,
+      }),
+    ).toBe(90_000)
+    expect(
+      computeJevExitAdviceOptionalCutoffMs({
+        expiresAtMs: 100_000,
+        safetyDeadlineMs: 150_000,
+        holdValidUntilMs: 91_000,
+      }),
+    ).toBe(89_000)
   })
 })
 

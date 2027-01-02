@@ -1,19 +1,25 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
+import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import type { SqlClient } from 'effect/sql'
 
 import jevExitAdviceV2 from '../../migrations/0297_jev_exit_advice_v2'
 import { BrokerEnvironment } from '../broker/identity'
+import { sourceTimestamp } from '../broker/observations'
+import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { makeCycleStore } from '../cycle/store/postgres'
+import { IntentStore } from '../execution/intents/domain'
+import { IntentStoreLive } from '../execution/intents/postgres'
 import { makeV8PaperExecutionRiskPolicy } from '../execution/risk-policy'
-import { canonicalHashV1Result } from '../hash'
+import { WriterFenceLive } from '../execution/writer-fence'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import { InferencePurpose } from '../inference-costs'
 import { makeInferenceExpenseQuote } from '../inference-expense'
 import { backdatedInferenceExpenseRateCard } from '../inference-expense.test-support'
 import { makeInferenceExpenseStore } from '../inference-expense-postgres'
 import { authenticateJevResponse, decodeJevResponse, JevFailure, jevModel } from '../jev/contract'
+import { decideJevExit, JevExitReason } from '../jev/exit'
 import {
   buildJevExitAdviceRequest,
   prepareJevExitAdviceQuote,
@@ -25,20 +31,28 @@ import {
   makeJevExitAdviceEvaluationReceipt,
   makeJevExitAdviceEvaluationRequest,
   makeJevExitAdviceResolution,
+  verifyJevExitAdviceTrigger,
+  evaluateJevExitAdviceResponse,
 } from '../jev/exit-advice'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
 import { candidateJevProtocolV60OrderFlowDocument, decodeJevProtocol } from '../jev/protocol'
-import type { IntradayBar, IntradayQuote } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradayBar, type IntradayQuote } from '../market-data/intraday/model'
+import { persistIntradayRecordRows } from '../market-data/intraday/verification'
 import type { StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
+import { reconciledStateHash } from '../reconciliation/broker-model'
+import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
+  migratePostgresSchemaWhere,
   resetAndMigratePostgresSchema,
   resetAndMigratePostgresSchemaWhere,
 } from '../testing/postgres-schema.test-support'
 import { fixtureRuntime } from '../testing/runtime-fixtures'
+import { streamingFixtureFromRaw, streamingFixtureRequest } from '../testing/streaming-market-fixture'
 import { utcInstantFromEpochMillis } from '../time'
+import { jevPricingQuery } from '../jev/runtime'
 import {
   makeJevExitAdviceStore,
   readJevConsultationMetrics,
@@ -145,20 +159,20 @@ const makeQuote = (symbol: string, bidPrice: number, askPrice: number, eventAt: 
   askSize: 500,
 })
 
-const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>) =>
+const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>, targetAccountId: string = accountId) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const state = native.portfolio.brokerState
     const r = state.reconciliation
     const initialAt = new Date(Date.parse(fillAt) - 2000).toISOString()
-    const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(accountId, v60.universe))
+    const policy = yield* Effect.fromResult(makeV8PaperExecutionRiskPolicy(targetAccountId, v60.universe))
     const policyHash = yield* Effect.fromResult(canonicalHashV1Result(policy))
     const paramHash = yield* Effect.fromResult(canonicalHashV1Result(v60))
     yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,maximum,authority_version,activated_at)
       VALUES (${parentGenerationHash},'bayn.authority-generation-history.v1','OBSERVE',1,${initialAt})
       ON CONFLICT DO NOTHING`
     yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
-      VALUES (${r.reconciliationId},${r.schemaVersion},${accountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${fillAt})
+      VALUES (${r.reconciliationId},${r.schemaVersion},${targetAccountId},${r.expectedHash},${r.observedHash},${r.contentHash},'EXACT','[]'::jsonb,${fillAt})
       ON CONFLICT DO NOTHING`
     yield* sql`INSERT INTO authority_generations(
       generation_hash,schema_version,activation_schema_version,previous_generation_hash,maximum,authority_version,
@@ -170,7 +184,7 @@ const seedV60CycleAndAuthority = (native: ReturnType<typeof nativeJevFixture>) =
       ${generationHash},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',${parentGenerationHash},'PAPER',2,
       ${fixtureRuntime.provenance.sourceRevision},${fixtureRuntime.provenance.image.repository},${fixtureRuntime.provenance.image.digest},
       'jev',${fixtureRuntime.provenance.strategy.behaviorHash},${paramHash},${v60.schemaVersion},${native.draft.identity.strategyProtocolHash},
-      ${accountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
+      ${targetAccountId},'bayn.broker-identity.v2',${'9'.repeat(64)},'alpaca',${BrokerEnvironment.Sandbox},
       ${policyHash},${'8'.repeat(64)},${r.reconciliationId},${r.contentHash},${'7'.repeat(64)},${fillAt}
     ) ON CONFLICT DO NOTHING`
     const cycleStore = yield* makeCycleStore()
@@ -205,6 +219,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
     cycleId: string,
     checkpointMinuteEndAt: string,
     observedAt: string,
+    stepRatio = 0.0003,
   ) => {
     if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
     const symbol = native.portfolio.entryFills[0]!.symbol
@@ -214,7 +229,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
       1_000_000
     const short = isShortExitPlan(exitPlan)
     const closes = Array.from({ length: 16 }, (_, i) =>
-      short ? entryPrice * (1 + i * 0.0003) : entryPrice * (1 - i * 0.0003),
+      short ? entryPrice * (1 + i * stepRatio) : entryPrice * (1 - i * stepRatio),
     )
     const lastClose = closes.at(-1)!
     const quote = makeQuote(symbol, lastClose - 0.01, lastClose + 0.01, observedAt)
@@ -263,6 +278,7 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
     return {
       symbol,
       entryDecisionHash: native.portfolio.entryDecisionHash,
+      contextSnapshotId: contextSnapshot.manifest.snapshotId,
       facts,
       factsHash,
       evalRequest,
@@ -353,7 +369,46 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           policyHash: jevExitAdvicePolicyHash,
           action: 'EXIT',
           subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot1.contextSnapshotId,
+          facts: slot1.facts,
         })
+
+        // Replaying identical recordOutcome reconciles idempotently by request_id (1 row each).
+        yield* store.recordOutcome({
+          request: slot1.evalRequest,
+          receipt: receipt1,
+          resolution: resolution1,
+          entryDecisionHash: slot1.entryDecisionHash,
+          checkpointMinuteEndAt: slot1Minute,
+          factsHash: slot1.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot1.contextSnapshotId,
+          facts: slot1.facts,
+        })
+        const [{ evalCount }] = yield* sql<{ evalCount: number }>`
+          SELECT count(*)::integer AS "evalCount" FROM jev_exit_advice_evaluations WHERE request_id = ${slot1.evalRequest.requestId}
+        `
+        expect(evalCount).toBe(1)
+
+        // Conflicting replay for the same request_id must fail closed.
+        const conflictErr = yield* Effect.exit(
+          store.recordOutcome({
+            request: slot1.evalRequest,
+            receipt: receipt1,
+            resolution: resolution1,
+            entryDecisionHash: slot1.entryDecisionHash,
+            checkpointMinuteEndAt: slot1Minute,
+            factsHash: slot1.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'PROTECT_WINNER',
+            contextSnapshotId: slot1.contextSnapshotId,
+            facts: slot1.facts,
+          }),
+        )
+        expect(conflictErr._tag).toBe('Failure')
 
         expect(yield* mayRelease(binding)).toBe(true)
         expect(yield* mayRelease({ ...binding, symbol: 'OTHER' })).toBe(false)
@@ -705,6 +760,1608 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
     )
   })
 
+  test('recovers EXIT evidence across fresh PG store, reconciles ambiguous commit by request_id, bounds optional pool wait, and verifies EXPLAIN ANALYZE', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const store = yield* makeJevExitAdviceStore
+
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slot = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt)
+
+        // EXIT without facts must fail closed.
+        expect(
+          yield* store.claimRequest({
+            request: slot.evalRequest,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('CLAIMED')
+        const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const startedAt = '2026-09-04T14:47:10.050Z'
+        const completedAt = '2026-09-04T14:47:10.200Z'
+        const inference = {
+          requestHash: slot.evalRequest.requestHash,
+          responseHash,
+          startedAt,
+          completedAt,
+          response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+        }
+        const receipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+            startedAt,
+            completedAt,
+            outcome: { status: 'RECEIVED', inference },
+          }),
+        )
+        const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+
+        const missingFactsErr = yield* Effect.exit(
+          store.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+          }),
+        )
+        expect(missingFactsErr._tag).toBe('Failure')
+
+        // Mismatched contextSnapshotId must fail closed.
+        const badSnapErr = yield* Effect.exit(
+          store.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: 'f'.repeat(64),
+            facts: slot.facts,
+          }),
+        )
+        expect(badSnapErr._tag).toBe('Failure')
+
+        // Persist accepted EXIT atomically with contextSnapshotId and facts.
+        yield* store.recordOutcome({
+          request: slot.evalRequest,
+          receipt,
+          resolution,
+          entryDecisionHash: slot.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          factsHash: slot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot.contextSnapshotId,
+          facts: slot.facts,
+        })
+
+        // Simulate restart: brand-new store instance reads PostgreSQL alone and recovers full verifiable trigger.
+        const restartedStore = yield* makeJevExitAdviceStore
+        const recovered = yield* restartedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          symbol: slot.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt: '2026-09-04T14:47:11.000Z',
+          timeoutMs: 500,
+        })
+        expect(recovered.evaluationCount).toBe(1)
+        expect(recovered.pendingExit).toBeDefined()
+        expect(recovered.pendingExit!.actionStatus).toBe('PENDING')
+        const pending = recovered.pendingExit!
+        expect(pending.receipt.outcome.status).toBe('RECEIVED')
+        if (pending.receipt.outcome.status !== 'RECEIVED') throw new Error('expected RECEIVED')
+        const decision = evaluateJevExitAdviceResponse({
+          facts: pending.facts,
+          request: pending.request.request,
+          rawResponse: pending.receipt.outcome.inference.response,
+        })
+        const verified = verifyJevExitAdviceTrigger({
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          symbol: slot.symbol,
+          positionSide: pending.facts.positionSide,
+          firstFillOccurredAt: fillAt,
+          exitObservedAt: '2026-09-04T14:47:11.000Z',
+          decisionDelaySeconds: v60.decisionDelaySeconds,
+          inferenceValidityMs: v60.inferenceValidityMs,
+          advice: {
+            schemaVersion: 'bayn.jev-exit-advice.v1',
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            authorityGenerationHash: generationHash,
+            symbol: slot.symbol,
+            positionSide: pending.facts.positionSide,
+            factsObservedAt: pending.request.observedAt,
+            checkpointMinuteEndAt: pending.checkpointMinuteEndAt,
+            contextSnapshotId: pending.contextSnapshotId,
+            facts: pending.facts,
+            request: pending.request.request,
+            requestHash: pending.request.requestHash,
+            requestId: pending.request.requestId,
+            inference: pending.receipt.outcome.inference,
+            receiptHash: pending.receipt.receiptHash,
+            policyHash: pending.policyHash,
+            decision,
+          },
+        })
+        expect(Result.isSuccess(verified)).toBe(true)
+
+        // After expiry window passes, pendingExit is no longer returned.
+        const expiredRead = yield* restartedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          symbol: slot.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt: '2026-09-04T14:47:20.000Z',
+        })
+        expect(expiredRead.pendingExit).toBeUndefined()
+
+        // Verify HOLD with facts violates migration 0298 CHECK constraint.
+        const holdSlotMinute = '2026-09-04T14:52:00.000Z'
+        const holdSlot = buildRequestForSlot(native, cycleId, holdSlotMinute, '2026-09-04T14:52:10.000Z')
+        expect(
+          yield* restartedStore.claimRequest({
+            request: holdSlot.evalRequest,
+            entryDecisionHash: holdSlot.entryDecisionHash,
+            checkpointMinuteEndAt: holdSlotMinute,
+          }),
+        ).toBe('CLAIMED')
+        const holdReceipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(holdSlot.evalRequest, {
+            startedAt: '2026-09-04T14:52:10.050Z',
+            completedAt: '2026-09-04T14:52:10.200Z',
+            outcome: {
+              status: 'FAILED',
+              failure: JevFailure.Timeout,
+              httpStatus: null,
+              responseHash: null,
+              rejectedResponse: null,
+            },
+          }),
+        )
+        const holdResolution = Result.getOrThrow(makeJevExitAdviceResolution(holdSlot.evalRequest, holdReceipt))
+        const holdWithFactsErr = yield* Effect.exit(
+          restartedStore.recordOutcome({
+            request: holdSlot.evalRequest,
+            receipt: holdReceipt,
+            resolution: holdResolution,
+            entryDecisionHash: holdSlot.entryDecisionHash,
+            checkpointMinuteEndAt: holdSlotMinute,
+            factsHash: holdSlot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'HOLD',
+            subreason: null,
+            facts: holdSlot.facts,
+          }),
+        )
+        expect(holdWithFactsErr._tag).toBe('Failure')
+
+        // Bounded optional timeout cuts off a slow query quickly instead of waiting 5s.
+        const startedTimeoutCheck = Date.now()
+        const fiber1 = yield* sql`SELECT pg_sleep(0.8)`.pipe(Effect.forkChild)
+        const fiber2 = yield* sql`SELECT pg_sleep(0.8)`.pipe(Effect.forkChild)
+        yield* Effect.sleep('30 millis')
+        const blocked = yield* restartedStore
+          .readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol: slot.symbol,
+            observedAt: '2026-09-04T14:47:11.000Z',
+            timeoutMs: 120,
+          })
+          .pipe(Effect.exit)
+        const elapsedMs = Date.now() - startedTimeoutCheck
+        yield* Effect.all([Fiber.join(fiber1), Fiber.join(fiber2)])
+        expect(blocked._tag).toBe('Failure')
+        expect(elapsedMs).toBeLessThan(1_800)
+
+        // EXPLAIN (ANALYZE, BUFFERS, WAL) on the joined recovery query with 520 distractor rows.
+        yield* sql`
+          INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          SELECT
+            'e' || lpad(to_hex(g), 63, '0'),
+            ${cycleId},
+            ${generationHash},
+            jsonb_set(
+              jsonb_set(
+                jsonb_set(
+                  jsonb_set(${sql.json(slot.evalRequest)}::jsonb, '{requestId}', to_jsonb('e' || lpad(to_hex(g), 63, '0'))),
+                  '{snapshotId}',
+                  to_jsonb('d' || lpad(to_hex(g), 63, '0'))
+                ),
+                '{symbol}',
+                to_jsonb('D' || g::text)
+              ),
+              '{request,state,symbol}',
+              to_jsonb('D' || g::text)
+            )
+          FROM generate_series(1, 520) AS g
+        `
+        yield* sql`
+          INSERT INTO jev_exit_advice_claims (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at, request_id)
+          SELECT
+            ${cycleId},
+            ${slot.entryDecisionHash},
+            'D' || g::text,
+            ${slotMinute}::timestamptz,
+            'e' || lpad(to_hex(g), 63, '0')
+          FROM generate_series(1, 520) AS g
+        `
+        yield* sql`ANALYZE jev_exit_advice_claims, jev_exit_advice_evaluations`
+        const explainProbeRows = yield* sql<{ 'QUERY PLAN': readonly Record<string, unknown>[] }>`
+          EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON)
+          SELECT
+            count(*)::integer AS "evaluationCount",
+            to_char(max(c.checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "latestCheckpointMinuteEndAt",
+            bool_or(d.request_id IS NULL) AS "hasUnrecorded",
+            bool_or(d.action = 'EXIT' AND d.facts IS NOT NULL) AS "hasExit"
+          FROM jev_exit_advice_claims c
+          LEFT JOIN jev_exit_advice_evaluations d ON d.request_id = c.request_id
+          WHERE c.cycle_id = ${cycleId}
+            AND c.entry_decision_hash = ${slot.entryDecisionHash}
+            AND c.symbol = ${slot.symbol}
+        `
+        const probePlanText = JSON.stringify(explainProbeRows[0]?.['QUERY PLAN'] ?? [])
+        expect(probePlanText).toContain('jev_exit_advice_claims_pkey')
+        expect(probePlanText).not.toMatch(/"Node Type":"Seq Scan"[^}]*"Relation Name":"jev_exit_advice_claims"/)
+        const probeExecTime = (explainProbeRows[0]?.['QUERY PLAN']?.[0] as { 'Execution Time'?: number } | undefined)?.[
+          'Execution Time'
+        ]
+        expect(typeof probeExecTime === 'number' && probeExecTime < 50).toBe(true)
+
+        const explainRows = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`SET LOCAL plan_cache_mode = force_generic_plan`
+            yield* sql.unsafe(`
+              PREPARE q_exit_detail_explain (text, text, text, timestamptz) AS
+              WITH position_claims AS MATERIALIZED (
+                SELECT
+                  claim.checkpoint_minute_end_at,
+                  claim.request_id,
+                  decision.request_id IS NULL AS is_unrecorded,
+                  decision.action,
+                  decision.context_snapshot_id,
+                  decision.facts,
+                  decision.facts_hash,
+                  decision.policy_hash,
+                  decision.subreason
+                FROM jev_exit_advice_claims claim
+                LEFT JOIN jev_exit_advice_evaluations decision ON decision.request_id = claim.request_id
+                WHERE claim.cycle_id = $1
+                  AND claim.entry_decision_hash = $2
+                  AND claim.symbol = $3
+              ),
+              position_exits AS MATERIALIZED (
+                SELECT
+                  checkpoint_minute_end_at,
+                  request_id,
+                  context_snapshot_id,
+                  facts_hash
+                FROM position_claims
+                WHERE action = 'EXIT'
+                  AND facts IS NOT NULL
+              )
+              SELECT
+                (SELECT count(*)::integer FROM position_claims) AS "evaluationCount",
+                (
+                  SELECT to_char(max(checkpoint_minute_end_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                  FROM position_claims
+                ) AS "latestCheckpointMinuteEndAt",
+                (
+                  SELECT to_char(
+                    max(COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz)) AT TIME ZONE 'UTC',
+                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                  )
+                  FROM position_claims pc
+                  JOIN LATERAL (
+                    SELECT r.expires_at, r.payload
+                    FROM jev_evaluation_requests r
+                    WHERE r.request_id = pc.request_id
+                      AND COALESCE(r.expires_at, (r.payload->>'expiresAt')::timestamptz) > $4
+                    LIMIT 1
+                  ) r ON true
+                  WHERE pc.is_unrecorded
+                ) AS "unrecordedClaimExpiresAt",
+                le."pendingCheckpointMinuteEndAt",
+                le."pendingContextSnapshotId",
+                le."pendingFactsHash"
+              FROM (SELECT 1) AS _
+              LEFT JOIN LATERAL (
+                SELECT
+                  decision.checkpoint_minute_end_at AS "pendingCheckpointMinuteEndAt",
+                  decision.context_snapshot_id AS "pendingContextSnapshotId",
+                  decision.facts_hash AS "pendingFactsHash"
+                FROM position_exits decision
+                JOIN LATERAL (
+                  SELECT request.payload, request.observed_at
+                  FROM jev_evaluation_requests request
+                  WHERE request.request_id = decision.request_id
+                    AND COALESCE(request.expires_at, (request.payload->>'expiresAt')::timestamptz) > $4
+                  LIMIT 1
+                ) request ON true
+                JOIN LATERAL (
+                  SELECT receipt.payload, receipt.receipt_hash
+                  FROM jev_evaluation_receipts receipt
+                  WHERE receipt.request_id = decision.request_id
+                    AND COALESCE(receipt.outcome_status, receipt.payload #>> '{outcome,status}') = 'RECEIVED'
+                  LIMIT 1
+                ) receipt ON true
+                JOIN jev_evaluation_resolutions resolution
+                  ON resolution.request_id = decision.request_id
+                 AND resolution.receipt_hash = receipt.receipt_hash
+                 AND resolution.payload->>'status' = 'RECORDED'
+                ORDER BY decision.checkpoint_minute_end_at DESC
+                LIMIT 1
+              ) le ON true
+            `)
+            const rows = yield* sql.unsafe(
+              `EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) EXECUTE q_exit_detail_explain('${cycleId}', '${slot.entryDecisionHash}', '${slot.symbol}', '2026-09-04T14:47:11.000Z')`,
+            )
+            yield* sql.unsafe('DEALLOCATE q_exit_detail_explain')
+            return rows as readonly { readonly 'QUERY PLAN': readonly Record<string, unknown>[] }[]
+          }),
+        )
+        const planText = JSON.stringify(explainRows[0]?.['QUERY PLAN'] ?? [])
+        expect(planText).toContain('jev_exit_advice_claims_pkey')
+        expect(planText).not.toMatch(/"Node Type":"Seq Scan"[^}]*"Relation Name":"jev_exit_advice_claims"/)
+        const execTime = (explainRows[0]?.['QUERY PLAN']?.[0] as { 'Execution Time'?: number } | undefined)?.[
+          'Execution Time'
+        ]
+        expect(typeof execTime === 'number' && execTime < 50).toBe(true)
+        const collectRequestScanStats = (node: unknown): Array<{ nodeType: string; rowsRemoved: number }> => {
+          if (typeof node !== 'object' || node === null) return []
+          const record = node as Record<string, unknown>
+          const out: Array<{ nodeType: string; rowsRemoved: number }> = []
+          if (record['Relation Name'] === 'jev_evaluation_requests') {
+            out.push({
+              nodeType: typeof record['Node Type'] === 'string' ? record['Node Type'] : '',
+              rowsRemoved: Number(record['Rows Removed by Filter'] ?? 0),
+            })
+          }
+          const plans = record['Plans']
+          if (Array.isArray(plans)) {
+            for (const child of plans) out.push(...collectRequestScanStats(child))
+          }
+          return out
+        }
+        const requestScans = collectRequestScanStats(
+          (explainRows[0]?.['QUERY PLAN']?.[0] as { Plan?: unknown } | undefined)?.Plan,
+        )
+        for (const scan of requestScans) {
+          expect(scan.nodeType).not.toBe('Seq Scan')
+          expect(scan.rowsRemoved).toBeLessThan(50)
+        }
+      }),
+    )
+
+    // Real client restart: open a brand-new ManagedRuntime / PgClient pool and verify pendingExit recovery.
+    const restartRuntime = ManagedRuntime.make(
+      PgClient.layer({ url: Redacted.make(baynTestPostgresUrl!), maxConnections: 1 }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    )
+    try {
+      await restartRuntime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const native = nativeJevFixture(
+            JevPurpose.Manage,
+            fillAt,
+            accountId,
+            candidateJevProtocolV60OrderFlowDocument,
+          )
+          const cycleId = native.draft.identity.cycleId
+          const restarted = yield* makeJevExitAdviceStore
+          const slot = buildRequestForSlot(native, cycleId, '2026-09-04T14:47:00.000Z', baseObservedAt)
+          const recovered = yield* restarted.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol: slot.symbol,
+            checkpointMinuteEndAt: '2026-09-04T14:47:00.000Z',
+            observedAt: '2026-09-04T14:47:11.000Z',
+            timeoutMs: 500,
+          })
+          expect(recovered.pendingExit?.request.requestId).toBe(slot.evalRequest.requestId)
+          expect(recovered.pendingExit?.actionStatus).toBe('PENDING')
+
+          // Inject transient failures into recordOutcome:
+          // (1) fail once BEFORE commit -> retries once and commits exactly once
+          const preCommitSlotMin = '2026-09-04T15:02:00.000Z'
+          const preCommitSlot = buildRequestForSlot(native, cycleId, preCommitSlotMin, '2026-09-04T15:02:10.000Z')
+          let preCommitFaults = 1
+          const preCommitSql = new Proxy(sql, {
+            get(target, prop, receiver) {
+              if (prop === 'withTransaction') {
+                return (eff: Effect.Effect<unknown, unknown, unknown>) =>
+                  Effect.suspend(() => {
+                    if (preCommitFaults > 0) {
+                      preCommitFaults -= 1
+                      return Effect.fail(new Error('transient connection drop before commit'))
+                    }
+                    return target.withTransaction(eff)
+                  })
+              }
+              return Reflect.get(target, prop, receiver)
+            },
+          }) as PgClient.PgClient
+          const preCommitStore = yield* makeJevExitAdviceStore.pipe(
+            Effect.provideService(PgClient.PgClient, preCommitSql),
+          )
+          expect(
+            yield* restarted.claimRequest({
+              request: preCommitSlot.evalRequest,
+              entryDecisionHash: preCommitSlot.entryDecisionHash,
+              checkpointMinuteEndAt: preCommitSlotMin,
+            }),
+          ).toBe('CLAIMED')
+          const preDecoded = Result.getOrThrow(
+            decodeJevResponse(preCommitSlot.evalRequest.request, preCommitSlot.rawResponse),
+          )
+          const preRespHash = Result.getOrThrow(canonicalHashV1Result(preDecoded))
+          const preReceipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(preCommitSlot.evalRequest, {
+              startedAt: '2026-09-04T15:02:10.050Z',
+              completedAt: '2026-09-04T15:02:10.150Z',
+              outcome: {
+                status: 'RECEIVED',
+                inference: {
+                  requestHash: preCommitSlot.evalRequest.requestHash,
+                  responseHash: preRespHash,
+                  startedAt: '2026-09-04T15:02:10.050Z',
+                  completedAt: '2026-09-04T15:02:10.150Z',
+                  response: authenticateJevResponse(preCommitSlot.evalRequest.requestHash, preRespHash, preDecoded),
+                },
+              },
+            }),
+          )
+          const preResolution = Result.getOrThrow(makeJevExitAdviceResolution(preCommitSlot.evalRequest, preReceipt))
+          yield* preCommitStore.recordOutcome({
+            request: preCommitSlot.evalRequest,
+            receipt: preReceipt,
+            resolution: preResolution,
+            entryDecisionHash: preCommitSlot.entryDecisionHash,
+            checkpointMinuteEndAt: preCommitSlotMin,
+            factsHash: preCommitSlot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: preCommitSlot.contextSnapshotId,
+            facts: preCommitSlot.facts,
+          })
+          expect(preCommitFaults).toBe(0)
+          const [{ n: preCount }] = yield* sql<{ n: number }>`
+            SELECT count(*)::integer AS n FROM jev_exit_advice_evaluations WHERE request_id = ${preCommitSlot.evalRequest.requestId}
+          `
+          expect(preCount).toBe(1)
+
+          // (2) fail once AFTER commit (ambiguous commit) -> reconciles by request_id with 1 row each and zero retry writes
+          const postCommitSlotMin = '2026-09-04T15:12:00.000Z'
+          const postCommitSlot = buildRequestForSlot(native, cycleId, postCommitSlotMin, '2026-09-04T15:12:10.000Z')
+          let postCommitFaults = 1
+          let txAttempts = 0
+          const postCommitSql = new Proxy(sql, {
+            get(target, prop, receiver) {
+              if (prop === 'withTransaction') {
+                return (eff: Effect.Effect<unknown, unknown, unknown>) =>
+                  Effect.suspend(() => {
+                    txAttempts += 1
+                    return target.withTransaction(eff).pipe(
+                      Effect.flatMap((value) => {
+                        if (postCommitFaults > 0) {
+                          postCommitFaults -= 1
+                          return Effect.fail(new Error('ambiguous commit acknowledgement lost'))
+                        }
+                        return Effect.succeed(value)
+                      }),
+                    )
+                  })
+              }
+              return Reflect.get(target, prop, receiver)
+            },
+          }) as PgClient.PgClient
+          const postCommitStore = yield* makeJevExitAdviceStore.pipe(
+            Effect.provideService(PgClient.PgClient, postCommitSql),
+          )
+          expect(
+            yield* restarted.claimRequest({
+              request: postCommitSlot.evalRequest,
+              entryDecisionHash: postCommitSlot.entryDecisionHash,
+              checkpointMinuteEndAt: postCommitSlotMin,
+            }),
+          ).toBe('CLAIMED')
+          const postDecoded = Result.getOrThrow(
+            decodeJevResponse(postCommitSlot.evalRequest.request, postCommitSlot.rawResponse),
+          )
+          const postRespHash = Result.getOrThrow(canonicalHashV1Result(postDecoded))
+          const postReceipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(postCommitSlot.evalRequest, {
+              startedAt: '2026-09-04T15:12:10.050Z',
+              completedAt: '2026-09-04T15:12:10.150Z',
+              outcome: {
+                status: 'RECEIVED',
+                inference: {
+                  requestHash: postCommitSlot.evalRequest.requestHash,
+                  responseHash: postRespHash,
+                  startedAt: '2026-09-04T15:12:10.050Z',
+                  completedAt: '2026-09-04T15:12:10.150Z',
+                  response: authenticateJevResponse(postCommitSlot.evalRequest.requestHash, postRespHash, postDecoded),
+                },
+              },
+            }),
+          )
+          const postResolution = Result.getOrThrow(makeJevExitAdviceResolution(postCommitSlot.evalRequest, postReceipt))
+          yield* postCommitStore.recordOutcome({
+            request: postCommitSlot.evalRequest,
+            receipt: postReceipt,
+            resolution: postResolution,
+            entryDecisionHash: postCommitSlot.entryDecisionHash,
+            checkpointMinuteEndAt: postCommitSlotMin,
+            factsHash: postCommitSlot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: postCommitSlot.contextSnapshotId,
+            facts: postCommitSlot.facts,
+          })
+          expect(postCommitFaults).toBe(0)
+          // txAttempts === 2: write tx committed + readPersistedOutcome reconciled (no second write attempt!)
+          expect(txAttempts).toBe(2)
+          const [{ n: postCount }] = yield* sql<{ n: number }>`
+            SELECT count(*)::integer AS n FROM jev_exit_advice_evaluations WHERE request_id = ${postCommitSlot.evalRequest.requestId}
+          `
+          expect(postCount).toBe(1)
+        }),
+      )
+    } finally {
+      await restartRuntime.dispose()
+    }
+  })
+
+  test('migration 0298 preserves pre-0298 NULL-fact EXIT rows while rejecting new NULL-fact or non-object EXIT writes and trimming normal SQL round trips', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchemaWhere((id) => id < 298)
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+
+        const legacyMinute = '2026-09-04T14:47:00.000Z'
+        const legacyObs = '2026-09-04T14:47:10.000Z'
+        const legacySlot = buildRequestForSlot(native, cycleId, legacyMinute, legacyObs)
+        const legacyDecoded = Result.getOrThrow(
+          decodeJevResponse(legacySlot.evalRequest.request, legacySlot.rawResponse),
+        )
+        const legacyRespHash = Result.getOrThrow(canonicalHashV1Result(legacyDecoded))
+        const legacyReceipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(legacySlot.evalRequest, {
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt: '2026-09-04T14:47:10.150Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: legacySlot.evalRequest.requestHash,
+                responseHash: legacyRespHash,
+                startedAt: '2026-09-04T14:47:10.050Z',
+                completedAt: '2026-09-04T14:47:10.150Z',
+                response: authenticateJevResponse(legacySlot.evalRequest.requestHash, legacyRespHash, legacyDecoded),
+              },
+            },
+          }),
+        )
+        const legacyResolution = Result.getOrThrow(makeJevExitAdviceResolution(legacySlot.evalRequest, legacyReceipt))
+
+        // Insert a pre-0298 EXIT row with no context_snapshot_id or facts columns.
+        yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          VALUES (${legacySlot.evalRequest.requestId}, ${cycleId}, ${generationHash}, ${sql.json(legacySlot.evalRequest)})`
+        yield* sql`INSERT INTO jev_exit_advice_claims (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at, request_id)
+          VALUES (${cycleId}, ${legacySlot.entryDecisionHash}, ${legacySlot.symbol}, ${legacyMinute}::timestamptz, ${legacySlot.evalRequest.requestId})`
+        yield* sql`INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+          VALUES (${legacySlot.evalRequest.requestId}, ${legacyReceipt.receiptHash}, ${sql.json(legacyReceipt)})`
+        yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+          VALUES (${legacySlot.evalRequest.requestId}, ${legacyResolution.resolutionHash}, ${sql.json(legacyResolution)})`
+        yield* sql`INSERT INTO jev_exit_advice_evaluations (request_id, facts_hash, policy_hash, action, subreason, evaluated_at)
+          VALUES (${legacySlot.evalRequest.requestId}, ${legacySlot.factsHash}, ${jevExitAdvicePolicyHash}, 'EXIT', 'FAILED_THESIS', '2026-09-04T14:47:10.150Z'::timestamptz)`
+
+        // Apply migration 0298 over existing pre-0298 row.
+        yield* migratePostgresSchemaWhere((id) => id === 298)
+
+        const [legacyRow] = yield* sql<{ facts: unknown; context_snapshot_id: string | null }>`
+          SELECT context_snapshot_id, facts FROM jev_exit_advice_evaluations WHERE request_id = ${legacySlot.evalRequest.requestId}
+        `
+        expect(legacyRow).toEqual({ context_snapshot_id: null, facts: null })
+
+        // Old EXIT authorization still succeeds, while readPositionHistory omits unrecoverable NULL-facts row.
+        const [legacyAuth] = yield* sql<{ allowed: boolean }>`
+          SELECT ${recordedExitAuthorization(sql, {
+            cycleId,
+            authorityGenerationHash: generationHash,
+            entryDecisionHash: legacySlot.entryDecisionHash,
+            symbol: legacySlot.symbol,
+            checkpointMinuteEndAt: legacyMinute,
+            requestId: legacySlot.evalRequest.requestId,
+            receiptHash: legacyReceipt.receiptHash,
+            factsHash: legacySlot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            subreason: 'FAILED_THESIS',
+          })} AS allowed
+        `
+        expect(legacyAuth?.allowed).toBe(true)
+
+        const store = yield* makeJevExitAdviceStore
+        const legacyHistory = yield* store.readPositionHistory({
+          cycleId,
+          entryDecisionHash: legacySlot.entryDecisionHash,
+          symbol: legacySlot.symbol,
+          checkpointMinuteEndAt: legacyMinute,
+          observedAt: '2026-09-04T14:47:11.000Z',
+        })
+        expect(legacyHistory.evaluationCount).toBe(1)
+        expect(legacyHistory.pendingExit).toBeUndefined()
+
+        // Direct SQL INSERT of NEW EXIT with NULL facts must fail CHECK constraint 23514.
+        const badSlot = buildRequestForSlot(native, cycleId, '2026-09-04T14:52:00.000Z', '2026-09-04T14:52:10.000Z')
+        const badDecoded = Result.getOrThrow(decodeJevResponse(badSlot.evalRequest.request, badSlot.rawResponse))
+        const badRespHash = Result.getOrThrow(canonicalHashV1Result(badDecoded))
+        const badReceipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(badSlot.evalRequest, {
+            startedAt: '2026-09-04T14:52:10.050Z',
+            completedAt: '2026-09-04T14:52:10.150Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: badSlot.evalRequest.requestHash,
+                responseHash: badRespHash,
+                startedAt: '2026-09-04T14:52:10.050Z',
+                completedAt: '2026-09-04T14:52:10.150Z',
+                response: authenticateJevResponse(badSlot.evalRequest.requestHash, badRespHash, badDecoded),
+              },
+            },
+          }),
+        )
+        const badResolution = Result.getOrThrow(makeJevExitAdviceResolution(badSlot.evalRequest, badReceipt))
+        yield* sql`INSERT INTO jev_evaluation_requests (request_id, cycle_id, authority_generation_hash, payload)
+          VALUES (${badSlot.evalRequest.requestId}, ${cycleId}, ${generationHash}, ${sql.json(badSlot.evalRequest)})`
+        yield* sql`INSERT INTO jev_exit_advice_claims (cycle_id, entry_decision_hash, symbol, checkpoint_minute_end_at, request_id)
+          VALUES (${cycleId}, ${badSlot.entryDecisionHash}, ${badSlot.symbol}, '2026-09-04T14:52:00.000Z'::timestamptz, ${badSlot.evalRequest.requestId})`
+        yield* sql`INSERT INTO jev_evaluation_receipts (request_id, receipt_hash, payload)
+          VALUES (${badSlot.evalRequest.requestId}, ${badReceipt.receiptHash}, ${sql.json(badReceipt)})`
+        yield* sql`INSERT INTO jev_evaluation_resolutions (request_id, resolution_hash, payload)
+          VALUES (${badSlot.evalRequest.requestId}, ${badResolution.resolutionHash}, ${sql.json(badResolution)})`
+
+        const nullFactsErr = yield* Effect.exit(
+          sql`INSERT INTO jev_exit_advice_evaluations (request_id, facts_hash, policy_hash, action, subreason, evaluated_at, context_snapshot_id, facts)
+            VALUES (${badSlot.evalRequest.requestId}, ${badSlot.factsHash}, ${jevExitAdvicePolicyHash}, 'EXIT', 'FAILED_THESIS', '2026-09-04T14:52:10.150Z'::timestamptz, ${badSlot.contextSnapshotId}, NULL)`,
+        )
+        expect(nullFactsErr._tag).toBe('Failure')
+
+        const arrayFactsErr = yield* Effect.exit(
+          sql`INSERT INTO jev_exit_advice_evaluations (request_id, facts_hash, policy_hash, action, subreason, evaluated_at, context_snapshot_id, facts)
+            VALUES (${badSlot.evalRequest.requestId}, ${badSlot.factsHash}, ${jevExitAdvicePolicyHash}, 'EXIT', 'FAILED_THESIS', '2026-09-04T14:52:10.150Z'::timestamptz, ${badSlot.contextSnapshotId}, '[]'::jsonb)`,
+        )
+        expect(arrayFactsErr._tag).toBe('Failure')
+
+        const holdWithFactsErr = yield* Effect.exit(
+          sql`INSERT INTO jev_exit_advice_evaluations (request_id, facts_hash, policy_hash, action, subreason, evaluated_at, context_snapshot_id, facts)
+            VALUES (${badSlot.evalRequest.requestId}, ${badSlot.factsHash}, ${jevExitAdvicePolicyHash}, 'HOLD', NULL, '2026-09-04T14:52:10.150Z'::timestamptz, NULL, ${sql.json(badSlot.facts)})`,
+        )
+        expect(holdWithFactsErr._tag).toBe('Failure')
+
+        // Count SQL statements on normal claimRequest (4) and recordOutcome (5; no redundant readback SELECT).
+        let statements = 0
+        const countingSql = new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            statements += 1
+            return Reflect.apply(target as (...args: unknown[]) => unknown, thisArg, argArray)
+          },
+        }) as PgClient.PgClient
+        const countingStore = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, countingSql))
+
+        const goodSlot = buildRequestForSlot(native, cycleId, '2026-09-04T14:57:00.000Z', '2026-09-04T14:57:10.000Z')
+        statements = 0
+        expect(
+          yield* countingStore.claimRequest({
+            request: goodSlot.evalRequest,
+            entryDecisionHash: goodSlot.entryDecisionHash,
+            checkpointMinuteEndAt: '2026-09-04T14:57:00.000Z',
+          }),
+        ).toBe('CLAIMED')
+        expect(statements).toBe(4)
+
+        const goodDecoded = Result.getOrThrow(decodeJevResponse(goodSlot.evalRequest.request, goodSlot.rawResponse))
+        const goodRespHash = Result.getOrThrow(canonicalHashV1Result(goodDecoded))
+        const goodReceipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(goodSlot.evalRequest, {
+            startedAt: '2026-09-04T14:57:10.050Z',
+            completedAt: '2026-09-04T14:57:10.150Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: goodSlot.evalRequest.requestHash,
+                responseHash: goodRespHash,
+                startedAt: '2026-09-04T14:57:10.050Z',
+                completedAt: '2026-09-04T14:57:10.150Z',
+                response: authenticateJevResponse(goodSlot.evalRequest.requestHash, goodRespHash, goodDecoded),
+              },
+            },
+          }),
+        )
+        const goodResolution = Result.getOrThrow(makeJevExitAdviceResolution(goodSlot.evalRequest, goodReceipt))
+
+        statements = 0
+        yield* countingStore.recordOutcome({
+          request: goodSlot.evalRequest,
+          receipt: goodReceipt,
+          resolution: goodResolution,
+          entryDecisionHash: goodSlot.entryDecisionHash,
+          checkpointMinuteEndAt: '2026-09-04T14:57:00.000Z',
+          factsHash: goodSlot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: goodSlot.contextSnapshotId,
+          facts: goodSlot.facts,
+        })
+        expect(statements).toBe(5)
+
+        // Idempotent replay still succeeds via conflict readback.
+        yield* countingStore.recordOutcome({
+          request: goodSlot.evalRequest,
+          receipt: goodReceipt,
+          resolution: goodResolution,
+          entryDecisionHash: goodSlot.entryDecisionHash,
+          checkpointMinuteEndAt: '2026-09-04T14:57:00.000Z',
+          factsHash: goodSlot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: goodSlot.contextSnapshotId,
+          facts: goodSlot.facts,
+        })
+      }),
+    )
+  })
+
+  test('retains active unrecorded claim expiry across workers so cooldown cache never hides a later EXIT', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const storeA = yield* makeJevExitAdviceStore
+        const storeB = yield* makeJevExitAdviceStore
+
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slot = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt)
+        expect(
+          yield* storeA.claimRequest({
+            request: slot.evalRequest,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('CLAIMED')
+
+        // Worker B reads history before Worker A commits recordOutcome (sees count=1, no pendingExit, active unrecorded claim).
+        const beforeRecord = yield* storeB.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          symbol: slot.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt: '2026-09-04T14:47:11.000Z',
+        })
+        expect(beforeRecord.evaluationCount).toBe(1)
+        expect(beforeRecord.pendingExit).toBeUndefined()
+
+        // Worker A commits a recoverable EXIT.
+        const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const receipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt: '2026-09-04T14:47:10.200Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: slot.evalRequest.requestHash,
+                responseHash,
+                startedAt: '2026-09-04T14:47:10.050Z',
+                completedAt: '2026-09-04T14:47:10.200Z',
+                response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+              },
+            },
+          }),
+        )
+        const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+        yield* storeA.recordOutcome({
+          request: slot.evalRequest,
+          receipt,
+          resolution,
+          entryDecisionHash: slot.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          factsHash: slot.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot.contextSnapshotId,
+          facts: slot.facts,
+        })
+
+        // Worker B reads again within cooldown and within expiry -> MUST bypass cache and recover pendingExit!
+        const afterRecord = yield* storeB.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slot.entryDecisionHash,
+          symbol: slot.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt: '2026-09-04T14:47:12.000Z',
+        })
+        expect(afterRecord.pendingExit?.request.requestId).toBe(slot.evalRequest.requestId)
+        expect(afterRecord.pendingExit?.actionStatus).toBe('PENDING')
+      }),
+    )
+  })
+
+  test('invalidates duplicate-claim cache so a competing worker still recovers a later EXIT during cooldown', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const storeA = yield* makeJevExitAdviceStore
+        const storeB = yield* makeJevExitAdviceStore
+
+        const slotMinute = '2026-09-04T14:47:00.000Z'
+        const slotA = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt)
+        const slotB = buildRequestForSlot(native, cycleId, slotMinute, '2026-09-04T14:47:10.500Z')
+
+        // Worker A commits the claim first.
+        expect(
+          yield* storeA.claimRequest({
+            request: slotA.evalRequest,
+            entryDecisionHash: slotA.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('CLAIMED')
+
+        // Worker B hits DUPLICATE on the same slot; must NOT cache summary-only metadata hiding recovery.
+        expect(
+          yield* storeB.claimRequest({
+            request: slotB.evalRequest,
+            entryDecisionHash: slotB.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+          }),
+        ).toBe('DUPLICATE')
+
+        // Worker A records a recoverable EXIT after B's duplicate claim.
+        const decoded = Result.getOrThrow(decodeJevResponse(slotA.evalRequest.request, slotA.rawResponse))
+        const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+        const receipt = Result.getOrThrow(
+          makeJevExitAdviceEvaluationReceipt(slotA.evalRequest, {
+            startedAt: '2026-09-04T14:47:10.050Z',
+            completedAt: '2026-09-04T14:47:10.200Z',
+            outcome: {
+              status: 'RECEIVED',
+              inference: {
+                requestHash: slotA.evalRequest.requestHash,
+                responseHash,
+                startedAt: '2026-09-04T14:47:10.050Z',
+                completedAt: '2026-09-04T14:47:10.200Z',
+                response: authenticateJevResponse(slotA.evalRequest.requestHash, responseHash, decoded),
+              },
+            },
+          }),
+        )
+        const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slotA.evalRequest, receipt))
+        yield* storeA.recordOutcome({
+          request: slotA.evalRequest,
+          receipt,
+          resolution,
+          entryDecisionHash: slotA.entryDecisionHash,
+          checkpointMinuteEndAt: slotMinute,
+          factsHash: slotA.factsHash,
+          policyHash: jevExitAdvicePolicyHash,
+          action: 'EXIT',
+          subreason: 'FAILED_THESIS',
+          contextSnapshotId: slotA.contextSnapshotId,
+          facts: slotA.facts,
+        })
+
+        // Worker B reads within cooldown and expiry -> must bypass cache and recover A's EXIT.
+        const recovered = yield* storeB.readPositionHistory({
+          cycleId,
+          entryDecisionHash: slotA.entryDecisionHash,
+          symbol: slotA.symbol,
+          checkpointMinuteEndAt: slotMinute,
+          observedAt: '2026-09-04T14:47:12.000Z',
+        })
+        expect(recovered.evaluationCount).toBe(1)
+        expect(recovered.pendingExit?.request.requestId).toBe(slotA.evalRequest.requestId)
+        expect(recovered.pendingExit?.actionStatus).toBe('PENDING')
+      }),
+    )
+  })
+
+  test('recovers a racing EXIT committed between probe and expiry/detail reads on both detail paths without poisoning cooldown cache', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const intentId = native.portfolio.entryIntentIds[0]!
+        const cancelTargets = [
+          undefined,
+          { intentId, brokerOrderId: `${native.portfolio.entryFills[0]!.symbol.toLowerCase()}-tp-race` },
+        ] as const
+
+        const recordExitForSlot = (
+          store: Effect.Success<typeof makeJevExitAdviceStore>,
+          slot: ReturnType<typeof buildRequestForSlot>,
+          slotMinute: string,
+          startedAt: string,
+          completedAt: string,
+        ) => {
+          const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          const receipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+              startedAt,
+              completedAt,
+              outcome: {
+                status: 'RECEIVED',
+                inference: {
+                  requestHash: slot.evalRequest.requestHash,
+                  responseHash,
+                  startedAt,
+                  completedAt,
+                  response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+                },
+              },
+            }),
+          )
+          const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+          return store.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: slot.contextSnapshotId,
+            facts: slot.facts,
+          })
+        }
+
+        const makeAfterProbeHookSql = (onAfterProbe: () => Effect.Effect<void, unknown>) => {
+          let triggered = false
+          return {
+            wasTriggered: () => triggered,
+            client: new Proxy(sql, {
+              apply(target, thisArg, argArray) {
+                const statement = Reflect.apply(target as (...args: unknown[]) => unknown, thisArg, argArray)
+                const strings = argArray[0] as TemplateStringsArray | undefined
+                if (!triggered && Array.isArray(strings) && strings.join('?').includes('AS "hasUnrecorded"')) {
+                  return Effect.tap(statement as Effect.Effect<unknown, unknown>, () =>
+                    Effect.suspend(() => {
+                      if (triggered) return Effect.void
+                      triggered = true
+                      return Effect.promise(() => runtime.runPromise(onAfterProbe()))
+                    }),
+                  )
+                }
+                return statement
+              },
+            }) as PgClient.PgClient,
+          }
+        }
+
+        for (const protectionCancelTarget of cancelTargets) {
+          yield* resetAndMigratePostgresSchema
+          yield* seedV60CycleAndAuthority(native)
+          const storeA = yield* makeJevExitAdviceStore
+
+          // Race 1: probe sees an unrecorded claim (hasUnrecorded=true, hasExit=false);
+          // Worker A commits a valid paid EXIT before readUnrecordedClaimExpiryTx runs.
+          const slot1Minute = '2026-09-04T14:47:00.000Z'
+          const slot1 = buildRequestForSlot(native, cycleId, slot1Minute, '2026-09-04T14:47:10.000Z')
+          expect(
+            yield* storeA.claimRequest({
+              request: slot1.evalRequest,
+              entryDecisionHash: slot1.entryDecisionHash,
+              checkpointMinuteEndAt: slot1Minute,
+            }),
+          ).toBe('CLAIMED')
+
+          const hook1 = makeAfterProbeHookSql(() =>
+            recordExitForSlot(storeA, slot1, slot1Minute, '2026-09-04T14:47:10.050Z', '2026-09-04T14:47:10.200Z'),
+          )
+          const storeB1 = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, hook1.client))
+          const readInput1 = {
+            cycleId,
+            entryDecisionHash: slot1.entryDecisionHash,
+            symbol: slot1.symbol,
+            checkpointMinuteEndAt: slot1Minute,
+            ...(protectionCancelTarget === undefined ? {} : { protectionCancelTarget }),
+          }
+
+          const racingRead1 = yield* storeB1.readPositionHistory({
+            ...readInput1,
+            observedAt: '2026-09-04T14:47:11.000Z',
+          })
+          expect(hook1.wasTriggered()).toBe(true)
+          expect(racingRead1.evaluationCount).toBe(1)
+          expect(racingRead1.latestCheckpointMinuteEndAt).toBe(slot1Minute)
+          expect(racingRead1.pendingExit?.request.requestId).toBe(slot1.evalRequest.requestId)
+          expect(racingRead1.pendingExit?.actionStatus).toBe('PENDING')
+
+          const nextRead1 = yield* storeB1.readPositionHistory({
+            ...readInput1,
+            observedAt: '2026-09-04T14:47:12.000Z',
+          })
+          expect(nextRead1.evaluationCount).toBe(1)
+          expect(nextRead1.pendingExit?.request.requestId).toBe(slot1.evalRequest.requestId)
+          expect(nextRead1.pendingExit?.actionStatus).toBe('PENDING')
+
+          // Race 2: probe sees an expired prior EXIT (hasExit=true, hasUnrecorded=false);
+          // Worker A claims a new unrecorded slot before readPendingExitDetail*Tx runs, then records EXIT.
+          const slot2Minute = '2026-09-04T14:52:00.000Z'
+          const slot2 = buildRequestForSlot(native, cycleId, slot2Minute, '2026-09-04T14:52:10.000Z')
+          const hook2 = makeAfterProbeHookSql(() =>
+            storeA
+              .claimRequest({
+                request: slot2.evalRequest,
+                entryDecisionHash: slot2.entryDecisionHash,
+                checkpointMinuteEndAt: slot2Minute,
+              })
+              .pipe(
+                Effect.flatMap((outcome) =>
+                  Effect.sync(() => {
+                    expect(outcome).toBe('CLAIMED')
+                  }),
+                ),
+              ),
+          )
+          const storeB2 = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, hook2.client))
+          const readInput2 = {
+            cycleId,
+            entryDecisionHash: slot2.entryDecisionHash,
+            symbol: slot2.symbol,
+            checkpointMinuteEndAt: slot2Minute,
+            ...(protectionCancelTarget === undefined ? {} : { protectionCancelTarget }),
+          }
+
+          const racingRead2 = yield* storeB2.readPositionHistory({
+            ...readInput2,
+            observedAt: '2026-09-04T14:52:11.000Z',
+          })
+          expect(hook2.wasTriggered()).toBe(true)
+          expect(racingRead2.evaluationCount).toBe(2)
+          expect(racingRead2.latestCheckpointMinuteEndAt).toBe(slot2Minute)
+          expect(racingRead2.pendingExit).toBeUndefined()
+
+          yield* recordExitForSlot(storeA, slot2, slot2Minute, '2026-09-04T14:52:10.050Z', '2026-09-04T14:52:10.200Z')
+
+          const nextRead2 = yield* storeB2.readPositionHistory({
+            ...readInput2,
+            observedAt: '2026-09-04T14:52:12.000Z',
+          })
+          expect(nextRead2.evaluationCount).toBe(2)
+          expect(nextRead2.pendingExit?.request.requestId).toBe(slot2.evalRequest.requestId)
+          expect(nextRead2.pendingExit?.actionStatus).toBe('PENDING')
+        }
+      }),
+    )
+  })
+
+  test('verifies real PG protection cancel command/acceptance -> lookup -> retry, unrelated cancel isolation, ambiguous ack, and delayed publication', async () => {
+    const replayAccountId = `replay-${sha256('bayn-pr2-cancel-pg-test')}`
+    const intentRuntime = ManagedRuntime.make(
+      IntentStoreLive.pipe(
+        Layer.provideMerge(WriterFenceLive),
+        Layer.provideMerge(
+          PgClient.layer({ url: Redacted.make(baynTestPostgresUrl!), maxConnections: 2 }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    )
+    try {
+      await intentRuntime.runPromise(
+        Effect.gen(function* () {
+          yield* resetAndMigratePostgresSchema
+          const sql = yield* PgClient.PgClient
+          const intentStore = yield* IntentStore
+          const adviceStore = yield* makeJevExitAdviceStore
+
+          const native = nativeJevFixture(
+            JevPurpose.Manage,
+            fillAt,
+            replayAccountId,
+            candidateJevProtocolV60OrderFlowDocument,
+          )
+          if (native.portfolio.purpose !== JevPurpose.Manage) throw new Error('expected managed portfolio')
+          const cycleId = yield* seedV60CycleAndAuthority(native, replayAccountId)
+          const symbol = native.portfolio.entryFills[0]!.symbol
+          const exitPlan = native.portfolio.exitPolicy.plans[symbol]!
+          const intentId = native.portfolio.entryIntentIds[0]!
+          const clientOrderId = native.portfolio.entryFills[0]!.clientOrderId
+          const parentBrokerOrderId = native.portfolio.entryFills[0]!.brokerOrderId
+          const targetBrokerOrderId = `${symbol.toLowerCase()}-tp-live`
+          const otherBrokerOrderId = `${symbol.toLowerCase()}-tp-other`
+          const reanchorBrokerOrderId = `${symbol.toLowerCase()}-tp-reanchor`
+          const earlierBrokerOrderId = `${symbol.toLowerCase()}-tp-earlier`
+          const entryAt = fillAt
+          void entryAt
+          const decisionAt = utcInstantFromEpochMillis(Date.parse(fillAt) + 1_000)
+
+          yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
+            VALUES (${replayAccountId}, ${'a'.repeat(64)}, ${decisionAt}::timestamptz)`
+
+          const entryDecisionHash = native.portfolio.entryDecisionHash
+          const shadowDoc = {
+            schemaVersion: 'bayn.paper-cycle-decision.v2',
+            mode: 'PAPER',
+            dispatchable: true,
+            contentHash: entryDecisionHash,
+            createdAt: decisionAt,
+            bindings: {
+              cycleId,
+              accountId: replayAccountId,
+              strategyDecisionHash: '2'.repeat(64),
+              policyHash: '3'.repeat(64),
+              authorityGenerationHash: generationHash,
+            },
+            strategyDecision: {
+              schemaVersion: 'bayn.jev-entry-target.v7',
+              exitPolicy: native.portfolio.exitPolicy,
+            },
+            orderedIntentIds: [intentId],
+          }
+          const cycleStore = yield* makeCycleStore()
+          yield* cycleStore.activate(cycleId, utcInstantFromEpochMillis(Date.parse(fillAt) + 500))
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO autonomous_cycle_shadow_decisions (cycle_id, schema_version, document, created_at)
+                VALUES (${cycleId}, ${shadowDoc.schemaVersion}, ${sql.json(shadowDoc)}, ${decisionAt}::timestamptz)`
+              yield* sql`UPDATE autonomous_cycles SET snapshot_id = ${'b'.repeat(64)},
+                decision_hash = ${entryDecisionHash}, state_version = state_version + 1,
+                updated_at = ${decisionAt}::timestamptz WHERE cycle_id = ${cycleId}`
+            }),
+          )
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${baseObservedAt}::timestamptz WHERE account_id = ${replayAccountId}`
+
+          const short = isShortExitPlan(exitPlan)
+          const pos = native.portfolio.brokerState.positions.find((p) => p.symbol === symbol)!
+          const protection = {
+            _tag: short ? 'EquityShortBracket' : 'Bracket',
+            stopPriceMicros: exitPlan.levels.stopPriceMicros,
+            stopLimitPriceMicros: exitPlan.levels.stopLimitPriceMicros,
+            profitLimitPriceMicros: exitPlan.levels.profitLimitPriceMicros,
+          }
+          const qtyAtoms = pos.quantityAtoms.replace('-', '')
+          const limitMicros =
+            'maximumEntryPriceMicros' in exitPlan.levels
+              ? exitPlan.levels.maximumEntryPriceMicros
+              : exitPlan.levels.minimumEntryPriceMicros
+          const notional = String((BigInt(qtyAtoms) * BigInt(limitMicros)) / 1_000_000_000n)
+          yield* sql`INSERT INTO intents (
+            intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+            quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at,
+            cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection
+          ) VALUES (
+            ${intentId}, 'bayn.execution-intent.v5', ${replayAccountId}, ${clientOrderId}, ${symbol},
+            ${short ? 'SELL' : 'BUY'}, 'LIMIT', 'DAY', ${qtyAtoms}, ${notional}, ${limitMicros},
+            'PLANNED', ${decisionAt}::timestamptz, ${decisionAt}::timestamptz, ${cycleId}, 'jev',
+            ${'2'.repeat(64)}, ${'3'.repeat(64)}, ${generationHash}, ${sql.json(protection)}
+          )`
+
+          // Record active protective order events (target order + unrelated order on same symbol/cycle).
+          const providerAt = yield* Effect.fromResult(sourceTimestamp(fillAt))
+          const exitSide = short ? 'BUY' : 'SELL'
+          for (const [idx, orderId] of [
+            [1, targetBrokerOrderId],
+            [2, otherBrokerOrderId],
+          ] as const) {
+            const eventId = yield* Effect.fromResult(canonicalHashV1Result({ intentId, orderId, seq: idx }))
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* sql`INSERT INTO broker_events (
+                  event_id, schema_version, content_hash, event_kind, broker, account_id,
+                  source_event_id, source_sequence, occurred_at, observed_at
+                ) VALUES (
+                  ${eventId}, 'bayn.paper-broker-event.v1', ${eventId}, 'ORDER', 'ALPACA', ${replayAccountId},
+                  ${`order:${orderId}:${providerAt}`}, ${idx}, ${fillAt}::timestamptz, ${fillAt}::timestamptz
+                )`
+                yield* sql`INSERT INTO orders (
+                  event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, parent_broker_order_id,
+                  symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, status, broker_updated_at
+                ) VALUES (
+                  ${eventId}, ${replayAccountId}, 'bayn.order.v3', ${orderId}, ${orderId}, ${intentId}, ${parentBrokerOrderId},
+                  ${symbol}, ${exitSide}, 'LIMIT', 'DAY', ${qtyAtoms}, 0, ${limitMicros}, 'NEW', ${providerAt}
+                )`
+              }),
+            )
+          }
+
+          // Record a valid EXIT advice evaluation (15 bps adverse move stays above the 26 bps protective stop).
+          const slotMinute = '2026-09-04T14:47:00.000Z'
+          const slot = buildRequestForSlot(native, cycleId, slotMinute, baseObservedAt, 0.0001)
+          expect(
+            yield* adviceStore.claimRequest({
+              request: slot.evalRequest,
+              entryDecisionHash: slot.entryDecisionHash,
+              checkpointMinuteEndAt: slotMinute,
+            }),
+          ).toBe('CLAIMED')
+          const decoded = Result.getOrThrow(decodeJevResponse(slot.evalRequest.request, slot.rawResponse))
+          const responseHash = Result.getOrThrow(canonicalHashV1Result(decoded))
+          const startedAt = '2026-09-04T14:47:10.050Z'
+          const completedAt = '2026-09-04T14:47:10.150Z'
+          const inference = {
+            requestHash: slot.evalRequest.requestHash,
+            responseHash,
+            startedAt,
+            completedAt,
+            response: authenticateJevResponse(slot.evalRequest.requestHash, responseHash, decoded),
+          }
+          const receipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+              startedAt,
+              completedAt,
+              outcome: { status: 'RECEIVED', inference },
+            }),
+          )
+          const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+          yield* adviceStore.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash: slot.entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'EXIT',
+            subreason: 'FAILED_THESIS',
+            contextSnapshotId: slot.contextSnapshotId,
+            facts: slot.facts,
+          })
+
+          // Build a valid JevExitTarget for the recorded EXIT advice.
+          const exitObsAt = '2026-09-04T14:47:11.000Z'
+          const calendar = streamingFixtureRequest().calendar
+          const pricing = Result.getOrThrow(
+            jevPricingQuery(
+              { identity: native.draft.identity, window: native.draft.window },
+              v60,
+              calendar,
+              exitObsAt,
+              [symbol],
+              IntradaySnapshotPurpose.Liquidation,
+            ),
+          )
+          const rawPricing = makeIntradayMomentumTestSnapshot(
+            v60,
+            { ...pricing, archiveWatermarks: [] },
+            { [symbol]: 0 },
+          )
+          const exitPx = Number(slot.facts.executablePriceMicros) / 1_000_000
+          const refreshed = streamingFixtureFromRaw(
+            {
+              ...rawPricing,
+              quotes: rawPricing.quotes.map((q) =>
+                q.symbol === symbol
+                  ? {
+                      ...q,
+                      bidPrice: short ? exitPx - 0.02 : exitPx,
+                      askPrice: short ? exitPx : exitPx + 0.02,
+                      bidSize: 500,
+                      askSize: 500,
+                      eventAt: exitObsAt,
+                      ingestedAt: exitObsAt,
+                    }
+                  : q,
+              ),
+            },
+            pricing,
+          ).snapshot
+          const rows = Result.getOrThrow(persistIntradayRecordRows(refreshed))
+          const freshAccount = { ...native.portfolio.brokerState.account, observedAt: exitObsAt }
+          const freshPositions = native.portfolio.brokerState.positions.map((p) => ({ ...p, observedAt: exitObsAt }))
+          const freshOrders = native.portfolio.brokerState.orders.map((o) => ({ ...o, observedAt: exitObsAt }))
+          const freshStateHash = yield* Effect.fromResult(
+            reconciledStateHash({
+              account: freshAccount,
+              positions: freshPositions,
+              positionsObservedAt: exitObsAt,
+              orders: freshOrders,
+              ordersObservedAt: exitObsAt,
+              accountingHash: native.portfolio.brokerState.accountingHash,
+            }),
+          )
+          const freshPortfolio = {
+            ...native.portfolio,
+            brokerState: {
+              ...native.portfolio.brokerState,
+              account: freshAccount,
+              positions: freshPositions,
+              positionsObservedAt: exitObsAt,
+              orders: freshOrders,
+              ordersObservedAt: exitObsAt,
+              reconciliation: {
+                ...native.portfolio.brokerState.reconciliation,
+                expectedHash: freshStateHash,
+                observedHash: freshStateHash,
+                reconciledAt: exitObsAt,
+              },
+            },
+          }
+          const exitTarget = Result.getOrThrow(
+            decideJevExit({
+              cycleId,
+              sessionDate: native.draft.identity.executionSessionDate,
+              protocol: v60,
+              portfolio: freshPortfolio,
+              symbol,
+              observedAt: exitObsAt,
+              trigger: {
+                reason: JevExitReason.JevExitAdvice,
+                manifest: refreshed.manifest,
+                rows,
+                advice: {
+                  schemaVersion: 'bayn.jev-exit-advice.v1',
+                  cycleId,
+                  entryDecisionHash: slot.entryDecisionHash,
+                  authorityGenerationHash: generationHash,
+                  symbol,
+                  checkpointMinuteEndAt: slotMinute,
+                  positionSide: slot.facts.positionSide,
+                  factsObservedAt: baseObservedAt,
+                  contextSnapshotId: slot.contextSnapshotId,
+                  facts: slot.facts,
+                  request: slot.evalRequest.request,
+                  requestHash: slot.evalRequest.requestHash,
+                  requestId: slot.evalRequest.requestId,
+                  inference,
+                  receiptHash: receipt.receiptHash,
+                  policyHash: jevExitAdvicePolicyHash,
+                  decision: evaluateJevExitAdviceResponse({
+                    facts: slot.facts,
+                    request: slot.evalRequest.request,
+                    rawResponse: inference.response,
+                  }),
+                },
+              },
+            }),
+          )
+
+          // Unrelated accepted cancels on the same symbol must NOT suppress recovery:
+          // (a) different broker_order_id on same cycle/intent
+          const unrelatedCancelAt = '2026-09-04T14:47:10.500Z'
+          const otherReqHash = yield* Effect.fromResult(
+            canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: otherBrokerOrderId }),
+          )
+          const nullContentHash = yield* Effect.fromResult(canonicalHashV1Result(null))
+          yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+            VALUES (${intentId}, ${replayAccountId}, ${otherBrokerOrderId}, ${unrelatedCancelAt}::timestamptz, NULL, false)`
+          yield* sql`INSERT INTO native_protection_cancel_receipts (
+            intent_id, account_id, broker_order_id, requested_at,
+            request_hash, request_id, response_status, response_content_hash, observed_at
+          ) VALUES (
+            ${intentId}, ${replayAccountId}, ${otherBrokerOrderId}, ${unrelatedCancelAt}::timestamptz,
+            ${otherReqHash}, 'other-order-cancel', 204, ${nullContentHash}, ${unrelatedCancelAt}::timestamptz
+          )`
+          // (b) reanchor=true cancel on the same cycle/symbol
+          const reanchorReqHash = yield* Effect.fromResult(
+            canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: reanchorBrokerOrderId }),
+          )
+          yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+            VALUES (${intentId}, ${replayAccountId}, ${reanchorBrokerOrderId}, ${unrelatedCancelAt}::timestamptz, NULL, true)`
+          yield* sql`INSERT INTO native_protection_cancel_receipts (
+            intent_id, account_id, broker_order_id, requested_at,
+            request_hash, request_id, response_status, response_content_hash, observed_at
+          ) VALUES (
+            ${intentId}, ${replayAccountId}, ${reanchorBrokerOrderId}, ${unrelatedCancelAt}::timestamptz,
+            ${reanchorReqHash}, 'reanchor-cancel', 204, ${nullContentHash}, ${unrelatedCancelAt}::timestamptz
+          )`
+          // (c) cancel predating request.observedAt on the same cycle/symbol
+          const earlierCancelAt = '2026-09-04T14:47:05.000Z'
+          const earlierReqHash = yield* Effect.fromResult(
+            canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: earlierBrokerOrderId }),
+          )
+          yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor)
+            VALUES (${intentId}, ${replayAccountId}, ${earlierBrokerOrderId}, ${earlierCancelAt}::timestamptz, NULL, false)`
+          yield* sql`INSERT INTO native_protection_cancel_receipts (
+            intent_id, account_id, broker_order_id, requested_at,
+            request_hash, request_id, response_status, response_content_hash, observed_at
+          ) VALUES (
+            ${intentId}, ${replayAccountId}, ${earlierBrokerOrderId}, ${earlierCancelAt}::timestamptz,
+            ${earlierReqHash}, 'earlier-cancel', 204, ${nullContentHash}, ${earlierCancelAt}::timestamptz
+          )`
+          const targetReqHash = yield* Effect.fromResult(
+            canonicalHashV1Result({ operation: MutationOperation.Cancel, brokerOrderId: targetBrokerOrderId }),
+          )
+
+          const afterUnrelated = yield* adviceStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: slotMinute,
+            observedAt: exitObsAt,
+            protectionCancelTarget: { intentId, brokerOrderId: targetBrokerOrderId },
+          })
+          expect(afterUnrelated.pendingExit?.actionStatus).toBe('PENDING')
+
+          // Advance simulated clock to exitObsAt and run real beginProtectionCancel (ambiguous ack: no receipt yet).
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${exitObsAt}::timestamptz WHERE account_id = ${replayAccountId}`
+          const adm1 = yield* intentStore.beginProtectionCancel(intentId, targetBrokerOrderId, exitObsAt, exitTarget)
+          expect(adm1._tag).toBe('New')
+          if (adm1._tag !== 'New') throw new Error('expected New cancel command admission')
+
+          // Ambiguous ack (command row persisted, receipt missing): lookup MUST stay PENDING (not suppress).
+          const afterAmbiguous = yield* adviceStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: slotMinute,
+            observedAt: exitObsAt,
+            protectionCancelTarget: { intentId, brokerOrderId: targetBrokerOrderId },
+          })
+          expect(afterAmbiguous.pendingExit?.actionStatus).toBe('PENDING')
+
+          // Second pass before 5s cooldown / without fresh working-order observation -> PendingUnknown (no duplicate DELETE).
+          const adm2 = yield* intentStore.beginProtectionCancel(intentId, targetBrokerOrderId, exitObsAt, exitTarget)
+          expect(adm2._tag).toBe('PendingUnknown')
+
+          // After 5s + fresh working order observation confirming the order is still active -> admits ONE retry (New).
+          const retryObsAt = '2026-09-04T14:47:16.500Z'
+          const retryProviderAt = yield* Effect.fromResult(sourceTimestamp(retryObsAt))
+          const retryEventId = yield* Effect.fromResult(
+            canonicalHashV1Result({ intentId, orderId: targetBrokerOrderId, seq: 3 }),
+          )
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO broker_events (
+                event_id, schema_version, content_hash, event_kind, broker, account_id,
+                source_event_id, source_sequence, occurred_at, observed_at
+              ) VALUES (
+                ${retryEventId}, 'bayn.paper-broker-event.v1', ${retryEventId}, 'ORDER', 'ALPACA', ${replayAccountId},
+                ${`order:${targetBrokerOrderId}:${retryProviderAt}`}, 3, ${retryObsAt}::timestamptz, ${retryObsAt}::timestamptz
+              )`
+              yield* sql`INSERT INTO orders (
+                event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id, parent_broker_order_id,
+                symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms, limit_price_micros, status, broker_updated_at
+              ) VALUES (
+                ${retryEventId}, ${replayAccountId}, 'bayn.order.v3', ${targetBrokerOrderId}, ${targetBrokerOrderId}, ${intentId}, ${parentBrokerOrderId},
+                ${symbol}, ${exitSide}, 'LIMIT', 'DAY', ${qtyAtoms}, 0, ${limitMicros}, 'NEW', ${retryProviderAt}
+              )`
+            }),
+          )
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${retryObsAt}::timestamptz WHERE account_id = ${replayAccountId}`
+          const admRetry = yield* intentStore.beginProtectionCancel(
+            intentId,
+            targetBrokerOrderId,
+            retryObsAt,
+            exitTarget,
+          )
+          expect(admRetry._tag).toBe('New')
+          if (admRetry._tag !== 'New') throw new Error('expected New retry cancel command admission')
+
+          // Record durable acceptance receipt for the retried command -> readPositionHistory MUST now report PROTECTION_CANCEL_ACCEPTED
+          // both with and without explicit protectionCancelTarget!
+          const acceptedAt = '2026-09-04T14:47:16.700Z'
+          const accepted = yield* intentStore.recordProtectionCancelAccepted(admRetry.command, {
+            brokerOrderId: targetBrokerOrderId,
+            requestHash: targetReqHash,
+            evidence: {
+              requestId: 'cancel-accepted-req',
+              status: 204,
+              contentHash: nullContentHash,
+              observedAt: acceptedAt,
+            },
+          })
+          expect(accepted._tag).toBe('Accepted')
+
+          // Lookup with explicit target -> PROTECTION_CANCEL_ACCEPTED
+          const afterAcceptedWithTarget = yield* adviceStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: slotMinute,
+            observedAt: '2026-09-04T14:47:17.000Z',
+            protectionCancelTarget: { intentId, brokerOrderId: targetBrokerOrderId },
+          })
+          expect(afterAcceptedWithTarget.pendingExit?.actionStatus).toBe('PROTECTION_CANCEL_ACCEPTED')
+
+          // Lookup without explicit target (matches exact JEV_EXIT_ADVICE requestId) -> PROTECTION_CANCEL_ACCEPTED
+          const afterAcceptedByReq = yield* adviceStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash: slot.entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt: slotMinute,
+            observedAt: '2026-09-04T14:47:17.000Z',
+          })
+          expect(afterAcceptedByReq.pendingExit?.actionStatus).toBe('PROTECTION_CANCEL_ACCEPTED')
+
+          // Delayed publication retry via real IntentStore returns durable Accepted (no second DELETE).
+          const adm3 = yield* intentStore.beginProtectionCancel(
+            intentId,
+            targetBrokerOrderId,
+            '2026-09-04T14:47:17.000Z',
+            exitTarget,
+          )
+          expect(adm3._tag).toBe('Accepted')
+
+          // Verify unrelated exit advice requestId AND different cycle on same symbol are NOT suppressed by this accepted cancel.
+          const otherRequestId = 'f'.repeat(64)
+          const otherCycleId = 'e'.repeat(64)
+          expect(
+            yield* sql<{ matched: boolean }>`
+              SELECT EXISTS (
+                SELECT 1 FROM native_protection_cancel_commands c
+                JOIN intents i USING (account_id, intent_id)
+                JOIN native_protection_cancel_receipts r
+                  USING (intent_id, account_id, broker_order_id, requested_at)
+                WHERE i.cycle_id = ${cycleId}
+                  AND i.symbol = ${symbol}
+                  AND NOT c.reanchor
+                  AND c.requested_at >= ${baseObservedAt}::timestamptz
+                  AND c.exit_target->>'reason' = 'JEV_EXIT_ADVICE'
+                  AND c.exit_target #>> '{evidence,trigger,advice,requestId}' = ${otherRequestId}
+              ) AS matched
+            `,
+          ).toEqual([{ matched: false }])
+          expect(
+            yield* sql<{ matched: boolean }>`
+              SELECT EXISTS (
+                SELECT 1 FROM native_protection_cancel_commands c
+                JOIN intents i USING (account_id, intent_id)
+                JOIN native_protection_cancel_receipts r
+                  USING (intent_id, account_id, broker_order_id, requested_at)
+                WHERE i.cycle_id = ${otherCycleId}
+                  AND i.symbol = ${symbol}
+                  AND NOT c.reanchor
+                  AND c.requested_at >= ${baseObservedAt}::timestamptz
+              ) AS matched
+            `,
+          ).toEqual([{ matched: false }])
+
+          // Advance observation past command.requested_at and confirm exitRequestedAt latches (ProtectionReleased workflow intact).
+          const releaseCheckAt = '2026-09-04T14:47:17.500Z'
+          const [latchRow] = yield* sql<{ exitRequestedAt: string | null }>`
+            SELECT to_char(min(c.requested_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "exitRequestedAt"
+            FROM native_protection_cancel_commands c
+            JOIN intents i USING (intent_id)
+            WHERE i.cycle_id = ${cycleId}
+              AND NOT c.reanchor
+              AND i.symbol = ${symbol}
+              AND c.broker_order_id = ${targetBrokerOrderId}
+              AND c.requested_at >= ${baseObservedAt}::timestamptz
+              AND c.requested_at < ${releaseCheckAt}::timestamptz
+          `
+          expect(latchRow?.exitRequestedAt).toBe(adm1.command.requestedAt)
+        }),
+      )
+    } finally {
+      await intentRuntime.dispose()
+    }
+  })
+
   test('enforces v2 chart check constraints and derives truthful readJevConsultationMetrics joined on request_id', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
@@ -800,6 +2457,8 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
           policyHash: jevExitAdvicePolicyHash,
           action: 'EXIT',
           subreason: 'FAILED_THESIS',
+          contextSnapshotId: slot1.contextSnapshotId,
+          facts: slot1.facts,
         })
         const closureAt = '2026-09-04T14:47:11.000Z'
         const closureExpiresAt = '2026-09-04T14:47:41.000Z'
@@ -1337,6 +2996,135 @@ describePostgres('Jev exit advice PostgreSQL persistence and expense attribution
             },
           })
         }
+      }),
+    )
+  })
+
+  test('no-EXIT 4-HOLD hot path executes only SET LOCAL and the 2-table probe while short timeoutMs still bounds pool wait', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* resetAndMigratePostgresSchema
+        const sql = yield* PgClient.PgClient
+        const native = nativeJevFixture(JevPurpose.Manage, fillAt, accountId, candidateJevProtocolV60OrderFlowDocument)
+        const cycleId = yield* seedV60CycleAndAuthority(native)
+        const seedStore = yield* makeJevExitAdviceStore
+
+        const slots = [
+          '2026-09-04T14:47:00.000Z',
+          '2026-09-04T14:52:00.000Z',
+          '2026-09-04T14:57:00.000Z',
+          '2026-09-04T15:02:00.000Z',
+        ]
+        let entryDecisionHash = ''
+        let symbol = ''
+        for (const slotMinute of slots) {
+          const observedAt = utcInstantFromEpochMillis(Date.parse(slotMinute) + 10_000)
+          const slot = buildRequestForSlot(native, cycleId, slotMinute, observedAt)
+          entryDecisionHash = slot.entryDecisionHash
+          symbol = slot.symbol
+          expect(
+            yield* seedStore.claimRequest({
+              request: slot.evalRequest,
+              entryDecisionHash,
+              checkpointMinuteEndAt: slotMinute,
+            }),
+          ).toBe('CLAIMED')
+          const receipt = Result.getOrThrow(
+            makeJevExitAdviceEvaluationReceipt(slot.evalRequest, {
+              startedAt: utcInstantFromEpochMillis(Date.parse(observedAt) + 50),
+              completedAt: utcInstantFromEpochMillis(Date.parse(observedAt) + 100),
+              outcome: {
+                status: 'FAILED',
+                failure: JevFailure.Timeout,
+                httpStatus: null,
+                responseHash: null,
+                rejectedResponse: null,
+              },
+            }),
+          )
+          const resolution = Result.getOrThrow(makeJevExitAdviceResolution(slot.evalRequest, receipt))
+          yield* seedStore.recordOutcome({
+            request: slot.evalRequest,
+            receipt,
+            resolution,
+            entryDecisionHash,
+            checkpointMinuteEndAt: slotMinute,
+            factsHash: slot.factsHash,
+            policyHash: jevExitAdvicePolicyHash,
+            action: 'HOLD',
+            subreason: null,
+          })
+        }
+
+        const executedStatements: string[] = []
+        const tracingSql = new Proxy(sql, {
+          apply(target, thisArg, argArray) {
+            const strings = argArray[0] as TemplateStringsArray | undefined
+            if (Array.isArray(strings)) executedStatements.push(strings.join('?'))
+            return Reflect.apply(target as (...args: unknown[]) => unknown, thisArg, argArray)
+          },
+        }) as PgClient.PgClient
+        const tracedStore = yield* makeJevExitAdviceStore.pipe(Effect.provideService(PgClient.PgClient, tracingSql))
+
+        const checkpointMinuteEndAt = '2026-09-04T17:10:00.000Z'
+        const observedAt = '2026-09-04T17:10:01.000Z'
+
+        for (const timeoutMs of [undefined, 5_000]) {
+          executedStatements.length = 0
+          const history = yield* tracedStore.readPositionHistory({
+            cycleId,
+            entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt,
+            observedAt,
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          })
+          expect(history).toEqual({
+            evaluationCount: 4,
+            latestCheckpointMinuteEndAt: '2026-09-04T15:02:00.000Z',
+          })
+          expect(executedStatements).toHaveLength(2)
+          expect(executedStatements[0]).toContain("SET LOCAL statement_timeout = '5000ms'")
+          expect(executedStatements[1]).toContain('jev_exit_advice_claims')
+          expect(executedStatements[1]).toContain('jev_exit_advice_evaluations')
+          expect(executedStatements[1]).not.toContain('jev_evaluation_requests')
+          expect(executedStatements[1]).not.toContain('intents')
+          expect(executedStatements[1]).not.toContain('native_protection_cancel_commands')
+        }
+
+        // Short timeoutMs (< 5000ms) uses set_config('statement_timeout', ...) and bounds pool wait.
+        executedStatements.length = 0
+        const shortRead = yield* tracedStore.readPositionHistory({
+          cycleId,
+          entryDecisionHash,
+          symbol,
+          checkpointMinuteEndAt,
+          observedAt,
+          timeoutMs: 1_000,
+        })
+        expect(shortRead.evaluationCount).toBe(4)
+        expect(executedStatements).toHaveLength(2)
+        expect(executedStatements[0]).toContain("set_config('statement_timeout'")
+        expect(executedStatements[0]).not.toContain('lock_timeout')
+
+        const startedTimeoutCheck = Date.now()
+        const fiber1 = yield* sql`SELECT pg_sleep(0.8)`.pipe(Effect.forkChild)
+        const fiber2 = yield* sql`SELECT pg_sleep(0.8)`.pipe(Effect.forkChild)
+        yield* Effect.sleep('30 millis')
+        const blocked = yield* tracedStore
+          .readPositionHistory({
+            cycleId,
+            entryDecisionHash,
+            symbol,
+            checkpointMinuteEndAt,
+            observedAt,
+            timeoutMs: 120,
+          })
+          .pipe(Effect.exit)
+        const elapsedMs = Date.now() - startedTimeoutCheck
+        yield* Effect.all([Fiber.join(fiber1), Fiber.join(fiber2)])
+        expect(blocked._tag).toBe('Failure')
+        expect(elapsedMs).toBeLessThan(1_800)
       }),
     )
   })
