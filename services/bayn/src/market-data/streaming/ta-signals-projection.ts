@@ -26,6 +26,7 @@ import {
 } from './ring-buffer'
 import {
   decodeTaSignal,
+  decodeTaSignalForUniverse,
   isTaSignalOffset,
   isTaSignalPartition,
   TaSignalOffsetSchema,
@@ -369,12 +370,14 @@ export const incorporateTaSignalRecord = (
   }
   const bytes = decodeCanonicalBase64(record.value)
   if (bytes === null) return rejectTaSignal(state, record, availableAtMs, 'invalid-ta-signal-base64')
-  const parsed = decodeTaSignal(bytes, { observedAtMs: availableAtMs })
+  const parsed = decodeTaSignalForUniverse(bytes, {
+    observedAtMs: availableAtMs,
+    allowedSymbols: universe.symbols,
+  })
   if (Result.isFailure(parsed)) return rejectTaSignal(state, record, availableAtMs, parsed.failure.reason)
-  const signal = parsed.success
-  if (!universe.symbols.includes(signal.symbol) || signal.session !== 'regular') {
-    return state
-  }
+  if (parsed.success.kind === 'ignored') return state
+  const signal = parsed.success.signal
+  if (signal.session !== 'regular') return state
   const windowSize: TaSignalWindowSize = signal.window.size
   const windowStartMs = signal.window.startMs
   const windowEndMs = signal.window.endMs
@@ -574,13 +577,15 @@ export class MutableTaSignalsProjection {
 
     const bytes = decodeCanonicalBase64(record.value)
     if (bytes === null) return this.reject(sequence, record, availableAtMs, 'invalid-ta-signal-base64', false, true)
-    const parsed = decodeTaSignal(bytes, { observedAtMs: availableAtMs })
+    const parsed = decodeTaSignalForUniverse(bytes, {
+      observedAtMs: availableAtMs,
+      allowedSymbols: universe.symbols,
+    })
     if (Result.isFailure(parsed))
       return this.reject(sequence, record, availableAtMs, parsed.failure.reason, false, true)
-    const signal = parsed.success
-    if (!universe.symbols.includes(signal.symbol) || signal.session !== 'regular') {
-      return LIVE_IGNORED_SEQ_CHANGED
-    }
+    if (parsed.success.kind === 'ignored') return LIVE_IGNORED_SEQ_CHANGED
+    const signal = parsed.success.signal
+    if (signal.session !== 'regular') return LIVE_IGNORED_SEQ_CHANGED
     const windowSize: TaSignalWindowSize = signal.window.size
     const windowStartMs = signal.window.startMs
     const windowEndMs = signal.window.endMs

@@ -1,13 +1,14 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { canonicalCollectionHashesV1Result, canonicalHashV1Result, sha256 } from '../../hash'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { IntradayCandidateEvidencePolicy, IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../intraday/model'
 import { persistIntradayRecordRows } from '../intraday/verification'
+import * as streamingInputs from './inputs'
 import { selectStreamingInputs } from './inputs'
 import type { KafkaProjectionCut } from './kafka'
-import { incorporateMarketRecord } from './projection'
+import { createLiveStreamingProjection, incorporateMarketRecord } from './projection'
 import { compactStreamingProjection } from './query-cut'
 import { reproduceStreamingSnapshot } from './replay'
 import { constructStreamingSnapshot, isOwnedMarketSnapshot } from './snapshot'
@@ -317,9 +318,66 @@ test('compaction retains native Webull capture bytes and first availability alon
   }
   const compact = Result.getOrThrow(equivalent(cut, fixture.query))
   expect(compact.webull.bars.get('AAPL')).toHaveLength(1)
+  expect(compact.webull.recentRecordHashes.size).toBe(0)
   const bar = compact.webull.bars.get('AAPL')?.[0]
   expect(bar?.delivery.record.value).toBe(value)
   expect(bar?.delivery.availableAtMs).toBe(end + 1)
+
+  // LiveStreamingProjection.isolateCompactProjection preserves stripped Webull recentRecordHashes for worker IPC.
+  const live = createLiveStreamingProjection(fixture.cut.projection.epoch, undefined, topic)
+  live.incorporate({ topic, partition: 0, offset: '0', timestampMs: end, value }, universe, end + 1)
+  expect(live.snapshot().webull.recentRecordHashes.size).toBe(1)
+  const isolated = live.isolateCompactProjection(compact)
+  expect(isolated.webull.recentRecordHashes.size).toBe(0)
+})
+
+test('constructStreamingSnapshot reuses worker-selected inputs across structuredClone IPC and falls back on mutation', () => {
+  const fixture = streamingFixture()
+  const spy = spyOn(streamingInputs, 'selectStreamingInputs')
+  try {
+    const compact = Result.getOrThrow(compactStreamingProjection(fixture.cut, fixture.query))
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    // Simulate worker_threads postMessage via structuredClone.
+    const transferred = structuredClone(compact)
+    spy.mockClear()
+    const fromWorker = Result.getOrThrow(
+      constructStreamingSnapshot({ ...fixture.cut, projection: transferred }, fixture.query),
+    )
+    expect(spy).toHaveBeenCalledTimes(0)
+    expect(fromWorker.manifest).toEqual(fixture.snapshot.manifest)
+    expect(persistIntradayRecordRows(fromWorker)).toEqual(persistIntradayRecordRows(fixture.snapshot))
+
+    // Post-compaction mutation (clearing bars or swapping features) invalidates the preselected cache and falls back.
+    const mutatedFeatures = { ...structuredClone(compact), features: new Map() }
+    spy.mockClear()
+    expect(
+      Result.isFailure(constructStreamingSnapshot({ ...fixture.cut, projection: mutatedFeatures }, fixture.query)),
+    ).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    const clearedBars = structuredClone(compact)
+    ;(clearedBars.bars as Map<string, unknown>).clear()
+    spy.mockClear()
+    expect(
+      Result.isFailure(constructStreamingSnapshot({ ...fixture.cut, projection: clearedBars }, fixture.query)),
+    ).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    // A different query against the same compacted projection also falls back cleanly.
+    spy.mockClear()
+    const differentObserved = {
+      ...fixture.query,
+      observedAt: new Date(Date.parse(fixture.query.observedAt) + 1_000).toISOString(),
+    }
+    const recomputed = Result.getOrThrow(
+      constructStreamingSnapshot({ ...fixture.cut, projection: structuredClone(compact) }, differentObserved),
+    )
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(recomputed.manifest.observedAt).toBe(differentObserved.observedAt)
+  } finally {
+    spy.mockRestore()
+  }
 })
 
 test('canonical encoding cache preserves exact hashes for frozen bars and never caches mutable unfrozen bars', () => {

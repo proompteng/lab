@@ -10,7 +10,7 @@ import {
   type ObservedMarketValue,
   type StreamingProjection,
 } from './projection'
-import { prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
+import { attachPreselectedStreamingCut, prepareStreamingSnapshotCut, type StreamingFeatureReceipt } from './snapshot'
 import {
   emptyTaSignalsProjection,
   type ObservedTaSignal,
@@ -18,7 +18,43 @@ import {
   type TaSignalsProjection,
   type TaSignalsSnapshotEvidence,
 } from './ta-signals-projection'
-import { selectWebullBars } from './webull-projection'
+import {
+  selectWebullBars,
+  type SymbolWebullMqttState,
+  type WebullMqttSnapshotEvidence,
+  type WebullProjection,
+} from './webull-projection'
+
+const compactWebullMqtt = (
+  state: WebullProjection,
+  mqttEvidence: WebullMqttSnapshotEvidence | undefined,
+): ReadonlyMap<string, SymbolWebullMqttState> => {
+  if (mqttEvidence === undefined) return new Map()
+  const quoteIds = new Set(mqttEvidence.quotes.map((entry) => entry.captureId))
+  const tickIds = new Set(mqttEvidence.ticks.map((entry) => entry.captureId))
+  const bucketKeys = new Set(
+    mqttEvidence.tradeBuckets.map((bucket) => `${bucket.symbol}:${bucket.sessionId}:${bucket.bucketStartMs}`),
+  )
+  const symbols = new Set([
+    ...mqttEvidence.quotes.map((entry) => entry.symbol),
+    ...mqttEvidence.ticks.map((entry) => entry.symbol),
+    ...mqttEvidence.tradeBuckets.map((entry) => entry.symbol),
+  ])
+  const compacted = new Map<string, SymbolWebullMqttState>()
+  for (const symbol of symbols) {
+    const existing = state.mqtt.get(symbol)
+    if (existing === undefined) continue
+    const quotes = existing.quotes.filter((entry) => quoteIds.has(entry.captureId))
+    const ticks = existing.ticks.filter((entry) => tickIds.has(entry.captureId))
+    const buckets = existing.buckets.filter((entry) =>
+      bucketKeys.has(`${entry.symbol}:${entry.sessionId}:${entry.bucketStartMs}`),
+    )
+    if (quotes.length > 0 || ticks.length > 0 || buckets.length > 0) {
+      compacted.set(symbol, { quotes, ticks, buckets, recentCaptureIds: [] })
+    }
+  }
+  return compacted
+}
 
 const compactTaSignals = (
   state: TaSignalsProjection,
@@ -78,7 +114,7 @@ export const compactStreamingProjection = (
     const trades = selected.entries.filter(
       (entry): entry is ObservedMarketValue<IntradayTrade> => 'price' in entry.value,
     )
-    return {
+    const compacted: StreamingProjection = {
       ...state,
       bars: Map.groupBy(bars, (entry) => entry.value.symbol),
       quotes: new Map(quotes.map((entry) => [entry.value.symbol, entry])),
@@ -102,6 +138,9 @@ export const compactStreamingProjection = (
           ),
           (entry) => entry.value.symbol,
         ),
+        mqtt: compactWebullMqtt(state.webull, selected.webull?.mqtt),
+        recentRecordHashes: new Map(),
       },
     }
+    return attachPreselectedStreamingCut(compacted, request, selected)
   })
