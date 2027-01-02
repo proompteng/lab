@@ -124,6 +124,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [301, 'close_recovery_completion_evidence'],
     [302, 'toast_preguard_and_trigger_order'],
     [303, 'intent_submit_leases'],
+    [304, 'controller_status_exit_advice_dispatches'],
   ])
 })
 
